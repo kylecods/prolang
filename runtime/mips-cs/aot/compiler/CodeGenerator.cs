@@ -1,24 +1,27 @@
 using System.Reflection;
 using static StackVerifier;
 
-internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, IlMethod method, Type[]?[] entries)
+internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, IlMethod method, Type[]?[] entries, bool optimize)
 {
     private readonly string symbol = Abi.Symbol(method.Method);
     private readonly Type returnType = method.Method.ReturnType;
     private readonly HashSet<string> fields = new(StringComparer.Ordinal);
     private readonly HashSet<string> helpers = new(StringComparer.Ordinal);
+    private readonly Dictionary<int, string> registerSlots = new();
     private int[] args = [], locals = [], slots = [];
     private int frameSize, resultAddress, callResult, savedRa;
 
     internal IEnumerable<string> ExternalFields => fields;
     internal IEnumerable<string> Helpers => helpers;
+    internal int LocalRegisters { get; private set; }
+    internal int StackRegisters { get; private set; }
 
     internal void Generate()
     {
         var incoming = Abi.Locate(returnType, method.Arguments, layout);
         var calls = method.Code.Where((instruction, i) => entries[i] != null && instruction.Op is "call" or "callvirt")
             .Select(instruction => Abi.Resolve(instruction.Get<MethodBase>())).ToArray();
-        int cursor = calls.Select(call => Abi.Locate(call.Return, call.Arguments, layout).StackBytes).DefaultIfEmpty(0).Max();
+        int cursor = calls.Select(call => Abi.Locate(call.Return, call.NativeArguments, layout).StackBytes).DefaultIfEmpty(0).Max();
         resultAddress = incoming.IndirectReturn ? Reserve(4, 4) : -1;
         int maxCallResult = calls.Where(call => TypeLayout.Aggregate(call.Return) && layout.Size(call.Return) > 8)
             .Select(call => layout.Size(call.Return)).DefaultIfEmpty(0).Max();
@@ -27,12 +30,26 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
         locals = method.Locals.Select(type => Reserve(Math.Max(4, layout.Size(type)), layout.Alignment(type))).ToArray();
 
         // Reserve each evaluation slot for its largest verified value, including transient operands.
-        var widths = new int[method.MaxStack];
+        int stackSize = optimize ? entries.Max(entry => entry?.Length ?? 0) : method.MaxStack;
+        var widths = new int[stackSize];
         foreach (var entry in entries)
             if (entry != null)
                 for (int i = 0; i < entry.Length; i++)
                     widths[i] = Math.Max(widths[i], entry[i] == Null ? 4 : layout.Size(entry[i]));
         slots = widths.Select(width => Reserve(Math.Max(4, width), width > 4 ? 8 : 4)).ToArray();
+        var savedRegisters = new List<(string Register, int Offset)>();
+        if (optimize)
+        {
+            foreach (var candidate in RegisterAllocation.Select(method, entries, layout, widths))
+            {
+                string register = $"$s{savedRegisters.Count}";
+                int offset = candidate.Local ? locals[candidate.Index] : slots[candidate.Index];
+                registerSlots.Add(offset, register);
+                savedRegisters.Add((register, Reserve(4, 4)));
+                if (candidate.Local) LocalRegisters++;
+                else StackRegisters++;
+            }
+        }
 
         savedRa = Reserve(4, 4);
         frameSize = TypeLayout.Align(cursor, 8);
@@ -42,6 +59,7 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
         writer.Function(symbol);
         Emit($"addiu $sp,$sp,-{frameSize}");
         Emit($"sw $ra,{savedRa}($sp)");
+        foreach (var (register, offset) in savedRegisters) Emit($"sw {register},{offset}($sp)");
         if (incoming.IndirectReturn) Emit($"sw $a0,{resultAddress}($sp)");
         for (int i = 0; i < incoming.Arguments.Length; i++)
         {
@@ -76,6 +94,7 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
             }
         }
         Emit($"{symbol}_return:");
+        foreach (var (register, offset) in savedRegisters) Emit($"lw {register},{offset}($sp)");
         Emit($"lw $ra,{savedRa}($sp)");
         Emit($"jr $ra\naddiu $sp,$sp,{frameSize}");
         writer.EndFunction(symbol);
@@ -97,8 +116,9 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
             case "nop": case "pop": break;
             case "dup": Copy(stack[^1], slots[n - 1], "$sp", slots[n], "$sp", true, true); break;
             case "ldc.i4": case "ldc.i8":
-                Emit($"li $t0,{unchecked((int)instruction.Value)}");
-                Save("$t0", n);
+                string literal = ResultRegister(n, "$t0");
+                Emit($"li {literal},{unchecked((int)instruction.Value)}");
+                Save(literal, n);
                 if (op == "ldc.i8")
                 {
                     Emit($"li $t0,{unchecked((int)(instruction.Value >> 32))}");
@@ -168,13 +188,13 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
                 Branch($"b {Label(instruction.Index)}");
                 break;
             case "brtrue": case "brfalse":
-                Load("$t0", n - 1);
+                string condition = WordOperand(n - 1, "$t0");
                 if (stack[^1] == I8)
                 {
                     Load("$t1", n - 1, 4);
                     Emit("or $t0,$t0,$t1");
                 }
-                Branch($"{(op == "brtrue" ? "bne" : "beq")} $t0,$zero,{Label(instruction.Index)}");
+                Branch($"{(op == "brtrue" ? "bne" : "beq")} {condition},$zero,{Label(instruction.Index)}");
                 break;
             case "switch":
                 Switch(instruction, n - 1);
@@ -218,10 +238,10 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
 
     private void Call(CallTarget target, int depth)
     {
-        var call = Abi.Locate(target.Return, target.Arguments, layout);
-        int result = depth - call.Arguments.Length;
+        var call = Abi.Locate(target.Return, target.NativeArguments, layout);
+        int result = depth - target.Arguments.Length;
         if (call.IndirectReturn) Emit($"addiu $a0,$sp,{callResult}");
-        for (int i = 0; i < call.Arguments.Length; i++)
+        for (int i = 0; i < target.Arguments.Length; i++)
         {
             var arg = call.Arguments[i];
             int slot = result + i;
@@ -233,8 +253,7 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
             }
             else
             {
-                Load("$t9", slot);
-                OutgoingWord(arg.FirstWord, "$t9");
+                OutgoingWord(arg.FirstWord, WordOperand(slot, "$t9"));
                 if (arg.Words == 2)
                 {
                     Load("$t9", slot, 4);
@@ -242,7 +261,22 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
                 }
             }
         }
-        if (target.Host) Helper(target.Symbol);
+        if (target.Bridge is { } bridge)
+        {
+            for (int i = 0; i < bridge.ExtraArguments.Length; i++)
+            {
+                var argument = bridge.ExtraArguments[i];
+                var location = call.Arguments[target.Arguments.Length + i];
+                fields.Add(argument.StaticField);
+                Emit($"la $t9,{argument.StaticField}");
+                for (int word = 0; word < location.Words; word++)
+                {
+                    Emit($"lw $t8,{word * 4}($t9)");
+                    OutgoingWord(location.FirstWord + word, "$t8");
+                }
+            }
+            Helper(target.Symbol);
+        }
         else Branch($"jal {target.Symbol}");
         if (target.Return == typeof(void)) return;
         if (call.IndirectReturn)
@@ -356,9 +390,18 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
             2 => type == typeof(short) ? "lh" : "lhu",
             _ => "lw"
         };
-        Emit($"{load} $t8,{from}({source})");
-        if (toStack) Emit($"sw $t8,{to}({destination})");
-        else StoreScalar(type, "$t8", to, destination);
+        string? targetRegister = destination == "$sp" ? registerSlots.GetValueOrDefault(to) : null;
+        string transfer = targetRegister ?? "$t8";
+        if (source == "$sp" && registerSlots.TryGetValue(from, out var cached))
+            Move(transfer, cached);
+        else
+            Emit($"{load} {transfer},{from}({source})");
+        if (targetRegister is not null)
+        {
+            if (!toStack) Narrow(type, targetRegister);
+        }
+        else if (toStack) Emit($"sw {transfer},{to}({destination})");
+        else StoreScalar(type, transfer, to, destination);
     }
 
     private void StoreScalar(Type type, string register, int offset, string address)
@@ -369,6 +412,11 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
 
     private void Clear(Type type, int offset, string address)
     {
+        if (address == "$sp" && registerSlots.TryGetValue(offset, out var cached))
+        {
+            Move(cached, "$zero");
+            return;
+        }
         if (layout.Size(type) < 4)
         {
             StoreScalar(type, "$zero", offset, address);
@@ -430,10 +478,10 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
 
     private void Binary(string op, Type operand, int slot)
     {
-        Load("$t0", slot);
-        Load("$t2", slot + 1);
         if (operand == I8)
         {
+            Load("$t0", slot);
+            Load("$t2", slot + 1);
             Load("$t1", slot, 4);
             if (IsShift(op)) Shift64(op);
             else
@@ -448,21 +496,28 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
                 });
             }
             Save("$t1", slot, 4);
+            Save("$t0", slot);
         }
         else
         {
+            string left = WordOperand(slot, "$t0");
+            string right = WordOperand(slot + 1, "$t2");
+            string result = ResultRegister(slot, "$t0");
             Emit(op switch
             {
-                "add" => "addu $t0,$t0,$t2", "sub" => "subu $t0,$t0,$t2",
-                "mul" => "mult $t0,$t2\nmflo $t0",
-                "and" or "or" or "xor" => $"{op} $t0,$t0,$t2",
-                "shl" => "sllv $t0,$t0,$t2", "shr" => "srav $t0,$t0,$t2", "shr.un" => "srlv $t0,$t0,$t2",
-                "div" => "div $zero,$t0,$t2\nmflo $t0", "div.un" => "divu $zero,$t0,$t2\nmflo $t0",
-                "rem" => "div $zero,$t0,$t2\nmfhi $t0", "rem.un" => "divu $zero,$t0,$t2\nmfhi $t0",
+                "add" => $"addu {result},{left},{right}", "sub" => $"subu {result},{left},{right}",
+                "mul" => $"mult {left},{right}\nmflo {result}",
+                "and" or "or" or "xor" => $"{op} {result},{left},{right}",
+                "shl" => $"sllv {result},{left},{right}", "shr" => $"srav {result},{left},{right}",
+                "shr.un" => $"srlv {result},{left},{right}",
+                "div" => $"div $zero,{left},{right}\nmflo {result}",
+                "div.un" => $"divu $zero,{left},{right}\nmflo {result}",
+                "rem" => $"div $zero,{left},{right}\nmfhi {result}",
+                "rem.un" => $"divu $zero,{left},{right}\nmfhi {result}",
                 _ => throw new NotSupportedException($"32-bit {op}")
             });
+            Save(result, slot);
         }
-        Save("$t0", slot);
     }
 
     private void Shift64(string op)
@@ -493,8 +548,8 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
         bool equality = comparison is "ceq" or "beq" or "bne";
         bool invert = comparison is "ceq" or "beq" or "bge" or "ble";
         int first = swap ? slot + 1 : slot, second = swap ? slot : slot + 1;
-        Load("$t0", first);
-        Load("$t2", second);
+        string left = WordOperand(first, "$t0");
+        string right = WordOperand(second, "$t2");
         if (operand == I8)
         {
             Load("$t1", first, 4);
@@ -502,7 +557,7 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
         }
         if (equality)
         {
-            Emit("xor $t0,$t0,$t2");
+            Emit($"xor $t0,{left},{right}");
             if (operand == I8) Emit("xor $t1,$t1,$t3\nor $t0,$t0,$t1");
             Emit("sltu $t0,$zero,$t0");
         }
@@ -516,7 +571,7 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
                 Branch($"beq $t1,$t3,{done}");
                 Emit($"{less} $t0,$t1,$t3\n{done}:");
             }
-            else Emit($"{less} $t0,$t0,$t2");
+            else Emit($"{less} $t0,{left},{right}");
         }
         if (IsCompareBranch(op))
             Branch($"{(invert ? "beq" : "bne")} $t0,$zero,{Label(instruction.Index)}");
@@ -530,6 +585,30 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
     private string Label(int offset) => $".L{symbol}_{offset:x4}";
     private void Emit(string assembly) => writer.Emit(assembly);
     private void Branch(string assembly) => writer.Branch(assembly);
-    private void Load(string register, int slot, int extra = 0) => Emit($"lw {register},{slots[slot] + extra}($sp)");
-    private void Save(string register, int slot, int extra = 0) => Emit($"sw {register},{slots[slot] + extra}($sp)");
+    private void Load(string register, int slot, int extra = 0)
+    {
+        if (extra == 0 && registerSlots.TryGetValue(slots[slot], out var cached)) Move(register, cached);
+        else Emit($"lw {register},{slots[slot] + extra}($sp)");
+    }
+
+    private string ResultRegister(int slot, string scratch) => registerSlots.GetValueOrDefault(slots[slot], scratch);
+
+    private string WordOperand(int slot, string scratch)
+    {
+        if (registerSlots.TryGetValue(slots[slot], out var cached)) return cached;
+        Load(scratch, slot);
+        return scratch;
+    }
+
+    private void Save(string register, int slot, int extra = 0) => SaveWord(register, slots[slot] + extra, "$sp");
+    private void SaveWord(string register, int offset, string address)
+    {
+        if (address == "$sp" && registerSlots.TryGetValue(offset, out var cached)) Move(cached, register);
+        else Emit($"sw {register},{offset}({address})");
+    }
+
+    private void Move(string destination, string source)
+    {
+        if (destination != source) Emit($"move {destination},{source}");
+    }
 }

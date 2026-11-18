@@ -1,13 +1,16 @@
 param(
     [string]$Distro = 'Ubuntu-24.04',
-    [string[]]$Classes = @('Metadata', 'TypeSystem', 'Decoder', 'Verifier', 'Planner', 'Loader')
+    [string[]]$Classes = @('Metadata', 'TypeSystem', 'Decoder', 'Verifier', 'Planner', 'Loader',
+                          'Jit', 'MipsAssembler', 'RegisterCache', 'Runtime'),
+    [switch]$Optimize
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath("$PSScriptRoot/../../..")
 $psp = "$repo/runtime/mips-cs/psp"
 $out = "$repo/artifacts/mips-cs/psp"
-$work = "$repo/artifacts/mips-cs/aot-m1-build"
+$workName = if ($Optimize) { 'aot-m2-hot' } else { 'aot-m2-build' }
+$work = "$repo/artifacts/mips-cs/$workName"
 $utf8 = [Text.UTF8Encoding]::new($false)
 
 function Read-Source([string]$Path) {
@@ -28,7 +31,9 @@ try {
 
     New-Item -ItemType Directory -Force $work | Out-Null
     $portable = "$repo/runtime/mips-cs/portable/bin/Release/net10.0/Portable.dll"
-    & dotnet run --project "$PSScriptRoot/compiler/Aot.csproj" -c Release -- $portable "$work/aot.s" --classes ($Classes -join ',')
+    $aotArgs = @($portable, "$work/aot.s", '--classes', ($Classes -join ','))
+    if ($Optimize) { $aotArgs += '--optimize' }
+    & dotnet run --project "$PSScriptRoot/compiler/Aot.csproj" -c Release -- @aotArgs
     if ($LASTEXITCODE) { throw 'AOT generation failed' }
 
     $manifest = Get-Content "$work/aot.json" -Raw | ConvertFrom-Json -AsHashtable
@@ -38,6 +43,13 @@ try {
         # declaration before the bodies remains in place for every C caller.
         $pattern = '(?m)^#line [^\n]*\n[^\n;{}]*\b' + [regex]::Escape($name) + '\([^;\n]*\)\{\n(?s:.*?)(?=^#line |^#include "entry\.h")'
         $src = Replace-One $src $pattern { param($hit) '' }
+    }
+    if ($manifest.Methods -contains 'Runtime_Fail') {
+        # Host_Fail longjmps to main. Preserve what GCC inferred from the old C
+        # body so its hot callers can still treat a failure edge as terminal.
+        $src = Replace-One $src '(?m)^int32_t Runtime_Fail\([^;\n]*\);$' {
+            param($hit) '__attribute__((noreturn)) ' + $hit.Value
+        }
     }
 
     foreach ($name in $manifest.FieldsOwned.Keys) {
@@ -67,6 +79,13 @@ try {
         'arrays.h' = Read-Source "$psp/arrays.h"
         'entry.h' = Read-Source "$psp/entry.h"
     }
+    if ($manifest.FieldsOwned.Contains('Interpreter_Steps') -or $manifest.FieldsUsed -contains 'Interpreter_Steps') {
+        # The host declares this before runtime.c so Host_Counter can take its address.
+        # The selected C or AOT implementation supplies the only definition.
+        $headers['host.h'] = Replace-One $headers['host.h'] '(?m)^static int32_t Interpreter_Steps;$' {
+            param($hit) 'extern int32_t Interpreter_Steps;'
+        }
+    }
     foreach ($name in $manifest.Helpers) {
         $pattern = '(?m)^static (?=[\w* ]*' + [regex]::Escape($name) + '\([^\n]*\)\s*[{;])'
         $definitions = 0
@@ -86,7 +105,7 @@ try {
 
     $linuxRepo = (& wsl -d $Distro --exec wslpath -a $repo).Trim()
     if ($LASTEXITCODE) { throw 'Cannot resolve WSL repository path' }
-    & wsl -d $Distro --exec bash -lc 'set -e; export PSPDEV=${PSPDEV:-$HOME/pspdev-tmp/pspdev}; export PATH=$PSPDEV/bin:$PATH; cd "$1/artifacts/mips-cs/aot-m1-build"; psp-gcc -G0 -c aot.s -o aot.o; make -B -o aot.o -f "$1/runtime/mips-cs/psp/Makefile.psp" RUNTIME_DIR="$1/runtime/mips-cs/psp" "OBJS=runtime.o aot.o"; psp-nm --defined-only --extern-only aot.o > aot.nm; psp-objdump -d prolang-csharp-runtime.elf > mixed-objdump.txt; psp-size -A prolang-csharp-runtime.elf; psp-size prolang-csharp-runtime.elf' _ $linuxRepo
+    & wsl -d $Distro --exec bash -lc 'set -e; export PSPDEV=${PSPDEV:-$HOME/pspdev-tmp/pspdev}; export PATH=$PSPDEV/bin:$PATH; cd "$1/artifacts/mips-cs/$2"; psp-gcc -G0 -c aot.s -o aot.o; make -B -o aot.o -f "$1/runtime/mips-cs/psp/Makefile.psp" RUNTIME_DIR="$1/runtime/mips-cs/psp" "OBJS=runtime.o aot.o"; psp-nm --defined-only --extern-only aot.o > aot.nm; psp-objdump -d prolang-csharp-runtime.elf > mixed-objdump.txt; psp-size -A prolang-csharp-runtime.elf; psp-size prolang-csharp-runtime.elf' _ $linuxRepo $workName
     if ($LASTEXITCODE) { throw 'Mixed PSP build failed' }
 
     $symbols = @(Get-Content "$work/aot.nm" | ForEach-Object { ($_ -split '\s+')[-1] })
