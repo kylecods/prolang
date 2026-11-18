@@ -1,38 +1,55 @@
-internal sealed record RegisterCandidate(bool Local, int Index, int Uses);
+internal enum StorageKind { Argument, Local, Evaluation }
+
+internal sealed record RegisterCandidate(StorageKind Kind, int Index, int Words, int Uses);
 
 internal static class RegisterAllocation
 {
-    // Whole-method homes in callee-saved registers survive both branches and calls. An
-    // address-taken local, a wide value or a by-value struct needs a real frame slot.
+    // Whole-method homes survive control flow and calls. Addressable locals and
+    // arguments keep memory homes. Large evaluation values retain their tail
+    // in memory, so a slot can still hold a register pair on its common paths.
     internal static IEnumerable<RegisterCandidate> Select(
-        IlMethod method, Type[]?[] entries, TypeLayout layout, int[] widths)
+        IlMethod method, Type[]?[] entries, TypeLayout layout, int[] widths, int available)
     {
-        var pinned = new bool[method.Locals.Length];
-        var localUses = new int[pinned.Length];
+        var localAddress = new bool[method.Locals.Length];
+        var argAddress = new bool[method.Arguments.Length];
+        var localUses = new int[localAddress.Length];
+        var argUses = new int[argAddress.Length];
         var stackUses = new int[widths.Length];
         for (int i = 0; i < method.Code.Length; i++)
         {
             var stack = entries[i];
             if (stack is null) continue;
             var ins = method.Code[i];
-            if (ins.Op == "ldloca") pinned[ins.Index] = true;
+            if (ins.Op == "ldloca") localAddress[ins.Index] = true;
+            if (ins.Op == "ldarga") argAddress[ins.Index] = true;
             if (ins.Op is "ldloc" or "stloc") localUses[ins.Index] += 2;
-
-            // Score the top of the evaluation stack more heavily than values that
-            // merely stay live underneath it. Calls and stores commonly use three.
+            if (ins.Op is "ldarg" or "starg") argUses[ins.Index] += 2;
             for (int distance = 1; distance <= Math.Min(3, stack.Length); distance++)
                 stackUses[stack.Length - distance] += 4 - distance;
         }
 
         var candidates = new List<RegisterCandidate>();
-        for (int i = 0; i < method.Locals.Length; i++)
-            if (!pinned[i] && localUses[i] > 0 && !TypeLayout.Aggregate(method.Locals[i])
-                && layout.Size(method.Locals[i]) <= 4)
-                candidates.Add(new RegisterCandidate(true, i, localUses[i]));
+        AddVariables(StorageKind.Argument, method.Arguments, argAddress, argUses);
+        AddVariables(StorageKind.Local, method.Locals, localAddress, localUses);
         for (int i = 0; i < widths.Length; i++)
-            if (widths[i] is > 0 and <= 4 && !entries.Any(entry => entry?.Length > i && TypeLayout.Aggregate(entry[i])))
-                candidates.Add(new RegisterCandidate(false, i, stackUses[i]));
+            if (widths[i] > 0) candidates.Add(new(StorageKind.Evaluation, i, widths[i] > 4 ? 2 : 1, stackUses[i]));
 
-        return candidates.OrderByDescending(candidate => candidate.Uses).Take(8);
+        foreach (var candidate in candidates.OrderByDescending(candidate => candidate.Uses))
+        {
+            if (candidate.Words > available) continue;
+            available -= candidate.Words;
+            yield return candidate;
+            if (available == 0) yield break;
+        }
+
+        void AddVariables(StorageKind kind, Type[] types, bool[] address, int[] uses)
+        {
+            for (int i = 0; i < types.Length; i++)
+            {
+                int size = layout.Size(types[i]);
+                if (!address[i] && uses[i] > 0 && size <= 8)
+                    candidates.Add(new(kind, i, size > 4 ? 2 : 1, uses[i]));
+            }
+        }
     }
 }

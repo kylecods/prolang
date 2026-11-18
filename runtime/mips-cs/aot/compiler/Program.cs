@@ -1,10 +1,13 @@
 using System.Reflection;
 using System.Text.Json;
 
-const string usage = "usage: Aot Portable.dll output.s --classes Class[,Class] [--optimize] | Aot Portable.dll --verify-all";
+const string usage = "usage: Aot Portable.dll output.s --classes Class[,Class] [--optimize] [--profile] | Aot Portable.dll --verify-all";
 bool verifyAll = args.Length == 2 && args[1] == "--verify-all";
-bool optimize = args.Length == 5 && args[4] == "--optimize";
-if (!verifyAll && ((!optimize && args.Length != 4) || args[2] != "--classes"))
+var options = args.Skip(4).ToHashSet(StringComparer.Ordinal);
+bool optimize = options.Contains("--optimize");
+bool profile = options.Contains("--profile");
+if (!verifyAll && (args.Length < 4 || args[2] != "--classes" ||
+    options.Any(flag => flag is not ("--optimize" or "--profile"))))
 {
     Console.Error.WriteLine(usage);
     return 2;
@@ -19,6 +22,7 @@ var classes = verifyAll ? runtime : args[3].Split(',').Distinct(StringComparer.O
 var methods = classes.SelectMany(type => type.GetMethods(Abi.StaticMembers))
     .Where(method => method.GetMethodBody() != null).ToArray();
 var optimizer = optimize ? new Optimizer(il, methods.ToHashSet()) : null;
+var addressReuse = optimize ? new AddressReuse() : null;
 var writer = new AssemblyWriter();
 var methodsBuilt = new List<string>();
 var fieldsUsed = new SortedSet<string>(StringComparer.Ordinal);
@@ -32,6 +36,15 @@ foreach (var method in methods)
         var body = il.Read(method);
         if (optimizer is not null) body = optimizer.Optimize(body);
         var entries = verifier.Verify(body);
+        if (addressReuse is not null)
+        {
+            var rewritten = addressReuse.Optimize(body);
+            if (rewritten != body)
+            {
+                body = rewritten;
+                entries = verifier.Verify(body);
+            }
+        }
         var code = new CodeGenerator(layout, verifyAll ? new AssemblyWriter() : writer, body, entries, optimize);
         code.Generate();
         localRegisters += code.LocalRegisters;
@@ -50,6 +63,8 @@ Console.WriteLine($"Compiled {methodsBuilt.Count}/{methods.Length} method bodies
 if (optimizer is not null)
     Console.WriteLine($"Experiment: {optimizer.InlinedCalls} inline sites, {optimizer.FoldedValues} folded values, "
         + $"{optimizer.SimplifiedBranches} constant branches, {localRegisters} local and {stackRegisters} evaluation register assignments.");
+if (addressReuse is not null)
+    Console.WriteLine($"Reused {addressReuse.RemovedChecks} checked element addresses.");
 if (verifyAll || failed != 0)
     return failed == 0 ? 0 : 1;
 
@@ -64,13 +79,14 @@ foreach (var type in classes)
     }
 }
 fieldsUsed.ExceptWith(fieldsOwned.Keys);
-writer.Write(args[1]);
+var profileBlocks = writer.Write(args[1], profile);
 File.WriteAllLines(Path.ChangeExtension(args[1], ".layout.h"), layout.LayoutChecks(runtime));
 File.WriteAllText(Path.ChangeExtension(args[1], ".json"), JsonSerializer.Serialize(new
 {
     Methods = methodsBuilt,
     FieldsOwned = fieldsOwned,
     FieldsUsed = fieldsUsed,
-    Helpers = helpers
+    Helpers = helpers,
+    ProfileBlocks = profileBlocks
 }, new JsonSerializerOptions { WriteIndented = true }));
 return 0;

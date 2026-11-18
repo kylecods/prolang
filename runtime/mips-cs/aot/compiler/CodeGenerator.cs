@@ -21,6 +21,16 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
         var incoming = Abi.Locate(returnType, method.Arguments, layout);
         var calls = method.Code.Where((instruction, i) => entries[i] != null && instruction.Op is "call" or "callvirt")
             .Select(instruction => Abi.Resolve(instruction.Get<MethodBase>())).ToArray();
+        // On the PSP both failure stubs longjmp to main. They cannot return
+        // into this frame and therefore do not make its original $ra live.
+        bool leaf = optimize && calls.All(call => call.Symbol is "Runtime_Fail" or "Host_Fail")
+            && !method.Code.Where((_, i) => entries[i] != null).Any(ins => ins.Op == "newarr");
+        int incomingWords = incoming.Arguments.Select(arg => arg.FirstWord + arg.Words).DefaultIfEmpty(0).Max();
+        // The fixed templates use $t0-$t5 and $t8-$t9, and the profiler uses
+        // $t6/$t7. Only unused incoming argument registers are safe homes here.
+        var volatileHomes = leaf ? Enumerable.Range(0, 4).Skip(Math.Max(1, incomingWords))
+            .Select(word => $"$a{word}").ToArray() : [];
+        int nextVolatileHome = 0;
         int cursor = calls.Select(call => Abi.Locate(call.Return, call.NativeArguments, layout).StackBytes).DefaultIfEmpty(0).Max();
         resultAddress = incoming.IndirectReturn ? Reserve(4, 4) : -1;
         int maxCallResult = calls.Where(call => TypeLayout.Aggregate(call.Return) && layout.Size(call.Return) > 8)
@@ -40,25 +50,43 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
         var savedRegisters = new List<(string Register, int Offset)>();
         if (optimize)
         {
-            foreach (var candidate in RegisterAllocation.Select(method, entries, layout, widths))
+            foreach (var candidate in RegisterAllocation.Select(method, entries, layout, widths, 8 + volatileHomes.Length))
             {
-                string register = $"$s{savedRegisters.Count}";
-                int offset = candidate.Local ? locals[candidate.Index] : slots[candidate.Index];
-                registerSlots.Add(offset, register);
-                savedRegisters.Add((register, Reserve(4, 4)));
-                if (candidate.Local) LocalRegisters++;
-                else StackRegisters++;
+                int offset = candidate.Kind switch
+                {
+                    StorageKind.Argument => args[candidate.Index],
+                    StorageKind.Local => locals[candidate.Index],
+                    _ => slots[candidate.Index]
+                };
+                for (int word = 0; word < candidate.Words; word++)
+                {
+                    string register;
+                    if (nextVolatileHome < volatileHomes.Length)
+                        register = volatileHomes[nextVolatileHome++];
+                    else
+                    {
+                        register = $"$s{savedRegisters.Count}";
+                        savedRegisters.Add((register, Reserve(4, 4)));
+                    }
+                    registerSlots.Add(offset + 4 * word, register);
+                }
+                if (candidate.Kind == StorageKind.Local) LocalRegisters++;
+                if (candidate.Kind == StorageKind.Evaluation) StackRegisters++;
             }
         }
 
-        savedRa = Reserve(4, 4);
-        frameSize = TypeLayout.Align(cursor, 8);
+        savedRa = leaf ? -1 : Reserve(4, 4);
+        bool frameless = leaf && !incoming.IndirectReturn && maxCallResult == 0 && savedRegisters.Count == 0
+            && args.Select((offset, i) => IsRegisterOnly(offset, layout.Size(method.Arguments[i]))).All(covered => covered)
+            && locals.Select((offset, i) => IsRegisterOnly(offset, layout.Size(method.Locals[i]))).All(covered => covered)
+            && slots.Select((offset, i) => IsRegisterOnly(offset, widths[i])).All(covered => covered);
+        frameSize = frameless ? 0 : TypeLayout.Align(cursor, 8);
         if (frameSize + incoming.StackBytes > short.MaxValue)
             throw new NotSupportedException($"frame too large: {frameSize} bytes");
 
         writer.Function(symbol);
-        Emit($"addiu $sp,$sp,-{frameSize}");
-        Emit($"sw $ra,{savedRa}($sp)");
+        if (frameSize != 0) Emit($"addiu $sp,$sp,-{frameSize}");
+        if (savedRa >= 0) Emit($"sw $ra,{savedRa}($sp)");
         foreach (var (register, offset) in savedRegisters) Emit($"sw {register},{offset}($sp)");
         if (incoming.IndirectReturn) Emit($"sw $a0,{resultAddress}($sp)");
         for (int i = 0; i < incoming.Arguments.Length; i++)
@@ -71,12 +99,15 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
             {
                 StoreScalar(arg.Type, first, args[i], "$sp");
                 if (arg.Words == 2)
-                    Emit($"sw {IncomingWord(arg.FirstWord + 1, "$t0")},{args[i] + 4}($sp)");
+                    SaveWord(IncomingWord(arg.FirstWord + 1, "$t0"), args[i] + 4, "$sp");
             }
         }
         if (method.InitLocals)
+        {
+            bool[]? initializers = optimize ? LocalInitialization.Required(method) : null;
             for (int i = 0; i < locals.Length; i++)
-                Clear(method.Locals[i], locals[i], "$sp");
+                if (initializers is null || initializers[i]) Clear(method.Locals[i], locals[i], "$sp");
+        }
 
         for (int i = 0; i < method.Code.Length; i++)
         {
@@ -93,11 +124,21 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
                 throw new NotSupportedException($"IL_{instruction.Offset:x4} {instruction.Op}: {ex.Message}", ex);
             }
         }
-        Emit($"{symbol}_return:");
-        foreach (var (register, offset) in savedRegisters) Emit($"lw {register},{offset}($sp)");
-        Emit($"lw $ra,{savedRa}($sp)");
-        Emit($"jr $ra\naddiu $sp,$sp,{frameSize}");
+        if (!frameless)
+        {
+            Emit($"{symbol}_return:");
+            foreach (var (register, offset) in savedRegisters) Emit($"lw {register},{offset}($sp)");
+            if (savedRa >= 0) Emit($"lw $ra,{savedRa}($sp)");
+            Emit($"jr $ra\n{(frameSize == 0 ? "nop" : $"addiu $sp,$sp,{frameSize}")}");
+        }
         writer.EndFunction(symbol);
+
+        bool IsRegisterOnly(int offset, int size)
+        {
+            for (int word = 0; word < size; word += 4)
+                if (!registerSlots.ContainsKey(offset + word)) return false;
+            return true;
+        }
 
         int Reserve(int size, int alignment)
         {
@@ -154,9 +195,14 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
             case "ldfld": case "ldflda": case "stfld":
                 var field = instruction.Get<FieldInfo>();
                 int index = n - (op == "stfld" ? 2 : 1);
+                int offset = layout.Offset(field);
+                if (optimize && op == "ldfld" && !stack[index].IsByRef)
+                {
+                    Copy(field.FieldType, slots[index] + offset, "$sp", slots[index], "$sp", false, true);
+                    break;
+                }
                 if (stack[index].IsByRef) Load("$t0", index);
                 else Emit($"addiu $t0,$sp,{slots[index]}");
-                int offset = layout.Offset(field);
                 if (op == "ldflda")
                 {
                     Emit($"addiu $t0,$t0,{offset}");
@@ -247,7 +293,11 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
             int slot = result + i;
             if (TypeLayout.Aggregate(arg.Type))
             {
-                // The evaluation slot already holds a private copy of this argument.
+                // Materialize register lanes before taking the ABI address of
+                // this by-value argument's private evaluation slot.
+                for (int word = 0; word < layout.Size(arg.Type); word += 4)
+                    if (registerSlots.TryGetValue(slots[slot] + word, out var cached))
+                        Emit($"sw {cached},{slots[slot] + word}($sp)");
                 Emit($"addiu $t9,$sp,{slots[slot]}");
                 OutgoingWord(arg.FirstWord, "$t9");
             }
@@ -305,7 +355,7 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
                 Narrow(returnType, "$v0");
             }
         }
-        Branch($"b {symbol}_return");
+        Branch(frameSize == 0 && savedRa < 0 ? "jr $ra" : $"b {symbol}_return");
     }
 
     private static string ArgReg(int word) => "$" + (word + 4);
@@ -381,9 +431,15 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
         if (TypeLayout.Aggregate(type) || size == 8)
         {
             for (int i = 0; i < size; i += 4)
-                Emit($"lw $t8,{from + i}({source})\nsw $t8,{to + i}({destination})");
+                CopyScalar(typeof(int), from + i, source, to + i, destination, fromStack, toStack);
             return;
         }
+        CopyScalar(type == Null ? typeof(int) : type, from, source, to, destination, fromStack, toStack);
+    }
+
+    private void CopyScalar(Type type, int from, string source, int to, string destination, bool fromStack, bool toStack)
+    {
+        int size = layout.Size(type);
         string load = fromStack ? "lw" : size switch
         {
             1 => type == typeof(sbyte) ? "lb" : "lbu",
@@ -406,24 +462,25 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
 
     private void StoreScalar(Type type, string register, int offset, string address)
     {
+        if (address == "$sp" && registerSlots.TryGetValue(offset, out var cached))
+        {
+            Move(cached, register);
+            Narrow(type, cached);
+            return;
+        }
         string store = layout.Size(type) switch { 1 => "sb", 2 => "sh", _ => "sw" };
         Emit($"{store} {register},{offset}({address})");
     }
 
     private void Clear(Type type, int offset, string address)
     {
-        if (address == "$sp" && registerSlots.TryGetValue(offset, out var cached))
-        {
-            Move(cached, "$zero");
-            return;
-        }
         if (layout.Size(type) < 4)
         {
             StoreScalar(type, "$zero", offset, address);
             return;
         }
         for (int i = 0; i < layout.Size(type); i += 4)
-            Emit($"sw $zero,{offset + i}({address})");
+            SaveWord("$zero", offset + i, address);
     }
 
     private void ConvertInteger(string op, Type previous, int slot)
@@ -587,7 +644,7 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
     private void Branch(string assembly) => writer.Branch(assembly);
     private void Load(string register, int slot, int extra = 0)
     {
-        if (extra == 0 && registerSlots.TryGetValue(slots[slot], out var cached)) Move(register, cached);
+        if (registerSlots.TryGetValue(slots[slot] + extra, out var cached)) Move(register, cached);
         else Emit($"lw {register},{slots[slot] + extra}($sp)");
     }
 

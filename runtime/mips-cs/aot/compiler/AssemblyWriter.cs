@@ -63,7 +63,7 @@ internal sealed class AssemblyWriter
             });
     }
 
-    internal void Write(string path)
+    internal List<ProfileBlock> Write(string path, bool profile)
     {
         Emit(".section .rodata,\"a\",@progbits");
         foreach (var (label, targets) in tables)
@@ -74,6 +74,13 @@ internal sealed class AssemblyWriter
         }
         foreach (var (value, label) in strings)
             Emit($"{label}:\n.byte {string.Join(",", Encoding.ASCII.GetBytes(value).Append((byte)0))}");
+        if (profile)
+        {
+            var (assembly, blocks) = NativeProfile.Instrument(text.ToString());
+            File.WriteAllText(path, assembly);
+            return blocks;
+        }
         File.WriteAllText(path, text.ToString());
+        return [];
     }
 }

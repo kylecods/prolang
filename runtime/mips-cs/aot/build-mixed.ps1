@@ -2,14 +2,15 @@ param(
     [string]$Distro = 'Ubuntu-24.04',
     [string[]]$Classes = @('Metadata', 'TypeSystem', 'Decoder', 'Verifier', 'Planner', 'Loader',
                           'Jit', 'MipsAssembler', 'RegisterCache', 'Runtime'),
-    [switch]$Optimize
+    [switch]$Optimize,
+    [switch]$Profile
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath("$PSScriptRoot/../../..")
 $psp = "$repo/runtime/mips-cs/psp"
 $out = "$repo/artifacts/mips-cs/psp"
-$workName = if ($Optimize) { 'aot-m2-hot' } else { 'aot-m2-build' }
+$workName = if ($Profile) { 'aot-m3a-profile' } elseif ($Optimize) { 'aot-m3a-hot' } else { 'aot-m2-build' }
 $work = "$repo/artifacts/mips-cs/$workName"
 $utf8 = [Text.UTF8Encoding]::new($false)
 
@@ -33,6 +34,7 @@ try {
     $portable = "$repo/runtime/mips-cs/portable/bin/Release/net10.0/Portable.dll"
     $aotArgs = @($portable, "$work/aot.s", '--classes', ($Classes -join ','))
     if ($Optimize) { $aotArgs += '--optimize' }
+    if ($Profile) { $aotArgs += '--profile' }
     & dotnet run --project "$PSScriptRoot/compiler/Aot.csproj" -c Release -- @aotArgs
     if ($LASTEXITCODE) { throw 'AOT generation failed' }
 
@@ -98,6 +100,21 @@ try {
     }
 
     $headers['host.h'] = $headers['host.h'].Replace('"../../psp-v/host.h"', '"../../../runtime/psp-v/host.h"')
+    if ($Profile) {
+        if (!$manifest.ProfileBlocks.Count) { throw 'No hot methods selected for profiling' }
+        $headers['host.h'] = Replace-One $headers['host.h'] '(?m)^(?:static )?void Host_Present\(' {
+            param($hit)
+            "#define AOT_PROFILE_BLOCKS $($manifest.ProfileBlocks.Count)`n#include `"aot.profile.h`"`n" + $hit.Value
+        }
+        # Host_Present may have been made public for assembly callers.
+        $headers['host.h'] = Replace-One $headers['host.h'] 'prl_host_swap\(\);' {
+            param($hit) $hit.Value + ' aot_profile_present();'
+        }
+        $headers['entry.h'] = Replace-One $headers['entry.h'] 'prl_host_finish\(status\);' {
+            param($hit) 'if (aot_profile_write()) status = 1; ' + $hit.Value
+        }
+        Copy-Item "$PSScriptRoot/psp-profile.h" "$work/aot.profile.h" -Force
+    }
     foreach ($header in $headers.Keys) {
         [IO.File]::WriteAllText("$work/$header", $headers[$header], $utf8)
     }
@@ -105,11 +122,12 @@ try {
 
     $linuxRepo = (& wsl -d $Distro --exec wslpath -a $repo).Trim()
     if ($LASTEXITCODE) { throw 'Cannot resolve WSL repository path' }
-    & wsl -d $Distro --exec bash -lc 'set -e; export PSPDEV=${PSPDEV:-$HOME/pspdev-tmp/pspdev}; export PATH=$PSPDEV/bin:$PATH; cd "$1/artifacts/mips-cs/$2"; psp-gcc -G0 -c aot.s -o aot.o; make -B -o aot.o -f "$1/runtime/mips-cs/psp/Makefile.psp" RUNTIME_DIR="$1/runtime/mips-cs/psp" "OBJS=runtime.o aot.o"; psp-nm --defined-only --extern-only aot.o > aot.nm; psp-objdump -d prolang-csharp-runtime.elf > mixed-objdump.txt; psp-size -A prolang-csharp-runtime.elf; psp-size prolang-csharp-runtime.elf' _ $linuxRepo $workName
+    & wsl -d $Distro --exec bash -lc 'set -e; export PSPDEV=${PSPDEV:-$HOME/pspdev-tmp/pspdev}; export PATH=$PSPDEV/bin:$PATH; cd "$1/artifacts/mips-cs/$2"; psp-gcc -G0 -c aot.s -o aot.o; make -B -o aot.o -f "$1/runtime/mips-cs/psp/Makefile.psp" RUNTIME_DIR="$1/runtime/mips-cs/psp" "OBJS=runtime.o aot.o"; psp-nm --defined-only --extern-only aot.o > aot.nm; psp-objdump -dz prolang-csharp-runtime.elf > mixed-objdump.txt; if [ "$2" = aot-m3a-profile ]; then psp-nm -S --defined-only prolang-csharp-runtime.elf > sizes.txt; fi; psp-size -A prolang-csharp-runtime.elf; psp-size prolang-csharp-runtime.elf' _ $linuxRepo $workName
     if ($LASTEXITCODE) { throw 'Mixed PSP build failed' }
 
     $symbols = @(Get-Content "$work/aot.nm" | ForEach-Object { ($_ -split '\s+')[-1] })
     $expected = @($manifest.Methods) + @($manifest.FieldsOwned.Keys)
+    if ($Profile) { $expected += 'ProLang_AotProfileCounters' }
     $difference = @(Compare-Object ($expected | Sort-Object) ($symbols | Sort-Object))
     if ($difference.Count -ne 0) { throw "AOT symbol mismatch: $($difference | Out-String)" }
 
