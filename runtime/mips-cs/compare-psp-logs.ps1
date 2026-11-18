@@ -7,8 +7,9 @@
 # defaults are artifacts/mips-cs/refactor-baseline (recorded before the refactor) and
 # artifacts/mips-cs/psp-tests (where test-psp.ps1 writes). artifacts/mips-cs/refactor-baseline-v2 is the
 # same set recorded after the dead MethodBody.Machine field was removed (the HEAP lines are 4 bytes per
-# method lower) and pvm_at was forced inline (psp/arrays.h), which restored the interpreter's speed and so
-# its instruction counts; later phases compare against it with -Strict -Baseline artifacts/mips-cs/refactor-baseline-v2.
+# method lower) and pvm_at was forced inline (psp/arrays.h). The v3 recording uses the deterministic
+# guest clock, which advances 17 ms per present in test runs. Compare with
+# -Strict -Baseline artifacts/mips-cs/refactor-baseline-v3.
 #
 # Each log is reduced to a canonical form and the two forms must be identical, line for line:
 #
@@ -19,9 +20,8 @@
 #   dropped        FRAME lines numbered above -MaxFrame (a 600-frame cube run logs a terminal
 #                  frame 601), and for every kept FRAME its time_ms and work_us, which are clocks.
 #   dropped unless -Strict
-#                  each FRAME's instructions= and calls= (they depend on how the guest's own
-#                  time_millis() reads fall, so a different emulator speed may move them) and the
-#                  HEAP lines (collector size statistics).
+#                  each FRAME's instructions= and calls= and the HEAP lines (collector size
+#                  statistics). The v3 guest clock keeps the counts independent of emulator speed.
 #
 # Without -Strict the instruction and call counts are still reported as an informational line, so
 # drift is visible. The exit status is non-zero on any difference or any missing log.

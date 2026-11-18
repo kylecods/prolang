@@ -1,0 +1,535 @@
+using System.Reflection;
+using static StackVerifier;
+
+internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, IlMethod method, Type[]?[] entries)
+{
+    private readonly string symbol = Abi.Symbol(method.Method);
+    private readonly Type returnType = method.Method.ReturnType;
+    private readonly HashSet<string> fields = new(StringComparer.Ordinal);
+    private readonly HashSet<string> helpers = new(StringComparer.Ordinal);
+    private int[] args = [], locals = [], slots = [];
+    private int frameSize, resultAddress, callResult, savedRa;
+
+    internal IEnumerable<string> ExternalFields => fields;
+    internal IEnumerable<string> Helpers => helpers;
+
+    internal void Generate()
+    {
+        var incoming = Abi.Locate(returnType, method.Arguments, layout);
+        var calls = method.Code.Where((instruction, i) => entries[i] != null && instruction.Op is "call" or "callvirt")
+            .Select(instruction => Abi.Resolve(instruction.Get<MethodBase>())).ToArray();
+        int cursor = calls.Select(call => Abi.Locate(call.Return, call.Arguments, layout).StackBytes).DefaultIfEmpty(0).Max();
+        resultAddress = incoming.IndirectReturn ? Reserve(4, 4) : -1;
+        int maxCallResult = calls.Where(call => TypeLayout.Aggregate(call.Return) && layout.Size(call.Return) > 8)
+            .Select(call => layout.Size(call.Return)).DefaultIfEmpty(0).Max();
+        callResult = Reserve(maxCallResult, 8);
+        args = method.Arguments.Select(type => Reserve(Math.Max(4, layout.Size(type)), layout.Alignment(type))).ToArray();
+        locals = method.Locals.Select(type => Reserve(Math.Max(4, layout.Size(type)), layout.Alignment(type))).ToArray();
+
+        // Reserve each evaluation slot for its largest verified value, including transient operands.
+        var widths = new int[method.MaxStack];
+        foreach (var entry in entries)
+            if (entry != null)
+                for (int i = 0; i < entry.Length; i++)
+                    widths[i] = Math.Max(widths[i], entry[i] == Null ? 4 : layout.Size(entry[i]));
+        slots = widths.Select(width => Reserve(Math.Max(4, width), width > 4 ? 8 : 4)).ToArray();
+
+        savedRa = Reserve(4, 4);
+        frameSize = TypeLayout.Align(cursor, 8);
+        if (frameSize + incoming.StackBytes > short.MaxValue)
+            throw new NotSupportedException($"frame too large: {frameSize} bytes");
+
+        writer.Function(symbol);
+        Emit($"addiu $sp,$sp,-{frameSize}");
+        Emit($"sw $ra,{savedRa}($sp)");
+        if (incoming.IndirectReturn) Emit($"sw $a0,{resultAddress}($sp)");
+        for (int i = 0; i < incoming.Arguments.Length; i++)
+        {
+            var arg = incoming.Arguments[i];
+            string first = IncomingWord(arg.FirstWord, "$t0");
+            if (TypeLayout.Aggregate(arg.Type))
+                Copy(arg.Type, 0, first, args[i], "$sp", fromStack: false, toStack: false);
+            else
+            {
+                StoreScalar(arg.Type, first, args[i], "$sp");
+                if (arg.Words == 2)
+                    Emit($"sw {IncomingWord(arg.FirstWord + 1, "$t0")},{args[i] + 4}($sp)");
+            }
+        }
+        if (method.InitLocals)
+            for (int i = 0; i < locals.Length; i++)
+                Clear(method.Locals[i], locals[i], "$sp");
+
+        for (int i = 0; i < method.Code.Length; i++)
+        {
+            var entry = entries[i];
+            if (entry == null) continue;
+            var instruction = method.Code[i];
+            Emit($"{Label(instruction.Offset)}: # {instruction.Op}");
+            try
+            {
+                GenerateInstruction(instruction, entry);
+            }
+            catch (NotSupportedException ex)
+            {
+                throw new NotSupportedException($"IL_{instruction.Offset:x4} {instruction.Op}: {ex.Message}", ex);
+            }
+        }
+        Emit($"{symbol}_return:");
+        Emit($"lw $ra,{savedRa}($sp)");
+        Emit($"jr $ra\naddiu $sp,$sp,{frameSize}");
+        writer.EndFunction(symbol);
+
+        int Reserve(int size, int alignment)
+        {
+            int offset = TypeLayout.Align(cursor, alignment);
+            cursor = offset + size;
+            return offset;
+        }
+    }
+
+    private void GenerateInstruction(Instruction instruction, Type[] stack)
+    {
+        int n = stack.Length;
+        string op = instruction.Op;
+        switch (op)
+        {
+            case "nop": case "pop": break;
+            case "dup": Copy(stack[^1], slots[n - 1], "$sp", slots[n], "$sp", true, true); break;
+            case "ldc.i4": case "ldc.i8":
+                Emit($"li $t0,{unchecked((int)instruction.Value)}");
+                Save("$t0", n);
+                if (op == "ldc.i8")
+                {
+                    Emit($"li $t0,{unchecked((int)(instruction.Value >> 32))}");
+                    Save("$t0", n, 4);
+                }
+                break;
+            case "ldnull": Save("$zero", n); break;
+            case "ldstr":
+                Emit($"la $t0,{writer.String(instruction.Get<string>())}");
+                Save("$t0", n);
+                break;
+            case "ldarg": case "ldloc":
+                var source = op == "ldarg" ? (method.Arguments, args) : (method.Locals, locals);
+                Copy(source.Item1[instruction.Index], source.Item2[instruction.Index], "$sp", slots[n], "$sp", false, true);
+                break;
+            case "ldarga": case "ldloca":
+                Emit($"addiu $t0,$sp,{(op == "ldarga" ? args : locals)[instruction.Index]}");
+                Save("$t0", n);
+                break;
+            case "starg": case "stloc":
+                var dest = op == "starg" ? (method.Arguments, args) : (method.Locals, locals);
+                Copy(dest.Item1[instruction.Index], slots[n - 1], "$sp", dest.Item2[instruction.Index], "$sp", true, false);
+                break;
+            case "ldsfld": case "ldsflda": case "stsfld":
+                var staticField = instruction.Get<FieldInfo>();
+                string fieldSymbol = Abi.Symbol(staticField);
+                fields.Add(fieldSymbol);
+                Emit($"la $t0,{fieldSymbol}");
+                if (op == "ldsflda") Save("$t0", n);
+                else if (op == "ldsfld") Copy(staticField.FieldType, 0, "$t0", slots[n], "$sp", false, true);
+                else Copy(staticField.FieldType, slots[n - 1], "$sp", 0, "$t0", true, false);
+                break;
+            case "ldfld": case "ldflda": case "stfld":
+                var field = instruction.Get<FieldInfo>();
+                int index = n - (op == "stfld" ? 2 : 1);
+                if (stack[index].IsByRef) Load("$t0", index);
+                else Emit($"addiu $t0,$sp,{slots[index]}");
+                int offset = layout.Offset(field);
+                if (op == "ldflda")
+                {
+                    Emit($"addiu $t0,$t0,{offset}");
+                    Save("$t0", index);
+                }
+                else if (op == "ldfld") Copy(field.FieldType, offset, "$t0", slots[index], "$sp", false, true);
+                else Copy(field.FieldType, slots[n - 1], "$sp", offset, "$t0", true, false);
+                break;
+            case "initobj":
+                Load("$t0", n - 1);
+                Clear(instruction.Get<Type>(), 0, "$t0");
+                break;
+            case "newarr":
+                Load("$a0", n - 1);
+                Emit($"li $a1,{layout.Size(instruction.Get<Type>())}");
+                Helper("pvm_array");
+                Save("$v0", n - 1);
+                break;
+            case "ldlen":
+                Load("$t0", n - 1);
+                CheckedLength();
+                Save("$t2", n - 1);
+                break;
+            case "ldelema":
+                ElementAddress(n - 2, instruction.Get<Type>());
+                Save("$t0", n - 2);
+                break;
+            case "br":
+                Branch($"b {Label(instruction.Index)}");
+                break;
+            case "brtrue": case "brfalse":
+                Load("$t0", n - 1);
+                if (stack[^1] == I8)
+                {
+                    Load("$t1", n - 1, 4);
+                    Emit("or $t0,$t0,$t1");
+                }
+                Branch($"{(op == "brtrue" ? "bne" : "beq")} $t0,$zero,{Label(instruction.Index)}");
+                break;
+            case "switch":
+                Switch(instruction, n - 1);
+                break;
+            case "call": case "callvirt":
+                Call(Abi.Resolve(instruction.Get<MethodBase>()), n);
+                break;
+            case "ret":
+                Return(n);
+                break;
+            case "neg": case "not":
+                Unary(op, stack[^1], n - 1);
+                break;
+            default:
+                if (IsBinary(op)) Binary(op, stack[n - 2], n - 2);
+                else if (IsCompare(op) || IsCompareBranch(op)) Compare(instruction, stack[n - 2], n - 2);
+                else if (op.StartsWith("conv.", StringComparison.Ordinal)) ConvertInteger(op, stack[^1], n - 1);
+                else if (IsLoadElement(op) || IsStoreElement(op))
+                {
+                    bool store = IsStoreElement(op);
+                    int array = n - (store ? 3 : 2);
+                    var element = MemoryType(instruction, ArrayElement(stack[array]));
+                    ElementAddress(array, element);
+                    if (store) Copy(element, slots[n - 1], "$sp", 0, "$t0", true, false);
+                    else Copy(element, 0, "$t0", slots[array], "$sp", false, true);
+                }
+                else if (IsLoadIndirect(op) || IsStoreIndirect(op))
+                {
+                    bool store = IsStoreIndirect(op);
+                    int address = n - (store ? 2 : 1);
+                    var element = MemoryType(instruction, AddressElement(stack[address]));
+                    Load("$t0", address);
+                    if (store) Copy(element, slots[n - 1], "$sp", 0, "$t0", true, false);
+                    else Copy(element, 0, "$t0", slots[address], "$sp", false, true);
+                }
+                else
+                    throw new NotSupportedException($"emitter opcode {op}");
+                break;
+        }
+    }
+
+    private void Call(CallTarget target, int depth)
+    {
+        var call = Abi.Locate(target.Return, target.Arguments, layout);
+        int result = depth - call.Arguments.Length;
+        if (call.IndirectReturn) Emit($"addiu $a0,$sp,{callResult}");
+        for (int i = 0; i < call.Arguments.Length; i++)
+        {
+            var arg = call.Arguments[i];
+            int slot = result + i;
+            if (TypeLayout.Aggregate(arg.Type))
+            {
+                // The evaluation slot already holds a private copy of this argument.
+                Emit($"addiu $t9,$sp,{slots[slot]}");
+                OutgoingWord(arg.FirstWord, "$t9");
+            }
+            else
+            {
+                Load("$t9", slot);
+                OutgoingWord(arg.FirstWord, "$t9");
+                if (arg.Words == 2)
+                {
+                    Load("$t9", slot, 4);
+                    OutgoingWord(arg.FirstWord + 1, "$t9");
+                }
+            }
+        }
+        if (target.Host) Helper(target.Symbol);
+        else Branch($"jal {target.Symbol}");
+        if (target.Return == typeof(void)) return;
+        if (call.IndirectReturn)
+            Copy(target.Return, callResult, "$sp", slots[result], "$sp", false, true);
+        else
+        {
+            Save("$v0", result);
+            if (layout.Size(target.Return) > 4) Save("$v1", result, 4);
+        }
+    }
+
+    private void Return(int depth)
+    {
+        if (returnType != typeof(void))
+        {
+            int index = depth - 1;
+            if (resultAddress >= 0)
+            {
+                Emit($"lw $v0,{resultAddress}($sp)");
+                Copy(returnType, slots[index], "$sp", 0, "$v0", true, false);
+            }
+            else
+            {
+                Load("$v0", index);
+                if (layout.Size(returnType) > 4) Load("$v1", index, 4);
+                Narrow(returnType, "$v0");
+            }
+        }
+        Branch($"b {symbol}_return");
+    }
+
+    private static string ArgReg(int word) => "$" + (word + 4);
+    private string IncomingWord(int word, string scratch)
+    {
+        if (word < Abi.RegisterArguments) return ArgReg(word);
+        Emit($"lw {scratch},{frameSize + (word - Abi.RegisterArguments) * 4}($sp)");
+        return scratch;
+    }
+
+    private void OutgoingWord(int word, string reg)
+    {
+        if (word < Abi.RegisterArguments) Emit($"move {ArgReg(word)},{reg}");
+        else Emit($"sw {reg},{(word - Abi.RegisterArguments) * 4}($sp)");
+    }
+
+    private void Switch(Instruction instruction, int index)
+    {
+        var targets = instruction.Get<int[]>();
+        if (targets.Length == 0) return;
+        string table = writer.JumpTable(targets.Select(Label).ToArray());
+        string fallback = writer.Label();
+        Load("$t0", index);
+        Emit($"li $t1,{targets.Length}\nsltu $t1,$t0,$t1");
+        Branch($"beq $t1,$zero,{fallback}");
+        Emit($"sll $t0,$t0,2\nla $t1,{table}\naddu $t0,$t0,$t1\nlw $t0,0($t0)");
+        Branch("jr $t0");
+        Emit($"{fallback}:");
+    }
+
+    private void CheckedLength()
+    {
+        string present = writer.Label();
+        Branch($"bne $t0,$zero,{present}");
+        Fail("null array");
+        Emit($"{present}:\nlw $t2,{Abi.ArrayLengthOffset}($t0)");
+    }
+
+    private void ElementAddress(int array, Type type)
+    {
+        Load("$t0", array);
+        Load("$t1", array + 1);
+        CheckedLength();
+        string valid = writer.Label();
+        Emit("sltu $t2,$t1,$t2");
+        Branch($"bne $t2,$zero,{valid}");
+        Fail("array index out of bounds");
+        Emit($"{valid}:");
+        int size = layout.Size(type);
+        if (size != 1)
+        {
+            Emit($"li $t2,{size}\nmultu $t1,$t2\nmflo $t1");
+        }
+        Emit("addu $t0,$t0,$t1");
+    }
+
+    private void Fail(string message)
+    {
+        Emit($"la $a0,{writer.String(message)}");
+        Helper("Host_Fail");
+        Emit("break 0");
+    }
+
+    private void Helper(string name)
+    {
+        helpers.Add(name);
+        Branch($"jal {name}");
+    }
+
+    private void Copy(Type type, int from, string source, int to, string destination, bool fromStack, bool toStack)
+    {
+        int size = type == Null ? 4 : layout.Size(type);
+        if (TypeLayout.Aggregate(type) || size == 8)
+        {
+            for (int i = 0; i < size; i += 4)
+                Emit($"lw $t8,{from + i}({source})\nsw $t8,{to + i}({destination})");
+            return;
+        }
+        string load = fromStack ? "lw" : size switch
+        {
+            1 => type == typeof(sbyte) ? "lb" : "lbu",
+            2 => type == typeof(short) ? "lh" : "lhu",
+            _ => "lw"
+        };
+        Emit($"{load} $t8,{from}({source})");
+        if (toStack) Emit($"sw $t8,{to}({destination})");
+        else StoreScalar(type, "$t8", to, destination);
+    }
+
+    private void StoreScalar(Type type, string register, int offset, string address)
+    {
+        string store = layout.Size(type) switch { 1 => "sb", 2 => "sh", _ => "sw" };
+        Emit($"{store} {register},{offset}({address})");
+    }
+
+    private void Clear(Type type, int offset, string address)
+    {
+        if (layout.Size(type) < 4)
+        {
+            StoreScalar(type, "$zero", offset, address);
+            return;
+        }
+        for (int i = 0; i < layout.Size(type); i += 4)
+            Emit($"sw $zero,{offset + i}({address})");
+    }
+
+    private void ConvertInteger(string op, Type previous, int slot)
+    {
+        if (op is "conv.i8" or "conv.u8")
+        {
+            if (previous == I8) return;
+            if (op == "conv.i8")
+            {
+                Load("$t0", slot);
+                Emit("sra $t0,$t0,31");
+                Save("$t0", slot, 4);
+            }
+            else Save("$zero", slot, 4);
+            return;
+        }
+        var narrowType = op switch
+        {
+            "conv.i1" => typeof(sbyte), "conv.u1" => typeof(byte),
+            "conv.i2" => typeof(short), "conv.u2" => typeof(ushort),
+            _ => null
+        };
+        if (narrowType == null) return;
+        Load("$t0", slot);
+        Narrow(narrowType, "$t0");
+        Save("$t0", slot);
+    }
+
+    private void Narrow(Type type, string register)
+    {
+        if (type == typeof(bool)) Emit($"sltu {register},$zero,{register}");
+        else if (type == typeof(byte)) Emit($"andi {register},{register},255");
+        else if (type == typeof(ushort) || type == typeof(char)) Emit($"andi {register},{register},65535");
+        else if (type == typeof(sbyte)) Emit($"seb {register},{register}");
+        else if (type == typeof(short)) Emit($"seh {register},{register}");
+    }
+
+    private void Unary(string op, Type operand, int slot)
+    {
+        Load("$t0", slot);
+        if (operand == I8)
+        {
+            Load("$t1", slot, 4);
+            if (op == "neg")
+                Emit("sltu $t2,$zero,$t0\nsubu $t1,$zero,$t1\nsubu $t1,$t1,$t2");
+            else Emit("nor $t1,$t1,$zero");
+            Save("$t1", slot, 4);
+        }
+        Emit(op == "neg" ? "subu $t0,$zero,$t0" : "nor $t0,$t0,$zero");
+        Save("$t0", slot);
+    }
+
+    private void Binary(string op, Type operand, int slot)
+    {
+        Load("$t0", slot);
+        Load("$t2", slot + 1);
+        if (operand == I8)
+        {
+            Load("$t1", slot, 4);
+            if (IsShift(op)) Shift64(op);
+            else
+            {
+                Load("$t3", slot + 1, 4);
+                Emit(op switch
+                {
+                    "add" => "addu $t4,$t0,$t2\nsltu $t5,$t4,$t0\naddu $t1,$t1,$t3\naddu $t1,$t1,$t5\nmove $t0,$t4",
+                    "sub" => "sltu $t5,$t0,$t2\nsubu $t0,$t0,$t2\nsubu $t1,$t1,$t3\nsubu $t1,$t1,$t5",
+                    "and" or "or" or "xor" => $"{op} $t0,$t0,$t2\n{op} $t1,$t1,$t3",
+                    _ => throw new NotSupportedException($"64-bit {op}")
+                });
+            }
+            Save("$t1", slot, 4);
+        }
+        else
+        {
+            Emit(op switch
+            {
+                "add" => "addu $t0,$t0,$t2", "sub" => "subu $t0,$t0,$t2",
+                "mul" => "mult $t0,$t2\nmflo $t0",
+                "and" or "or" or "xor" => $"{op} $t0,$t0,$t2",
+                "shl" => "sllv $t0,$t0,$t2", "shr" => "srav $t0,$t0,$t2", "shr.un" => "srlv $t0,$t0,$t2",
+                "div" => "div $zero,$t0,$t2\nmflo $t0", "div.un" => "divu $zero,$t0,$t2\nmflo $t0",
+                "rem" => "div $zero,$t0,$t2\nmfhi $t0", "rem.un" => "divu $zero,$t0,$t2\nmfhi $t0",
+                _ => throw new NotSupportedException($"32-bit {op}")
+            });
+        }
+        Save("$t0", slot);
+    }
+
+    private void Shift64(string op)
+    {
+        string large = writer.Label(), done = writer.Label();
+        Emit("andi $t2,$t2,63\nandi $t3,$t2,32");
+        Branch($"bne $t3,$zero,{large}");
+        Branch($"beq $t2,$zero,{done}");
+        Emit("subu $t3,$zero,$t2");
+        string right = op == "shr" ? "srav" : "srlv";
+        if (op == "shl")
+            Emit("srlv $t4,$t0,$t3\nsllv $t0,$t0,$t2\nsllv $t1,$t1,$t2\nor $t1,$t1,$t4");
+        else
+            Emit($"sllv $t4,$t1,$t3\nsrlv $t0,$t0,$t2\n{right} $t1,$t1,$t2\nor $t0,$t0,$t4");
+        Branch($"b {done}");
+        Emit($"{large}:");
+        if (op == "shl") Emit("sllv $t1,$t0,$t2\nmove $t0,$zero");
+        else Emit($"{right} $t0,$t1,$t2\n{(op == "shr" ? "sra $t1,$t1,31" : "move $t1,$zero")}");
+        Emit($"{done}:");
+    }
+
+    private void Compare(Instruction instruction, Type operand, int slot)
+    {
+        string op = instruction.Op;
+        bool unsigned = op.EndsWith(".un", StringComparison.Ordinal);
+        string comparison = unsigned ? op[..^3] : op;
+        bool swap = comparison is "cgt" or "bgt" or "ble";
+        bool equality = comparison is "ceq" or "beq" or "bne";
+        bool invert = comparison is "ceq" or "beq" or "bge" or "ble";
+        int first = swap ? slot + 1 : slot, second = swap ? slot : slot + 1;
+        Load("$t0", first);
+        Load("$t2", second);
+        if (operand == I8)
+        {
+            Load("$t1", first, 4);
+            Load("$t3", second, 4);
+        }
+        if (equality)
+        {
+            Emit("xor $t0,$t0,$t2");
+            if (operand == I8) Emit("xor $t1,$t1,$t3\nor $t0,$t0,$t1");
+            Emit("sltu $t0,$zero,$t0");
+        }
+        else
+        {
+            string less = unsigned ? "sltu" : "slt";
+            if (operand == I8)
+            {
+                string done = writer.Label();
+                Emit("sltu $t0,$t0,$t2");
+                Branch($"beq $t1,$t3,{done}");
+                Emit($"{less} $t0,$t1,$t3\n{done}:");
+            }
+            else Emit($"{less} $t0,$t0,$t2");
+        }
+        if (IsCompareBranch(op))
+            Branch($"{(invert ? "beq" : "bne")} $t0,$zero,{Label(instruction.Index)}");
+        else
+        {
+            if (invert) Emit("xori $t0,$t0,1");
+            Save("$t0", slot);
+        }
+    }
+
+    private string Label(int offset) => $".L{symbol}_{offset:x4}";
+    private void Emit(string assembly) => writer.Emit(assembly);
+    private void Branch(string assembly) => writer.Branch(assembly);
+    private void Load(string register, int slot, int extra = 0) => Emit($"lw {register},{slots[slot] + extra}($sp)");
+    private void Save(string register, int slot, int extra = 0) => Emit($"sw {register},{slots[slot] + extra}($sp)");
+}

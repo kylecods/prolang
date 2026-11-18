@@ -1,35 +1,102 @@
-param([string]$Distro = 'Ubuntu-24.04')
+param(
+    [string]$Distro = 'Ubuntu-24.04',
+    [string[]]$Classes = @('Metadata', 'TypeSystem', 'Decoder', 'Verifier', 'Planner', 'Loader')
+)
+
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath("$PSScriptRoot/../../..")
+$psp = "$repo/runtime/mips-cs/psp"
 $out = "$repo/artifacts/mips-cs/psp"
+$work = "$repo/artifacts/mips-cs/aot-m1-build"
+$utf8 = [Text.UTF8Encoding]::new($false)
+
+function Read-Source([string]$Path) {
+    [IO.File]::ReadAllText($Path).Replace("`r`n", "`n")
+}
+
+function Replace-One([string]$Source, [string]$Pattern, [scriptblock]$Replace) {
+    $found = [regex]::Matches($Source, $Pattern)
+    if ($found.Count -ne 1) { throw "Expected one match for $Pattern, found $($found.Count)" }
+    $hit = $found[0]
+    $Source.Substring(0, $hit.Index) + (& $Replace $hit) + $Source.Substring($hit.Index + $hit.Length)
+}
+
 Push-Location $repo
 try {
     & "$repo/runtime/mips-cs/build-psp.ps1" -Distro $Distro -GenerateOnly
-    if ($LASTEXITCODE) { throw 'generation failed' }
-    & dotnet run --project "$PSScriptRoot/compiler/Aot.csproj" -c Release -- "$repo/runtime/mips-cs/portable/bin/Release/net10.0/Portable.dll" "$out/aot.s"
-    if ($LASTEXITCODE) { throw 'AOT generation failed' }
-    $file = "$out/runtime.c"
-    $src = [IO.File]::ReadAllText($file)
-    $needle = 'static uint8_t* Metadata_Image = ((void*)0);'
-    if (($src.Split(@($needle), [StringSplitOptions]::None).Length - 1) -ne 1) { throw 'Metadata_Image declaration changed' }
-    $src = $src.Replace($needle, 'uint8_t* Metadata_Image = ((void*)0);')
-    foreach ($name in @('Arithmetic_MakeInt32','Arithmetic_IsTruthy','Arithmetic_ExpectInt32','Metadata_ReadU8','Arithmetic_Binary')) {
-        $pattern = '(?m)^[^\r\n;{}]*\b' + [regex]::Escape($name) + '\([^;\r\n]*\)\{'
-        $matches = [regex]::Matches($src,$pattern)
-        if ($matches.Count -ne 1) { throw "Expected one definition of $name; found $($matches.Count)" }
-        $start = $matches[0].Index; $open = $start + $matches[0].Length - 1; $depth = 0; $end = -1
-        for ($i = $open; $i -lt $src.Length; $i++) {
-            if ($src[$i] -eq '{') { $depth++ }
-            elseif ($src[$i] -eq '}') { $depth--; if ($depth -eq 0) { $end = $i; break } }
-        }
-        if ($end -lt 0) { throw "Unclosed definition of $name" }
-        $src = $src.Remove($start,$end-$start+1)
-    }
-    [IO.File]::WriteAllText($file,$src,[Text.UTF8Encoding]::new($false))
-    New-Item -ItemType Directory -Force "$repo/artifacts/mips-cs/aot-m0-mixed" | Out-Null
-    $linuxRepo = (& wsl -d $Distro --exec wslpath -a $repo).Trim()
-    & wsl -d $Distro --exec bash -lc 'set -e; export PSPDEV=$HOME/pspdev-tmp/pspdev; export PATH=$PSPDEV/bin:$PATH; cd "$1/artifacts/mips-cs/psp"; psp-gcc -G0 -c aot.s -o aot.o; make -f "$1/runtime/mips-cs/psp/Makefile.psp" RUNTIME_DIR="$1/runtime/mips-cs/psp" "OBJS=runtime.o aot.o"; psp-nm -A aot.o > "$1/runtime/mips-cs/aot/nm.txt"; psp-objdump -d prolang-csharp-runtime.elf > "$1/artifacts/mips-cs/aot-m0-mixed/mixed-objdump.txt"; psp-size prolang-csharp-runtime.elf' _ $linuxRepo
-    if ($LASTEXITCODE) { throw 'mixed PSP build failed' }
-    & "$PSScriptRoot/write-objdump-excerpt.ps1" -Disassembly "$repo/artifacts/mips-cs/aot-m0-mixed/mixed-objdump.txt" -OutputPath "$PSScriptRoot/objdump-excerpt.txt"
-} finally { Pop-Location }
+    if ($LASTEXITCODE) { throw 'C generation failed' }
 
+    New-Item -ItemType Directory -Force $work | Out-Null
+    $portable = "$repo/runtime/mips-cs/portable/bin/Release/net10.0/Portable.dll"
+    & dotnet run --project "$PSScriptRoot/compiler/Aot.csproj" -c Release -- $portable "$work/aot.s" --classes ($Classes -join ',')
+    if ($LASTEXITCODE) { throw 'AOT generation failed' }
+
+    $manifest = Get-Content "$work/aot.json" -Raw | ConvertFrom-Json -AsHashtable
+    $src = Read-Source "$out/runtime.c"
+    foreach ($name in $manifest.Methods) {
+        # The translator emits each function under one #line directive, and the
+        # declaration before the bodies remains in place for every C caller.
+        $pattern = '(?m)^#line [^\n]*\n[^\n;{}]*\b' + [regex]::Escape($name) + '\([^;\n]*\)\{\n(?s:.*?)(?=^#line |^#include "entry\.h")'
+        $src = Replace-One $src $pattern { param($hit) '' }
+    }
+
+    foreach ($name in $manifest.FieldsOwned.Keys) {
+        $pattern = '(?m)^static (?<type>[\w* ]+) ' + [regex]::Escape($name) + '(?: = (?<value>[^;\n]*))?;$'
+        $src = Replace-One $src $pattern {
+            param($hit)
+            $type = $hit.Groups['type'].Value
+            $declaration = "extern $type $name;"
+            if ($manifest.FieldsOwned[$name]) {
+                # This reproduces the C# compiler's literal substitution and
+                # lets the remaining C folds depend on these constants.
+                $value = $hit.Groups['value'].Value
+                if (!$value) { throw "Missing initializer for $name" }
+                $declaration += "`n#define $name (($type)($value))"
+            }
+            $declaration
+        }
+    }
+
+    foreach ($name in $manifest.FieldsUsed) {
+        $pattern = '(?m)^static (?=[\w* ]+ ' + [regex]::Escape($name) + '(?: = [^;\n]*)?;$)'
+        $src = Replace-One $src $pattern { param($hit) '' }
+    }
+
+    $headers = [ordered]@{
+        'host.h' = Read-Source "$psp/host.h"
+        'arrays.h' = Read-Source "$psp/arrays.h"
+        'entry.h' = Read-Source "$psp/entry.h"
+    }
+    foreach ($name in $manifest.Helpers) {
+        $pattern = '(?m)^static (?=[\w* ]*' + [regex]::Escape($name) + '\([^\n]*\)\s*[{;])'
+        $definitions = 0
+        foreach ($header in @($headers.Keys)) {
+            $hits = [regex]::Matches($headers[$header], $pattern)
+            $definitions += $hits.Count
+            $headers[$header] = [regex]::Replace($headers[$header], $pattern, '')
+        }
+        if (!$definitions) { throw "No C helper declaration or definition for $name" }
+    }
+
+    $headers['host.h'] = $headers['host.h'].Replace('"../../psp-v/host.h"', '"../../../runtime/psp-v/host.h"')
+    foreach ($header in $headers.Keys) {
+        [IO.File]::WriteAllText("$work/$header", $headers[$header], $utf8)
+    }
+    [IO.File]::WriteAllText("$work/runtime.c", $src + "`n#include `"aot.layout.h`"`n", $utf8)
+
+    $linuxRepo = (& wsl -d $Distro --exec wslpath -a $repo).Trim()
+    if ($LASTEXITCODE) { throw 'Cannot resolve WSL repository path' }
+    & wsl -d $Distro --exec bash -lc 'set -e; export PSPDEV=${PSPDEV:-$HOME/pspdev-tmp/pspdev}; export PATH=$PSPDEV/bin:$PATH; cd "$1/artifacts/mips-cs/aot-m1-build"; psp-gcc -G0 -c aot.s -o aot.o; make -B -o aot.o -f "$1/runtime/mips-cs/psp/Makefile.psp" RUNTIME_DIR="$1/runtime/mips-cs/psp" "OBJS=runtime.o aot.o"; psp-nm --defined-only --extern-only aot.o > aot.nm; psp-objdump -d prolang-csharp-runtime.elf > mixed-objdump.txt; psp-size -A prolang-csharp-runtime.elf; psp-size prolang-csharp-runtime.elf' _ $linuxRepo
+    if ($LASTEXITCODE) { throw 'Mixed PSP build failed' }
+
+    $symbols = @(Get-Content "$work/aot.nm" | ForEach-Object { ($_ -split '\s+')[-1] })
+    $expected = @($manifest.Methods) + @($manifest.FieldsOwned.Keys)
+    $difference = @(Compare-Object ($expected | Sort-Object) ($symbols | Sort-Object))
+    if ($difference.Count -ne 0) { throw "AOT symbol mismatch: $($difference | Out-String)" }
+
+    Copy-Item "$work/prolang-csharp-runtime.elf" "$out/prolang-csharp-runtime.elf" -Force
+    Copy-Item "$work/EBOOT.PBP" "$out/EBOOT.PBP" -Force
+    Write-Host "Mixed PSP runtime: $out/EBOOT.PBP ($($manifest.Methods.Count) methods, $($manifest.FieldsOwned.Count) fields)"
+} finally {
+    Pop-Location
+}

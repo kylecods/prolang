@@ -264,12 +264,13 @@ line, everything the guest printed, and for each `FRAME` up to `-MaxFrame` (600)
 its `lines`, `rects`, `texts` and `geometry`. It ignores each frame's `time_ms` and `work_us`,
 which are clocks, and frames past `-MaxFrame`. Without `-Strict` it also ignores `instructions=`
 and `calls=` and the `HEAP` lines, and reports whether the counts match; `-Strict` compares them.
-The interpreter's instruction counts depend on the emulated speed: the guest reads a real clock
-(`time_millis`) for its frame-rate text, so a slower run can execute a different number of
-instructions in a frame. Geometry and draw counts never change. `artifacts/mips-cs/refactor-baseline-v2`
-is the same set of logs recorded after `MethodBody.Machine` was removed and `pvm_at` was forced
-inline (the `HEAP` lines are 4 bytes per method lower than in `refactor-baseline`); compare against
-it with `-Strict -Baseline artifacts/mips-cs/refactor-baseline-v2`.
+With a positive count in `test-frames.txt`, guest `time_millis()` advances by 17 ms per present,
+so clock-dependent guest instructions and calls are reproducible. The `time_ms` and `work_us`
+fields and the interactive guest clock still use the real clock. Use
+`-Strict -Baseline artifacts/mips-cs/refactor-baseline-v3` for the recording with this test clock.
+The older `refactor-baseline-v2` records the runtime after `MethodBody.Machine` was removed and
+`pvm_at` was forced inline. Its `HEAP` byte and peak counts are 4 bytes per method lower than
+those in the original `refactor-baseline`.
 
 A log in `-Actual` that is older than `artifacts/mips-cs/psp/EBOOT.PBP` (`-Eboot`) fails as stale:
 it was left by an earlier build, typically because `test-psp.ps1` stopped partway or only some of

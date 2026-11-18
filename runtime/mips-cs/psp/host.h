@@ -94,7 +94,9 @@ static void Host_CollectStats(void) {
         fflush(prl_log);
     }
 }
-static int Host_Millis(void) { return prl_host_millis(); }
+/* Test runs use 17 ms per present so clock-dependent guest work and strict
+ * log counts stay stable at any speed. Frame timing and interactive clocks stay real. */
+static int Host_Millis(void) { return prl_test_frames > 0 ? prl_frames * 17 : prl_host_millis(); }
 static void Host_Sleep(int n) { prl_host_sleep(n); }
 static void Host_Vsync(void) { prl_host_vsync(); }
 static int Host_Buttons(void) { return prl_host_buttons(); }
