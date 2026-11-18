@@ -264,8 +264,8 @@ line, everything the guest printed, and for each `FRAME` up to `-MaxFrame` (600)
 its `lines`, `rects`, `texts` and `geometry`. It ignores each frame's `time_ms` and `work_us`,
 which are clocks, and frames past `-MaxFrame`. Without `-Strict` it also ignores `instructions=`
 and `calls=` and the `HEAP` lines, and reports whether the counts match; `-Strict` compares them.
-With a positive count in `test-frames.txt`, guest `time_millis()` advances by 17 ms per present,
-so clock-dependent guest instructions and calls are reproducible. The `time_ms` and `work_us`
+With a positive count in `test-frames.txt`, guest `time_millis()` advances by 17 ms per present and
+guest input is zero until Start is injected at the specified frame. The `time_ms` and `work_us`
 fields and the interactive guest clock still use the real clock. Use
 `-Strict -Baseline artifacts/mips-cs/refactor-baseline-v3` for the recording with this test clock.
 The older `refactor-baseline-v2` records the runtime after `MethodBody.Machine` was removed and

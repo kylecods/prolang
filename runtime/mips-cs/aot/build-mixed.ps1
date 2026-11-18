@@ -3,14 +3,23 @@ param(
     [string[]]$Classes = @('Metadata', 'TypeSystem', 'Decoder', 'Verifier', 'Planner', 'Loader',
                           'Jit', 'MipsAssembler', 'RegisterCache', 'Runtime'),
     [switch]$Optimize,
-    [switch]$Profile
+    [switch]$Profile,
+    [switch]$Ir,
+    [switch]$IrTune,
+    [switch]$IrColor,
+    [switch]$IrHot,
+    [switch]$IrLoop
 )
 
 $ErrorActionPreference = 'Stop'
+if ($IrTune -and !$Ir) { throw '-IrTune requires -Ir' }
+if ($IrColor -and !$IrTune) { throw '-IrColor requires -IrTune' }
+if ($IrHot -and !$IrColor) { throw '-IrHot requires -IrColor' }
+if ($IrLoop -and !$IrHot) { throw '-IrLoop requires -IrHot' }
 $repo = [IO.Path]::GetFullPath("$PSScriptRoot/../../..")
 $psp = "$repo/runtime/mips-cs/psp"
 $out = "$repo/artifacts/mips-cs/psp"
-$workName = if ($Profile) { 'aot-m3a-profile' } elseif ($Optimize) { 'aot-m3a-hot' } else { 'aot-m2-build' }
+$workName = if ($Profile) { 'aot-m3a-profile' } elseif ($Ir) { 'aot-m3b-ir' } elseif ($Optimize) { 'aot-m3a-hot' } else { 'aot-m2-build' }
 $work = "$repo/artifacts/mips-cs/$workName"
 $utf8 = [Text.UTF8Encoding]::new($false)
 
@@ -35,6 +44,11 @@ try {
     $aotArgs = @($portable, "$work/aot.s", '--classes', ($Classes -join ','))
     if ($Optimize) { $aotArgs += '--optimize' }
     if ($Profile) { $aotArgs += '--profile' }
+    if ($Ir) { $aotArgs += '--ir' }
+    if ($IrTune) { $aotArgs += '--ir-tune' }
+    if ($IrColor) { $aotArgs += '--ir-color' }
+    if ($IrHot) { $aotArgs += '--ir-hot' }
+    if ($IrLoop) { $aotArgs += '--ir-loop' }
     & dotnet run --project "$PSScriptRoot/compiler/Aot.csproj" -c Release -- @aotArgs
     if ($LASTEXITCODE) { throw 'AOT generation failed' }
 

@@ -561,7 +561,7 @@ between the JIT and `pvm_trap`, and `AbiTests` pins them.
 |---|---|---|
 | `program.dll` | read | The guest. Required, at most 8 MiB |
 | `jit-off.txt` | read | Present: run the interpreter instead of the JIT |
-| `test-frames.txt` | read | A frame count. Enables the FRAME and HEAP lines, `jit-mips.bin` and the first and last frame BMPs, and presses Start at that frame. Guest `time_millis()` advances 17 ms per present. FRAME timing still uses the real clock |
+| `test-frames.txt` | read | A frame count. Enables the FRAME and HEAP lines, `jit-mips.bin` and the first and last frame BMPs. Guest input is zero until Start is injected at that frame. Guest `time_millis()` advances 17 ms per present. FRAME timing still uses the real clock |
 | `runtime.log` | written | Always: `RUNTIME`, `ENGINE`, one `METHOD` line per compiled method, program output, `JIT total_code_bytes`, `PROLANG OK`/`FAIL`. In test runs also `FRAME` and `HEAP` |
 | `jit-mips.bin` | written (test runs) | Every compiled method's words, concatenated |
 | `first-frame.bmp`, `last-frame.bmp` | written (test runs) | Screenshots read back through the GE |

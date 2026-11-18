@@ -1,13 +1,19 @@
 using System.Reflection;
 using System.Text.Json;
 
-const string usage = "usage: Aot Portable.dll output.s --classes Class[,Class] [--optimize] [--profile] | Aot Portable.dll --verify-all";
+const string usage = "usage: Aot Portable.dll output.s --classes Class[,Class] [--optimize] [--profile] [--ir [--ir-tune [--ir-color [--ir-hot [--ir-loop]]]]] | Aot Portable.dll --verify-all";
 bool verifyAll = args.Length == 2 && args[1] == "--verify-all";
 var options = args.Skip(4).ToHashSet(StringComparer.Ordinal);
 bool optimize = options.Contains("--optimize");
 bool profile = options.Contains("--profile");
+bool ir = options.Contains("--ir");
+bool tune = options.Contains("--ir-tune");
+bool color = options.Contains("--ir-color");
+bool hot = options.Contains("--ir-hot");
+bool fuseLoop = options.Contains("--ir-loop");
 if (!verifyAll && (args.Length < 4 || args[2] != "--classes" ||
-    options.Any(flag => flag is not ("--optimize" or "--profile"))))
+    (tune && !ir) || (color && !tune) || (hot && !color) || (fuseLoop && !hot) ||
+    options.Any(flag => flag is not ("--optimize" or "--profile" or "--ir" or "--ir-tune" or "--ir-color" or "--ir-hot" or "--ir-loop"))))
 {
     Console.Error.WriteLine(usage);
     return 2;
@@ -23,17 +29,34 @@ var methods = classes.SelectMany(type => type.GetMethods(Abi.StaticMembers))
     .Where(method => method.GetMethodBody() != null).ToArray();
 var optimizer = optimize ? new Optimizer(il, methods.ToHashSet()) : null;
 var addressReuse = optimize ? new AddressReuse() : null;
+var inliner = tune ? new HotInlining(il, verifier, layout, methods.ToHashSet(), hot, fuseLoop) : null;
 var writer = new AssemblyWriter();
 var methodsBuilt = new List<string>();
 var fieldsUsed = new SortedSet<string>(StringComparer.Ordinal);
 var helpers = new SortedSet<string>(StringComparer.Ordinal);
 var fieldsOwned = new Dictionary<string, bool>(StringComparer.Ordinal);
 int failed = 0, localRegisters = 0, stackRegisters = 0;
+int irMethods = 0, removedChecks = 0, filledDelays = 0;
 foreach (var method in methods)
 {
     try
     {
         var body = il.Read(method);
+        if (ir && HotIr.Selected(method))
+        {
+            var graph = HotIr.Lower(body, verifier.Verify(body), layout, hot);
+            new IrFlow(graph).Check(graph);
+            inliner?.Inline(graph);
+            removedChecks += IrRewrite.Run(graph, hot);
+            var native = new IrEmitter(graph, writer, tune, color, hot);
+            native.Generate();
+            fieldsUsed.UnionWith(native.ExternalFields);
+            helpers.UnionWith(native.Helpers);
+            filledDelays += native.FilledDelays;
+            irMethods++;
+            methodsBuilt.Add(Abi.Symbol(method));
+            continue;
+        }
         if (optimizer is not null) body = optimizer.Optimize(body);
         var entries = verifier.Verify(body);
         if (addressReuse is not null)
@@ -65,6 +88,8 @@ if (optimizer is not null)
         + $"{optimizer.SimplifiedBranches} constant branches, {localRegisters} local and {stackRegisters} evaluation register assignments.");
 if (addressReuse is not null)
     Console.WriteLine($"Reused {addressReuse.RemovedChecks} checked element addresses.");
+if (ir)
+    Console.WriteLine($"IR: {irMethods} methods, {inliner?.Sites ?? 0} inline sites, {removedChecks} removed repeated checks, {filledDelays} filled branch delay slots.");
 if (verifyAll || failed != 0)
     return failed == 0 ? 0 : 1;
 

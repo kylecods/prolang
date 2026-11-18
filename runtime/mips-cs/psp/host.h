@@ -99,5 +99,6 @@ static void Host_CollectStats(void) {
 static int Host_Millis(void) { return prl_test_frames > 0 ? prl_frames * 17 : prl_host_millis(); }
 static void Host_Sleep(int n) { prl_host_sleep(n); }
 static void Host_Vsync(void) { prl_host_vsync(); }
-static int Host_Buttons(void) { return prl_host_buttons(); }
+/* Ignore live buttons during tests so guest instruction counts stay repeatable. */
+static int Host_Buttons(void) { return prl_test_frames > 0 ? (prl_frames >= prl_test_frames ? 8 : 0) : prl_host_buttons(); }
 #endif
