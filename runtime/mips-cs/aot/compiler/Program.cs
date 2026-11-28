@@ -25,11 +25,14 @@ var verifier = new StackVerifier(layout);
 var runtime = Abi.RuntimeTypes(il.Assembly);
 var classes = verifyAll ? runtime : args[3].Split(',').Distinct(StringComparer.Ordinal)
     .Select(name => runtime.Single(type => type.Name == name && type.IsAbstract && type.IsSealed)).ToArray();
+bool platform = !verifyAll && PspInterop.IsPlatformAssembly(il.Assembly);
+if (platform) classes = [.. classes, .. PspInterop.PlatformTypes(il.Assembly)];
 var methods = classes.SelectMany(type => type.GetMethods(Abi.StaticMembers))
-    .Where(method => method.GetMethodBody() != null).ToArray();
+    .Where(PspInterop.IsDefinition).ToArray();
 var optimizer = optimize ? new Optimizer(il, methods.ToHashSet()) : null;
 var addressReuse = optimize ? new AddressReuse() : null;
 var inliner = tune ? new HotInlining(il, verifier, layout, methods.ToHashSet(), hot, fuseLoop) : null;
+var platformInliner = platform ? new HotInlining(il, verifier, layout, methods.ToHashSet(), true, false) : null;
 var writer = new AssemblyWriter();
 var methodsBuilt = new List<string>();
 var fieldsUsed = new SortedSet<string>(StringComparer.Ordinal);
@@ -42,13 +45,14 @@ foreach (var method in methods)
     try
     {
         var body = il.Read(method);
-        if (ir && HotIr.Selected(method))
+        bool platformIr = PspInterop.UseIr(method);
+        if (platformIr || ir && HotIr.Selected(method))
         {
-            var graph = HotIr.Lower(body, verifier.Verify(body), layout, hot);
+            var graph = HotIr.Lower(body, verifier.Verify(body), layout, hot || platformIr);
             new IrFlow(graph).Check(graph);
-            inliner?.Inline(graph);
-            removedChecks += IrRewrite.Run(graph, hot);
-            var native = new IrEmitter(graph, writer, tune, color, hot);
+            (platformIr ? platformInliner : inliner)?.Inline(graph);
+            removedChecks += IrRewrite.Run(graph, hot || platformIr, platformIr);
+            var native = new IrEmitter(graph, writer, tune || platformIr, color || platformIr, hot || platformIr, platformIr);
             native.Generate();
             fieldsUsed.UnionWith(native.ExternalFields);
             helpers.UnionWith(native.Helpers);
@@ -68,7 +72,8 @@ foreach (var method in methods)
                 entries = verifier.Verify(body);
             }
         }
-        var code = new CodeGenerator(layout, verifyAll ? new AssemblyWriter() : writer, body, entries, optimize);
+        bool optimizeMethod = optimize || PspInterop.PlatformType(method.DeclaringType!);
+        var code = new CodeGenerator(layout, verifyAll ? new AssemblyWriter() : writer, body, entries, optimizeMethod);
         code.Generate();
         localRegisters += code.LocalRegisters;
         stackRegisters += code.StackRegisters;
@@ -88,8 +93,8 @@ if (optimizer is not null)
         + $"{optimizer.SimplifiedBranches} constant branches, {localRegisters} local and {stackRegisters} evaluation register assignments.");
 if (addressReuse is not null)
     Console.WriteLine($"Reused {addressReuse.RemovedChecks} checked element addresses.");
-if (ir)
-    Console.WriteLine($"IR: {irMethods} methods, {inliner?.Sites ?? 0} inline sites, {removedChecks} removed repeated checks, {filledDelays} filled branch delay slots.");
+if (ir || platform)
+    Console.WriteLine($"IR: {irMethods} methods, {(inliner?.Sites ?? 0) + (platformInliner?.Sites ?? 0)} inline sites, {removedChecks} removed repeated checks, {filledDelays} filled branch delay slots.");
 if (verifyAll || failed != 0)
     return failed == 0 ? 0 : 1;
 
@@ -99,16 +104,21 @@ foreach (var type in classes)
         throw new NotSupportedException($"{type.Name} has a static initializer");
     foreach (var field in type.GetFields(Abi.StaticMembers))
     {
-        writer.Field(field, layout);
+        if (!PspInterop.WriteStorage(writer, field)) writer.Field(field, layout);
         fieldsOwned.Add(Abi.Symbol(field), field.IsLiteral);
     }
 }
 fieldsUsed.ExceptWith(fieldsOwned.Keys);
+if (platform) PspInterop.WriteModule(writer, il.Assembly);
 var profileBlocks = writer.Write(args[1], profile);
 File.WriteAllLines(Path.ChangeExtension(args[1], ".layout.h"), layout.LayoutChecks(runtime));
 File.WriteAllText(Path.ChangeExtension(args[1], ".json"), JsonSerializer.Serialize(new
 {
     Methods = methodsBuilt,
+    PlatformMethods = platform ? methods.Where(method => PspInterop.PlatformType(method.DeclaringType!))
+        .Select(Abi.Symbol).ToArray() : [],
+    PlatformFields = platform ? classes.Where(PspInterop.PlatformType)
+        .SelectMany(type => type.GetFields(Abi.StaticMembers)).Select(Abi.Symbol).ToArray() : [],
     FieldsOwned = fieldsOwned,
     FieldsUsed = fieldsUsed,
     Helpers = helpers,

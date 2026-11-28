@@ -23,7 +23,7 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
             .Select(instruction => Abi.Resolve(instruction.Get<MethodBase>())).ToArray();
         // On the PSP both failure stubs longjmp to main. They cannot return
         // into this frame and therefore do not make its original $ra live.
-        bool leaf = optimize && calls.All(call => call.Symbol is "Runtime_Fail" or "Host_Fail")
+        bool leaf = optimize && calls.All(call => call.Symbol is "Runtime_Fail" or "Host_Fail" || call.Intrinsic is { Operation: not "call2" })
             && !method.Code.Where((_, i) => entries[i] != null).Any(ins => ins.Op == "newarr");
         int incomingWords = incoming.Arguments.Select(arg => arg.FirstWord + arg.Words).DefaultIfEmpty(0).Max();
         // The fixed templates use $t0-$t5 and $t8-$t9, and the profiler uses
@@ -284,6 +284,11 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
 
     private void Call(CallTarget target, int depth)
     {
+        if (target.Intrinsic is { } intrinsic)
+        {
+            EmitIntrinsic(intrinsic, depth - target.Arguments.Length);
+            return;
+        }
         var call = Abi.Locate(target.Return, target.NativeArguments, layout);
         int result = depth - target.Arguments.Length;
         if (call.IndirectReturn) Emit($"addiu $a0,$sp,{callResult}");
@@ -335,6 +340,41 @@ internal sealed class CodeGenerator(TypeLayout layout, AssemblyWriter writer, Il
         {
             Save("$v0", result);
             if (layout.Size(target.Return) > 4) Save("$v1", result, 4);
+        }
+    }
+
+    private void EmitIntrinsic(PspIntrinsic intrinsic, int slot)
+    {
+        switch (intrinsic.Operation)
+        {
+            case "identity":
+                return;
+            case "symbol":
+                Emit($"la $t0,{intrinsic.Symbol ?? throw new NotSupportedException("Missing PSP symbol")}");
+                Save("$t0", slot);
+                return;
+            case "load8": case "load16": case "load32":
+                string load = intrinsic.Operation switch { "load8" => "lbu", "load16" => "lhu", _ => "lw" };
+                Emit($"{load} $t0,0({WordOperand(slot, "$t0")})");
+                Save("$t0", slot);
+                return;
+            case "store8": case "store16": case "store32":
+                string store = intrinsic.Operation switch { "store8" => "sb", "store16" => "sh", _ => "sw" };
+                Emit($"{store} {WordOperand(slot + 1, "$t1")},0({WordOperand(slot, "$t0")})");
+                return;
+            case "call2":
+                Load("$t9", slot);
+                Load("$a0", slot + 1);
+                Load("$a1", slot + 2);
+                Branch("jalr $t9");
+                return;
+            case "storeFloat":
+                string address = WordOperand(slot, "$t0");
+                string integer = WordOperand(slot + 1, "$t1");
+                Emit($"mtc1 {integer},$f0\ncvt.s.w $f0,$f0\nswc1 $f0,0({address})");
+                return;
+            default:
+                throw new NotSupportedException($"unknown PSP intrinsic {intrinsic.Operation}");
         }
     }
 

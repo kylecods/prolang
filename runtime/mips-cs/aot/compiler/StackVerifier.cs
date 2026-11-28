@@ -157,7 +157,7 @@ internal sealed class StackVerifier(TypeLayout layout)
                 break;
             case "ldsfld": case "ldsflda": case "stsfld":
                 var staticField = instruction.Get<FieldInfo>();
-                if (!staticField.IsStatic || staticField.IsLiteral || staticField.DeclaringType?.Namespace != Abi.RuntimeNamespace)
+                if (!staticField.IsStatic || staticField.IsLiteral || (staticField.DeclaringType?.Namespace != Abi.RuntimeNamespace && !PspInterop.PlatformType(staticField.DeclaringType!)))
                     throw new NotSupportedException($"static field {staticField}");
                 if (op == "stsfld") Expect(staticField.FieldType);
                 else Push(op == "ldsflda" ? staticField.FieldType.MakeByRefType() : staticField.FieldType);

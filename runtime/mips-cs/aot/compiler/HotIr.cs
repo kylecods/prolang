@@ -5,9 +5,10 @@ internal sealed record IrNode(string Op, int[] Results, int[] Inputs, object? Da
 {
     internal bool ReturningCall => Op == "alloc" || Op == "call" &&
         Abi.Resolve((MethodBase)Data!).Symbol is not ("Runtime_Fail" or "Host_Fail");
-    internal bool Effect => Op is "call" or "alloc" or "store" or "length" or "nonnull" or "bounds";
+    internal bool Effect => Op is "call" or "alloc" or "store" or "length" or "nonnull" or "bounds" or "storeFloat" or "storeStatic";
 }
 
+internal sealed record IrStaticMemory(FieldInfo Field, Type Type);
 internal sealed record IrEdge(int Target, int[] Values);
 internal sealed record IrEnd(string Op, int[] Inputs, IrEdge[] Edges);
 
@@ -236,7 +237,20 @@ internal static class HotIr
                         var target = Abi.Resolve(ins.Get<MethodBase>());
                         var callArgs = new IrStackValue[target.Arguments.Length];
                         for (int a = callArgs.Length - 1; a >= 0; a--) callArgs[a] = Pop();
-                        var result = Node("call", function.Words(target.Return), callArgs.SelectMany(PhysicalWords).ToArray(), ins.Get<MethodBase>());
+                        var inputs = callArgs.SelectMany(PhysicalWords).ToArray();
+                        int[] result = target.Intrinsic?.Operation switch
+                        {
+                            "identity" => inputs,
+                            "symbol" => Node("symbol", 1, [], target.Intrinsic.Symbol),
+                            "load8" => Node("load", 1, inputs, typeof(byte)),
+                            "load16" => Node("load", 1, inputs, typeof(ushort)),
+                            "load32" => Node("load", 1, inputs, typeof(uint)),
+                            "store8" => Node("store", 0, inputs, typeof(byte)),
+                            "store16" => Node("store", 0, inputs, typeof(ushort)),
+                            "store32" => Node("store", 0, inputs, typeof(uint)),
+                            "storeFloat" => Node("storeFloat", 0, inputs),
+                            _ => Node("call", function.Words(target.Return), inputs, ins.Get<MethodBase>())
+                        };
                         if (result.Length != 0) stack.Add(new IrStackValue(target.Return, result));
                         break;
                     case "br": block.End = new IrEnd("jump", [], [Edge(ins.Index)]); break;

@@ -14,7 +14,7 @@ internal sealed class IrAllocation
     internal readonly List<string> Saved = [];
     internal int SpillBytes { get; private set; }
 
-    internal IrAllocation(IrFunction function, IrBlock[] order, bool restrictedTemporaries, bool color, bool terminalTraps)
+    internal IrAllocation(IrFunction function, IrBlock[] order, bool restrictedTemporaries, bool color, bool terminalTraps, CallLayout? leafArguments = null)
     {
         int count = function.Blocks.Count;
         var used = new HashSet<int>[count];
@@ -54,7 +54,7 @@ internal sealed class IrAllocation
 
         if (color)
         {
-            AssignColors(function, liveOut, restrictedTemporaries, terminalTraps);
+            AssignColors(function, liveOut, restrictedTemporaries, terminalTraps, leafArguments);
             return;
         }
 
@@ -119,14 +119,24 @@ internal sealed class IrAllocation
         }
     }
 
-    private void AssignColors(IrFunction function, HashSet<int>[] liveOut, bool restrictedTemporaries, bool terminalTraps)
+    private void AssignColors(IrFunction function, HashSet<int>[] liveOut, bool restrictedTemporaries, bool terminalTraps, CallLayout? leafArguments)
     {
         var values = IrColoring.Interference(function, liveOut, terminalTraps);
         string[] temporaries = restrictedTemporaries ? ["$t4", "$t5"] : ["$t0", "$t1", "$t2", "$t3", "$t4", "$t5"];
+        if (leafArguments is not null)
+        {
+            temporaries = ["$a0", "$a1", "$a2", "$a3", .. temporaries];
+            foreach (var node in function.Blocks[0].Nodes.Where(node => node.Op == "argument"))
+            {
+                int word = leafArguments.Arguments[node.Immediate].FirstWord;
+                if (word < 4) Homes.Add(node.Results[0], new IrHome($"$a{word}", 0));
+            }
+        }
         string[] saved = ["$s0", "$s1", "$s2", "$s3", "$s4", "$s5", "$s6", "$s7"];
         foreach (var (id, value) in values.OrderByDescending(item => item.Value.Uses)
                      .ThenByDescending(item => item.Value.Conflicts.Count).ThenBy(item => item.Key))
         {
+            if (Homes.ContainsKey(id)) continue;
             var taken = value.Conflicts.Where(Homes.ContainsKey).Select(other => Homes[other]).ToHashSet();
             string[] candidates = value.AcrossCall ? saved : [.. temporaries, .. saved];
             var affinity = value.Affinities.Where(item => Homes.ContainsKey(item.Key))

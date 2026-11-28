@@ -1,7 +1,7 @@
 using System.Numerics;
 using System.Reflection;
 
-internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool schedule, bool color, bool hot)
+internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool schedule, bool color, bool hot, bool platform = false)
 {
     private readonly TypeLayout layout = function.Layout;
     private readonly string symbol = Abi.Symbol(function.Method.Method);
@@ -15,6 +15,8 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
     private readonly List<(string Register, int Offset)> saved = [];
     private string? nullArray, bounds;
     private List<string>? delayCandidates;
+    private int[] incomingEdges = [];
+    private int primedStaticBlock = -1;
 
     internal IEnumerable<string> ExternalFields => fields;
     internal IEnumerable<string> Helpers => helpers;
@@ -25,10 +27,13 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
         var result = function.Method.Method.ReturnType;
         incoming = Abi.Locate(result, function.Method.Arguments, layout);
         var nodes = function.Blocks.SelectMany(block => block.Nodes).ToArray();
+        if (platform) incomingEdges = new IrFlow(function).Incoming.Select(edges => edges.Count).ToArray();
         var calls = nodes.Where(node => node.Op == "call").Select(node => Abi.Resolve((MethodBase)node.Data!)).ToArray();
         var layouts = calls.Select(call => Abi.Locate(call.Return, call.NativeArguments, layout)).ToArray();
         var order = IrAllocation.Order(function, schedule);
-        allocation = new IrAllocation(function, order, Words(incoming) > 4 || layouts.Any(call => Words(call) > 4), color, hot);
+        var leafArguments = platform && !nodes.Any(node => node.ReturningCall) &&
+            incoming.Arguments.All(arg => arg.Words == 1 && !TypeLayout.Aggregate(arg.Type)) ? incoming : null;
+        allocation = new IrAllocation(function, order, Words(incoming) > 4 || layouts.Any(call => Words(call) > 4), color, hot, leafArguments);
         int cursor = layouts.Select(call => call.StackBytes).DefaultIfEmpty(0).Max();
         copies = Reserve(calls.Select(call => call.Arguments.Where(TypeLayout.Aggregate)
             .Sum(type => TypeLayout.Align(layout.Size(type), 8))).DefaultIfEmpty(0).Max(), 8);
@@ -55,7 +60,14 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
         {
             var block = order[index];
             Emit($"{Label(block.Id)}: # IR from IL_{block.IlOffset:x4}");
-            foreach (var node in block.Nodes) EmitNode(node);
+            for (int i = 0; i < block.Nodes.Count; i++)
+            {
+                IrNode node = block.Nodes[i];
+                string? delay = platform && node.Op is "nonnull" or "bounds" && i + 1 < block.Nodes.Count
+                    ? NonTrappingDelay(block.Nodes[i + 1]) : null;
+                EmitNode(node, delay, i == 0 && primedStaticBlock == block.Id);
+                if (delay is not null) i++;
+            }
             EmitEnd(block.End, index + 1 < order.Length ? order[index + 1].Id : -1);
         }
         foreach (var (label, edge) in edges)
@@ -83,7 +95,41 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
         }
     }
 
-    private void EmitNode(IrNode node)
+    private static string StaticOperand(IrNode node)
+    {
+        string symbol = Abi.Symbol(((IrStaticMemory)node.Data!).Field);
+        return node.Immediate switch
+        {
+            > 0 => $"{symbol}+{node.Immediate}", < 0 => $"{symbol}{node.Immediate}", _ => symbol
+        };
+    }
+
+    private string? StaticBaseDelay(IrEdge fallthrough, int next)
+    {
+        // $t8 is scratch on either edge. Only omit the original lui if
+        // this branch is the load block's single way in.
+        if (!platform || next < 0 || fallthrough.Target != next || incomingEdges[next] != 1 ||
+            Copies(fallthrough).Count != 0 || function.Blocks[next].Nodes.FirstOrDefault() is not { Op: "loadStatic" } load)
+            return null;
+        primedStaticBlock = next;
+        return $"lui $t8,%hi({StaticOperand(load)})";
+    }
+
+    private string? NonTrappingDelay(IrNode node)
+    {
+        if (node.Op is not ("add" or "mul") || Home(node.Results[0]).Register is not { } destination ||
+            Home(node.Inputs[0]).Register is not { } source || Home(node.Inputs[1]).Constant is not int literal)
+            return null;
+        return node.Op switch
+        {
+            "add" when literal is >= short.MinValue and <= short.MaxValue => $"addiu {destination},{source},{literal}",
+            "mul" when literal > 0 && BitOperations.IsPow2((uint)literal) =>
+                $"sll {destination},{source},{BitOperations.TrailingZeroCount((uint)literal)}",
+            _ => null
+        };
+    }
+
+    private void EmitNode(IrNode node, string? delay, bool staticBaseReady)
     {
         int result = node.Results.Length > 0 ? node.Results[0] : -1;
         string destination = result >= 0 ? Home(result).Register ?? "$v0" : "$v0";
@@ -106,10 +152,21 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
                 return;
             case "frame": Emit($"addiu {destination},$sp,{frameSlots[node.Immediate]}"); break;
             case "string": Emit($"la {destination},{writer.String((string)node.Data!)}"); break;
+            case "symbol": Emit($"la {destination},{(string)node.Data!}"); break;
             case "static":
                 string field = Abi.Symbol((FieldInfo)node.Data!);
                 fields.Add(field);
                 Emit($"la {destination},{field}");
+                break;
+            case "loadStatic": case "storeStatic":
+                bool write = node.Op == "storeStatic";
+                var memory = (IrStaticMemory)node.Data!;
+                fields.Add(Abi.Symbol(memory.Field));
+                string operand = StaticOperand(node);
+                string register = write ? Read(node.Inputs[0], "$t9") : destination;
+                if (!staticBaseReady) Emit($"lui $t8,%hi({operand})");
+                Emit($"{MemoryOp(memory.Type, write)} {register},%lo({operand})($t8)");
+                if (write) return;
                 break;
             case "load": Emit($"{MemoryOp((Type)node.Data!, false)} {destination},{node.Immediate}({Read(node.Inputs[0], "$t8")})"); break;
             case "store":
@@ -117,8 +174,13 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
                 string stored = Read(node.Inputs[1], "$t9");
                 Emit($"{MemoryOp((Type)node.Data!, true)} {stored},{node.Immediate}({pointerRegister})");
                 return;
+            case "storeFloat":
+                string address = Read(node.Inputs[0], "$t8");
+                string integer = Read(node.Inputs[1], "$t9");
+                Emit($"mtc1 {integer},$f0\ncvt.s.w $f0,$f0\nswc1 $f0,{node.Immediate}({address})");
+                return;
             case "nonnull":
-                writer.Branch($"beq {Read(node.Inputs[0], "$t8")},$zero,{nullArray ??= writer.Label()}");
+                DelayedBranch($"beq {Read(node.Inputs[0], "$t8")},$zero,{nullArray ??= writer.Label()}", delay);
                 return;
             case "length":
                 string array = Read(node.Inputs[0], "$t8");
@@ -129,7 +191,7 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
                 string index = Read(node.Inputs[0], "$t8");
                 string length = Read(node.Inputs[1], "$t9");
                 Emit($"sltu $v0,{index},{length}");
-                writer.Branch($"beq $v0,$zero,{bounds ??= writer.Label()}");
+                DelayedBranch($"beq $v0,$zero,{bounds ??= writer.Label()}", delay);
                 return;
             case "alloc":
                 Move("$a0", Read(node.Inputs[0], "$t8"));
@@ -165,6 +227,18 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
         }
         if (Home(node.Inputs[1]).Constant is int literal)
         {
+            if (platform && op == "mul" && literal > 0)
+            {
+                int shift = BitOperations.TrailingZeroCount((uint)literal);
+                int odd = literal >> shift;
+                if (odd > 1 && BitOperations.IsPow2((uint)(odd - 1)))
+                {
+                    int high = BitOperations.TrailingZeroCount((uint)(odd - 1));
+                    Emit($"sll $v1,{x},{high}\naddu {destination},{x},$v1");
+                    if (shift != 0) Emit($"sll {destination},{destination},{shift}");
+                    return;
+                }
+            }
             string? immediate = op switch
             {
                 "add" when literal is >= short.MinValue and <= short.MaxValue => $"addiu {destination},{x},{literal}",
@@ -198,6 +272,16 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
     private void Call(IrNode node)
     {
         var target = Abi.Resolve((MethodBase)node.Data!);
+        if (target.Intrinsic is { Operation: "call2" })
+        {
+            Move("$t9", Read(node.Inputs[0], "$t8"));
+            Move("$a0", Read(node.Inputs[1], "$t8"));
+            Move("$a1", Read(node.Inputs[2], "$t8"));
+            writer.Branch("jalr $t9");
+            return;
+        }
+        if (target.Intrinsic is { } intrinsic)
+            throw new NotSupportedException($"IR PSP intrinsic {intrinsic.Operation}");
         var call = Abi.Locate(target.Return, target.NativeArguments, layout);
         if (hot) delayCandidates = [];
         if (call.IndirectReturn) Emit($"addiu $a0,$sp,{callResult}");
@@ -250,6 +334,9 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
     {
         switch (end.Op)
         {
+            case "trap":
+                Emit("break 0");
+                return;
             case "ret":
                 if (hot) delayCandidates = [];
                 if (incoming.IndirectReturn)
@@ -285,12 +372,18 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
         var taken = end.Edges[invert ? 1 : 0];
         var fallthrough = end.Edges[invert ? 0 : 1];
         string target = EdgeLabel(taken);
+        string? delay = StaticBaseDelay(fallthrough, next);
         string x = Read(end.Inputs[0], "$t8");
         string y = end.Inputs.Length == 2 ? Read(end.Inputs[1], "$t9") : "$zero";
         if (end.Op is "brtrue" or "brfalse" or "beq" or "bne.un")
         {
             bool equality = end.Op is "beq" or "brfalse";
-            writer.Branch($"{(equality != invert ? "beq" : "bne")} {x},{y},{target}");
+            DelayedBranch($"{(equality != invert ? "beq" : "bne")} {x},{y},{target}", delay);
+        }
+        else if (platform && y == "$zero" && end.Op is "bgt" or "bge" or "blt" or "ble")
+        {
+            string op = invert ? end.Op switch { "bgt" => "ble", "bge" => "blt", "blt" => "bge", _ => "bgt" } : end.Op;
+            DelayedBranch($"{op}z {x},{target}", delay);
         }
         else
         {
@@ -299,7 +392,7 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
             bool swap = op is "bgt" or "ble";
             bool zero = op is "bge" or "ble";
             Emit($"{(unsigned ? "sltu" : "slt")} $v1,{(swap ? y : x)},{(swap ? x : y)}");
-            writer.Branch($"{(zero != invert ? "beq" : "bne")} $v1,$zero,{target}");
+            DelayedBranch($"{(zero != invert ? "beq" : "bne")} $v1,$zero,{target}", delay);
         }
         Jump(fallthrough, next);
     }
@@ -436,7 +529,7 @@ internal sealed class IrEmitter(IrFunction function, AssemblyWriter writer, bool
 
     private static int Words(CallLayout call) =>
         call.Arguments.Select(arg => arg.FirstWord + arg.Words).DefaultIfEmpty(0).Max();
-    private static string ArgumentRegister(int word) => "$" + (word + 4);
+    private string ArgumentRegister(int word) => platform && word < 4 ? "$a" + word : "$" + (word + 4);
 
     private string ReadIncoming(int word, string scratch)
     {

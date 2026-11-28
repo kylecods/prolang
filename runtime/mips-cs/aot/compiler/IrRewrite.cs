@@ -89,6 +89,13 @@ internal sealed class HotInlining(IlReader reader, StackVerifier verifier, TypeL
     private readonly Dictionary<MethodInfo, IrFunction> cache = new();
     internal int Sites { get; private set; }
 
+    // The platform's JIT trampolines inline the portable checks while the
+    // five hot classes still get their standalone definitions from GCC.
+    private static bool JitValidation(MethodInfo caller, MethodInfo target) =>
+        PspInterop.PlatformType(caller.DeclaringType!) && caller.DeclaringType!.Name == "Code" &&
+        (Abi.Symbol(caller), Abi.Symbol(target)) is ("pvm_array_element", "Objects_ValidateArray")
+            or ("pvm_field_element", "Objects_ValidateField");
+
     internal void Inline(IrFunction caller)
     {
         int budget = expand ? 600 : 192;
@@ -99,7 +106,7 @@ internal sealed class HotInlining(IlReader reader, StackVerifier verifier, TypeL
             {
                 var call = block.Nodes[i];
                 if (call.Op != "call" || call.Data is not MethodInfo target || target == caller.Method.Method ||
-                    !compiled.Contains(target))
+                    !compiled.Contains(target) && !JitValidation(caller.Method.Method, target))
                     continue;
                 string symbol = Abi.Symbol(target);
                 int callsPerFrame = CallsPerFrame.GetValueOrDefault(symbol);
@@ -109,7 +116,8 @@ internal sealed class HotInlining(IlReader reader, StackVerifier verifier, TypeL
                 // exceeds the normal size limit.
                 bool fuse = fuseLoop && symbol == "Interpreter_ExecuteResolved" &&
                     Abi.Symbol(caller.Method.Method) == "Interpreter_Invoke";
-                if (!fuse && callsPerFrame == 0) continue;
+                bool platformInline = PspInterop.Inline(target) || JitValidation(caller.Method.Method, target);
+                if (!fuse && !platformInline && callsPerFrame == 0) continue;
                 if (!cache.TryGetValue(target, out var callee))
                 {
                     var body = reader.Read(target);
@@ -119,7 +127,7 @@ internal sealed class HotInlining(IlReader reader, StackVerifier verifier, TypeL
                     cache.Add(target, callee);
                 }
                 int size = callee.Blocks.Sum(piece => piece.Nodes.Count + 1);
-                if (!fuse && (callee.FrameTypes.Count != 0 || size > budget || size * (expand ? 50 : 100) > callsPerFrame))
+                if (!fuse && (callee.FrameTypes.Count != 0 || size > budget || !platformInline && size * (expand ? 50 : 100) > callsPerFrame))
                     continue;
                 int frameBase = caller.FrameTypes.Count;
                 caller.FrameTypes.AddRange(callee.FrameTypes);
@@ -178,10 +186,48 @@ internal sealed class HotInlining(IlReader reader, StackVerifier verifier, TypeL
 
 internal static class IrRewrite
 {
+    private static void RemoveFailureSuccessors(IrFunction function)
+    {
+        bool changed = false;
+        foreach (var block in function.Blocks)
+        {
+            int trap = block.Nodes.FindIndex(node => node.Op == "call" && !node.ReturningCall);
+            if (trap < 0) continue;
+            var failure = block.Nodes[trap];
+            block.Nodes.RemoveRange(trap, block.Nodes.Count - trap);
+            block.Nodes.Add(failure with { Results = [] });
+            block.End = new IrEnd("trap", [], []);
+            changed = true;
+        }
+        if (!changed) return;
+        var reachable = new HashSet<int>();
+        var pending = new Stack<int>();
+        pending.Push(0);
+        while (pending.TryPop(out int id))
+        {
+            if (!reachable.Add(id)) continue;
+            foreach (var edge in function.Blocks[id].End.Edges) pending.Push(edge.Target);
+        }
+        var live = function.Blocks.Where(block => reachable.Contains(block.Id)).ToArray();
+        var ids = live.Select((block, index) => (block.Id, index)).ToDictionary(item => item.Id, item => item.index);
+        function.Blocks.Clear();
+        foreach (var previous in live)
+        {
+            var block = function.Block(previous.IlOffset);
+            block.Parameters.AddRange(previous.Parameters);
+            block.Nodes = previous.Nodes;
+            block.End = previous.End with
+            {
+                Edges = previous.End.Edges.Select(edge => edge with { Target = ids[edge.Target] }).ToArray()
+            };
+        }
+    }
+
     private sealed record Key(string Op, int First, int Second, object? Data, int Immediate);
 
-    internal static int Run(IrFunction function, bool separateNullChecks = false)
+    internal static int Run(IrFunction function, bool separateNullChecks = false, bool terminalFailures = false)
     {
+        if (terminalFailures) RemoveFailureSuccessors(function);
         if (separateNullChecks)
         {
             // A successful check is a fact about these immutable SSA operands.
@@ -213,10 +259,16 @@ internal static class IrRewrite
             var kept = new List<IrNode>();
             foreach (var node in block.Nodes)
             {
-                if (node.Op is "call" or "alloc" or "store") available.Clear();
-                if (node.Op is "argument" or "call" or "alloc" or "store")
+                if (node.Op is "call" or "alloc" or "store" or "storeFloat") available.Clear();
+                if (node.Op is "argument" or "call" or "alloc" or "store" or "storeFloat")
                 {
                     kept.Add(node);
+                    continue;
+                }
+                if (terminalFailures && node.Op == "bounds" &&
+                    BoundsKnown(id, Root(node.Inputs[0]), Root(node.Inputs[1])))
+                {
+                    removedChecks++;
                     continue;
                 }
                 var table = node.Op is "load" or "length" || node.Op == "bounds" && !separateNullChecks ? available : stable;
@@ -236,6 +288,44 @@ internal static class IrRewrite
             block.Nodes = kept;
         }
         FoldParameters();
+
+        if (terminalFailures)
+        {
+            // Fold an address plus a signed 16-bit constant into the memory
+            // operand. DCE will remove the add when nothing else needs it.
+            var addresses = graph.Blocks.SelectMany(block => block.Nodes)
+                .Where(node => node.Op is "add" or "sub" && function.Constants.ContainsKey(Root(node.Inputs[1])))
+                .ToDictionary(node => node.Results[0]);
+            var globals = graph.Blocks.SelectMany(block => block.Nodes).Where(node => node.Op == "static")
+                .ToDictionary(node => node.Results[0], node => (FieldInfo)node.Data!);
+            foreach (var block in graph.Blocks)
+            {
+                block.Nodes = block.Nodes.Select(node =>
+                {
+                    if (node.Op is not ("load" or "store" or "storeFloat")) return node;
+                    int source = Root(node.Inputs[0]);
+                    if (addresses.TryGetValue(source, out var address))
+                    {
+                        long constant = function.Constants[Root(address.Inputs[1])];
+                        long offset = node.Immediate + (address.Op == "add" ? constant : -constant);
+                        if (offset is >= short.MinValue and <= short.MaxValue)
+                        {
+                            source = Root(address.Inputs[0]);
+                            node = node with { Inputs = [source, .. node.Inputs.Skip(1)], Immediate = (int)offset };
+                        }
+                    }
+                    if (node.Op is "load" or "store" && globals.TryGetValue(source, out var global))
+                    {
+                        return node with
+                        {
+                            Op = node.Op == "load" ? "loadStatic" : "storeStatic",
+                            Inputs = node.Inputs[1..], Data = new IrStaticMemory(global, (Type)node.Data!)
+                        };
+                    }
+                    return node;
+                }).ToList();
+            }
+        }
 
         // A phi only uses the values it selects if its result is live. Start
         // from effects and terminators so dead phi cycles need no special case.
@@ -280,6 +370,37 @@ internal static class IrRewrite
         }
         new IrFlow(function).Check(function);
         return removedChecks;
+
+        bool BoundsKnown(int block, int index, int length)
+        {
+            bool nonnegative = function.Constants.TryGetValue(index, out int literal) && literal >= 0;
+            bool less = false;
+            foreach (int dominator in sets[block])
+            {
+                var paths = graph.Incoming[dominator];
+                if (paths.Count != 1) continue;
+                var (from, edge) = paths[0];
+                var end = graph.Blocks[from].End;
+                if (end.Inputs.Length != 2 || end.Edges.Length != 2) continue;
+                int left = Root(end.Inputs[0]), right = Root(end.Inputs[1]);
+                bool taken = ReferenceEquals(end.Edges[0], edge);
+                string relation = (end.Op, taken) switch
+                {
+                    ("bge", false) or ("blt", true) => "less",
+                    ("ble", false) or ("bgt", true) => "greater",
+                    ("bge", true) or ("blt", false) => "atLeast",
+                    ("ble", true) or ("bgt", false) => "atMost",
+                    _ => ""
+                };
+                if ((left == index && right == length && relation == "less") ||
+                    (right == index && left == length && relation == "greater")) less = true;
+                if ((left == index && function.Constants.GetValueOrDefault(right, -1) == 0 &&
+                     relation is "atLeast" or "greater") ||
+                    (right == index && function.Constants.GetValueOrDefault(left, -1) == 0 &&
+                     relation is "atMost" or "less")) nonnegative = true;
+            }
+            return nonnegative && less;
+        }
 
         int Root(int id)
         {

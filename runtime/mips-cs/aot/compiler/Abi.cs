@@ -4,7 +4,7 @@ internal sealed record ArgumentLocation(Type Type, int FirstWord, int Words);
 internal sealed record CallLayout(bool IndirectReturn, ArgumentLocation[] Arguments, int StackBytes);
 internal sealed record BridgeArgument(Type Type, string StaticField);
 internal sealed record HostBridge(string Symbol, params BridgeArgument[] ExtraArguments);
-internal sealed record CallTarget(string Symbol, Type Return, Type[] Arguments, HostBridge? Bridge = null)
+internal sealed record CallTarget(string Symbol, Type Return, Type[] Arguments, HostBridge? Bridge = null, PspIntrinsic? Intrinsic = null)
 {
     internal Type[] NativeArguments => Bridge is null ? Arguments :
         [.. Arguments, .. Bridge.ExtraArguments.Select(argument => argument.Type)];
@@ -61,7 +61,7 @@ internal static class Abi
             && !DesktopTypes.Contains(type.Name) && !type.Name.Contains('<'))
         .OrderBy(type => type.Name, StringComparer.Ordinal).ToArray();
 
-    internal static string Symbol(MemberInfo member) => $"{member.DeclaringType!.Name}_{member.Name}";
+    internal static string Symbol(MemberInfo member) => PspInterop.Export(member) ?? $"{member.DeclaringType!.Name}_{member.Name}";
 
     internal static CallTarget Resolve(MethodBase method)
     {
@@ -72,6 +72,8 @@ internal static class Abi
         if (HostBridges.TryGetValue((typeName, target.Name), out var bridge))
             return new CallTarget(bridge.Symbol, target.ReturnType,
                 target.IsStatic ? parameters : [declaringType, .. parameters], bridge);
+        if (target.IsStatic && PspInterop.Resolve(target, parameters) is { } platform)
+            return platform;
         if (!target.IsStatic || declaringType.Namespace != RuntimeNamespace || declaringType.Name == "Host")
             throw new NotSupportedException($"unmapped call target {typeName}.{target.Name}");
         return new CallTarget(Symbol(target), target.ReturnType, parameters);

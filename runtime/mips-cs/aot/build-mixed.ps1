@@ -8,7 +8,8 @@ param(
     [switch]$IrTune,
     [switch]$IrColor,
     [switch]$IrHot,
-    [switch]$IrLoop
+    [switch]$IrLoop,
+    [ValidateSet('M4a','M4b')][string]$PlatformStage
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,7 +20,7 @@ if ($IrLoop -and !$IrHot) { throw '-IrLoop requires -IrHot' }
 $repo = [IO.Path]::GetFullPath("$PSScriptRoot/../../..")
 $psp = "$repo/runtime/mips-cs/psp"
 $out = "$repo/artifacts/mips-cs/psp"
-$workName = if ($Profile) { 'aot-m3a-profile' } elseif ($Ir) { 'aot-m3b-ir' } elseif ($Optimize) { 'aot-m3a-hot' } else { 'aot-m2-build' }
+$workName = if ($PlatformStage) { "aot-m4/$PlatformStage" } elseif ($Profile) { 'aot-m3a-profile' } elseif ($Ir) { 'aot-m3b-ir' } elseif ($Optimize) { 'aot-m3a-hot' } else { 'aot-m2-build' }
 $work = "$repo/artifacts/mips-cs/$workName"
 $utf8 = [Text.UTF8Encoding]::new($false)
 
@@ -41,6 +42,12 @@ try {
 
     New-Item -ItemType Directory -Force $work | Out-Null
     $portable = "$repo/runtime/mips-cs/portable/bin/Release/net10.0/Portable.dll"
+    if ($PlatformStage) {
+        $legacy = ($PlatformStage -eq 'M4a').ToString().ToLowerInvariant()
+        & dotnet build "$PSScriptRoot/platform/Platform.csproj" -c Release "-p:LegacyRenderer=$legacy" --nologo -v quiet
+        if ($LASTEXITCODE) { throw 'PSP platform project build failed' }
+        $portable = "$PSScriptRoot/platform/bin/Release/net10.0/Platform.dll"
+    }
     $aotArgs = @($portable, "$work/aot.s", '--classes', ($Classes -join ','))
     if ($Optimize) { $aotArgs += '--optimize' }
     if ($Profile) { $aotArgs += '--profile' }
@@ -54,7 +61,7 @@ try {
 
     $manifest = Get-Content "$work/aot.json" -Raw | ConvertFrom-Json -AsHashtable
     $src = Read-Source "$out/runtime.c"
-    foreach ($name in $manifest.Methods) {
+    foreach ($name in $manifest.Methods | Where-Object { $_ -notin $manifest.PlatformMethods }) {
         # The translator emits each function under one #line directive, and the
         # declaration before the bodies remains in place for every C caller.
         $pattern = '(?m)^#line [^\n]*\n[^\n;{}]*\b' + [regex]::Escape($name) + '\([^;\n]*\)\{\n(?s:.*?)(?=^#line |^#include "entry\.h")'
@@ -68,7 +75,7 @@ try {
         }
     }
 
-    foreach ($name in $manifest.FieldsOwned.Keys) {
+    foreach ($name in $manifest.FieldsOwned.Keys | Where-Object { $_ -notin $manifest.PlatformFields }) {
         $pattern = '(?m)^static (?<type>[\w* ]+) ' + [regex]::Escape($name) + '(?: = (?<value>[^;\n]*))?;$'
         $src = Replace-One $src $pattern {
             param($hit)
@@ -88,6 +95,26 @@ try {
     foreach ($name in $manifest.FieldsUsed) {
         $pattern = '(?m)^static (?=[\w* ]+ ' + [regex]::Escape($name) + '(?: = [^;\n]*)?;$)'
         $src = Replace-One $src $pattern { param($hit) '' }
+    }
+
+    if ($PlatformStage) {
+        $src = Replace-One $src '(?m)^#include "host\.h"$' { ' #include "hot-support.h"'.TrimStart() }
+        $src = Replace-One $src '(?m)^#include "entry\.h"$' { '' }
+        [IO.File]::WriteAllText("$work/runtime.c", $src + "`n#include `"aot.layout.h`"`n", $utf8)
+        Copy-Item "$PSScriptRoot/platform/hot-support.h" "$work/hot-support.h" -Force
+        $objects = 'runtime.o aot.o'
+        if ($PlatformStage -eq 'M4a') {
+            Copy-Item "$PSScriptRoot/platform/legacy-renderer.c" "$work/legacy-renderer.c" -Force
+            $objects += ' legacy-renderer.o'
+        }
+        $linuxRepo = (& wsl -d $Distro --exec wslpath -a $repo).Trim()
+        if ($LASTEXITCODE) { throw 'Cannot resolve WSL repository path' }
+        & wsl -d $Distro --exec bash -lc 'set -e; export PSPDEV=${PSPDEV:-$HOME/pspdev-tmp/pspdev}; export PATH=$PSPDEV/bin:$PATH; cd "$1/artifacts/mips-cs/$2"; psp-gcc -G0 -c aot.s -o aot.o; make -B -o aot.o -f "$1/runtime/mips-cs/aot/platform/Makefile.psp" "OBJS=$3"; set -- $3; for object; do if [ "$object" != aot.o ]; then source=${object%.o}.c; psp-gcc -MM "$source"; fi; done > c-dependencies.txt; wc -l runtime.c hot-support.h aot.layout.h > c-lines.txt; if [ -f legacy-renderer.c ]; then wc -l legacy-renderer.c ../../../../native/prl_psp.h >> c-lines.txt; fi; psp-nm --defined-only --extern-only aot.o > aot.nm; psp-nm -an prolang-csharp-runtime.elf > symbols.txt; psp-objdump -dz prolang-csharp-runtime.elf > mixed-objdump.txt; psp-size -A prolang-csharp-runtime.elf' _ $linuxRepo $workName $objects
+        if ($LASTEXITCODE) { throw 'Hybrid PSP build failed' }
+        Copy-Item "$work/prolang-csharp-runtime.elf" "$out/prolang-csharp-runtime.elf" -Force
+        Copy-Item "$work/EBOOT.PBP" "$out/EBOOT.PBP" -Force
+        Write-Host "Hybrid PSP runtime ($PlatformStage): $out/EBOOT.PBP"
+        return
     }
 
     $headers = [ordered]@{
