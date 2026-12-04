@@ -1,15 +1,26 @@
-﻿using System.Collections.Immutable;
+using System.Collections.Immutable;
 
-namespace ProLang.Intermediate;
-
-public sealed class BoundBlockStatement : BoundStatement
+namespace ProLang.Intermediate
 {
-    public BoundBlockStatement(ImmutableArray<BoundStatement> statements)
+    public sealed class BoundBlockStatement : BoundStatement
     {
-        Statements = statements;
+
+        #region Properties
+
+        public override BoundNodeKind Kind => BoundNodeKind.BlockStatement;
+
+        public ImmutableArray<BoundStatement> Statements { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public BoundBlockStatement(ImmutableArray<BoundStatement> statements)
+        {
+            Statements = statements;
+        }
+
+        #endregion
+
     }
-
-    public override BoundNodeKind Kind => BoundNodeKind.BlockStatement;
-
-    public ImmutableArray<BoundStatement> Statements { get; }
 }

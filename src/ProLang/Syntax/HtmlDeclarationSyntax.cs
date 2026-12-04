@@ -1,18 +1,26 @@
-﻿using System.Collections.Immutable;
+using System.Collections.Immutable;
 
-namespace ProLang.Syntax;
-
-internal sealed class HtmlDeclarationSyntax : DeclarationSyntax
+namespace ProLang.Syntax
 {
-    public HtmlDeclarationSyntax(SyntaxTree syntaxTree,ImmutableArray<HtmlStatementSyntax> htmlStatements) : base(syntaxTree)
+    internal sealed class HtmlDeclarationSyntax : DeclarationSyntax
     {
-        HtmlStatements = htmlStatements;
-    }
 
-    public override SyntaxKind Kind => SyntaxKind.HtmlDeclaration;
-    
-    public ImmutableArray<HtmlStatementSyntax> HtmlStatements { get; }
-    
-    
-    
+        #region Properties
+
+        public override SyntaxKind Kind => SyntaxKind.HtmlDeclaration;
+
+        public ImmutableArray<HtmlStatementSyntax> HtmlStatements { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public HtmlDeclarationSyntax(SyntaxTree syntaxTree, ImmutableArray<HtmlStatementSyntax> htmlStatements) : base(syntaxTree)
+        {
+            HtmlStatements = htmlStatements;
+        }
+
+        #endregion
+
+    }
 }

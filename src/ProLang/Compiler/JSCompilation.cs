@@ -1,5 +1,6 @@
-﻿namespace ProLang.Compiler;
-
-public sealed class JSCompilation
+namespace ProLang.Compiler
 {
+    public sealed class JSCompilation
+    {
+    }
 }

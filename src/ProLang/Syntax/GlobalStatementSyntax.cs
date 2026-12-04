@@ -1,12 +1,24 @@
-﻿namespace ProLang.Syntax;
-
-internal sealed class GlobalStatementSyntax : DeclarationSyntax
+namespace ProLang.Syntax
 {
-    public GlobalStatementSyntax(SyntaxTree syntaxTree,StatementSyntax statement) : base(syntaxTree)
+    internal sealed class GlobalStatementSyntax : DeclarationSyntax
     {
-        Statement = statement;
-    }
 
-    public StatementSyntax Statement { get; }
-    public override SyntaxKind Kind => SyntaxKind.GlobalStatement;
+        #region Properties
+
+        public StatementSyntax Statement { get; }
+
+        public override SyntaxKind Kind => SyntaxKind.GlobalStatement;
+
+        #endregion
+
+        #region Constructors
+
+        public GlobalStatementSyntax(SyntaxTree syntaxTree, StatementSyntax statement) : base(syntaxTree)
+        {
+            Statement = statement;
+        }
+
+        #endregion
+
+    }
 }

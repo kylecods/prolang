@@ -1,21 +1,32 @@
-﻿namespace ProLang.Syntax;
-
-internal class ElseIfClauseSyntax : SyntaxNode
+namespace ProLang.Syntax
 {
-    public ElseIfClauseSyntax(SyntaxTree syntaxTree, SyntaxToken elIfKeyword, ExpressionSyntax condition, StatementSyntax body) : base(syntaxTree)
+    internal class ElseIfClauseSyntax : SyntaxNode
     {
-        ElIfKeyword = elIfKeyword;
-        
-        Condition = condition;
-        
-        Body = body;
-    }
 
-    public override SyntaxKind Kind => SyntaxKind.ElseIfClause;
-    
-    public SyntaxToken ElIfKeyword { get; }
-    
-    public ExpressionSyntax Condition { get; }
-    
-    public StatementSyntax Body { get; }
+        #region Properties
+
+        public override SyntaxKind Kind => SyntaxKind.ElseIfClause;
+
+        public SyntaxToken ElIfKeyword { get; }
+
+        public ExpressionSyntax Condition { get; }
+
+        public StatementSyntax Body { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public ElseIfClauseSyntax(SyntaxTree syntaxTree, SyntaxToken elIfKeyword, ExpressionSyntax condition, StatementSyntax body) : base(syntaxTree)
+        {
+            ElIfKeyword = elIfKeyword;
+
+            Condition = condition;
+
+            Body = body;
+        }
+
+        #endregion
+
+    }
 }

@@ -5,19 +5,34 @@
 #include <stdbool.h>
 
 typedef union pvm_array_header pvm_array_header;
-union pvm_array_header {
-    struct { int32_t length; size_t bytes; pvm_array_header *previous, *next; } info;
+union pvm_array_header
+{
+    struct
+    {
+        int32_t length;
+        size_t bytes;
+        pvm_array_header *previous, *next;
+    } info;
     uint64_t align;
 };
 
 __attribute__((noreturn)) void Host_Fail(const char *message);
 void *pvm_array(int32_t length, size_t element_size);
-static inline __attribute__((always_inline)) void *pvm_at(void *array, int32_t index, size_t element_size) {
-    if (!array) Host_Fail("null array");
+static inline __attribute__((always_inline)) void *pvm_at(void *array, int32_t index, size_t element_size)
+{
+    if (!array)
+    {
+        Host_Fail("null array");
+    }
     pvm_array_header *header = (pvm_array_header *)array - 1;
-    if (element_size == 0) return &header->info.length;
+    if (element_size == 0)
+    {
+        return &header->info.length;
+    }
     if ((uint32_t)index >= (uint32_t)header->info.length)
+    {
         Host_Fail("array index out of bounds");
+    }
     return (unsigned char *)array + (size_t)index * element_size;
 }
 

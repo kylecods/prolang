@@ -1,8 +1,15 @@
-﻿using ProLang.Symbols;
+using ProLang.Symbols;
 
-namespace ProLang.Intermediate;
-
-internal abstract class BoundExpression : BoundNode
+namespace ProLang.Intermediate
 {
-    public abstract TypeSymbol Type { get; }
+    internal abstract class BoundExpression : BoundNode
+    {
+
+        #region Properties
+
+        public abstract TypeSymbol Type { get; }
+
+        #endregion
+
+    }
 }

@@ -1,10 +1,21 @@
-﻿namespace ProLang.Symbols;
-
-public class LocalVariableSymbol : VariableSymbol
+namespace ProLang.Symbols
 {
-    internal LocalVariableSymbol(string name, bool isReadOnly, TypeSymbol type) : base(name, isReadOnly, type)
+    public class LocalVariableSymbol : VariableSymbol
     {
-    }
 
-    public override SymbolKind Kind => SymbolKind.LocalVariable;
+        #region Properties
+
+        public override SymbolKind Kind => SymbolKind.LocalVariable;
+
+        #endregion
+
+        #region Constructors
+
+        internal LocalVariableSymbol(string name, bool isReadOnly, TypeSymbol type) : base(name, isReadOnly, type)
+        {
+        }
+
+        #endregion
+
+    }
 }

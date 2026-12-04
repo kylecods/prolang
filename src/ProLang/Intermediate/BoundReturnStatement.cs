@@ -1,13 +1,24 @@
-﻿namespace ProLang.Intermediate;
-
-internal sealed class BoundReturnStatement : BoundStatement
+namespace ProLang.Intermediate
 {
-    public BoundReturnStatement(BoundExpression? expression)
+    internal sealed class BoundReturnStatement : BoundStatement
     {
-        Expression = expression;
-    }
 
-    public override BoundNodeKind Kind => BoundNodeKind.ReturnStatement;
-    
-    public BoundExpression? Expression { get; }
+        #region Properties
+
+        public BoundExpression? Expression { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.ReturnStatement;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundReturnStatement(BoundExpression? expression)
+        {
+            Expression = expression;
+        }
+
+        #endregion
+
+    }
 }

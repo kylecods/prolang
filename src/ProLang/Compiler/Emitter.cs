@@ -1,70 +1,80 @@
+using System.Collections.Immutable;
+
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using Mono.Cecil.Rocks;
+
 using ProLang.CodeGen.DotNet;
 using ProLang.CodeGen.DotNet.Intrinsics;
 using ProLang.Intermediate;
 using ProLang.Interop;
 using ProLang.Parse;
 using ProLang.Symbols;
-using System.Collections.Immutable;
-using CecilTypeAttributes = Mono.Cecil.TypeAttributes;
+
 using CecilMethodAttributes = Mono.Cecil.MethodAttributes;
 using CecilParameterAttributes = Mono.Cecil.ParameterAttributes;
+using CecilTypeAttributes = Mono.Cecil.TypeAttributes;
 
 namespace ProLang.Compiler
 {
     internal sealed class Emitter
     {
-        private DiagnosticBag _diagnostics = new();
 
-        /// <summary>Maps ProLang types to Cecil references and owns emitted struct definitions.</summary>
-        private readonly TypeEmitter _types;
-
-        /// <summary>Resolves BCL and referenced-assembly members into the emitted module.</summary>
-        private readonly ReferenceResolver _references;
-
-        /// <summary>Emits calls into .NET assemblies the program imported.</summary>
-        private readonly InteropEmitter _interop;
-
-        private readonly MethodReference _stringConcatReference;
-        private MethodReference? _stringConcatStringsReference;
-
-        // Entry points into ProLang.Runtime.Output, which buffers print() and flushes at exit.
-        private MethodReference? _outputInitMethod;
-        private MethodReference? _outputAppendMethod;
-        private MethodReference? _outputFlushMethod;
-        private bool _outputInfrastructureGenerated = false;
-
+        #region Fields
 
         private readonly AssemblyDefinition _assemblyDefinition;
 
-        private Dictionary<FunctionSymbol, MethodDefinition> _methods = new();
+        private readonly DiagnosticBag _diagnostics = new();
 
         /// <summary>Static fields backing <c>global</c> variables, keyed by their symbol.</summary>
         private readonly Dictionary<VariableSymbol, FieldDefinition> _globalFields = new();
 
+        /// <summary>Emits calls into .NET assemblies the program imported.</summary>
+        private readonly InteropEmitter _interop;
 
-
-        private TypeDefinition _typeDefinition;
+        private readonly Dictionary<FunctionSymbol, MethodDefinition> _methods = new();
 
         private readonly EmitOptions _options;
 
+        private MethodReference? _outputAppendMethod;
+
+        private MethodReference? _outputFlushMethod;
+
+        private bool _outputInfrastructureGenerated = false;
+
+        // Entry points into ProLang.Runtime.Output, which buffers print() and flushes at exit.
+        private MethodReference? _outputInitMethod;
+
+        /// <summary>Resolves BCL and referenced-assembly members into the emitted module.</summary>
+        private readonly ReferenceResolver _references;
+
+        private readonly MethodReference _stringConcatReference;
+
+        private MethodReference? _stringConcatStringsReference;
+
+        private TypeDefinition? _typeDefinition;
+
+        /// <summary>Maps ProLang types to Cecil references and owns emitted struct definitions.</summary>
+        private readonly TypeEmitter _types;
+
         private static readonly string[] stringArray = ["System.String"];
 
-        /// <summary>Maps the compiler's target kind onto Cecil's.</summary>
-        private static ModuleKind ToModuleKind(EmitTargetKind kind) => kind switch
-        {
-            EmitTargetKind.ConsoleApplication => ModuleKind.Console,
-            EmitTargetKind.WindowsApplication => ModuleKind.Windows,
-            _ => ModuleKind.Dll,
-        };
+        #endregion
+
+        #region Properties
+
+        private TypeDefinition ProgramType => _typeDefinition
+            ?? throw new InvalidOperationException("Program type definition has not been initialized.");
+
+        #endregion
+
+        #region Constructors
 
         private Emitter(string moduleName, string[] references, EmitOptions options)
         {
             _options = options;
 
-            var assemblyName = new AssemblyNameDefinition(moduleName, new Version(1, 0));
+            AssemblyNameDefinition assemblyName = new AssemblyNameDefinition(moduleName, new Version(1, 0));
             _assemblyDefinition = AssemblyDefinition.CreateAssembly(assemblyName, moduleName, ToModuleKind(options.TargetKind));
 
             _references = new ReferenceResolver(_assemblyDefinition.MainModule, _diagnostics);
@@ -76,14 +86,14 @@ namespace ProLang.Compiler
 
             // ProLang.Runtime supplies the builtins. It goes in after the BCL so that a program
             // referencing an assembly of the same name cannot shadow it.
-            var runtimeLibrary = RuntimeLibrary.TryLoad();
+            AssemblyDefinition? runtimeLibrary = RuntimeLibrary.TryLoad();
 
-            if (runtimeLibrary != null)
+            if (runtimeLibrary is not null)
             {
                 _references.AddAssembly(runtimeLibrary);
             }
 
-            foreach (var reference in references)
+            foreach (string reference in references)
             {
                 _references.AddReferenceFile(reference);
             }
@@ -92,36 +102,9 @@ namespace ProLang.Compiler
             _types = new TypeEmitter(_references, _assemblyDefinition.MainModule);
         }
 
-        /// <inheritdoc cref="ReferenceResolver.ResolveType"/>
-        private TypeReference? ResolveType(string metaDataName) => _references.ResolveType(metaDataName);
+        #endregion
 
-        /// <inheritdoc cref="ReferenceResolver.ResolveMethod"/>
-        private MethodReference? ResolveMethod(string typeName, string methodName, string[] parameterTypeNames) =>
-            _references.ResolveMethod(typeName, methodName, parameterTypeNames);
-
-        /// <inheritdoc cref="ReferenceResolver.GetRequiredType"/>
-        private TypeReference GetCachedType(string metaDataName) => _references.GetRequiredType(metaDataName);
-
-        /// <inheritdoc cref="ReferenceResolver.GetGenericMethod"/>
-        private MethodReference GetGenericMethod(TypeReference type, string methodName, int parameterCount) =>
-            _references.GetGenericMethod(type, methodName, parameterCount);
-
-        /// <inheritdoc cref="TypeEmitter.GetReference"/>
-        private TypeReference GetTypeReference(TypeSymbol type) => _types.GetReference(type);
-
-        /// <summary>
-        /// The emitted definition for a struct, emitting it first if it has not been seen.
-        /// </summary>
-        /// <remarks>
-        /// A field access or struct creation can be the first thing that mentions a
-        /// monomorphised generic struct, since those are not in <c>BoundProgram.StructTypes</c>.
-        /// This used to be an unguarded dictionary indexer, which threw
-        /// <see cref="KeyNotFoundException"/> instead of emitting the missing type.
-        /// </remarks>
-        private TypeDefinition ResolveStructDefinition(StructSymbol structSymbol) =>
-            _types.TryGetStruct(structSymbol.Name, out var definition)
-                ? definition
-                : _types.EmitStruct(structSymbol);
+        #region Public Methods
 
         public static ImmutableArray<Diagnostic> Emit(BoundProgram program, string moduleName, string[] references, string outputPath, EmitOptions? options = null)
         {
@@ -130,7 +113,7 @@ namespace ProLang.Compiler
                 return program.Diagnostics;
             }
 
-            var emitter = new Emitter(moduleName, references, options ?? EmitOptions.Default);
+            Emitter emitter = new Emitter(moduleName, references, options ?? EmitOptions.Default);
 
             return emitter.Emit(program, outputPath);
         }
@@ -147,7 +130,7 @@ namespace ProLang.Compiler
                 return program.Diagnostics;
             }
 
-            var emitter = new Emitter(moduleName, references, options ?? EmitOptions.Default);
+            Emitter emitter = new Emitter(moduleName, references, options ?? EmitOptions.Default);
 
             return emitter.Emit(program, outputStream, runtimeConfigPath: null);
         }
@@ -169,9 +152,9 @@ namespace ProLang.Compiler
             // Create the output directory rather than failing with a DirectoryNotFoundException
             // stack trace. `-o bin/app.dll` into a directory that does not exist yet is an
             // ordinary thing to write, not a mistake.
-            var outputDirectory = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            string? outputDirectory = Path.GetDirectoryName(Path.GetFullPath(outputPath));
 
-            if (!string.IsNullOrEmpty(outputDirectory))
+            if (!string.IsNullOrWhiteSpace(outputDirectory))
             {
                 Directory.CreateDirectory(outputDirectory);
             }
@@ -182,89 +165,9 @@ namespace ProLang.Compiler
             return _diagnostics.ToImmutableArray();
         }
 
-        private ImmutableArray<Diagnostic> Emit(BoundProgram program, Stream outputStream, string? runtimeConfigPath)
-        {
-            if (_diagnostics.Any())
-            {
-                return [.. _diagnostics];
-            }
+        #endregion
 
-            BuildAssembly(program);
-
-            if (_diagnostics.Any())
-            {
-                return _diagnostics.ToImmutableArray();
-            }
-
-            _assemblyDefinition.Write(outputStream);
-            WriteRuntimeConfig(runtimeConfigPath);
-
-            return _diagnostics.ToImmutableArray();
-        }
-
-        /// <summary>
-        /// Builds the in-memory assembly for <paramref name="program"/>. Shared by every
-        /// <c>Emit</c> overload; the caller decides where the result is written.
-        /// </summary>
-        private void BuildAssembly(BoundProgram program)
-        {
-            var objectType = GetTypeReference(TypeSymbol.Any);
-
-            //main class or running class
-            _typeDefinition = new TypeDefinition("", "Program", CecilTypeAttributes.Abstract | CecilTypeAttributes.Sealed, objectType);
-
-            _assemblyDefinition.MainModule.Types.Add(_typeDefinition);
-
-            // Emit output collection infrastructure for all assemblies
-            // (libraries may have functions that use print())
-            ResolveOutputHelpers();
-
-            foreach (var structType in program.StructTypes)
-            {
-                // Skip generic templates — only concrete instantiations are emitted
-                if (structType.IsGeneric) continue;
-                _types.EmitStruct(structType);
-            }
-
-            // Static storage for `global` variables. Declared before any function body is emitted
-            // so every body can reference them.
-            EmitGlobalFields(program.GlobalVariables);
-
-            foreach (var functionWithBody in program.Functions)
-            {
-                // Skip synthetic functions - they will be emitted separately
-                if (functionWithBody.Key.Declaration != null)
-                {
-                    EmitFunctionDeclaration(functionWithBody.Key);
-                }
-            }
-
-            foreach (var functionWithBody in program.Functions)
-            {
-                // Skip synthetic functions - they will be emitted separately
-                if (functionWithBody.Key.Declaration != null)
-                {
-                    EmitFunctionBody(functionWithBody.Key, functionWithBody.Value);
-                }
-            }
-
-            // Emit __GlobalsInit (and, for libraries, the static constructor that runs it) before
-            // __Main, whose body calls it.
-            EmitGlobalsInitMethod(program);
-
-            // Emit synthetic __Main entry point if we have a main function
-            if (program.MainFunction != null && program.MainFunction.Name == SyntheticNames.Main)
-            {
-                EmitSyntheticMainMethod(program);
-            }
-
-            if (program.MainFunction != null)
-            {
-                var entryPoint = _methods[program.MainFunction];
-                _assemblyDefinition.EntryPoint = entryPoint;
-                ApplyApartmentState(entryPoint);
-            }
-        }
+        #region Private Methods
 
         /// <summary>
         /// Marks the entry point <c>[STAThread]</c> for programs that will use Windows Desktop.
@@ -293,7 +196,7 @@ namespace ProLang.Compiler
         /// </remarks>
         private void ApplyApartmentState(MethodDefinition entryPoint)
         {
-            var wantsSingleThreadedApartment =
+            bool wantsSingleThreadedApartment =
                 _options.TargetKind == EmitTargetKind.WindowsApplication
                 || _options.FrameworkName == EmitOptions.WindowsDesktopFrameworkName;
 
@@ -302,9 +205,9 @@ namespace ProLang.Compiler
                 return;
             }
 
-            var constructor = _references.ResolveMethod("System.STAThreadAttribute", ".ctor", []);
+            MethodReference? constructor = _references.ResolveMethod("System.STAThreadAttribute", ".ctor", []);
 
-            if (constructor == null)
+            if (constructor is null)
             {
                 return;
             }
@@ -313,272 +216,434 @@ namespace ProLang.Compiler
         }
 
         /// <summary>
-        /// Writes the <c>.runtimeconfig.json</c> that lets <c>dotnet &lt;output&gt;.dll</c> resolve a
-        /// shared framework. A null path means the caller does not want one (stream emit).
+        /// Builds the in-memory assembly for <paramref name="program"/>. Shared by every
+        /// <c>Emit</c> overload; the caller decides where the result is written.
         /// </summary>
-        private void WriteRuntimeConfig(string? runtimeConfigPath)
+        private void BuildAssembly(BoundProgram program)
         {
-            if (runtimeConfigPath == null)
+            TypeReference objectType = GetTypeReference(TypeSymbol.Any);
+
+            //main class or running class
+            _typeDefinition = new TypeDefinition("", "Program", CecilTypeAttributes.Abstract | CecilTypeAttributes.Sealed, objectType);
+
+            _assemblyDefinition.MainModule.Types.Add(_typeDefinition);
+
+            // Emit output collection infrastructure for all assemblies
+            // (libraries may have functions that use print())
+            ResolveOutputHelpers();
+
+            foreach (StructSymbol structType in program.StructTypes)
             {
-                return;
+                // Skip generic templates — only concrete instantiations are emitted
+                if (structType.IsGeneric)
+                {
+                    continue;
+                }
+
+                _types.EmitStruct(structType);
             }
 
-            var runtimeConfig = $$"""
+            // Static storage for `global` variables. Declared before any function body is emitted
+            // so every body can reference them.
+            EmitGlobalFields(program.GlobalVariables);
+
+            foreach (KeyValuePair<FunctionSymbol, BoundBlockStatement> functionWithBody in program.Functions)
+            {
+                // Skip synthetic functions - they will be emitted separately
+                if (functionWithBody.Key.Declaration is not null)
                 {
-                  "runtimeOptions": {
-                    "tfm": "net10.0",
-                    "framework": {
-                      "name": "{{_options.FrameworkName}}",
-                      "version": "{{_options.FrameworkVersion}}"
-                    }
-                  }
+                    EmitFunctionDeclaration(functionWithBody.Key);
                 }
-                """;
-            File.WriteAllText(runtimeConfigPath, runtimeConfig);
+            }
+
+            foreach (KeyValuePair<FunctionSymbol, BoundBlockStatement> functionWithBody in program.Functions)
+            {
+                // Skip synthetic functions - they will be emitted separately
+                if (functionWithBody.Key.Declaration is not null)
+                {
+                    EmitFunctionBody(functionWithBody.Key, functionWithBody.Value);
+                }
+            }
+
+            // Emit __GlobalsInit (and, for libraries, the static constructor that runs it) before
+            // __Main, whose body calls it.
+            EmitGlobalsInitMethod(program);
+
+            // Emit synthetic __Main entry point if we have a main function
+            if (program.MainFunction is not null && program.MainFunction.Name == SyntheticNames.Main)
+            {
+                EmitSyntheticMainMethod(program);
+            }
+
+            if (program.MainFunction is not null)
+            {
+                MethodDefinition entryPoint = _methods[program.MainFunction];
+                _assemblyDefinition.EntryPoint = entryPoint;
+                ApplyApartmentState(entryPoint);
+            }
         }
+
+        private bool CanConcatAsStrings(BoundBinaryExpression node) =>
+            (node.Left.Type == TypeSymbol.String || RuntimeOverloads.ParameterTypeFor(node.Left.Type) is not null)
+            && (node.Right.Type == TypeSymbol.String || RuntimeOverloads.ParameterTypeFor(node.Right.Type) is not null);
 
         /// <summary>
-        /// Resolves the output-buffering entry points in <c>ProLang.Runtime</c>.
+        /// Boxes the value just emitted if <c>String.Concat(object, object)</c> would otherwise
+        /// receive an unboxed value type.
         /// </summary>
         /// <remarks>
-        /// These were three methods and a <c>StringBuilder</c> field synthesised into every
-        /// compiled assembly as hand-written IL. They are now ordinary C# in
-        /// <see cref="RuntimeLibrary.Output"/>, and all this has to do is find them.
-        /// <para>
-        /// A failure to resolve reports a diagnostic through <see cref="ReferenceResolver"/>,
-        /// which stops the assembly being written — a program whose <c>print()</c> calls emit
-        /// nothing would otherwise silently produce no output.
-        /// </para>
+        /// The test is on the emitted Cecil type rather than an enumerated list of ProLang types.
+        /// The previous version listed only <c>any</c>, <c>int</c>, and <c>bool</c>, so
+        /// <c>"x" + someInt64</c> — and equally <c>float64</c>, <c>uint8</c>, or any struct —
+        /// passed a raw value where a reference was required, producing IL that fails
+        /// verification. Strings are already references and must not be boxed.
         /// </remarks>
-        private void ResolveOutputHelpers()
+        private void CoerceForStringConcat(MethodBodyScope scope, TypeSymbol operandType)
         {
-            if (_outputInfrastructureGenerated)
+            if (operandType == TypeSymbol.String)
             {
                 return;
             }
 
-            _outputInitMethod = ResolveMethod(RuntimeLibrary.Output, "Initialize", []);
-            _outputAppendMethod = ResolveMethod(RuntimeLibrary.Output, "Write", ["System.Object"]);
-            _outputFlushMethod = ResolveMethod(RuntimeLibrary.Output, "Flush", []);
+            // A statically known type converts to string without boxing, which also lets the
+            // concatenation itself use Concat(string, string) rather than the object overload.
+            if (RuntimeOverloads.ParameterTypeFor(operandType) is not null)
+            {
+                EmitStringConversion(scope, operandType);
+                return;
+            }
 
-            _outputInfrastructureGenerated = true;
+            TypeReference typeReference = GetTypeReference(operandType);
+
+            if (typeReference.IsValueType)
+            {
+                scope.IL.Emit(OpCodes.Box, typeReference);
+            }
         }
 
-        private void EmitSyntheticMainMethod(BoundProgram program)
+        private ImmutableArray<Diagnostic> Emit(BoundProgram program, Stream outputStream, string? runtimeConfigPath)
         {
-            // Find the __UserMain function
-            var userMainFunction = program.Functions.Keys.FirstOrDefault(f => f.Name == SyntheticNames.UserMain);
-            if (userMainFunction == null)
-                return;
-
-            var voidType = GetTypeReference(TypeSymbol.Void);
-            var stringType = ResolveType("System.String");
-            var stringArrayType = stringType?.MakeArrayType();
-
-            // Create __Main(string[] args) method
-            var mainMethod = new MethodDefinition(SyntheticNames.Main,
-                CecilMethodAttributes.Static | CecilMethodAttributes.Public,
-                voidType);
-
-            // Add string[] args parameter
-            mainMethod.Parameters.Add(new ParameterDefinition("args",
-                CecilParameterAttributes.None,
-                stringArrayType));
-
-            var scope = new MethodBodyScope(mainMethod);
-
-            // 1. Start the runtime's output buffer
-            scope.IL.Emit(OpCodes.Call, _outputInitMethod);
-
-            // 2. Run global initializers, so every global is ready before user code runs
-            var globalsInitFunction = program.Functions.Keys.FirstOrDefault(f => f.Name == SyntheticNames.GlobalsInit);
-            if (globalsInitFunction != null)
+            if (_diagnostics.Any())
             {
-                scope.IL.Emit(OpCodes.Call, _methods[globalsInitFunction]);
+                return [.. _diagnostics];
             }
 
-            // 3. Prepare to call __UserMain
-            // If __UserMain expects args, pass the string[] directly
-            // If __UserMain takes no args, don't pass anything
+            BuildAssembly(program);
 
-            if (userMainFunction.Parameters.Any())
+            if (_diagnostics.Any())
             {
-                // __UserMain expects array<string> parameter - pass args directly
-                // (string[] from CLR maps directly to array<string> in ProLang IL)
-                scope.IL.Emit(OpCodes.Ldarg_0);  // Load args parameter
-                scope.IL.Emit(OpCodes.Call, _methods[userMainFunction]);
+                return _diagnostics.ToImmutableArray();
+            }
+
+            _assemblyDefinition.Write(outputStream);
+            WriteRuntimeConfig(runtimeConfigPath);
+
+            return _diagnostics.ToImmutableArray();
+        }
+
+        private void EmitArrayExpression(MethodBodyScope scope, BoundArrayExpression node)
+        {
+            TypeReference elementTypeRef = node.Type.TypeArguments.Length > 0
+                ? GetTypeReference(node.Type.TypeArguments[0])
+                : GetCachedType("System.Object");
+
+            scope.IL.Emit(OpCodes.Ldc_I4, node.Elements.Length);
+            scope.IL.Emit(OpCodes.Newarr, elementTypeRef);
+
+            for (int i = 0; i < node.Elements.Length; i++)
+            {
+                scope.IL.Emit(OpCodes.Dup);
+                scope.IL.Emit(OpCodes.Ldc_I4, i);
+                EmitExpression(scope, node.Elements[i]);
+                EmitStelemForType(scope, elementTypeRef);
+            }
+        }
+
+        private void EmitArrayNewExpression(MethodBodyScope scope, BoundArrayNewExpression node)
+        {
+            TypeReference elementTypeRef = GetTypeReference(node.ElementType);
+            EmitExpression(scope, node.SizeExpression);
+            scope.IL.Emit(OpCodes.Newarr, elementTypeRef);
+        }
+
+        private void EmitAssignmentExpression(MethodBodyScope scope, BoundAssignmentExpression node)
+        {
+            EmitExpression(scope, node.Expression);
+            scope.IL.Emit(OpCodes.Dup);
+
+            if (node.Variable is ParameterSymbol parameter)
+            {
+                scope.IL.Emit(OpCodes.Starg, scope.Method.Parameters[parameter.Ordinal]);
+            }
+            else if (node.Variable is GlobalVariableSymbol)
+            {
+                scope.IL.Emit(OpCodes.Stsfld, MakeGlobalFieldReference(node.Variable));
             }
             else
             {
-                // __UserMain takes no parameters - just call it
-                scope.IL.Emit(OpCodes.Call, _methods[userMainFunction]);
-            }
-
-            // 4. Call __FlushOutput() to print accumulated output
-            scope.IL.Emit(OpCodes.Call, _outputFlushMethod);
-
-            // 5. Return void
-            scope.IL.Emit(OpCodes.Ret);
-
-            mainMethod.Body.OptimizeMacros();
-            _typeDefinition.Methods.Add(mainMethod);
-            _methods[program.MainFunction] = mainMethod;
-        }
-
-        /// <summary>
-        /// Declares one static field on <c>Program</c> per <c>global</c> variable.
-        /// </summary>
-        /// <remarks>
-        /// These are the assembly's first static fields — everything else in a compiled program
-        /// lives in locals or parameters. Globals are the exception because their lifetime is the
-        /// whole program, not one call.
-        /// </remarks>
-        private void EmitGlobalFields(ImmutableArray<VariableSymbol> globalVariables)
-        {
-            foreach (var variable in globalVariables)
-            {
-                var fieldType = GetTypeReference(variable.Type);
-
-                var field = new FieldDefinition(
-                    variable.Name,
-                    FieldAttributes.Static | FieldAttributes.Public,
-                    fieldType);
-
-                _typeDefinition.Fields.Add(field);
-
-                _globalFields[variable] = field;
+                VariableDefinition variableDefinition = scope.GetLocal(node.Variable);
+                scope.IL.Emit(OpCodes.Stloc, variableDefinition);
             }
         }
 
-        /// <summary>
-        /// Emits the synthetic <c>__GlobalsInit</c> method that runs every
-        /// <c>global</c> initializer, and wires up library initialization.
-        /// </summary>
-        /// <remarks>
-        /// For executables the entry point calls this before user code. For libraries there is no
-        /// entry point, so a static constructor on <c>Program</c> runs it on first use instead —
-        /// the CLR guarantees a type's cctor executes before its members are touched.
-        /// </remarks>
-        private void EmitGlobalsInitMethod(BoundProgram program)
+        private void EmitBinaryExpression(MethodBodyScope scope, BoundBinaryExpression node)
         {
-            var initFunction = program.Functions.Keys.FirstOrDefault(f => f.Name == SyntheticNames.GlobalsInit);
+            bool isStringConcatenation =
+                node.Op.Kind == BoundBinaryOperatorKind.Addition && node.Op.Type == TypeSymbol.String;
 
-            if (initFunction == null || !program.Functions.TryGetValue(initFunction, out var body))
+            // When both sides can become strings without boxing, each is converted in place and
+            // the concatenation takes Concat(string, string) — no allocation beyond the result.
+            bool concatAsStrings = isStringConcatenation && CanConcatAsStrings(node);
+
+            EmitExpression(scope, node.Left);
+            if (isStringConcatenation)
             {
-                return;
+                CoerceForStringConcat(scope, node.Left.Type);
             }
 
-            var voidType = GetTypeReference(TypeSymbol.Void);
-
-            var initMethod = new MethodDefinition(SyntheticNames.GlobalsInit,
-                CecilMethodAttributes.Static | CecilMethodAttributes.Public,
-                voidType);
-
-            _typeDefinition.Methods.Add(initMethod);
-            _methods[initFunction] = initMethod;
-
-            var scope = new MethodBodyScope(initMethod);
-
-            foreach (var statement in body.Statements)
+            EmitExpression(scope, node.Right);
+            if (isStringConcatenation)
             {
-                EmitStatement(scope, statement);
+                CoerceForStringConcat(scope, node.Right.Type);
             }
 
-            scope.IL.Emit(OpCodes.Ret);
-
-            scope.PatchBranches();
-            initMethod.Body.OptimizeMacros();
-
-            // A library has no entry point to call __GlobalsInit from, so hook it into the type's
-            // static constructor. The CLR runs it exactly once, before any member of Program.
-            if (program.MainFunction == null)
+            if (node.Op.Kind == BoundBinaryOperatorKind.Addition)
             {
-                EmitLibraryStaticConstructor(initMethod);
-            }
-        }
-
-        /// <summary>
-        /// Emits a static constructor on <c>Program</c> that calls <paramref name="initMethod"/>.
-        /// </summary>
-        private void EmitLibraryStaticConstructor(MethodDefinition initMethod)
-        {
-            var voidType = GetTypeReference(TypeSymbol.Void);
-
-            var cctor = new MethodDefinition(".cctor",
-                CecilMethodAttributes.Static | CecilMethodAttributes.Private,
-                voidType);
-
-            var scope = new MethodBodyScope(cctor);
-
-            scope.IL.Emit(OpCodes.Call, initMethod);
-            scope.IL.Emit(OpCodes.Ret);
-
-            cctor.Body.InitLocals = true;
-            cctor.Body.OptimizeMacros();
-            _typeDefinition.Methods.Add(cctor);
-        }
-
-        private void EmitFunctionDeclaration(FunctionSymbol function)
-        {
-            var functionType = GetTypeReference(function.Type);
-
-            var method = new MethodDefinition(function.Name, CecilMethodAttributes.Static | CecilMethodAttributes.Public, functionType);
-
-            foreach (var parameter in function.Parameters)
-            {
-                var parameterType = GetTypeReference(parameter.Type);
-
-                var parameterAttributes = CecilParameterAttributes.None;
-
-                var parameterDefinition = new ParameterDefinition(parameter.Name, parameterAttributes, parameterType);
-
-                method.Parameters.Add(parameterDefinition);
-            }
-
-            _typeDefinition.Methods.Add(method);
-
-            _methods.Add(function, method);
-
-        }
-
-        private void EmitFunctionBody(FunctionSymbol function, BoundBlockStatement body)
-        {
-            var method = _methods[function];
-
-            // All per-method state lives in the scope, so nothing has to be reset between bodies
-            // and emitting one body cannot disturb another.
-            var scope = new MethodBodyScope(method);
-
-            foreach (var statement in body.Statements)
-            {
-                EmitStatement(scope, statement);
-            }
-
-            // A body whose every path returns (e.g. an if/elif chain where each branch returns)
-            // still ends with the chain's end label, so the last instruction is a nop rather than
-            // a ret. Falling off the end of a non-void method is invalid IL, so close the body
-            // explicitly unless the last instruction already returns.
-            var lastInstruction = method.Body.Instructions.Count > 0
-                ? method.Body.Instructions[^1]
-                : null;
-
-            if (lastInstruction == null || lastInstruction.OpCode.Code != Code.Ret)
-            {
-                if (method.ReturnType.FullName == "System.Void")
+                if (node.Op.Type == TypeSymbol.String)
                 {
-                    scope.IL.Emit(OpCodes.Ret);
+                    scope.IL.Emit(OpCodes.Call, concatAsStrings ? StringConcatOfStrings() : _stringConcatReference);
                 }
                 else
                 {
-                    // Non-void: push the type's default value so the stack is balanced at ret.
-                    EmitDefaultValue(scope, method.ReturnType);
-                    scope.IL.Emit(OpCodes.Ret);
+                    scope.IL.Emit(OpCodes.Add);
                 }
             }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.Subtraction)
+            {
+                scope.IL.Emit(OpCodes.Sub);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.Multiplication)
+            {
+                scope.IL.Emit(OpCodes.Mul);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.Division)
+            {
+                scope.IL.Emit(OpCodes.Div);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.LogicalAnd)
+            {
+                scope.IL.Emit(OpCodes.And);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.LogicalOr)
+            {
+                scope.IL.Emit(OpCodes.Or);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.Equals)
+            {
+                if (node.Left.Type == TypeSymbol.String || node.Right.Type == TypeSymbol.String)
+                {
+                    MethodReference? eqMethod = ResolveMethod("System.String", "op_Equality", new[] { "System.String", "System.String" });
+                    if (eqMethod is not null)
+                    {
+                        scope.IL.Emit(OpCodes.Call, eqMethod);
+                    }
+                    else
+                    {
+                        scope.IL.Emit(OpCodes.Ceq);
+                    }
+                }
+                else
+                {
+                    scope.IL.Emit(OpCodes.Ceq);
+                }
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.NotEquals)
+            {
+                if (node.Left.Type == TypeSymbol.String || node.Right.Type == TypeSymbol.String)
+                {
+                    MethodReference? neqMethod = ResolveMethod("System.String", "op_Inequality", new[] { "System.String", "System.String" });
+                    if (neqMethod is not null)
+                    {
+                        scope.IL.Emit(OpCodes.Call, neqMethod);
+                    }
+                    else
+                    {
+                        scope.IL.Emit(OpCodes.Ceq);
+                        scope.IL.Emit(OpCodes.Ldc_I4_0);
+                        scope.IL.Emit(OpCodes.Ceq);
+                    }
+                }
+                else
+                {
+                    scope.IL.Emit(OpCodes.Ceq);
+                    scope.IL.Emit(OpCodes.Ldc_I4_0);
+                    scope.IL.Emit(OpCodes.Ceq);
+                }
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.LessThan)
+            {
+                scope.IL.Emit(OpCodes.Clt);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.LessEqual)
+            {
+                scope.IL.Emit(OpCodes.Cgt);
+                scope.IL.Emit(OpCodes.Ldc_I4_0);
+                scope.IL.Emit(OpCodes.Ceq);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.GreaterThan)
+            {
+                scope.IL.Emit(OpCodes.Cgt);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.GreaterEqual)
+            {
+                scope.IL.Emit(OpCodes.Clt);
+                scope.IL.Emit(OpCodes.Ldc_I4_0);
+                scope.IL.Emit(OpCodes.Ceq);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.Modulo)
+            {
+                scope.IL.Emit(OpCodes.Rem);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseAnd)
+            {
+                scope.IL.Emit(OpCodes.And);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseOr)
+            {
+                scope.IL.Emit(OpCodes.Or);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseXor)
+            {
+                scope.IL.Emit(OpCodes.Xor);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseLeftShift)
+            {
+                scope.IL.Emit(OpCodes.Shl);
+            }
+            else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseRightShift)
+            {
+                scope.IL.Emit(OpCodes.Shr_Un);
+            }
+            else
+            {
+                throw new Exception($"Unexpected binary operator {node.Op.Kind}");
+            }
+        }
 
-            scope.PatchBranches();
+        /// <summary>
+        /// Emits a call: arguments first, then dispatch on what kind of function is being called.
+        /// </summary>
+        /// <remarks>
+        /// Three kinds of callee, checked in order of specificity:
+        /// a builtin with a dedicated IL sequence (see <see cref="IntrinsicRegistry"/>), an
+        /// interop symbol backed by reflection, or an ordinary user function emitted into this
+        /// same assembly.
+        /// </remarks>
+        private void EmitCallExpression(MethodBodyScope scope, BoundCallExpression node)
+        {
+            // print() is handled before its argument is emitted, because choosing a non-boxing
+            // overload means emitting the argument's *underlying* value rather than the
+            // converted-to-any one the binder produced.
+            if (node.Function == BuiltInFunctions.Print)
+            {
+                EmitPrint(scope, node.Arguments[0]);
+                return;
+            }
 
-            method.Body.OptimizeMacros();
+            foreach (BoundExpression argument in node.Arguments)
+            {
+                EmitExpression(scope, argument);
+            }
+
+            if (IntrinsicRegistry.TryGet(node.Function, out Intrinsic? intrinsic))
+            {
+                intrinsic.Emit(new IntrinsicContext(scope, _references, _diagnostics, GetTypeReference));
+                return;
+            }
+
+            switch (node.Function)
+            {
+                // An enum member is a compile-time constant; there is nothing to call.
+                case DotNetEnumConstantSymbol enumConstant:
+                    scope.IL.Emit(OpCodes.Ldc_I4, enumConstant.Value);
+                    return;
+
+                case DotNetFunctionSymbol dotNetFunction:
+                    _interop.EmitCall(scope.IL, dotNetFunction);
+                    return;
+
+                default:
+                    scope.IL.Emit(OpCodes.Call, _methods[node.Function]);
+                    return;
+            }
+        }
+
+        private void EmitCastExpression(MethodBodyScope scope, BoundCastExpression node)
+        {
+            EmitExpression(scope, node.Expression);
+
+            TypeSymbol targetType = node.TargetType;
+
+            // Safe casting from 'any' type to target type
+            if (targetType == TypeSymbol.Int || targetType == TypeSymbol.Bool || targetType == TypeSymbol.Char)
+            {
+                // Unbox from object to value type - throws InvalidCastException if type mismatch
+                scope.IL.Emit(OpCodes.Unbox_Any, GetTypeReference(targetType));
+            }
+            else if (targetType == TypeSymbol.String)
+            {
+                // Cast to string - value is already object
+                scope.IL.Emit(OpCodes.Isinst, GetTypeReference(targetType));
+            }
+            else if (targetType.Name == "array" || targetType.Name == "map")
+            {
+                // For collection types, just cast with isinst (reference types)
+                scope.IL.Emit(OpCodes.Isinst, GetTypeReference(targetType));
+            }
+            else
+            {
+                // For other types (structs, etc.), use isinst
+                scope.IL.Emit(OpCodes.Isinst, GetTypeReference(targetType));
+            }
+        }
+
+        private void EmitConditionalGotoStatement(MethodBodyScope scope, BoundConditionalGotoStatement node)
+        {
+            EmitExpression(scope, node.Condition);
+
+            // Create a placeholder instruction - we'll fixup the target later
+            OpCode opCode = node.JumpIfTrue ? OpCodes.Brtrue : OpCodes.Brfalse;
+            Instruction instruction = scope.IL.Create(opCode, Instruction.Create(OpCodes.Nop));
+            scope.IL.Append(instruction);
+            scope.RecordFixup(node.BoundLabel, instruction);
+        }
+
+        private void EmitConversionExpression(MethodBodyScope scope, BoundConversionExpression node)
+        {
+            EmitExpression(scope, node.Expression);
+
+            TypeSymbol fromType = node.Expression.Type;
+            TypeSymbol toType = node.Type;
+
+            if (toType == TypeSymbol.String)
+            {
+                EmitStringConversion(scope, fromType);
+            }
+            else if (fromType == TypeSymbol.Any || toType == TypeSymbol.Any)
+            {
+                if (toType == TypeSymbol.Any && IsEmittedAsValueType(fromType))
+                {
+                    scope.IL.Emit(OpCodes.Box, GetTypeReference(fromType));
+                }
+                else if (fromType == TypeSymbol.Any && IsEmittedAsValueType(toType))
+                {
+                    scope.IL.Emit(OpCodes.Unbox_Any, GetTypeReference(toType));
+                }
+            }
+            else if (IsNumericType(fromType) && IsNumericType(toType))
+            {
+                scope.IL.Emit(NumericConvOpCode(toType));
+            }
         }
 
         /// <summary>
@@ -602,7 +667,7 @@ namespace ProLang.Compiler
                 default:
                     if (type.IsValueType)
                     {
-                        var local = scope.DeclareTemporary(type);
+                        VariableDefinition local = scope.DeclareTemporary(type);
                         scope.IL.Emit(OpCodes.Ldloca, local);
                         scope.IL.Emit(OpCodes.Initobj, type);
                         scope.IL.Emit(OpCodes.Ldloc, local);
@@ -614,113 +679,6 @@ namespace ProLang.Compiler
                     return;
             }
         }
-
-        private void EmitStatement(MethodBodyScope scope, BoundStatement node)
-        {
-            switch (node.Kind)
-            {
-                case BoundNodeKind.VariableDeclaration:
-                    EmitVariableDeclaration(scope, (BoundVariableDeclaration)node);
-                    break;
-                case BoundNodeKind.LabelStatement:
-                    EmitLabelStatement(scope, (BoundLabelStatement)node);
-                    break;
-                case BoundNodeKind.GotoStatement:
-                    EmitGotoStatement(scope, (BoundGotoStatement)node);
-                    break;
-                case BoundNodeKind.ConditionalGotoStatement:
-                    EmitConditionalGotoStatement(scope, (BoundConditionalGotoStatement)node);
-                    break;
-                case BoundNodeKind.ReturnStatement:
-                    EmitReturnStatement(scope, (BoundReturnStatement)node);
-                    break;
-                case BoundNodeKind.ExpressionStatement:
-                    EmitExpressionStatement(scope, (BoundExpressionStatement)node);
-                    break;
-                default:
-                    throw new Exception($"Unexpected node kind {node.Kind}");
-            }
-        }
-
-        private void EmitExpressionStatement(MethodBodyScope scope, BoundExpressionStatement node)
-        {
-            EmitExpression(scope, node.Expression);
-
-            if (node.Expression.Type != TypeSymbol.Void)
-            {
-                scope.IL.Emit(OpCodes.Pop);
-            }
-        }
-
-        private void EmitReturnStatement(MethodBodyScope scope, BoundReturnStatement node)
-        {
-            if (node.Expression != null)
-            {
-                EmitExpression(scope, node.Expression);
-            }
-
-            scope.IL.Emit(OpCodes.Ret);
-        }
-
-        private void EmitConditionalGotoStatement(MethodBodyScope scope, BoundConditionalGotoStatement node)
-        {
-            EmitExpression(scope, node.Condition);
-
-            // Create a placeholder instruction - we'll fixup the target later
-            var opCode = node.JumpIfTrue ? OpCodes.Brtrue : OpCodes.Brfalse;
-            var instruction = scope.IL.Create(opCode, Instruction.Create(OpCodes.Nop));
-            scope.IL.Append(instruction);
-            scope.RecordFixup(node.BoundLabel, instruction);
-        }
-
-        private void EmitGotoStatement(MethodBodyScope scope, BoundGotoStatement node)
-        {
-            // Create a placeholder instruction - we'll fixup the target later
-            var instruction = scope.IL.Create(OpCodes.Br, Instruction.Create(OpCodes.Nop));
-            scope.IL.Append(instruction);
-            scope.RecordFixup(node.BoundLabel, instruction);
-        }
-
-        private void EmitLabelStatement(MethodBodyScope scope, BoundLabelStatement node)
-        {
-            var instruction = scope.IL.Create(OpCodes.Nop);
-            scope.IL.Append(instruction);
-            scope.MarkLabel(node.BoundLabel, instruction);
-        }
-
-        private void EmitVariableDeclaration(MethodBodyScope scope, BoundVariableDeclaration node)
-        {
-            // A `global` has static storage declared once for the whole assembly; only its
-            // initializer runs here, storing into the field rather than a local.
-            if (node.Variable is GlobalVariableSymbol)
-            {
-                EmitExpression(scope, node.Initializer);
-                scope.IL.Emit(OpCodes.Stsfld, MakeGlobalFieldReference(node.Variable));
-                return;
-            }
-
-            var typeReference = GetTypeReference(node.Variable.Type);
-
-            var variableDefinition = scope.DeclareLocal(node.Variable, typeReference);
-
-            // Only a value type needs zeroing here. A class local is assigned the reference the
-            // initializer produces, and `initobj` on one would merely null the slot first.
-            if (node.Variable.Type is StructSymbol && typeReference.IsValueType)
-            {
-                scope.IL.Emit(OpCodes.Ldloca, variableDefinition);
-                scope.IL.Emit(OpCodes.Initobj, typeReference);
-            }
-
-            EmitExpression(scope, node.Initializer);
-
-            if (node.Variable.Type == TypeSymbol.Any && typeReference.IsValueType)
-            {
-                scope.IL.Emit(OpCodes.Box, typeReference);
-            }
-
-            scope.IL.Emit(OpCodes.Stloc, variableDefinition);
-        }
-
 
         private void EmitExpression(MethodBodyScope scope, BoundExpression node)
         {
@@ -791,11 +749,235 @@ namespace ProLang.Compiler
             }
         }
 
+        private void EmitExpressionStatement(MethodBodyScope scope, BoundExpressionStatement node)
+        {
+            EmitExpression(scope, node.Expression);
+
+            if (node.Expression.Type != TypeSymbol.Void)
+            {
+                scope.IL.Emit(OpCodes.Pop);
+            }
+        }
+
+        private void EmitFieldAccessExpression(MethodBodyScope scope, BoundFieldAccessExpression node)
+        {
+            EmitExpression(scope, node.Expression);
+
+            StructSymbol structSymbol = (StructSymbol)node.Expression.Type;
+            TypeDefinition typeDef = ResolveStructDefinition(structSymbol);
+            TypeReference typeRef = _assemblyDefinition.MainModule.ImportReference(typeDef);
+            TypeReference fieldType = GetTypeReference(node.Field.Type);
+            FieldReference fieldRef = new FieldReference(node.FieldName, fieldType);
+            fieldRef.DeclaringType = typeRef;
+
+            scope.IL.Emit(OpCodes.Ldfld, fieldRef);
+
+            if (node.Type == TypeSymbol.Any && fieldType.IsValueType)
+            {
+                scope.IL.Emit(OpCodes.Box, fieldType);
+            }
+        }
+
+        private void EmitFieldAssignmentExpression(MethodBodyScope scope, BoundFieldAssignmentExpression node)
+        {
+            StructSymbol structSymbol = (StructSymbol)node.Expression.Type;
+            TypeDefinition typeDef = ResolveStructDefinition(structSymbol);
+            TypeReference typeRef = _assemblyDefinition.MainModule.ImportReference(typeDef);
+            TypeReference fieldType = GetTypeReference(node.Field.Type);
+            FieldReference fieldRef = new FieldReference(node.FieldName, fieldType);
+            fieldRef.DeclaringType = typeRef;
+
+            // A struct is a value type, so the receiver has to be an *address*. Pushing it by
+            // value and storing into that — which is what this did for everything except a bare
+            // local or parameter — writes into a copy on the evaluation stack that is then
+            // thrown away. `arr[i].f = x` and `a.b.c = x` both compiled and silently did nothing.
+            if (!TryEmitStructAddress(scope, node.Expression))
+            {
+                _diagnostics.ReportCannotAssignToTemporaryStructField(node.FieldName);
+                return;
+            }
+
+            EmitExpression(scope, node.Value);
+
+            // The assignment is an expression, so the assigned value has to be left behind. It is
+            // stashed rather than duplicated under the address, because stfld wants the value on
+            // top of the receiver and a dup would put it in the wrong order.
+            scope.IL.Emit(OpCodes.Dup);
+            VariableDefinition assignedValue = scope.DeclareTemporary(fieldType);
+            scope.IL.Emit(OpCodes.Stloc, assignedValue);
+
+            scope.IL.Emit(OpCodes.Stfld, fieldRef);
+            scope.IL.Emit(OpCodes.Ldloc, assignedValue);
+        }
+
+        private void EmitFunctionBody(FunctionSymbol function, BoundBlockStatement body)
+        {
+            MethodDefinition method = _methods[function];
+
+            // All per-method state lives in the scope, so nothing has to be reset between bodies
+            // and emitting one body cannot disturb another.
+            MethodBodyScope scope = new MethodBodyScope(method);
+
+            foreach (BoundStatement statement in body.Statements)
+            {
+                EmitStatement(scope, statement);
+            }
+
+            // A body whose every path returns (e.g. an if/elif chain where each branch returns)
+            // still ends with the chain's end label, so the last instruction is a nop rather than
+            // a ret. Falling off the end of a non-void method is invalid IL, so close the body
+            // explicitly unless the last instruction already returns.
+            Instruction? lastInstruction = method.Body.Instructions.Count > 0
+                ? method.Body.Instructions[^1]
+                : null;
+
+            if (lastInstruction is null || lastInstruction.OpCode.Code != Code.Ret)
+            {
+                if (method.ReturnType.FullName == "System.Void")
+                {
+                    scope.IL.Emit(OpCodes.Ret);
+                }
+                else
+                {
+                    // Non-void: push the type's default value so the stack is balanced at ret.
+                    EmitDefaultValue(scope, method.ReturnType);
+                    scope.IL.Emit(OpCodes.Ret);
+                }
+            }
+
+            scope.PatchBranches();
+
+            method.Body.OptimizeMacros();
+        }
+
+        private void EmitFunctionDeclaration(FunctionSymbol function)
+        {
+            TypeReference functionType = GetTypeReference(function.Type);
+
+            MethodDefinition method = new MethodDefinition(function.Name, CecilMethodAttributes.Static | CecilMethodAttributes.Public, functionType);
+
+            foreach (ParameterSymbol parameter in function.Parameters)
+            {
+                TypeReference parameterType = GetTypeReference(parameter.Type);
+
+                CecilParameterAttributes parameterAttributes = CecilParameterAttributes.None;
+
+                ParameterDefinition parameterDefinition = new ParameterDefinition(parameter.Name, parameterAttributes, parameterType);
+
+                method.Parameters.Add(parameterDefinition);
+            }
+
+            ProgramType.Methods.Add(method);
+
+            _methods.Add(function, method);
+
+        }
+
+        /// <summary>
+        /// Emits a function used as a value, as a delegate over a null target.
+        /// </summary>
+        /// <remarks>
+        /// <c>ldnull</c> is the delegate's target, and it is what makes function values free of a
+        /// garbage collector's involvement in the C and PSP backends: nothing is captured, so there
+        /// is no object for the delegate to keep alive. Every referenced function is a static
+        /// method already in <c>_methods</c>, because methods are declared in a pass before any
+        /// body is emitted.
+        /// </remarks>
+        private void EmitFunctionReference(MethodBodyScope scope, BoundFunctionReference node)
+        {
+            TypeReference delegateType = GetTypeReference(node.Type);
+            MethodReference constructor = _references.GetGenericMethod(delegateType, ".ctor", 2);
+
+            scope.IL.Emit(OpCodes.Ldnull);
+            scope.IL.Emit(OpCodes.Ldftn, _methods[node.Function]);
+            scope.IL.Emit(OpCodes.Newobj, constructor);
+        }
+
+        /// <summary>
+        /// Declares one static field on <c>Program</c> per <c>global</c> variable.
+        /// </summary>
+        /// <remarks>
+        /// These are the assembly's first static fields — everything else in a compiled program
+        /// lives in locals or parameters. Globals are the exception because their lifetime is the
+        /// whole program, not one call.
+        /// </remarks>
+        private void EmitGlobalFields(ImmutableArray<VariableSymbol> globalVariables)
+        {
+            foreach (VariableSymbol variable in globalVariables)
+            {
+                TypeReference fieldType = GetTypeReference(variable.Type);
+
+                FieldDefinition field = new FieldDefinition(
+                    variable.Name,
+                    FieldAttributes.Static | FieldAttributes.Public,
+                    fieldType);
+
+                ProgramType.Fields.Add(field);
+
+                _globalFields[variable] = field;
+            }
+        }
+
+        /// <summary>
+        /// Emits the synthetic <c>__GlobalsInit</c> method that runs every
+        /// <c>global</c> initializer, and wires up library initialization.
+        /// </summary>
+        /// <remarks>
+        /// For executables the entry point calls this before user code. For libraries there is no
+        /// entry point, so a static constructor on <c>Program</c> runs it on first use instead —
+        /// the CLR guarantees a type's cctor executes before its members are touched.
+        /// </remarks>
+        private void EmitGlobalsInitMethod(BoundProgram program)
+        {
+            FunctionSymbol? initFunction = program.Functions.Keys.FirstOrDefault(f => f.Name == SyntheticNames.GlobalsInit);
+
+            if (initFunction is null || !program.Functions.TryGetValue(initFunction, out BoundBlockStatement? body))
+            {
+                return;
+            }
+
+            TypeReference voidType = GetTypeReference(TypeSymbol.Void);
+
+            MethodDefinition initMethod = new MethodDefinition(SyntheticNames.GlobalsInit,
+                CecilMethodAttributes.Static | CecilMethodAttributes.Public,
+                voidType);
+
+            ProgramType.Methods.Add(initMethod);
+            _methods[initFunction] = initMethod;
+
+            MethodBodyScope scope = new MethodBodyScope(initMethod);
+
+            foreach (BoundStatement statement in body.Statements)
+            {
+                EmitStatement(scope, statement);
+            }
+
+            scope.IL.Emit(OpCodes.Ret);
+
+            scope.PatchBranches();
+            initMethod.Body.OptimizeMacros();
+
+            // A library has no entry point to call __GlobalsInit from, so hook it into the type's
+            // static constructor. The CLR runs it exactly once, before any member of Program.
+            if (program.MainFunction is null)
+            {
+                EmitLibraryStaticConstructor(initMethod);
+            }
+        }
+
+        private void EmitGotoStatement(MethodBodyScope scope, BoundGotoStatement node)
+        {
+            // Create a placeholder instruction - we'll fixup the target later
+            Instruction instruction = scope.IL.Create(OpCodes.Br, Instruction.Create(OpCodes.Nop));
+            scope.IL.Append(instruction);
+            scope.RecordFixup(node.BoundLabel, instruction);
+        }
+
         private void EmitIndexAssignmentExpression(MethodBodyScope scope, BoundIndexAssignmentExpression node)
         {
             if (node.LHS.Type.Name == "array")
             {
-                var elementTypeRef = node.LHS.Type.TypeArguments.Length > 0
+                TypeReference elementTypeRef = node.LHS.Type.TypeArguments.Length > 0
                     ? GetTypeReference(node.LHS.Type.TypeArguments[0])
                     : GetCachedType("System.Object");
                 EmitExpression(scope, node.LHS);
@@ -810,8 +992,8 @@ namespace ProLang.Compiler
                 EmitExpression(scope, node.LHS);
                 EmitExpression(scope, node.Index);
                 EmitExpression(scope, node.RHS);
-                var collectionType = GetTypeReference(node.LHS.Type);
-                var setMethod = GetGenericMethod(collectionType, "set_Item", 2);
+                TypeReference collectionType = GetTypeReference(node.LHS.Type);
+                MethodReference setMethod = GetGenericMethod(collectionType, "set_Item", 2);
                 scope.IL.Emit(OpCodes.Callvirt, setMethod);
                 scope.IL.Emit(OpCodes.Ldnull);
             }
@@ -824,98 +1006,43 @@ namespace ProLang.Compiler
 
             if (node.Expression.Type.Name == "array")
             {
-                var elementTypeRef = node.Expression.Type.TypeArguments.Length > 0
+                TypeReference elementTypeRef = node.Expression.Type.TypeArguments.Length > 0
                     ? GetTypeReference(node.Expression.Type.TypeArguments[0])
                     : GetCachedType("System.Object");
                 EmitLdelemForType(scope, elementTypeRef);
             }
             else
             {
-                var collectionType = GetTypeReference(node.Expression.Type);
-                var getMethod = GetGenericMethod(collectionType, "get_Item", 1);
+                TypeReference collectionType = GetTypeReference(node.Expression.Type);
+                MethodReference getMethod = GetGenericMethod(collectionType, "get_Item", 1);
                 scope.IL.Emit(OpCodes.Callvirt, getMethod);
             }
         }
 
-        private void EmitMapExpression(MethodBodyScope scope, BoundMapExpression node)
+        /// <summary>
+        /// Emits a call through a function value: push the delegate, push the arguments, then
+        /// <c>Invoke</c>.
+        /// </summary>
+        private void EmitIndirectCallExpression(MethodBodyScope scope, BoundIndirectCallExpression node)
         {
-            var mapType = GetTypeReference(node.Type);
-            var constructor = GetGenericMethod(mapType, ".ctor", 0);
-            var addMethod = GetGenericMethod(mapType, "Add", 2);
+            EmitExpression(scope, node.Target);
 
-            scope.IL.Emit(OpCodes.Newobj, constructor);
-            foreach (var entry in node.Entries)
+            foreach (BoundExpression argument in node.Arguments)
             {
-                scope.IL.Emit(OpCodes.Dup);
-                EmitExpression(scope, entry.Key);
-                EmitExpression(scope, entry.Value);
-                scope.IL.Emit(OpCodes.Callvirt, addMethod);
+                EmitExpression(scope, argument);
             }
+
+            TypeReference delegateType = GetTypeReference(node.FunctionType);
+            MethodReference invoke = _references.GetGenericMethod(delegateType, "Invoke", node.Arguments.Length);
+
+            scope.IL.Emit(OpCodes.Callvirt, invoke);
         }
 
-        private void EmitArrayExpression(MethodBodyScope scope, BoundArrayExpression node)
+        private void EmitLabelStatement(MethodBodyScope scope, BoundLabelStatement node)
         {
-            var elementTypeRef = node.Type.TypeArguments.Length > 0
-                ? GetTypeReference(node.Type.TypeArguments[0])
-                : GetCachedType("System.Object");
-
-            scope.IL.Emit(OpCodes.Ldc_I4, node.Elements.Length);
-            scope.IL.Emit(OpCodes.Newarr, elementTypeRef);
-
-            for (int i = 0; i < node.Elements.Length; i++)
-            {
-                scope.IL.Emit(OpCodes.Dup);
-                scope.IL.Emit(OpCodes.Ldc_I4, i);
-                EmitExpression(scope, node.Elements[i]);
-                EmitStelemForType(scope, elementTypeRef);
-            }
-        }
-
-        private void EmitArrayNewExpression(MethodBodyScope scope, BoundArrayNewExpression node)
-        {
-            var elementTypeRef = GetTypeReference(node.ElementType);
-            EmitExpression(scope, node.SizeExpression);
-            scope.IL.Emit(OpCodes.Newarr, elementTypeRef);
-        }
-
-        private void EmitStelemForType(MethodBodyScope scope, TypeReference elementType)
-        {
-            switch (elementType.FullName)
-            {
-                case "System.Boolean":
-                case "System.Int32":
-                case "System.UInt32":
-                    scope.IL.Emit(OpCodes.Stelem_I4); break;
-                case "System.Byte":
-                case "System.SByte":
-                    scope.IL.Emit(OpCodes.Stelem_I1); break;
-                case "System.Int16":
-                case "System.UInt16":
-                case "System.Char":
-                    scope.IL.Emit(OpCodes.Stelem_I2); break;
-                case "System.Int64":
-                case "System.UInt64":
-                    scope.IL.Emit(OpCodes.Stelem_I8); break;
-                case "System.Single":
-                    scope.IL.Emit(OpCodes.Stelem_R4); break;
-                case "System.Double":
-                    scope.IL.Emit(OpCodes.Stelem_R8); break;
-                default:
-                    // stelem.ref stores an *object reference* and is invalid for a value type.
-                    // Using it for a struct element produced IL that passed every check the
-                    // compiler makes — the evaluation stack stays balanced, so
-                    // AssemblyValidityTests could not see it — and then killed the runtime with
-                    // "Internal CLR error" the first time the JIT reached the method.
-                    if (IsValueTypeElement(elementType))
-                    {
-                        scope.IL.Emit(OpCodes.Stelem_Any, elementType);
-                    }
-                    else
-                    {
-                        scope.IL.Emit(OpCodes.Stelem_Ref);
-                    }
-                    break;
-            }
+            Instruction instruction = scope.IL.Create(OpCodes.Nop);
+            scope.IL.Append(instruction);
+            scope.MarkLabel(node.BoundLabel, instruction);
         }
 
         private void EmitLdelemForType(MethodBodyScope scope, TypeReference elementType)
@@ -959,6 +1086,499 @@ namespace ProLang.Compiler
         }
 
         /// <summary>
+        /// Emits a static constructor on <c>Program</c> that calls <paramref name="initMethod"/>.
+        /// </summary>
+        private void EmitLibraryStaticConstructor(MethodDefinition initMethod)
+        {
+            TypeReference voidType = GetTypeReference(TypeSymbol.Void);
+
+            MethodDefinition cctor = new MethodDefinition(".cctor",
+                CecilMethodAttributes.Static | CecilMethodAttributes.Private,
+                voidType);
+
+            MethodBodyScope scope = new MethodBodyScope(cctor);
+
+            scope.IL.Emit(OpCodes.Call, initMethod);
+            scope.IL.Emit(OpCodes.Ret);
+
+            cctor.Body.InitLocals = true;
+            cctor.Body.OptimizeMacros();
+            ProgramType.Methods.Add(cctor);
+        }
+
+        private void EmitLiteralExpression(MethodBodyScope scope, BoundLiteralExpression node)
+        {
+            if (node.Type == TypeSymbol.Bool)
+            {
+                bool value = (bool)node.Value;
+
+                OpCode instruction = value ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0;
+
+                scope.IL.Emit(instruction);
+            }
+            else if (node.Type == TypeSymbol.Int
+            || node.Type == TypeSymbol.UInt32
+            || node.Type == TypeSymbol.Int16
+            || node.Type == TypeSymbol.UInt16
+            || node.Type == TypeSymbol.UInt8
+            || node.Type == TypeSymbol.Char)
+            {
+                // A char rides the stack in int32 form, as everything narrower than int32 does.
+                int value = node.Value is char ch ? ch : Convert.ToInt32(node.Value);
+
+                scope.IL.Emit(OpCodes.Ldc_I4, value);
+            }
+            else if (node.Type == TypeSymbol.Int8)//Chosen the more efficient instruction
+            {
+                sbyte value = (sbyte)node.Value;
+
+                scope.IL.Emit(OpCodes.Ldc_I4_S, value);
+            }
+            else if (node.Type == TypeSymbol.Int64
+            || node.Type == TypeSymbol.UInt64)
+            {
+                long value = (long)node.Value;
+
+                scope.IL.Emit(OpCodes.Ldc_I8, value);
+            }
+            else if (node.Type == TypeSymbol.Float32)
+            {
+                scope.IL.Emit(OpCodes.Ldc_R4, (float)node.Value);
+            }
+            else if (node.Type == TypeSymbol.Float64 || node.Type == TypeSymbol.Float)
+            {
+                scope.IL.Emit(OpCodes.Ldc_R8, (double)node.Value);
+            }
+            else if (node.Type == TypeSymbol.String)
+            {
+                string value = (string)node.Value;
+
+                scope.IL.Emit(OpCodes.Ldstr, value);
+            }
+            else
+            {
+                throw new NotImplementedException($"Unexpected literal type: {node.Type}");
+            }
+        }
+
+        private void EmitMapExpression(MethodBodyScope scope, BoundMapExpression node)
+        {
+            TypeReference mapType = GetTypeReference(node.Type);
+            MethodReference constructor = GetGenericMethod(mapType, ".ctor", 0);
+            MethodReference addMethod = GetGenericMethod(mapType, "Add", 2);
+
+            scope.IL.Emit(OpCodes.Newobj, constructor);
+            foreach ((BoundExpression Key, BoundExpression Value) entry in node.Entries)
+            {
+                scope.IL.Emit(OpCodes.Dup);
+                EmitExpression(scope, entry.Key);
+                EmitExpression(scope, entry.Value);
+                scope.IL.Emit(OpCodes.Callvirt, addMethod);
+            }
+        }
+
+        /// <summary>
+        /// Emits a <c>print</c> call, choosing an overload that does not box.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <c>print</c> declares its parameter as <c>any</c>, so the binder wraps every argument
+        /// in a conversion to <see cref="object"/>. Emitting that conversion literally boxes each
+        /// value. Looking through it recovers the static type, which was never actually lost, and
+        /// lets a typed <c>Output.Write</c> overload take the value directly.
+        /// </para>
+        /// <para>
+        /// This mirrors what the C backend has always done — see <c>CEmitter.UnwrapAny</c>, whose
+        /// comment describes the same insight.
+        /// </para>
+        /// </remarks>
+        private void EmitPrint(MethodBodyScope scope, BoundExpression argument)
+        {
+            if (_outputAppendMethod is null)
+            {
+                throw new InvalidOperationException(
+                    "Output infrastructure must be resolved before any call to print().");
+            }
+
+            BoundExpression value = RuntimeOverloads.UnwrapConversionToAny(argument);
+            string? parameterType = RuntimeOverloads.ParameterTypeFor(value.Type);
+
+            if (parameterType is null)
+            {
+                // No typed overload — emit the original argument, boxing included, and take the
+                // object overload resolved during setup.
+                EmitExpression(scope, argument);
+                scope.IL.Emit(OpCodes.Call, _outputAppendMethod);
+
+                return;
+            }
+
+            MethodReference? write = ResolveMethod(RuntimeLibrary.Output, "Write", [parameterType]);
+
+            if (write is null)
+            {
+                return;
+            }
+
+            EmitExpression(scope, value);
+            scope.IL.Emit(OpCodes.Call, write);
+        }
+
+        private void EmitReturnStatement(MethodBodyScope scope, BoundReturnStatement node)
+        {
+            if (node.Expression is not null)
+            {
+                EmitExpression(scope, node.Expression);
+            }
+
+            scope.IL.Emit(OpCodes.Ret);
+        }
+
+        private void EmitStatement(MethodBodyScope scope, BoundStatement node)
+        {
+            switch (node.Kind)
+            {
+                case BoundNodeKind.VariableDeclaration:
+                    EmitVariableDeclaration(scope, (BoundVariableDeclaration)node);
+                    break;
+                case BoundNodeKind.LabelStatement:
+                    EmitLabelStatement(scope, (BoundLabelStatement)node);
+                    break;
+                case BoundNodeKind.GotoStatement:
+                    EmitGotoStatement(scope, (BoundGotoStatement)node);
+                    break;
+                case BoundNodeKind.ConditionalGotoStatement:
+                    EmitConditionalGotoStatement(scope, (BoundConditionalGotoStatement)node);
+                    break;
+                case BoundNodeKind.ReturnStatement:
+                    EmitReturnStatement(scope, (BoundReturnStatement)node);
+                    break;
+                case BoundNodeKind.ExpressionStatement:
+                    EmitExpressionStatement(scope, (BoundExpressionStatement)node);
+                    break;
+                default:
+                    throw new Exception($"Unexpected node kind {node.Kind}");
+            }
+        }
+
+        private void EmitStelemForType(MethodBodyScope scope, TypeReference elementType)
+        {
+            switch (elementType.FullName)
+            {
+                case "System.Boolean":
+                case "System.Int32":
+                case "System.UInt32":
+                    scope.IL.Emit(OpCodes.Stelem_I4); break;
+                case "System.Byte":
+                case "System.SByte":
+                    scope.IL.Emit(OpCodes.Stelem_I1); break;
+                case "System.Int16":
+                case "System.UInt16":
+                case "System.Char":
+                    scope.IL.Emit(OpCodes.Stelem_I2); break;
+                case "System.Int64":
+                case "System.UInt64":
+                    scope.IL.Emit(OpCodes.Stelem_I8); break;
+                case "System.Single":
+                    scope.IL.Emit(OpCodes.Stelem_R4); break;
+                case "System.Double":
+                    scope.IL.Emit(OpCodes.Stelem_R8); break;
+                default:
+                    // stelem.ref stores an *object reference* and is invalid for a value type.
+                    // Using it for a struct element produced IL that passed every check the
+                    // compiler makes — the evaluation stack stays balanced, so
+                    // AssemblyValidityTests could not see it — and then killed the runtime with
+                    // "Internal CLR error" the first time the JIT reached the method.
+                    if (IsValueTypeElement(elementType))
+                    {
+                        scope.IL.Emit(OpCodes.Stelem_Any, elementType);
+                    }
+                    else
+                    {
+                        scope.IL.Emit(OpCodes.Stelem_Ref);
+                    }
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// Converts the value on top of the stack to a string, without boxing where possible.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <c>string(x)</c> used to compile to <c>box</c> plus a virtual
+        /// <c>Object::ToString()</c>, allocating once per conversion. That was 72% of all boxing
+        /// in the compiled corpus and a per-iteration allocation in any loop that formats a
+        /// number, even though the operand's type is statically known right here.
+        /// </para>
+        /// <para>
+        /// Each overload calls the same <c>ToString()</c> the virtual dispatch would have
+        /// reached, so the resulting text is unchanged.
+        /// </para>
+        /// </remarks>
+        private void EmitStringConversion(MethodBodyScope scope, TypeSymbol fromType)
+        {
+            if (fromType == TypeSymbol.String)
+            {
+                return;
+            }
+
+            string? parameterType = RuntimeOverloads.ParameterTypeFor(fromType);
+
+            // A struct or anything else without a dedicated overload still goes through object.
+            if (parameterType is null)
+            {
+                if (IsEmittedAsValueType(fromType))
+                {
+                    scope.IL.Emit(OpCodes.Box, GetTypeReference(fromType));
+                }
+
+                parameterType = "System.Object";
+            }
+
+            MethodReference? from = ResolveMethod(RuntimeLibrary.StringOps, "From", [parameterType]);
+
+            if (from is null)
+            {
+                // ResolveMethod reported the failure; emitting a partial sequence here would
+                // leave the operand stranded on the stack.
+                return;
+            }
+
+            scope.IL.Emit(OpCodes.Call, from);
+        }
+
+        private void EmitStructCreationExpression(MethodBodyScope scope, BoundStructCreationExpression node)
+        {
+            StructSymbol structSymbol = node.StructType;
+            TypeDefinition typeDef = ResolveStructDefinition(structSymbol);
+            TypeReference typeRef = _assemblyDefinition.MainModule.ImportReference(typeDef);
+
+            // A class is allocated and initialised through the reference on the stack; a struct is
+            // built in place in a temporary, because a value type has no allocation to speak of and
+            // `stfld` needs its address.
+            bool isReference = !typeRef.IsValueType;
+            VariableDefinition? localVar = null;
+
+            if (isReference)
+            {
+                scope.IL.Emit(OpCodes.Newobj,
+                    _assemblyDefinition.MainModule.ImportReference(TypeEmitter.GetDefaultConstructor(typeDef)));
+            }
+            else
+            {
+                localVar = scope.DeclareTemporary(typeRef);
+            }
+
+            foreach (StructField field in structSymbol.Fields)
+            {
+                if (isReference)
+                {
+                    scope.IL.Emit(OpCodes.Dup);
+                }
+                else
+                {
+                    scope.IL.Emit(OpCodes.Ldloca, localVar);
+                }
+
+                int fieldIndex = structSymbol.Fields.IndexOf(field);
+                BoundExpression fieldValue = node.FieldValues[fieldIndex];
+                EmitExpression(scope, fieldValue);
+
+                TypeReference fieldType = GetTypeReference(field.Type);
+
+                // Box only when storing a value type into an `any` field, which is
+                // System.Object at the IL level. The condition here used to be inverted —
+                // `field.Type != any && !fieldType.IsValueType` — which boxed *reference* types
+                // into non-`any` fields, emitting `box string` and `box Object[]`.
+                if (field.Type == TypeSymbol.Any && GetTypeReference(fieldValue.Type).IsValueType)
+                {
+                    scope.IL.Emit(OpCodes.Box, GetTypeReference(fieldValue.Type));
+                }
+
+                FieldReference fieldRef = new FieldReference(field.Name, fieldType);
+                fieldRef.DeclaringType = typeRef;
+                scope.IL.Emit(OpCodes.Stfld, fieldRef);
+            }
+
+            // The reference is already on the stack, left there by `newobj` and preserved by the
+            // `dup` before each field store.
+            if (!isReference)
+            {
+                scope.IL.Emit(OpCodes.Ldloc, localVar);
+            }
+        }
+
+        private void EmitSyntheticMainMethod(BoundProgram program)
+        {
+            // Find the __UserMain function
+            FunctionSymbol? userMainFunction = program.Functions.Keys.FirstOrDefault(f => f.Name == SyntheticNames.UserMain);
+            if (userMainFunction is null)
+            {
+                return;
+            }
+
+            TypeReference voidType = GetTypeReference(TypeSymbol.Void);
+            TypeReference? stringType = ResolveType("System.String");
+            ArrayType? stringArrayType = stringType?.MakeArrayType();
+
+            // Create __Main(string[] args) method
+            MethodDefinition mainMethod = new MethodDefinition(SyntheticNames.Main,
+                CecilMethodAttributes.Static | CecilMethodAttributes.Public,
+                voidType);
+
+            // Add string[] args parameter
+            mainMethod.Parameters.Add(new ParameterDefinition("args",
+                CecilParameterAttributes.None,
+                stringArrayType));
+
+            MethodBodyScope scope = new MethodBodyScope(mainMethod);
+
+            // 1. Start the runtime's output buffer
+            scope.IL.Emit(OpCodes.Call, _outputInitMethod);
+
+            // 2. Run global initializers, so every global is ready before user code runs
+            FunctionSymbol? globalsInitFunction = program.Functions.Keys.FirstOrDefault(f => f.Name == SyntheticNames.GlobalsInit);
+            if (globalsInitFunction is not null)
+            {
+                scope.IL.Emit(OpCodes.Call, _methods[globalsInitFunction]);
+            }
+
+            // 3. Prepare to call __UserMain
+            // If __UserMain expects args, pass the string[] directly
+            // If __UserMain takes no args, don't pass anything
+
+            if (userMainFunction.Parameters.Any())
+            {
+                // __UserMain expects array<string> parameter - pass args directly
+                // (string[] from CLR maps directly to array<string> in ProLang IL)
+                scope.IL.Emit(OpCodes.Ldarg_0);  // Load args parameter
+                scope.IL.Emit(OpCodes.Call, _methods[userMainFunction]);
+            }
+            else
+            {
+                // __UserMain takes no parameters - just call it
+                scope.IL.Emit(OpCodes.Call, _methods[userMainFunction]);
+            }
+
+            // 4. Call __FlushOutput() to print accumulated output
+            scope.IL.Emit(OpCodes.Call, _outputFlushMethod);
+
+            // 5. Return void
+            scope.IL.Emit(OpCodes.Ret);
+
+            mainMethod.Body.OptimizeMacros();
+            ProgramType.Methods.Add(mainMethod);
+
+            if (program.MainFunction is not null)
+            {
+                _methods[program.MainFunction] = mainMethod;
+            }
+        }
+
+        private void EmitUnaryExpression(MethodBodyScope scope, BoundUnaryExpression node)
+        {
+            EmitExpression(scope, node.Operand);
+
+            if (node.Op.Kind == BoundUnaryOperatorKind.Identity)
+            {
+                //do nothing
+            }
+            else if (node.Op.Kind == BoundUnaryOperatorKind.Negation)
+            {
+                scope.IL.Emit(OpCodes.Neg);
+            }
+            else if (node.Op.Kind == BoundUnaryOperatorKind.LogicalNegation)
+            {
+                scope.IL.Emit(OpCodes.Ldc_I4_0);
+                scope.IL.Emit(OpCodes.Ceq);
+            }
+            else
+            {
+                throw new Exception($"Unexpected unary operator {node.Op.Kind}");
+            }
+        }
+
+        private void EmitVariableDeclaration(MethodBodyScope scope, BoundVariableDeclaration node)
+        {
+            // A `global` has static storage declared once for the whole assembly; only its
+            // initializer runs here, storing into the field rather than a local.
+            if (node.Variable is GlobalVariableSymbol)
+            {
+                EmitExpression(scope, node.Initializer);
+                scope.IL.Emit(OpCodes.Stsfld, MakeGlobalFieldReference(node.Variable));
+                return;
+            }
+
+            TypeReference typeReference = GetTypeReference(node.Variable.Type);
+
+            VariableDefinition variableDefinition = scope.DeclareLocal(node.Variable, typeReference);
+
+            // Only a value type needs zeroing here. A class local is assigned the reference the
+            // initializer produces, and `initobj` on one would merely null the slot first.
+            if (node.Variable.Type is StructSymbol && typeReference.IsValueType)
+            {
+                scope.IL.Emit(OpCodes.Ldloca, variableDefinition);
+                scope.IL.Emit(OpCodes.Initobj, typeReference);
+            }
+
+            EmitExpression(scope, node.Initializer);
+
+            if (node.Variable.Type == TypeSymbol.Any && typeReference.IsValueType)
+            {
+                scope.IL.Emit(OpCodes.Box, typeReference);
+            }
+
+            scope.IL.Emit(OpCodes.Stloc, variableDefinition);
+        }
+
+        private void EmitVariableExpression(MethodBodyScope scope, BoundVariableExpression node)
+        {
+            if (node.Variable is ParameterSymbol parameter)
+            {
+                scope.IL.Emit(OpCodes.Ldarg, scope.Method.Parameters[parameter.Ordinal]);
+            }
+            else if (node.Variable is GlobalVariableSymbol)
+            {
+                scope.IL.Emit(OpCodes.Ldsfld, MakeGlobalFieldReference(node.Variable));
+            }
+            else
+            {
+                VariableDefinition variableDefinition = scope.GetLocal(node.Variable);
+
+                scope.IL.Emit(OpCodes.Ldloc, variableDefinition);
+            }
+        }
+
+        /// <inheritdoc cref="ReferenceResolver.GetRequiredType"/>
+        private TypeReference GetCachedType(string metaDataName) => _references.GetRequiredType(metaDataName);
+
+        /// <inheritdoc cref="ReferenceResolver.GetGenericMethod"/>
+        private MethodReference GetGenericMethod(TypeReference type, string methodName, int parameterCount) =>
+            _references.GetGenericMethod(type, methodName, parameterCount);
+
+        /// <inheritdoc cref="TypeEmitter.GetReference"/>
+        private TypeReference GetTypeReference(TypeSymbol type) => _types.GetReference(type);
+
+        /// <summary>
+        /// Whether <paramref name="type"/> is emitted as a value type, and so needs boxing to
+        /// reach anything typed <see cref="object"/>.
+        /// </summary>
+        /// <remarks>
+        /// The test is on the emitted Cecil type rather than on a list of ProLang type names.
+        /// An enumerated list cannot know about types that come from .NET — a
+        /// <c>DotNetTypeSymbol</c> for <c>System.Guid</c> is a value type and must be boxed,
+        /// but one for <c>StringBuilder</c> must not be.
+        /// </remarks>
+        private bool IsEmittedAsValueType(TypeSymbol type) => GetTypeReference(type).IsValueType;
+
+        private static bool IsNumericType(TypeSymbol type) =>
+            type == TypeSymbol.Int || type == TypeSymbol.Int8 || type == TypeSymbol.Int16 || type == TypeSymbol.Int64 ||
+            type == TypeSymbol.UInt8 || type == TypeSymbol.UInt16 || type == TypeSymbol.UInt32 || type == TypeSymbol.UInt64 ||
+            type == TypeSymbol.Float32 || type == TypeSymbol.Float64 || type == TypeSymbol.Float ||
+            type == TypeSymbol.Char;
+
+        /// <summary>
         /// Whether an array element needs the typed <c>ldelem</c>/<c>stelem</c> form.
         /// </summary>
         /// <remarks>
@@ -990,308 +1610,135 @@ namespace ProLang.Compiler
             }
         }
 
-        private void EmitConversionExpression(MethodBodyScope scope, BoundConversionExpression node)
+        /// <summary>Builds a reference to a field of a ProLang struct.</summary>
+        private FieldReference MakeFieldReference(TypeSymbol ownerType, string fieldName, TypeSymbol fieldType)
         {
-            EmitExpression(scope, node.Expression);
+            TypeDefinition typeDefinition = ResolveStructDefinition((StructSymbol)ownerType);
 
-            var fromType = node.Expression.Type;
-            var toType = node.Type;
-
-            if (toType == TypeSymbol.String)
+            return new FieldReference(fieldName, GetTypeReference(fieldType))
             {
-                EmitStringConversion(scope, fromType);
-            }
-            else if (fromType == TypeSymbol.Any || toType == TypeSymbol.Any)
-            {
-                if (toType == TypeSymbol.Any && IsEmittedAsValueType(fromType))
-                    scope.IL.Emit(OpCodes.Box, GetTypeReference(fromType));
-                else if (fromType == TypeSymbol.Any && IsEmittedAsValueType(toType))
-                    scope.IL.Emit(OpCodes.Unbox_Any, GetTypeReference(toType));
-            }
-            else if (IsNumericType(fromType) && IsNumericType(toType))
-            {
-                scope.IL.Emit(NumericConvOpCode(toType));
-            }
+                DeclaringType = _assemblyDefinition.MainModule.ImportReference(typeDefinition),
+            };
         }
 
-        /// <summary>
-        /// Converts the value on top of the stack to a string, without boxing where possible.
-        /// </summary>
-        /// <remarks>
-        /// <para>
-        /// <c>string(x)</c> used to compile to <c>box</c> plus a virtual
-        /// <c>Object::ToString()</c>, allocating once per conversion. That was 72% of all boxing
-        /// in the compiled corpus and a per-iteration allocation in any loop that formats a
-        /// number, even though the operand's type is statically known right here.
-        /// </para>
-        /// <para>
-        /// Each overload calls the same <c>ToString()</c> the virtual dispatch would have
-        /// reached, so the resulting text is unchanged.
-        /// </para>
-        /// </remarks>
-        private void EmitStringConversion(MethodBodyScope scope, TypeSymbol fromType)
+        /// <summary>Builds a reference to the static field backing a <c>global</c>.</summary>
+        private FieldReference MakeGlobalFieldReference(VariableSymbol variable)
         {
-            if (fromType == TypeSymbol.String)
+            FieldDefinition field = _globalFields[variable];
+
+            return new FieldReference(field.Name, field.FieldType)
             {
-                return;
-            }
-
-            var parameterType = RuntimeOverloads.ParameterTypeFor(fromType);
-
-            // A struct or anything else without a dedicated overload still goes through object.
-            if (parameterType == null)
-            {
-                if (IsEmittedAsValueType(fromType))
-                {
-                    scope.IL.Emit(OpCodes.Box, GetTypeReference(fromType));
-                }
-
-                parameterType = "System.Object";
-            }
-
-            var from = ResolveMethod(RuntimeLibrary.StringOps, "From", [parameterType]);
-
-            if (from == null)
-            {
-                // ResolveMethod reported the failure; emitting a partial sequence here would
-                // leave the operand stranded on the stack.
-                return;
-            }
-
-            scope.IL.Emit(OpCodes.Call, from);
+                DeclaringType = ProgramType,
+            };
         }
 
         private static OpCode NumericConvOpCode(TypeSymbol to)
         {
-            if (to == TypeSymbol.Int8)   return OpCodes.Conv_I1;
-            if (to == TypeSymbol.Int16)  return OpCodes.Conv_I2;
-            if (to == TypeSymbol.Int)    return OpCodes.Conv_I4;
-            if (to == TypeSymbol.Int64)  return OpCodes.Conv_I8;
-            if (to == TypeSymbol.UInt8)  return OpCodes.Conv_U1;
-            if (to == TypeSymbol.UInt16) return OpCodes.Conv_U2;
-            if (to == TypeSymbol.Char)   return OpCodes.Conv_U2;
-            if (to == TypeSymbol.UInt32)  return OpCodes.Conv_U4;
-            if (to == TypeSymbol.UInt64)  return OpCodes.Conv_U8;
-            if (to == TypeSymbol.Float32) return OpCodes.Conv_R4;
-            if (to == TypeSymbol.Float64 || to == TypeSymbol.Float) return OpCodes.Conv_R8;
+            if (to == TypeSymbol.Int8)
+            {
+                return OpCodes.Conv_I1;
+            }
+
+            if (to == TypeSymbol.Int16)
+            {
+                return OpCodes.Conv_I2;
+            }
+
+            if (to == TypeSymbol.Int)
+            {
+                return OpCodes.Conv_I4;
+            }
+
+            if (to == TypeSymbol.Int64)
+            {
+                return OpCodes.Conv_I8;
+            }
+
+            if (to == TypeSymbol.UInt8)
+            {
+                return OpCodes.Conv_U1;
+            }
+
+            if (to == TypeSymbol.UInt16)
+            {
+                return OpCodes.Conv_U2;
+            }
+
+            if (to == TypeSymbol.Char)
+            {
+                return OpCodes.Conv_U2;
+            }
+
+            if (to == TypeSymbol.UInt32)
+            {
+                return OpCodes.Conv_U4;
+            }
+
+            if (to == TypeSymbol.UInt64)
+            {
+                return OpCodes.Conv_U8;
+            }
+
+            if (to == TypeSymbol.Float32)
+            {
+                return OpCodes.Conv_R4;
+            }
+
+            if (to == TypeSymbol.Float64 || to == TypeSymbol.Float)
+            {
+                return OpCodes.Conv_R8;
+            }
+
             return OpCodes.Nop;
         }
 
-        private static bool IsNumericType(TypeSymbol type) =>
-            type == TypeSymbol.Int    || type == TypeSymbol.Int8   || type == TypeSymbol.Int16  || type == TypeSymbol.Int64  ||
-            type == TypeSymbol.UInt8  || type == TypeSymbol.UInt16 || type == TypeSymbol.UInt32 || type == TypeSymbol.UInt64 ||
-            type == TypeSymbol.Float32 || type == TypeSymbol.Float64 || type == TypeSymbol.Float ||
-            type == TypeSymbol.Char;
+        /// <inheritdoc cref="ReferenceResolver.ResolveMethod"/>
+        private MethodReference? ResolveMethod(string typeName, string methodName, string[] parameterTypeNames) =>
+            _references.ResolveMethod(typeName, methodName, parameterTypeNames);
 
         /// <summary>
-        /// Whether <paramref name="type"/> is emitted as a value type, and so needs boxing to
-        /// reach anything typed <see cref="object"/>.
+        /// Resolves the output-buffering entry points in <c>ProLang.Runtime</c>.
         /// </summary>
         /// <remarks>
-        /// The test is on the emitted Cecil type rather than on a list of ProLang type names.
-        /// An enumerated list cannot know about types that come from .NET — a
-        /// <c>DotNetTypeSymbol</c> for <c>System.Guid</c> is a value type and must be boxed,
-        /// but one for <c>StringBuilder</c> must not be.
-        /// </remarks>
-        private bool IsEmittedAsValueType(TypeSymbol type) => GetTypeReference(type).IsValueType;
-
-        private void EmitCastExpression(MethodBodyScope scope, BoundCastExpression node)
-        {
-            EmitExpression(scope, node.Expression);
-
-            var targetType = node.TargetType;
-
-            // Safe casting from 'any' type to target type
-            if (targetType == TypeSymbol.Int || targetType == TypeSymbol.Bool || targetType == TypeSymbol.Char)
-            {
-                // Unbox from object to value type - throws InvalidCastException if type mismatch
-                scope.IL.Emit(OpCodes.Unbox_Any, GetTypeReference(targetType));
-            }
-            else if (targetType == TypeSymbol.String)
-            {
-                // Cast to string - value is already object
-                scope.IL.Emit(OpCodes.Isinst, GetTypeReference(targetType));
-            }
-            else if (targetType.Name == "array" || targetType.Name == "map")
-            {
-                // For collection types, just cast with isinst (reference types)
-                scope.IL.Emit(OpCodes.Isinst, GetTypeReference(targetType));
-            }
-            else
-            {
-                // For other types (structs, etc.), use isinst
-                scope.IL.Emit(OpCodes.Isinst, GetTypeReference(targetType));
-            }
-        }
-
-        /// <summary>
-        /// Emits a call: arguments first, then dispatch on what kind of function is being called.
-        /// </summary>
-        /// <remarks>
-        /// Three kinds of callee, checked in order of specificity:
-        /// a builtin with a dedicated IL sequence (see <see cref="IntrinsicRegistry"/>), an
-        /// interop symbol backed by reflection, or an ordinary user function emitted into this
-        /// same assembly.
-        /// </remarks>
-        private void EmitCallExpression(MethodBodyScope scope, BoundCallExpression node)
-        {
-            // print() is handled before its argument is emitted, because choosing a non-boxing
-            // overload means emitting the argument's *underlying* value rather than the
-            // converted-to-any one the binder produced.
-            if (node.Function == BuiltInFunctions.Print)
-            {
-                EmitPrint(scope, node.Arguments[0]);
-                return;
-            }
-
-            foreach (var argument in node.Arguments)
-            {
-                EmitExpression(scope, argument);
-            }
-
-            if (IntrinsicRegistry.TryGet(node.Function, out var intrinsic))
-            {
-                intrinsic.Emit(new IntrinsicContext(scope, _references, _diagnostics, GetTypeReference));
-                return;
-            }
-
-            switch (node.Function)
-            {
-                // An enum member is a compile-time constant; there is nothing to call.
-                case DotNetEnumConstantSymbol enumConstant:
-                    scope.IL.Emit(OpCodes.Ldc_I4, enumConstant.Value);
-                    return;
-
-                case DotNetFunctionSymbol dotNetFunction:
-                    _interop.EmitCall(scope.IL, dotNetFunction);
-                    return;
-
-                default:
-                    scope.IL.Emit(OpCodes.Call, _methods[node.Function]);
-                    return;
-            }
-        }
-
-        /// <summary>
-        /// Emits a function used as a value, as a delegate over a null target.
-        /// </summary>
-        /// <remarks>
-        /// <c>ldnull</c> is the delegate's target, and it is what makes function values free of a
-        /// garbage collector's involvement in the C and PSP backends: nothing is captured, so there
-        /// is no object for the delegate to keep alive. Every referenced function is a static
-        /// method already in <c>_methods</c>, because methods are declared in a pass before any
-        /// body is emitted.
-        /// </remarks>
-        private void EmitFunctionReference(MethodBodyScope scope, BoundFunctionReference node)
-        {
-            var delegateType = GetTypeReference(node.Type);
-            var constructor = _references.GetGenericMethod(delegateType, ".ctor", 2);
-
-            scope.IL.Emit(OpCodes.Ldnull);
-            scope.IL.Emit(OpCodes.Ldftn, _methods[node.Function]);
-            scope.IL.Emit(OpCodes.Newobj, constructor);
-        }
-
-        /// <summary>
-        /// Emits a call through a function value: push the delegate, push the arguments, then
-        /// <c>Invoke</c>.
-        /// </summary>
-        private void EmitIndirectCallExpression(MethodBodyScope scope, BoundIndirectCallExpression node)
-        {
-            EmitExpression(scope, node.Target);
-
-            foreach (var argument in node.Arguments)
-            {
-                EmitExpression(scope, argument);
-            }
-
-            var delegateType = GetTypeReference(node.FunctionType);
-            var invoke = _references.GetGenericMethod(delegateType, "Invoke", node.Arguments.Length);
-
-            scope.IL.Emit(OpCodes.Callvirt, invoke);
-        }
-
-
-        /// <summary>
-        /// Emits a <c>print</c> call, choosing an overload that does not box.
-        /// </summary>
-        /// <remarks>
+        /// These were three methods and a <c>StringBuilder</c> field synthesised into every
+        /// compiled assembly as hand-written IL. They are now ordinary C# in
+        /// <see cref="RuntimeLibrary.Output"/>, and all this has to do is find them.
         /// <para>
-        /// <c>print</c> declares its parameter as <c>any</c>, so the binder wraps every argument
-        /// in a conversion to <see cref="object"/>. Emitting that conversion literally boxes each
-        /// value. Looking through it recovers the static type, which was never actually lost, and
-        /// lets a typed <c>Output.Write</c> overload take the value directly.
-        /// </para>
-        /// <para>
-        /// This mirrors what the C backend has always done — see <c>CEmitter.UnwrapAny</c>, whose
-        /// comment describes the same insight.
+        /// A failure to resolve reports a diagnostic through <see cref="ReferenceResolver"/>,
+        /// which stops the assembly being written — a program whose <c>print()</c> calls emit
+        /// nothing would otherwise silently produce no output.
         /// </para>
         /// </remarks>
-        private void EmitPrint(MethodBodyScope scope, BoundExpression argument)
+        private void ResolveOutputHelpers()
         {
-            if (_outputAppendMethod == null)
-            {
-                throw new InvalidOperationException(
-                    "Output infrastructure must be resolved before any call to print().");
-            }
-
-            var value = RuntimeOverloads.UnwrapConversionToAny(argument);
-            var parameterType = RuntimeOverloads.ParameterTypeFor(value.Type);
-
-            if (parameterType == null)
-            {
-                // No typed overload — emit the original argument, boxing included, and take the
-                // object overload resolved during setup.
-                EmitExpression(scope, argument);
-                scope.IL.Emit(OpCodes.Call, _outputAppendMethod);
-
-                return;
-            }
-
-            var write = ResolveMethod(RuntimeLibrary.Output, "Write", [parameterType]);
-
-            if (write == null)
+            if (_outputInfrastructureGenerated)
             {
                 return;
             }
 
-            EmitExpression(scope, value);
-            scope.IL.Emit(OpCodes.Call, write);
+            _outputInitMethod = ResolveMethod(RuntimeLibrary.Output, "Initialize", []);
+            _outputAppendMethod = ResolveMethod(RuntimeLibrary.Output, "Write", ["System.Object"]);
+            _outputFlushMethod = ResolveMethod(RuntimeLibrary.Output, "Flush", []);
+
+            _outputInfrastructureGenerated = true;
         }
 
         /// <summary>
-        /// Boxes the value just emitted if <c>String.Concat(object, object)</c> would otherwise
-        /// receive an unboxed value type.
+        /// The emitted definition for a struct, emitting it first if it has not been seen.
         /// </summary>
         /// <remarks>
-        /// The test is on the emitted Cecil type rather than an enumerated list of ProLang types.
-        /// The previous version listed only <c>any</c>, <c>int</c>, and <c>bool</c>, so
-        /// <c>"x" + someInt64</c> — and equally <c>float64</c>, <c>uint8</c>, or any struct —
-        /// passed a raw value where a reference was required, producing IL that fails
-        /// verification. Strings are already references and must not be boxed.
+        /// A field access or struct creation can be the first thing that mentions a
+        /// monomorphised generic struct, since those are not in <c>BoundProgram.StructTypes</c>.
+        /// This used to be an unguarded dictionary indexer, which threw
+        /// <see cref="KeyNotFoundException"/> instead of emitting the missing type.
         /// </remarks>
-        private void CoerceForStringConcat(MethodBodyScope scope, TypeSymbol operandType)
-        {
-            if (operandType == TypeSymbol.String)
-            {
-                return;
-            }
+        private TypeDefinition ResolveStructDefinition(StructSymbol structSymbol) =>
+            _types.TryGetStruct(structSymbol.Name, out TypeDefinition? definition)
+                ? definition
+                : _types.EmitStruct(structSymbol);
 
-            // A statically known type converts to string without boxing, which also lets the
-            // concatenation itself use Concat(string, string) rather than the object overload.
-            if (RuntimeOverloads.ParameterTypeFor(operandType) != null)
-            {
-                EmitStringConversion(scope, operandType);
-                return;
-            }
-
-            var typeReference = GetTypeReference(operandType);
-
-            if (typeReference.IsValueType)
-            {
-                scope.IL.Emit(OpCodes.Box, typeReference);
-            }
-        }
+        /// <inheritdoc cref="ReferenceResolver.ResolveType"/>
+        private TypeReference? ResolveType(string metaDataName) => _references.ResolveType(metaDataName);
 
         /// <summary>
         /// Whether both operands of a string concatenation can be converted to <c>string</c>
@@ -1310,386 +1757,13 @@ namespace ProLang.Compiler
                 ResolveMethod("System.String", "Concat", ["System.String", "System.String"])
                 ?? _stringConcatReference;
 
-        private bool CanConcatAsStrings(BoundBinaryExpression node) =>
-            (node.Left.Type == TypeSymbol.String || RuntimeOverloads.ParameterTypeFor(node.Left.Type) != null)
-            && (node.Right.Type == TypeSymbol.String || RuntimeOverloads.ParameterTypeFor(node.Right.Type) != null);
-
-        private void EmitBinaryExpression(MethodBodyScope scope, BoundBinaryExpression node)
+        /// <summary>Maps the compiler's target kind onto Cecil's.</summary>
+        private static ModuleKind ToModuleKind(EmitTargetKind kind) => kind switch
         {
-            var isStringConcatenation =
-                node.Op.Kind == BoundBinaryOperatorKind.Addition && node.Op.Type == TypeSymbol.String;
-
-            // When both sides can become strings without boxing, each is converted in place and
-            // the concatenation takes Concat(string, string) — no allocation beyond the result.
-            var concatAsStrings = isStringConcatenation && CanConcatAsStrings(node);
-
-            EmitExpression(scope, node.Left);
-            if (isStringConcatenation)
-            {
-                CoerceForStringConcat(scope, node.Left.Type);
-            }
-
-            EmitExpression(scope, node.Right);
-            if (isStringConcatenation)
-            {
-                CoerceForStringConcat(scope, node.Right.Type);
-            }
-
-            if (node.Op.Kind == BoundBinaryOperatorKind.Addition)
-            {
-                if (node.Op.Type == TypeSymbol.String)
-                {
-                    scope.IL.Emit(OpCodes.Call, concatAsStrings ? StringConcatOfStrings() : _stringConcatReference);
-                }
-                else
-                {
-                    scope.IL.Emit(OpCodes.Add);
-                }
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.Subtraction)
-            {
-                scope.IL.Emit(OpCodes.Sub);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.Multiplication)
-            {
-                scope.IL.Emit(OpCodes.Mul);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.Division)
-            {
-                scope.IL.Emit(OpCodes.Div);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.LogicalAnd)
-            {
-                scope.IL.Emit(OpCodes.And);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.LogicalOr)
-            {
-                scope.IL.Emit(OpCodes.Or);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.Equals)
-            {
-                if (node.Left.Type == TypeSymbol.String || node.Right.Type == TypeSymbol.String)
-                {
-                    var eqMethod = ResolveMethod("System.String", "op_Equality", new[] { "System.String", "System.String" });
-                    if (eqMethod != null)
-                        scope.IL.Emit(OpCodes.Call, eqMethod);
-                    else
-                        scope.IL.Emit(OpCodes.Ceq);
-                }
-                else
-                {
-                    scope.IL.Emit(OpCodes.Ceq);
-                }
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.NotEquals)
-            {
-                if (node.Left.Type == TypeSymbol.String || node.Right.Type == TypeSymbol.String)
-                {
-                    var neqMethod = ResolveMethod("System.String", "op_Inequality", new[] { "System.String", "System.String" });
-                    if (neqMethod != null)
-                        scope.IL.Emit(OpCodes.Call, neqMethod);
-                    else
-                    {
-                        scope.IL.Emit(OpCodes.Ceq);
-                        scope.IL.Emit(OpCodes.Ldc_I4_0);
-                        scope.IL.Emit(OpCodes.Ceq);
-                    }
-                }
-                else
-                {
-                    scope.IL.Emit(OpCodes.Ceq);
-                    scope.IL.Emit(OpCodes.Ldc_I4_0);
-                    scope.IL.Emit(OpCodes.Ceq);
-                }
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.LessThan)
-            {
-                scope.IL.Emit(OpCodes.Clt);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.LessEqual)
-            {
-                scope.IL.Emit(OpCodes.Cgt);
-                scope.IL.Emit(OpCodes.Ldc_I4_0);
-                scope.IL.Emit(OpCodes.Ceq);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.GreaterThan)
-            {
-                scope.IL.Emit(OpCodes.Cgt);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.GreaterEqual)
-            {
-                scope.IL.Emit(OpCodes.Clt);
-                scope.IL.Emit(OpCodes.Ldc_I4_0);
-                scope.IL.Emit(OpCodes.Ceq);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.Modulo)
-            {
-                scope.IL.Emit(OpCodes.Rem);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseAnd)
-            {
-                scope.IL.Emit(OpCodes.And);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseOr)
-            {
-                scope.IL.Emit(OpCodes.Or);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseXor)
-            {
-                scope.IL.Emit(OpCodes.Xor);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseLeftShift)
-            {
-                scope.IL.Emit(OpCodes.Shl);
-            }
-            else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseRightShift)
-            {
-                scope.IL.Emit(OpCodes.Shr_Un);
-            }
-            else
-            {
-                throw new Exception($"Unexpected binary operator {node.Op.Kind}");
-            }
-        }
-
-        private void EmitUnaryExpression(MethodBodyScope scope, BoundUnaryExpression node)
-        {
-            EmitExpression(scope, node.Operand);
-
-            if (node.Op.Kind == BoundUnaryOperatorKind.Identity)
-            {
-                //do nothing
-            }
-            else if (node.Op.Kind == BoundUnaryOperatorKind.Negation)
-            {
-                scope.IL.Emit(OpCodes.Neg);
-            }
-            else if (node.Op.Kind == BoundUnaryOperatorKind.LogicalNegation)
-            {
-                scope.IL.Emit(OpCodes.Ldc_I4_0);
-                scope.IL.Emit(OpCodes.Ceq);
-            }
-            else
-            {
-                throw new Exception($"Unexpected unary operator {node.Op.Kind}");
-            }
-        }
-
-        private void EmitAssignmentExpression(MethodBodyScope scope, BoundAssignmentExpression node)
-        {
-            EmitExpression(scope, node.Expression);
-            scope.IL.Emit(OpCodes.Dup);
-
-            if (node.Variable is ParameterSymbol parameter)
-            {
-                scope.IL.Emit(OpCodes.Starg, scope.Method.Parameters[parameter.Ordinal]);
-            }
-            else if (node.Variable is GlobalVariableSymbol)
-            {
-                scope.IL.Emit(OpCodes.Stsfld, MakeGlobalFieldReference(node.Variable));
-            }
-            else
-            {
-                var variableDefinition = scope.GetLocal(node.Variable);
-                scope.IL.Emit(OpCodes.Stloc, variableDefinition);
-            }
-        }
-
-        private void EmitVariableExpression(MethodBodyScope scope, BoundVariableExpression node)
-        {
-            if (node.Variable is ParameterSymbol parameter)
-            {
-                scope.IL.Emit(OpCodes.Ldarg, scope.Method.Parameters[parameter.Ordinal]);
-            }
-            else if (node.Variable is GlobalVariableSymbol)
-            {
-                scope.IL.Emit(OpCodes.Ldsfld, MakeGlobalFieldReference(node.Variable));
-            }
-            else
-            {
-                var variableDefinition = scope.GetLocal(node.Variable);
-
-                scope.IL.Emit(OpCodes.Ldloc, variableDefinition);
-            }
-        }
-
-        /// <summary>Builds a reference to the static field backing a <c>global</c>.</summary>
-        private FieldReference MakeGlobalFieldReference(VariableSymbol variable)
-        {
-            var field = _globalFields[variable];
-
-            return new FieldReference(field.Name, field.FieldType)
-            {
-                DeclaringType = _typeDefinition,
-            };
-        }
-
-        private void EmitLiteralExpression(MethodBodyScope scope, BoundLiteralExpression node)
-        {
-            if (node.Type == TypeSymbol.Bool)
-            {
-                var value = (bool)node.Value;
-
-                var instruction = value ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0;
-
-                scope.IL.Emit(instruction);
-            }
-            else if (node.Type == TypeSymbol.Int
-            || node.Type == TypeSymbol.UInt32
-            || node.Type == TypeSymbol.Int16
-            || node.Type == TypeSymbol.UInt16
-            || node.Type == TypeSymbol.UInt8
-            || node.Type == TypeSymbol.Char)
-            {
-                // A char rides the stack in int32 form, as everything narrower than int32 does.
-                var value = node.Value is char ch ? ch : Convert.ToInt32(node.Value);
-
-                scope.IL.Emit(OpCodes.Ldc_I4, value);
-            }
-            else if (node.Type == TypeSymbol.Int8)//Chosen the more efficient instruction
-            {
-                var value = (sbyte)node.Value;
-
-                scope.IL.Emit(OpCodes.Ldc_I4_S, value);
-            }
-            else if (node.Type == TypeSymbol.Int64
-            || node.Type == TypeSymbol.UInt64)
-            {
-                var value = (long)node.Value;
-
-                scope.IL.Emit(OpCodes.Ldc_I8, value);
-            }
-            else if (node.Type == TypeSymbol.Float32)
-            {
-                scope.IL.Emit(OpCodes.Ldc_R4, (float)node.Value);
-            }
-            else if (node.Type == TypeSymbol.Float64 || node.Type == TypeSymbol.Float)
-            {
-                scope.IL.Emit(OpCodes.Ldc_R8, (double)node.Value);
-            }
-            else if (node.Type == TypeSymbol.String)
-            {
-                var value = (string)node.Value;
-
-                scope.IL.Emit(OpCodes.Ldstr, value);
-            }
-            else
-            {
-                throw new NotImplementedException($"Unexpected literal type: {node.Type}");
-            }
-        }
-
-        private void EmitStructCreationExpression(MethodBodyScope scope, BoundStructCreationExpression node)
-        {
-            var structSymbol = node.StructType;
-            var typeDef = ResolveStructDefinition(structSymbol);
-            var typeRef = _assemblyDefinition.MainModule.ImportReference(typeDef);
-
-            // A class is allocated and initialised through the reference on the stack; a struct is
-            // built in place in a temporary, because a value type has no allocation to speak of and
-            // `stfld` needs its address.
-            var isReference = !typeRef.IsValueType;
-            VariableDefinition? localVar = null;
-
-            if (isReference)
-            {
-                scope.IL.Emit(OpCodes.Newobj,
-                    _assemblyDefinition.MainModule.ImportReference(TypeEmitter.GetDefaultConstructor(typeDef)));
-            }
-            else
-            {
-                localVar = scope.DeclareTemporary(typeRef);
-            }
-
-            foreach (var field in structSymbol.Fields)
-            {
-                if (isReference)
-                {
-                    scope.IL.Emit(OpCodes.Dup);
-                }
-                else
-                {
-                    scope.IL.Emit(OpCodes.Ldloca, localVar);
-                }
-
-                var fieldIndex = structSymbol.Fields.IndexOf(field);
-                var fieldValue = node.FieldValues[fieldIndex];
-                EmitExpression(scope, fieldValue);
-
-                var fieldType = GetTypeReference(field.Type);
-
-                // Box only when storing a value type into an `any` field, which is
-                // System.Object at the IL level. The condition here used to be inverted —
-                // `field.Type != any && !fieldType.IsValueType` — which boxed *reference* types
-                // into non-`any` fields, emitting `box string` and `box Object[]`.
-                if (field.Type == TypeSymbol.Any && GetTypeReference(fieldValue.Type).IsValueType)
-                {
-                    scope.IL.Emit(OpCodes.Box, GetTypeReference(fieldValue.Type));
-                }
-
-                var fieldRef = new FieldReference(field.Name, fieldType);
-                fieldRef.DeclaringType = typeRef;
-                scope.IL.Emit(OpCodes.Stfld, fieldRef);
-            }
-
-            // The reference is already on the stack, left there by `newobj` and preserved by the
-            // `dup` before each field store.
-            if (!isReference)
-            {
-                scope.IL.Emit(OpCodes.Ldloc, localVar);
-            }
-        }
-
-        private void EmitFieldAccessExpression(MethodBodyScope scope, BoundFieldAccessExpression node)
-        {
-            EmitExpression(scope, node.Expression);
-
-            var structSymbol = (StructSymbol)node.Expression.Type;
-            var typeDef = ResolveStructDefinition(structSymbol);
-            var typeRef = _assemblyDefinition.MainModule.ImportReference(typeDef);
-            var fieldType = GetTypeReference(node.Field.Type);
-            var fieldRef = new FieldReference(node.FieldName, fieldType);
-            fieldRef.DeclaringType = typeRef;
-
-            scope.IL.Emit(OpCodes.Ldfld, fieldRef);
-
-            if (node.Type == TypeSymbol.Any && fieldType.IsValueType)
-            {
-                scope.IL.Emit(OpCodes.Box, fieldType);
-            }
-        }
-
-        private void EmitFieldAssignmentExpression(MethodBodyScope scope, BoundFieldAssignmentExpression node)
-        {
-            var structSymbol = (StructSymbol)node.Expression.Type;
-            var typeDef = ResolveStructDefinition(structSymbol);
-            var typeRef = _assemblyDefinition.MainModule.ImportReference(typeDef);
-            var fieldType = GetTypeReference(node.Field.Type);
-            var fieldRef = new FieldReference(node.FieldName, fieldType);
-            fieldRef.DeclaringType = typeRef;
-
-            // A struct is a value type, so the receiver has to be an *address*. Pushing it by
-            // value and storing into that — which is what this did for everything except a bare
-            // local or parameter — writes into a copy on the evaluation stack that is then
-            // thrown away. `arr[i].f = x` and `a.b.c = x` both compiled and silently did nothing.
-            if (!TryEmitStructAddress(scope, node.Expression))
-            {
-                _diagnostics.ReportCannotAssignToTemporaryStructField(node.FieldName);
-                return;
-            }
-
-            EmitExpression(scope, node.Value);
-
-            // The assignment is an expression, so the assigned value has to be left behind. It is
-            // stashed rather than duplicated under the address, because stfld wants the value on
-            // top of the receiver and a dup would put it in the wrong order.
-            scope.IL.Emit(OpCodes.Dup);
-            var assignedValue = scope.DeclareTemporary(fieldType);
-            scope.IL.Emit(OpCodes.Stloc, assignedValue);
-
-            scope.IL.Emit(OpCodes.Stfld, fieldRef);
-            scope.IL.Emit(OpCodes.Ldloc, assignedValue);
-        }
+            EmitTargetKind.ConsoleApplication => ModuleKind.Console,
+            EmitTargetKind.WindowsApplication => ModuleKind.Windows,
+            _ => ModuleKind.Dll,
+        };
 
         /// <summary>
         /// Pushes a receiver that <c>stfld</c> can store through.
@@ -1744,7 +1818,7 @@ namespace ProLang.Compiler
                 // ldelema yields the address of the element in the array itself, so the write
                 // lands in the array rather than in a copy of the element.
                 case BoundIndexExpression index when index.Expression.Type.Name == "array":
-                    var elementType = index.Expression.Type.TypeArguments.Length > 0
+                    TypeReference elementType = index.Expression.Type.TypeArguments.Length > 0
                         ? GetTypeReference(index.Expression.Type.TypeArguments[0])
                         : GetCachedType("System.Object");
 
@@ -1767,15 +1841,32 @@ namespace ProLang.Compiler
             }
         }
 
-        /// <summary>Builds a reference to a field of a ProLang struct.</summary>
-        private FieldReference MakeFieldReference(TypeSymbol ownerType, string fieldName, TypeSymbol fieldType)
+        /// <summary>
+        /// Writes the <c>.runtimeconfig.json</c> that lets <c>dotnet &lt;output&gt;.dll</c> resolve a
+        /// shared framework. A null path means the caller does not want one (stream emit).
+        /// </summary>
+        private void WriteRuntimeConfig(string? runtimeConfigPath)
         {
-            var typeDefinition = ResolveStructDefinition((StructSymbol)ownerType);
-
-            return new FieldReference(fieldName, GetTypeReference(fieldType))
+            if (runtimeConfigPath is null)
             {
-                DeclaringType = _assemblyDefinition.MainModule.ImportReference(typeDefinition),
-            };
+                return;
+            }
+
+            string runtimeConfig = $$"""
+                {
+                  "runtimeOptions": {
+                    "tfm": "net10.0",
+                    "framework": {
+                      "name": "{{_options.FrameworkName}}",
+                      "version": "{{_options.FrameworkVersion}}"
+                    }
+                  }
+                }
+                """;
+            File.WriteAllText(runtimeConfigPath, runtimeConfig);
         }
+
+        #endregion
+
     }
 }

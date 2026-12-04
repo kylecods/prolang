@@ -1,48 +1,78 @@
-﻿using System.Collections;
+using System.Collections;
 using System.Collections.Immutable;
 
-namespace ProLang.Syntax;
-
-public abstract class SeparatedSyntaxList
+namespace ProLang.Syntax
 {
-    public abstract ImmutableArray<SyntaxNode> GetWithSeparators();
-}
-
-public sealed class SeparatedSyntaxList<T> : SeparatedSyntaxList, IEnumerable<T>
-where T : SyntaxNode
-{
-    private readonly ImmutableArray<SyntaxNode> _nodeAndSeparators;
-    public SeparatedSyntaxList(ImmutableArray<SyntaxNode> nodeAndSeparators)
+    public abstract class SeparatedSyntaxList
     {
-        _nodeAndSeparators = nodeAndSeparators;
+
+        #region Public Methods
+
+        public abstract ImmutableArray<SyntaxNode> GetWithSeparators();
+
+        #endregion
+
     }
 
-    public int Count => (_nodeAndSeparators.Length + 1) / 2;
-
-    public T this[int index] => (T)_nodeAndSeparators[index * 2];
-
-    public SyntaxNode? GetSeparator(int index)
+    public sealed class SeparatedSyntaxList<T> : SeparatedSyntaxList, IEnumerable<T>
+    where T : SyntaxNode
     {
-        if (index == Count - 1)
+
+        #region Fields
+
+        private readonly ImmutableArray<SyntaxNode> _nodeAndSeparators;
+
+        #endregion
+
+        #region Properties
+
+        public int Count => (_nodeAndSeparators.Length + 1) / 2;
+
+        public T this[int index] => (T)_nodeAndSeparators[index * 2];
+
+        #endregion
+
+        #region Constructors
+
+        public SeparatedSyntaxList(ImmutableArray<SyntaxNode> nodeAndSeparators)
         {
-            return null;
+            _nodeAndSeparators = nodeAndSeparators;
         }
 
-        return _nodeAndSeparators[index * 2 + 1];
-    }
+        #endregion
 
-    public override ImmutableArray<SyntaxNode> GetWithSeparators() => _nodeAndSeparators;
+        #region Public Methods
 
-    public IEnumerator<T> GetEnumerator()
-    {
-        for (int i = 0; i < Count; i++)
+        public IEnumerator<T> GetEnumerator()
         {
-            yield return this[i];
+            for (int i = 0; i < Count; i++)
+            {
+                yield return this[i];
+            }
         }
-    }
 
-    IEnumerator IEnumerable.GetEnumerator()
-    {
-        return GetEnumerator();
+        public SyntaxNode? GetSeparator(int index)
+        {
+            if (index == Count - 1)
+            {
+                return null;
+            }
+
+            return _nodeAndSeparators[index * 2 + 1];
+        }
+
+        public override ImmutableArray<SyntaxNode> GetWithSeparators() => _nodeAndSeparators;
+
+        #endregion
+
+        #region Private Methods
+
+        IEnumerator IEnumerable.GetEnumerator()
+        {
+            return GetEnumerator();
+        }
+
+        #endregion
+
     }
 }

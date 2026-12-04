@@ -42,14 +42,14 @@ static const INT16 MIN_I16_VALUE = (INT16)0x8000;
 static const INT8  MIN_I8_VALUE  =  (INT8)0x80;
 
 
-#define MIN(A,B) (((A)<(B)) ? (A):(B))
-#define MAX(A,B) (((A)>(B)) ? (A):(B))
+#define MIN(A, B) (((A) < (B)) ? (A) : (B))
+#define MAX(A, B) (((A) > (B)) ? (A) : (B))
 
-#define ClampTop(a,b) MIN(a,b)
-#define ClampBottom(a,b) MAX(a,b)
+#define ClampTop(a, b) MIN(a, b)
+#define ClampBottom(a, b) MAX(a, b)
 
-#define AlignUpPow2(x,p) (((x) + (p) - 1)&~((p) - 1))
-#define AlignDownPow2(x,p) ((x)&~((p) - 1))
+#define AlignUpPow2(x, p) (((x) + (p) - 1) & ~((p) - 1))
+#define AlignDownPow2(x, p) ((x) & ~((p) - 1))
 
 #define KB(x) ((x) << 10)
 #define MB(x) ((x) << 20)
