@@ -1,13 +1,24 @@
-﻿namespace ProLang.Intermediate;
-
-internal class BoundLabelStatement : BoundStatement
+namespace ProLang.Intermediate
 {
-    public BoundLabelStatement(BoundLabel boundLabel)
+    internal class BoundLabelStatement : BoundStatement
     {
-        BoundLabel = boundLabel;
-    }
 
-    public override BoundNodeKind Kind => BoundNodeKind.LabelStatement;
-    
-    public BoundLabel BoundLabel { get; }
+        #region Properties
+
+        public BoundLabel BoundLabel { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.LabelStatement;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundLabelStatement(BoundLabel boundLabel)
+        {
+            BoundLabel = boundLabel;
+        }
+
+        #endregion
+
+    }
 }

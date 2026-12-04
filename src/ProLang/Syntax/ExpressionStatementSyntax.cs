@@ -1,12 +1,24 @@
-﻿namespace ProLang.Syntax;
-
-internal sealed class ExpressionStatementSyntax : StatementSyntax
+namespace ProLang.Syntax
 {
-    public ExpressionStatementSyntax(SyntaxTree syntaxTree, ExpressionSyntax expression) : base(syntaxTree)
+    internal sealed class ExpressionStatementSyntax : StatementSyntax
     {
-        Expression = expression;
-    }
 
-    public ExpressionSyntax Expression { get; }
-    public override SyntaxKind Kind => SyntaxKind.ExpressionStatement;
+        #region Properties
+
+        public ExpressionSyntax Expression { get; }
+
+        public override SyntaxKind Kind => SyntaxKind.ExpressionStatement;
+
+        #endregion
+
+        #region Constructors
+
+        public ExpressionStatementSyntax(SyntaxTree syntaxTree, ExpressionSyntax expression) : base(syntaxTree)
+        {
+            Expression = expression;
+        }
+
+        #endregion
+
+    }
 }

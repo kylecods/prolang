@@ -1,21 +1,33 @@
-﻿namespace ProLang.Syntax;
-
-internal sealed class ParenthesisExpressionSyntax : ExpressionSyntax
+namespace ProLang.Syntax
 {
-    public ParenthesisExpressionSyntax(SyntaxTree syntaxTree,SyntaxToken openParenthesisToken, ExpressionSyntax expression, SyntaxToken closeParenthesisToken)
-     : base(syntaxTree)
+    internal sealed class ParenthesisExpressionSyntax : ExpressionSyntax
     {
-        OpenParenthesisToken = openParenthesisToken;
 
-        Expression = expression;
-        
-        CloseParenthesisToken = closeParenthesisToken;
+        #region Properties
+
+        public override SyntaxKind Kind => SyntaxKind.ParethensisExpression;
+
+        public SyntaxToken OpenParenthesisToken { get; }
+
+        public ExpressionSyntax Expression { get; }
+
+        public SyntaxToken CloseParenthesisToken { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public ParenthesisExpressionSyntax(SyntaxTree syntaxTree, SyntaxToken openParenthesisToken, ExpressionSyntax expression, SyntaxToken closeParenthesisToken)
+         : base(syntaxTree)
+        {
+            OpenParenthesisToken = openParenthesisToken;
+
+            Expression = expression;
+
+            CloseParenthesisToken = closeParenthesisToken;
+        }
+
+        #endregion
+
     }
-
-    public override SyntaxKind Kind => SyntaxKind.ParethensisExpression;
-    
-    public SyntaxToken OpenParenthesisToken { get; }
-    public ExpressionSyntax Expression { get; }
-    public SyntaxToken CloseParenthesisToken { get; }
-    
 }

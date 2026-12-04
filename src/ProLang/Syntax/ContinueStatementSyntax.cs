@@ -1,13 +1,24 @@
-﻿namespace ProLang.Syntax;
-
-internal sealed class ContinueStatementSyntax : StatementSyntax
+namespace ProLang.Syntax
 {
-    public ContinueStatementSyntax(SyntaxTree syntaxTree,SyntaxToken keyword) : base(syntaxTree)
+    internal sealed class ContinueStatementSyntax : StatementSyntax
     {
-        Keyword = keyword;
-    }
 
-    public override SyntaxKind Kind => SyntaxKind.ContinueStatement;
-    
-    public SyntaxToken Keyword { get; }
+        #region Properties
+
+        public override SyntaxKind Kind => SyntaxKind.ContinueStatement;
+
+        public SyntaxToken Keyword { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public ContinueStatementSyntax(SyntaxTree syntaxTree, SyntaxToken keyword) : base(syntaxTree)
+        {
+            Keyword = keyword;
+        }
+
+        #endregion
+
+    }
 }

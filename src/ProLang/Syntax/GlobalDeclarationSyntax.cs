@@ -1,18 +1,29 @@
-﻿using System.Collections.Immutable;
+using System.Collections.Immutable;
 
-namespace ProLang.Syntax;
-
-public sealed class GlobalDeclarationSyntax : SyntaxNode
+namespace ProLang.Syntax
 {
-    public GlobalDeclarationSyntax(SyntaxTree syntaxTree,ImmutableArray<DeclarationSyntax> declarations, SyntaxToken eofToken) : base(syntaxTree)
+    public sealed class GlobalDeclarationSyntax : SyntaxNode
     {
-        Declarations = declarations;
-        EofToken = eofToken;
+
+        #region Properties
+
+        public ImmutableArray<DeclarationSyntax> Declarations { get; }
+
+        public SyntaxToken EofToken { get; }
+
+        public override SyntaxKind Kind => SyntaxKind.GlobalDeclaration;
+
+        #endregion
+
+        #region Constructors
+
+        public GlobalDeclarationSyntax(SyntaxTree syntaxTree, ImmutableArray<DeclarationSyntax> declarations, SyntaxToken eofToken) : base(syntaxTree)
+        {
+            Declarations = declarations;
+            EofToken = eofToken;
+        }
+
+        #endregion
+
     }
-    
-    public ImmutableArray<DeclarationSyntax> Declarations { get; }
-    
-    public SyntaxToken EofToken { get; }
-    
-    public override SyntaxKind Kind => SyntaxKind.GlobalDeclaration;
 }

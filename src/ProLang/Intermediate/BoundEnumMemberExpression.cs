@@ -1,18 +1,31 @@
 using ProLang.Symbols;
 
-namespace ProLang.Intermediate;
-
-internal sealed class BoundEnumMemberExpression : BoundExpression
+namespace ProLang.Intermediate
 {
-    public BoundEnumMemberExpression(EnumSymbol enumType, EnumMember member)
+    internal sealed class BoundEnumMemberExpression : BoundExpression
     {
-        EnumType = enumType;
-        Member = member;
+
+        #region Properties
+
+        public EnumSymbol EnumType { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.BoundEnumMemberExpression;
+
+        public EnumMember Member { get; }
+
+        public override TypeSymbol Type => TypeSymbol.Int;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundEnumMemberExpression(EnumSymbol enumType, EnumMember member)
+        {
+            EnumType = enumType;
+            Member = member;
+        }
+
+        #endregion
+
     }
-
-    public override BoundNodeKind Kind => BoundNodeKind.BoundEnumMemberExpression;
-    public override TypeSymbol Type => TypeSymbol.Int;
-
-    public EnumSymbol EnumType { get; }
-    public EnumMember Member { get; }
 }

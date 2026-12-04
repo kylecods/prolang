@@ -4,9 +4,10 @@
 #include <string.h>
 #include "arena.h"
 
-#define VEC_INIT_T(vec,arena,T) Vec_Init((vec),(arena),sizeof(T),alignof(T))
+#define VEC_INIT_T(vec, arena, T) Vec_Init((vec), (arena), sizeof(T), alignof(T))
 
-typedef struct _vector {
+typedef struct _vector
+{
     void *items;
     UINT64 count;
     UINT64 capacity;
@@ -15,13 +16,20 @@ typedef struct _vector {
     Arena *arena;
 } Vector;
 
-static inline B32 Ensure_Capacity_Vec(Vector *vec) {
-    if (vec->capacity == vec->count) {
+static inline B32 Ensure_Capacity_Vec(Vector *vec)
+{
+    if (vec->capacity == vec->count)
+    {
         UINT64 newCapacity = vec->capacity ? vec->capacity * 2 : 16;
         void *newItems = push_array(vec->arena, void*, newCapacity * vec->itemSize);
-        if (!newItems) return False;
+        if (!newItems)
+        {
+            return False;
+        }
         if (vec->count > 0)
+        {
             __builtin_memcpy(newItems, vec->items, vec->count * vec->itemSize);
+        }
         vec->capacity = newCapacity;
         vec->items = newItems;
         return True;
@@ -29,8 +37,10 @@ static inline B32 Ensure_Capacity_Vec(Vector *vec) {
     return True;
 }
 
-static inline B32 Vec_Push(Vector *vec, const void *item) {
-    if (Ensure_Capacity_Vec(vec)) {
+static inline B32 Vec_Push(Vector *vec, const void *item)
+{
+    if (Ensure_Capacity_Vec(vec))
+    {
         UINT8 *dst = (UINT8*)(vec->items) + (vec->itemSize * vec->count);
         __builtin_memcpy(dst, item, vec->itemSize);
         vec->count++;
@@ -39,13 +49,18 @@ static inline B32 Vec_Push(Vector *vec, const void *item) {
     return False;
 }
 
-static inline void *Vec_Pop(Vector *vec) {
-    if (vec->count == 0) return NULL;
+static inline void *Vec_Pop(Vector *vec)
+{
+    if (vec->count == 0)
+    {
+        return NULL;
+    }
     vec->count--;
     return (UINT8*)vec->items + (vec->itemSize * vec->count);
 }
 
-static inline void Vec_Init(Vector *vec, Arena *arena, UINT64 itemSize, UINT64 itemAlign) {
+static inline void Vec_Init(Vector *vec, Arena *arena, UINT64 itemSize, UINT64 itemAlign)
+{
     vec->arena = arena;
     vec->capacity = 16;
     vec->count = 0;

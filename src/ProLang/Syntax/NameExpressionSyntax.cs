@@ -1,13 +1,24 @@
-﻿namespace ProLang.Syntax;
-
-internal sealed class NameExpressionSyntax : ExpressionSyntax
+namespace ProLang.Syntax
 {
-    public NameExpressionSyntax(SyntaxTree syntaxTree, SyntaxToken identifierToken) : base(syntaxTree)
+    internal sealed class NameExpressionSyntax : ExpressionSyntax
     {
-        IdentifierToken = identifierToken;
-    }
 
-    public override SyntaxKind Kind => SyntaxKind.NameExpression;
-    
-    public SyntaxToken IdentifierToken { get; }
+        #region Properties
+
+        public override SyntaxKind Kind => SyntaxKind.NameExpression;
+
+        public SyntaxToken IdentifierToken { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public NameExpressionSyntax(SyntaxTree syntaxTree, SyntaxToken identifierToken) : base(syntaxTree)
+        {
+            IdentifierToken = identifierToken;
+        }
+
+        #endregion
+
+    }
 }

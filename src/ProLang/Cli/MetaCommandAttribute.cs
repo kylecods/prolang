@@ -1,30 +1,35 @@
-﻿using System.Reflection;
+using System.Reflection;
 
 namespace ProLang.Cli
 {
-    [AttributeUsage(AttributeTargets.Method,AllowMultiple =false)]
+    [AttributeUsage(AttributeTargets.Method, AllowMultiple = false)]
     internal class MetaCommandAttribute : Attribute
     {
-        public MetaCommandAttribute(string name,string description)
+
+        #region Properties
+
+        public string Description { get; set; }
+
+        public string Name { get; set; }
+
+        #endregion
+
+        #region Constructors
+
+        public MetaCommandAttribute(string name, string description)
         {
             Name = name;
             Description = description;
         }
 
-        public string Name { get; set; }
+        #endregion
 
-        public string Description { get; set; }
     }
 
     internal sealed class MetaCommand
     {
-        public MetaCommand(string name, string description, Action<string[]> handler)
-        {
-            Name = name;
-            Description = description;
-            Handler = handler;
-        }
-        public string Name { get; set; }
+
+        #region Properties
 
         public string Description { get; set; }
 
@@ -38,5 +43,21 @@ namespace ProLang.Cli
         /// explicit in <see cref="Repl.InitializeMetaCommands"/>.
         /// </remarks>
         public Action<string[]> Handler { get; set; }
+
+        public string Name { get; set; }
+
+        #endregion
+
+        #region Constructors
+
+        public MetaCommand(string name, string description, Action<string[]> handler)
+        {
+            Name = name;
+            Description = description;
+            Handler = handler;
+        }
+
+        #endregion
+
     }
 }

@@ -1,12 +1,24 @@
-namespace ProLang.Syntax;
-
-public sealed class NameTypeSyntax : TypeSyntax
+namespace ProLang.Syntax
 {
-    public NameTypeSyntax(SyntaxTree syntaxTree, SyntaxToken identifier) : base(syntaxTree)
+    public sealed class NameTypeSyntax : TypeSyntax
     {
-        Identifier = identifier;
-    }
 
-    public override SyntaxKind Kind => SyntaxKind.NameType;
-    public SyntaxToken Identifier { get; }
+        #region Properties
+
+        public override SyntaxKind Kind => SyntaxKind.NameType;
+
+        public SyntaxToken Identifier { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public NameTypeSyntax(SyntaxTree syntaxTree, SyntaxToken identifier) : base(syntaxTree)
+        {
+            Identifier = identifier;
+        }
+
+        #endregion
+
+    }
 }

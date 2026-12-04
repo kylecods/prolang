@@ -42,7 +42,8 @@ static int prl_psp_vpool_used = 0;      /* vertices consumed from the pool */
    (sceGuSwapBuffers adds sceGeEdramGetAddr() itself). Returning an absolute
    0x44000000-based pointer here makes sceDisplaySetFrameBuf latch a bogus address,
    which is displayed as random VRAM garbage. */
-static void *prl_psp_vram_alloc(int size) {
+static void *prl_psp_vram_alloc(int size)
+{
     void *p = (void *)(unsigned int)prl_psp_vram_offset;
     prl_psp_vram_offset = (prl_psp_vram_offset + (unsigned int)size + 15u) & ~15u;
     return p;
@@ -54,8 +55,10 @@ static void *prl_psp_vram_alloc(int size) {
    geometry therefore comes out of display-list memory via sceGuGetMemory.
    One pool allocation per frame keeps the per-primitive stall-address updates
    (a kernel call each) down to one instead of one per rectangle. */
-static PrlPspVertex *prl_psp_valloc(int nverts) {
-    if (prl_psp_vpool && prl_psp_vpool_used + nverts <= PRL_PSP_VPOOL_VERTS) {
+static PrlPspVertex *prl_psp_valloc(int nverts)
+{
+    if (prl_psp_vpool && prl_psp_vpool_used + nverts <= PRL_PSP_VPOOL_VERTS)
+    {
         PrlPspVertex *p = prl_psp_vpool + prl_psp_vpool_used;
         prl_psp_vpool_used += nverts;
         return p;
@@ -66,7 +69,8 @@ static PrlPspVertex *prl_psp_valloc(int nverts) {
 /* The psp_* built-ins take colours as 0xRRGGBB (the usual hex-colour ordering); the GE
    wants 0xAABBGGRR, so swap the red and blue channels. Alpha is forced opaque so nothing
    depends on the caller supplying one. */
-static inline UINT32 prl_psp_color(INT32 color) {
+static inline UINT32 prl_psp_color(INT32 color)
+{
     UINT32 c = (UINT32)color;
     return 0xFF000000u
          | ((c & 0x000000FFu) << 16)   /* B -> high byte */
@@ -176,17 +180,28 @@ static const unsigned char prl_psp_font[95][8] = {
 
 static void prl_psp_init(void);
 
-static void prl_psp_start_frame(void) {
-    if (!prl_psp_gu_ready) prl_psp_init();
-    if (prl_psp_frame_active) return;
+static void prl_psp_start_frame(void)
+{
+    if (!prl_psp_gu_ready)
+    {
+        prl_psp_init();
+    }
+    if (prl_psp_frame_active)
+    {
+        return;
+    }
     sceGuStart(GU_DIRECT, prl_psp_dlist);
     prl_psp_vpool = (PrlPspVertex *)sceGuGetMemory(PRL_PSP_VPOOL_VERTS * (int)sizeof(PrlPspVertex));
     prl_psp_vpool_used = 0;
     prl_psp_frame_active = 1;
 }
 
-static void prl_psp_init(void) {
-    if (prl_psp_gu_ready) return;
+static void prl_psp_init(void)
+{
+    if (prl_psp_gu_ready)
+    {
+        return;
+    }
     void *fbp0 = prl_psp_vram_alloc(PRL_PSP_BUF_W * PRL_PSP_SCR_H * 4);
     void *fbp1 = prl_psp_vram_alloc(PRL_PSP_BUF_W * PRL_PSP_SCR_H * 4);
     void *zbp  = prl_psp_vram_alloc(PRL_PSP_BUF_W * PRL_PSP_SCR_H * 2);
@@ -196,7 +211,7 @@ static void prl_psp_init(void) {
     sceGuDrawBuffer(GU_PSM_8888, fbp0, PRL_PSP_BUF_W);
     sceGuDispBuffer(PRL_PSP_SCR_W, PRL_PSP_SCR_H, fbp1, PRL_PSP_BUF_W);
     sceGuDepthBuffer(zbp, PRL_PSP_BUF_W);
-    sceGuOffset(2048 - PRL_PSP_SCR_W/2, 2048 - PRL_PSP_SCR_H/2);
+    sceGuOffset(2048 - PRL_PSP_SCR_W / 2, 2048 - PRL_PSP_SCR_H / 2);
     sceGuViewport(2048, 2048, PRL_PSP_SCR_W, PRL_PSP_SCR_H);
     sceGuDepthRange(65535, 0);
     sceGuScissor(0, 0, PRL_PSP_SCR_W, PRL_PSP_SCR_H);
@@ -219,7 +234,8 @@ static void prl_psp_init(void) {
     /* Pre-clear BOTH framebuffers so every sceGuSwapBuffers alternates between two
        clean buffers instead of showing uninitialized VRAM garbage. */
     int pre;
-    for (pre = 0; pre < 2; pre++) {
+    for (pre = 0; pre < 2; pre++)
+    {
         sceGuStart(GU_DIRECT, prl_psp_dlist);
         sceGuClearColor(0xFF000000u);
         sceGuClear(GU_COLOR_BUFFER_BIT);
@@ -230,27 +246,39 @@ static void prl_psp_init(void) {
     }
 }
 
-static void prl_psp_clear(INT32 color) {
+static void prl_psp_clear(INT32 color)
+{
     prl_psp_start_frame();
     sceGuClearColor(prl_psp_color(color));
     sceGuClear(GU_COLOR_BUFFER_BIT);
 }
 
-static void prl_psp_fill_rect(INT32 x, INT32 y, INT32 w, INT32 h, INT32 color) {
-    if (w <= 0 || h <= 0) return;
+static void prl_psp_fill_rect(INT32 x, INT32 y, INT32 w, INT32 h, INT32 color)
+{
+    if (w <= 0 || h <= 0)
+    {
+        return;
+    }
     prl_psp_start_frame();
     /* GU_SPRITES: two vertices (top-left, bottom-right exclusive) per rectangle. */
     UINT32 c = prl_psp_color(color);
     PrlPspVertex *v = prl_psp_valloc(2);
-    v[0].color = c; v[0].x = (float)x;       v[0].y = (float)y;       v[0].z = 0.0f;
-    v[1].color = c; v[1].x = (float)(x + w); v[1].y = (float)(y + h); v[1].z = 0.0f;
+    v[0].color = c;
+    v[0].x = (float)x;
+    v[0].y = (float)y;
+    v[0].z = 0.0f;
+    v[1].color = c;
+    v[1].x = (float)(x + w);
+    v[1].y = (float)(y + h);
+    v[1].z = 0.0f;
     sceGuDrawArray(GU_SPRITES, PRL_PSP_VTYPE, 2, NULL, v);
 }
 
 /* Draw a 1-pixel-wide line between two points. Uses a thin GU_SPRITE because
    GU_LINES is unreliable in 2D transform mode on the GE. The single-pixel
    rectangle is computed from the dominant axis so the line is gapless. */
-static void prl_psp_draw_line(INT32 x1, INT32 y1, INT32 x2, INT32 y2, INT32 color) {
+static void prl_psp_draw_line(INT32 x1, INT32 y1, INT32 x2, INT32 y2, INT32 color)
+{
     prl_psp_start_frame();
     UINT32 c = prl_psp_color(color);
 
@@ -262,11 +290,18 @@ static void prl_psp_draw_line(INT32 x1, INT32 y1, INT32 x2, INT32 y2, INT32 colo
        pixel count is low. */
     int adx = dx < 0 ? -dx : dx;
     int ady = dy < 0 ? -dy : dy;
-    if (adx < 1 && ady < 1) {
+    if (adx < 1 && ady < 1)
+    {
         /* Single point — draw a 1x1 pixel. */
         PrlPspVertex *v = prl_psp_valloc(2);
-        v[0].color = c; v[0].x = (float)x1; v[0].y = (float)y1; v[0].z = 0.0f;
-        v[1].color = c; v[1].x = (float)(x1 + 1); v[1].y = (float)(y1 + 1); v[1].z = 0.0f;
+        v[0].color = c;
+        v[0].x = (float)x1;
+        v[0].y = (float)y1;
+        v[0].z = 0.0f;
+        v[1].color = c;
+        v[1].x = (float)(x1 + 1);
+        v[1].y = (float)(y1 + 1);
+        v[1].z = 0.0f;
         sceGuDrawArray(GU_SPRITES, PRL_PSP_VTYPE, 2, NULL, v);
         return;
     }
@@ -274,38 +309,73 @@ static void prl_psp_draw_line(INT32 x1, INT32 y1, INT32 x2, INT32 y2, INT32 colo
     int sx = dx > 0 ? 1 : -1;
     int sy = dy > 0 ? 1 : -1;
     int n = adx > ady ? adx : ady;
-    if (n > PRL_PSP_VPOOL_VERTS / 2) n = PRL_PSP_VPOOL_VERTS / 2;
+    if (n > PRL_PSP_VPOOL_VERTS / 2)
+    {
+        n = PRL_PSP_VPOOL_VERTS / 2;
+    }
 
     PrlPspVertex *v = prl_psp_valloc(n * 2);
-    int i = 0, plotted = 0;
-    int x = (int)x1, y = (int)y1;
+    int i = 0;
+    int plotted = 0;
+    int x = (int)x1;
+    int y = (int)y1;
     int err = adx - ady;
 
-    while (plotted < n) {
-        v[0].color = c; v[0].x = (float)x;     v[0].y = (float)y;     v[0].z = 0.0f;
-        v[1].color = c; v[1].x = (float)(x+1); v[1].y = (float)(y+1); v[1].z = 0.0f;
-        v += 2; plotted++;
+    while (plotted < n)
+    {
+        v[0].color = c;
+        v[0].x = (float)x;
+        v[0].y = (float)y;
+        v[0].z = 0.0f;
+        v[1].color = c;
+        v[1].x = (float)(x + 1);
+        v[1].y = (float)(y + 1);
+        v[1].z = 0.0f;
+        v += 2;
+        plotted++;
 
-        if (x == (int)x2 && y == (int)y2) break;
+        if (x == (int)x2 && y == (int)y2)
+        {
+            break;
+        }
 
         int e2 = err * 2;
-        if (e2 > -ady) { err -= ady; x += sx; }
-        if (e2 <  adx) { err += adx; y += sy; }
+        if (e2 > -ady)
+        {
+            err -= ady;
+            x += sx;
+        }
+        if (e2 < adx)
+        {
+            err += adx;
+            y += sy;
+        }
     }
 
     if (plotted > 0)
+    {
         sceGuDrawArray(GU_SPRITES, PRL_PSP_VTYPE, plotted * 2, NULL,
             v - plotted * 2);
+    }
 }
 
 /* Number of horizontal runs of set pixels in one glyph row (max 4). */
-static int prl_psp_row_spans(unsigned char bits) {
-    int n = 0, col = 0;
-    while (col < 8) {
-        if (bits & (0x80u >> col)) {
-            while (col < 8 && (bits & (0x80u >> col))) col++;
+static int prl_psp_row_spans(unsigned char bits)
+{
+    int n = 0;
+    int col = 0;
+    while (col < 8)
+    {
+        if (bits & (0x80u >> col))
+        {
+            while (col < 8 && (bits & (0x80u >> col)))
+            {
+                col++;
+            }
             n++;
-        } else {
+        }
+        else
+        {
             col++;
         }
     }
@@ -314,36 +384,73 @@ static int prl_psp_row_spans(unsigned char bits) {
 
 /* Draw a run of characters as a single batched GU_SPRITES call: each glyph row is
    emitted as horizontal spans rather than one draw call per lit pixel. */
-static void prl_psp_draw_chars(INT32 x, INT32 y, const char *data, INT32 len, UINT32 color) {
-    if (len <= 0) return;
+static void prl_psp_draw_chars(INT32 x, INT32 y, const char *data, INT32 len, UINT32 color)
+{
+    if (len <= 0)
+    {
+        return;
+    }
     prl_psp_start_frame();
 
-    int i, row, col, spans = 0;
-    for (i = 0; i < len; i++) {
+    int i;
+    int row;
+    int col;
+    int spans = 0;
+    for (i = 0; i < len; i++)
+    {
         unsigned char c = (unsigned char)data[i];
-        if (c < 32 || c > 126) c = '?';
+        if (c < 32 || c > 126)
+        {
+            c = '?';
+        }
         const unsigned char *g = prl_psp_font[c - 32];
-        for (row = 0; row < 8; row++) spans += prl_psp_row_spans(g[row]);
+        for (row = 0; row < 8; row++)
+        {
+            spans += prl_psp_row_spans(g[row]);
+        }
     }
-    if (spans == 0) return;
+    if (spans == 0)
+    {
+        return;
+    }
 
     PrlPspVertex *v = prl_psp_valloc(spans * 2);
     int n = 0;
-    for (i = 0; i < len; i++) {
+    for (i = 0; i < len; i++)
+    {
         unsigned char c = (unsigned char)data[i];
-        if (c < 32 || c > 126) c = '?';
+        if (c < 32 || c > 126)
+        {
+            c = '?';
+        }
         const unsigned char *g = prl_psp_font[c - 32];
         int gx = x + i * 8;
-        for (row = 0; row < 8; row++) {
+        for (row = 0; row < 8; row++)
+        {
             unsigned char bits = g[row];
             col = 0;
-            while (col < 8) {
-                if (bits & (0x80u >> col)) {
+            while (col < 8)
+            {
+                if (bits & (0x80u >> col))
+                {
                     int start = col;
-                    while (col < 8 && (bits & (0x80u >> col))) col++;
-                    v[n].color = color; v[n].x = (float)(gx + start); v[n].y = (float)(y + row);     v[n].z = 0.0f; n++;
-                    v[n].color = color; v[n].x = (float)(gx + col);   v[n].y = (float)(y + row + 1); v[n].z = 0.0f; n++;
-                } else {
+                    while (col < 8 && (bits & (0x80u >> col)))
+                    {
+                        col++;
+                    }
+                    v[n].color = color;
+                    v[n].x = (float)(gx + start);
+                    v[n].y = (float)(y + row);
+                    v[n].z = 0.0f;
+                    n++;
+                    v[n].color = color;
+                    v[n].x = (float)(gx + col);
+                    v[n].y = (float)(y + row + 1);
+                    v[n].z = 0.0f;
+                    n++;
+                }
+                else
+                {
                     col++;
                 }
             }
@@ -352,39 +459,51 @@ static void prl_psp_draw_chars(INT32 x, INT32 y, const char *data, INT32 len, UI
     sceGuDrawArray(GU_SPRITES, PRL_PSP_VTYPE, spans * 2, NULL, v);
 }
 
-static void prl_psp_draw_text(INT32 x, INT32 y, PrlString s, INT32 color) {
+static void prl_psp_draw_text(INT32 x, INT32 y, PrlString s, INT32 color)
+{
     prl_psp_draw_chars(x, y, s.data, s.len, prl_psp_color(color));
 }
 
 /* Present the current frame. wait_vblank pauses for the retrace first (frame pacing
    for game loops); the console path skips it since sceDisplaySetFrameBuf latches on
    the next vblank anyway. */
-static void prl_psp_present(int wait_vblank) {
-    if (!prl_psp_frame_active) return;
+static void prl_psp_present(int wait_vblank)
+{
+    if (!prl_psp_frame_active)
+    {
+        return;
+    }
     sceGuFinish();
     sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
-    if (wait_vblank) sceDisplayWaitVblankStart();
+    if (wait_vblank)
+    {
+        sceDisplayWaitVblankStart();
+    }
     sceGuSwapBuffers();
     prl_psp_frame_active = 0;
     prl_psp_vpool = 0;
     prl_psp_vpool_used = 0;
 }
 
-static void prl_psp_swap_buffers(void) {
+static void prl_psp_swap_buffers(void)
+{
     prl_psp_present(1);
 }
 
-static void prl_psp_vsync(void) {
+static void prl_psp_vsync(void)
+{
     sceDisplayWaitVblankStart();
 }
 
-static INT32 prl_psp_buttons_held(void) {
+static INT32 prl_psp_buttons_held(void)
+{
     SceCtrlData pad;
     sceCtrlPeekBufferPositive(&pad, 1);
     return (INT32)pad.Buttons;
 }
 
-static bool prl_psp_button_pressed(INT32 button) {
+static bool prl_psp_button_pressed(INT32 button)
+{
     SceCtrlData pad;
     sceCtrlPeekBufferPositive(&pad, 1);
     return (pad.Buttons & (unsigned int)button) != 0;
@@ -401,95 +520,149 @@ static int    prl_psp_cur_row = 0;
 static int    prl_psp_cur_col = 0;
 static UINT32 prl_psp_text_color = 0xFFFFFFFF;
 
-static void prl_psp_text_reset(void) {
-    int r, c;
+static void prl_psp_text_reset(void)
+{
+    int r;
+    int c;
     for (r = 0; r < PRL_PSP_TEXT_ROWS; r++)
-        for (c = 0; c < PRL_PSP_TEXT_COLS; c++) {
+    {
+        for (c = 0; c < PRL_PSP_TEXT_COLS; c++)
+        {
             prl_psp_text_ch[r][c] = ' ';
             prl_psp_text_fg[r][c] = 0xFFFFFFFF;
         }
+    }
     prl_psp_text_init_done = 1;
 }
 
-static void prl_psp_text_scroll(void) {
-    int r, c;
+static void prl_psp_text_scroll(void)
+{
+    int r;
+    int c;
     for (r = 0; r < PRL_PSP_TEXT_ROWS - 1; r++)
-        for (c = 0; c < PRL_PSP_TEXT_COLS; c++) {
+    {
+        for (c = 0; c < PRL_PSP_TEXT_COLS; c++)
+        {
             prl_psp_text_ch[r][c] = prl_psp_text_ch[r + 1][c];
             prl_psp_text_fg[r][c] = prl_psp_text_fg[r + 1][c];
         }
-    for (c = 0; c < PRL_PSP_TEXT_COLS; c++) {
+    }
+    for (c = 0; c < PRL_PSP_TEXT_COLS; c++)
+    {
         prl_psp_text_ch[PRL_PSP_TEXT_ROWS - 1][c] = ' ';
         prl_psp_text_fg[PRL_PSP_TEXT_ROWS - 1][c] = 0xFFFFFFFF;
     }
 }
 
-static void prl_psp_text_newline(void) {
+static void prl_psp_text_newline(void)
+{
     prl_psp_cur_col = 0;
-    if (++prl_psp_cur_row >= PRL_PSP_TEXT_ROWS) {
+    if (++prl_psp_cur_row >= PRL_PSP_TEXT_ROWS)
+    {
         prl_psp_text_scroll();
         prl_psp_cur_row = PRL_PSP_TEXT_ROWS - 1;
     }
 }
 
-static void prl_psp_text_put(PrlString s) {
-    if (!prl_psp_text_init_done) prl_psp_text_reset();
+static void prl_psp_text_put(PrlString s)
+{
+    if (!prl_psp_text_init_done)
+    {
+        prl_psp_text_reset();
+    }
     int i;
-    for (i = 0; i < s.len; i++) {
+    for (i = 0; i < s.len; i++)
+    {
         char c = s.data[i];
-        if (c == '\r') { prl_psp_cur_col = 0; continue; }
-        if (c == '\n') { prl_psp_text_newline(); continue; }
-        if (prl_psp_cur_col >= PRL_PSP_TEXT_COLS) prl_psp_text_newline();
+        if (c == '\r')
+        {
+            prl_psp_cur_col = 0;
+            continue;
+        }
+        if (c == '\n')
+        {
+            prl_psp_text_newline();
+            continue;
+        }
+        if (prl_psp_cur_col >= PRL_PSP_TEXT_COLS)
+        {
+            prl_psp_text_newline();
+        }
         prl_psp_text_ch[prl_psp_cur_row][prl_psp_cur_col] = c;
         prl_psp_text_fg[prl_psp_cur_row][prl_psp_cur_col] = prl_psp_text_color;
         prl_psp_cur_col++;
     }
 }
 
-static void prl_psp_text_flush(void) {
-    if (!prl_psp_text_init_done) prl_psp_text_reset();
+static void prl_psp_text_flush(void)
+{
+    if (!prl_psp_text_init_done)
+    {
+        prl_psp_text_reset();
+    }
     prl_psp_start_frame();
     sceGuClearColor(0xFF000000u);
     sceGuClear(GU_COLOR_BUFFER_BIT);
 
-    int r, c;
-    for (r = 0; r < PRL_PSP_TEXT_ROWS; r++) {
+    int r;
+    int c;
+    for (r = 0; r < PRL_PSP_TEXT_ROWS; r++)
+    {
         c = 0;
-        while (c < PRL_PSP_TEXT_COLS) {
+        while (c < PRL_PSP_TEXT_COLS)
+        {
             /* Batch the longest run sharing one colour into a single draw call. */
             UINT32 fg = prl_psp_text_fg[r][c];
             int start = c;
-            while (c < PRL_PSP_TEXT_COLS && prl_psp_text_fg[r][c] == fg) c++;
+            while (c < PRL_PSP_TEXT_COLS && prl_psp_text_fg[r][c] == fg)
+            {
+                c++;
+            }
             prl_psp_draw_chars(start * 8, r * 10, &prl_psp_text_ch[r][start], c - start, fg);
         }
     }
     prl_psp_present(0);
 }
 
-static inline void prl_psp_set_text_cursor(INT32 x, INT32 y) {
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
+static inline void prl_psp_set_text_cursor(INT32 x, INT32 y)
+{
+    if (x < 0)
+    {
+        x = 0;
+    }
+    if (y < 0)
+    {
+        y = 0;
+    }
     prl_psp_cur_col = (x < PRL_PSP_TEXT_COLS) ? (int)x : PRL_PSP_TEXT_COLS - 1;
     prl_psp_cur_row = (y < PRL_PSP_TEXT_ROWS) ? (int)y : PRL_PSP_TEXT_ROWS - 1;
 }
-static inline void prl_psp_set_text_color(INT32 color) {
+static inline void prl_psp_set_text_color(INT32 color)
+{
     /* PSP: 0xAABBGGRR. Map a 0-15 console index to a plain colour. */
-    static const UINT32 palette[16] = {
-        0xFF000000,0xFF800000,0xFF008000,0xFF808000,
-        0xFF000080,0xFF800080,0xFF008080,0xFFC0C0C0,
-        0xFF808080,0xFFFF0000,0xFF00FF00,0xFFFFFF00,
-        0xFF0000FF,0xFFFF00FF,0xFF00FFFF,0xFFFFFFFF
+    static const UINT32 palette[16] =
+    {
+        0xFF000000, 0xFF800000, 0xFF008000, 0xFF808000,
+        0xFF000080, 0xFF800080, 0xFF008080, 0xFFC0C0C0,
+        0xFF808080, 0xFFFF0000, 0xFF00FF00, 0xFFFFFF00,
+        0xFF0000FF, 0xFFFF00FF, 0xFF00FFFF, 0xFFFFFFFF
     };
-    if (color >= 0 && color < 16) prl_psp_text_color = palette[color];
+    if (color >= 0 && color < 16)
+    {
+        prl_psp_text_color = palette[color];
+    }
 }
-static inline void prl_psp_reset_text_color(void) {
+static inline void prl_psp_reset_text_color(void)
+{
     prl_psp_text_color = 0xFFFFFFFF;
 }
-static inline void prl_psp_console_write(PrlString s) {
+static inline void prl_psp_console_write(PrlString s)
+{
     prl_psp_text_put(s);
     prl_psp_text_flush();
 }
-static inline void prl_psp_print(PrlString s) {
+static inline void prl_psp_print(PrlString s)
+{
     prl_psp_text_put(s);
     prl_psp_text_newline();
     prl_psp_text_flush();

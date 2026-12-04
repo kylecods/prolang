@@ -1,192 +1,220 @@
 using System.Diagnostics;
 
-namespace ProLang.Tests.Infrastructure;
-
-/// <summary>
-/// Locates a host C compiler and builds a generated <c>.c</c> file with it.
-/// </summary>
-/// <remarks>
-/// <para>
-/// Nothing in this repository used to compile the C backend's output. CI ran the transpiler over
-/// two programs and checked only that it did not crash — its own comment admits the risk — so a
-/// change could emit C that does not compile and every test would stay green. One already did:
-/// <c>EmitArrayNew</c> called <c>prl_array_new_&lt;Struct&gt;</c> for struct element types while the
-/// runtime defined constructors for the twelve builtin ones only.
-/// </para>
-/// <para>
-/// Absence of a compiler is a skip, not a failure, so a checkout on a machine without one still
-/// runs green. <see cref="IsAvailable"/> says which it is.
-/// </para>
-/// </remarks>
-internal static class CToolchain
+namespace ProLang.Tests.Infrastructure
 {
-    private static readonly Lazy<Toolchain?> Discovered = new(Discover);
-
-    public static bool IsAvailable => Discovered.Value != null;
-
-    public static string? Description => Discovered.Value?.Description;
-
     /// <summary>
-    /// Compiles <paramref name="sourceFile"/> to an executable beside it.
+    /// Locates a host C compiler and builds a generated <c>.c</c> file with it.
     /// </summary>
-    /// <returns>The executable's path, or null with <paramref name="output"/> explaining why.</returns>
-    public static string? TryCompile(string sourceFile, out string output)
+    /// <remarks>
+    /// <para>
+    /// Nothing in this repository used to compile the C backend's output. CI ran the transpiler over
+    /// two programs and checked only that it did not crash — its own comment admits the risk — so a
+    /// change could emit C that does not compile and every test would stay green. One already did:
+    /// <c>EmitArrayNew</c> called <c>prl_array_new_&lt;Struct&gt;</c> for struct element types while the
+    /// runtime defined constructors for the twelve builtin ones only.
+    /// </para>
+    /// <para>
+    /// Absence of a compiler is a skip, not a failure, so a checkout on a machine without one still
+    /// runs green. <see cref="IsAvailable"/> says which it is.
+    /// </para>
+    /// </remarks>
+    internal static class CToolchain
     {
-        var toolchain = Discovered.Value;
 
-        if (toolchain == null)
+        #region Fields
+
+        private static readonly Lazy<Toolchain?> Discovered = new(Discover);
+
+        #endregion
+
+        #region Properties
+
+        public static string? Description => Discovered.Value?.Description;
+
+        public static bool IsAvailable => Discovered.Value is not null;
+
+        #endregion
+
+        #region Public Methods
+
+        /// <summary>Runs a built executable and returns its combined output, trimmed per line.</summary>
+        public static (int ExitCode, string Output) Run(string executable)
         {
-            output = "No C compiler was found.";
-            return null;
+            ProcessStartInfo startInfo = new ProcessStartInfo(executable)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                WorkingDirectory = Path.GetDirectoryName(executable)!,
+            };
+
+            using Process process = Process.Start(startInfo)!;
+            string stdout = process.StandardOutput.ReadToEnd();
+            string stderr = process.StandardError.ReadToEnd();
+
+            process.WaitForExit(milliseconds: 60_000);
+
+            return (process.ExitCode, stdout + stderr);
         }
 
-        var directory = Path.GetDirectoryName(sourceFile)!;
-        var executable = Path.Combine(directory, Path.GetFileNameWithoutExtension(sourceFile) + ".exe");
-
-        var (exitCode, text) = toolchain.Compile(sourceFile, executable, directory);
-        output = text;
-
-        return exitCode == 0 && File.Exists(executable) ? executable : null;
-    }
-
-    /// <summary>Runs a built executable and returns its combined output, trimmed per line.</summary>
-    public static (int ExitCode, string Output) Run(string executable)
-    {
-        var startInfo = new ProcessStartInfo(executable)
+        /// <summary>
+        /// Compiles <paramref name="sourceFile"/> to an executable beside it.
+        /// </summary>
+        /// <returns>The executable's path, or null with <paramref name="output"/> explaining why.</returns>
+        public static string? TryCompile(string sourceFile, out string output)
         {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            WorkingDirectory = Path.GetDirectoryName(executable)!,
-        };
+            Toolchain? toolchain = Discovered.Value;
 
-        using var process = Process.Start(startInfo)!;
-        var stdout = process.StandardOutput.ReadToEnd();
-        var stderr = process.StandardError.ReadToEnd();
+            if (toolchain is null)
+            {
+                output = "No C compiler was found.";
+                return null;
+            }
 
-        process.WaitForExit(milliseconds: 60_000);
+            string directory = Path.GetDirectoryName(sourceFile)!;
+            string executable = Path.Combine(directory, Path.GetFileNameWithoutExtension(sourceFile) + ".exe");
 
-        return (process.ExitCode, stdout + stderr);
-    }
+            var (exitCode, text) = toolchain.Compile(sourceFile, executable, directory);
+            output = text;
 
-    private sealed record Toolchain(string Description, Func<string, string, string, (int, string)> Compile);
+            return exitCode == 0 && File.Exists(executable) ? executable : null;
+        }
 
-    private static Toolchain? Discover()
-    {
-        foreach (var name in new[] { "gcc", "clang" })
+        #endregion
+
+        #region Private Methods
+
+        private static Toolchain? Discover()
         {
-            if (FindOnPath(name) is { } path)
+            foreach (string name in new[] { "gcc", "clang" })
+            {
+                if (FindOnPath(name) is { } path)
+                {
+                    return new Toolchain(
+                        name,
+                        (source, executable, workingDirectory) => RunProcess(
+                            path,
+                            // -w because the runtime headers are not warning-clean today; the point here
+                            // is whether the generated program compiles and answers correctly.
+                            $"-std=c99 -w \"{source}\" -o \"{executable}\"",
+                            workingDirectory));
+                }
+            }
+
+            if (FindMsvc() is { } vcvars)
             {
                 return new Toolchain(
-                    name,
+                    "msvc",
                     (source, executable, workingDirectory) => RunProcess(
-                        path,
-                        // -w because the runtime headers are not warning-clean today; the point here
-                        // is whether the generated program compiles and answers correctly.
-                        $"-std=c99 -w \"{source}\" -o \"{executable}\"",
+                        "cmd.exe",
+                        $"/c \"\"{vcvars}\" >nul 2>&1 && cl /nologo /w /TC \"{source}\" /Fe:\"{executable}\"\"",
                         workingDirectory));
             }
-        }
 
-        if (FindMsvc() is { } vcvars)
-        {
-            return new Toolchain(
-                "msvc",
-                (source, executable, workingDirectory) => RunProcess(
-                    "cmd.exe",
-                    $"/c \"\"{vcvars}\" >nul 2>&1 && cl /nologo /w /TC \"{source}\" /Fe:\"{executable}\"\"",
-                    workingDirectory));
-        }
-
-        return null;
-    }
-
-    private static string? FindOnPath(string executableName)
-    {
-        var pathVariable = Environment.GetEnvironmentVariable("PATH");
-
-        if (pathVariable == null)
-        {
             return null;
         }
 
-        var candidates = OperatingSystem.IsWindows()
-            ? new[] { executableName + ".exe" }
-            : [executableName];
-
-        foreach (var directory in pathVariable.Split(Path.PathSeparator))
+        /// <summary>Finds <c>vcvars64.bat</c>, which is what puts <c>cl.exe</c> and its headers in scope.</summary>
+        private static string? FindMsvc()
         {
-            foreach (var candidate in candidates)
+            if (!OperatingSystem.IsWindows())
             {
-                if (string.IsNullOrWhiteSpace(directory))
+                return null;
+            }
+
+            string?[] programFiles = new[]
+            {
+                Environment.GetEnvironmentVariable("ProgramFiles"),
+                Environment.GetEnvironmentVariable("ProgramFiles(x86)"),
+            };
+
+            foreach (string? root in programFiles)
+            {
+                if (string.IsNullOrWhiteSpace(root))
                 {
                     continue;
                 }
 
-                var full = Path.Combine(directory, candidate);
+                string visualStudio = Path.Combine(root, "Microsoft Visual Studio");
 
-                if (File.Exists(full))
+                if (!Directory.Exists(visualStudio))
                 {
-                    return full;
+                    continue;
+                }
+
+                // Newest first, so a machine with several installs uses the current one.
+                string? found = Directory
+                    .EnumerateFiles(visualStudio, "vcvars64.bat", SearchOption.AllDirectories)
+                    .OrderByDescending(p => p, StringComparer.Ordinal)
+                    .FirstOrDefault();
+
+                if (found is not null)
+                {
+                    return found;
                 }
             }
-        }
 
-        return null;
-    }
-
-    /// <summary>Finds <c>vcvars64.bat</c>, which is what puts <c>cl.exe</c> and its headers in scope.</summary>
-    private static string? FindMsvc()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
             return null;
         }
 
-        var programFiles = new[]
+        private static string? FindOnPath(string executableName)
         {
-            Environment.GetEnvironmentVariable("ProgramFiles"),
-            Environment.GetEnvironmentVariable("ProgramFiles(x86)"),
-        };
+            string? pathVariable = Environment.GetEnvironmentVariable("PATH");
 
-        foreach (var root in programFiles.Where(p => !string.IsNullOrEmpty(p)))
-        {
-            var visualStudio = Path.Combine(root!, "Microsoft Visual Studio");
-
-            if (!Directory.Exists(visualStudio))
+            if (pathVariable is null)
             {
-                continue;
+                return null;
             }
 
-            // Newest first, so a machine with several installs uses the current one.
-            var found = Directory
-                .EnumerateFiles(visualStudio, "vcvars64.bat", SearchOption.AllDirectories)
-                .OrderByDescending(p => p, StringComparer.Ordinal)
-                .FirstOrDefault();
+            string[] candidates = OperatingSystem.IsWindows()
+                ? new[] { executableName + ".exe" }
+                : [executableName];
 
-            if (found != null)
+            foreach (string directory in pathVariable.Split(Path.PathSeparator))
             {
-                return found;
+                foreach (string candidate in candidates)
+                {
+                    if (string.IsNullOrWhiteSpace(directory))
+                    {
+                        continue;
+                    }
+
+                    string full = Path.Combine(directory, candidate);
+
+                    if (File.Exists(full))
+                    {
+                        return full;
+                    }
+                }
             }
+
+            return null;
         }
 
-        return null;
-    }
-
-    private static (int, string) RunProcess(string fileName, string arguments, string workingDirectory)
-    {
-        var startInfo = new ProcessStartInfo(fileName, arguments)
+        private static (int, string) RunProcess(string fileName, string arguments, string workingDirectory)
         {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            WorkingDirectory = workingDirectory,
-        };
+            ProcessStartInfo startInfo = new ProcessStartInfo(fileName, arguments)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                WorkingDirectory = workingDirectory,
+            };
 
-        using var process = Process.Start(startInfo)!;
-        var stdout = process.StandardOutput.ReadToEnd();
-        var stderr = process.StandardError.ReadToEnd();
+            using Process process = Process.Start(startInfo)!;
+            string stdout = process.StandardOutput.ReadToEnd();
+            string stderr = process.StandardError.ReadToEnd();
 
-        process.WaitForExit(milliseconds: 180_000);
+            process.WaitForExit(milliseconds: 180_000);
 
-        return (process.ExitCode, stdout + stderr);
+            return (process.ExitCode, stdout + stderr);
+        }
+
+        #endregion
+
+        #region Nested Types
+
+        private sealed record Toolchain(string Description, Func<string, string, string, (int, string)> Compile);
+
+        #endregion
+
     }
 }

@@ -1,14 +1,25 @@
-﻿namespace ProLang.Intermediate;
-
-internal abstract class BoundLoopStatement : BoundStatement
+namespace ProLang.Intermediate
 {
-    protected BoundLoopStatement(BoundLabel breakLabel, BoundLabel continueLabel)
+    internal abstract class BoundLoopStatement : BoundStatement
     {
-        BreakLabel = breakLabel;
-        ContinueLabel = continueLabel;
+
+        #region Properties
+
+        public BoundLabel BreakLabel { get; }
+
+        public BoundLabel ContinueLabel { get; }
+
+        #endregion
+
+        #region Constructors
+
+        protected BoundLoopStatement(BoundLabel breakLabel, BoundLabel continueLabel)
+        {
+            BreakLabel = breakLabel;
+            ContinueLabel = continueLabel;
+        }
+
+        #endregion
+
     }
-
-    public BoundLabel ContinueLabel { get;  }
-
-    public BoundLabel BreakLabel { get; }
 }

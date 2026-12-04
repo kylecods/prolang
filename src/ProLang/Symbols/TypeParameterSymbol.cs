@@ -1,14 +1,29 @@
-namespace ProLang.Symbols;
-
-public sealed class TypeParameterSymbol : TypeSymbol
+namespace ProLang.Symbols
 {
-    public TypeParameterSymbol(string name, int index)
-        : base(name)
+    public sealed class TypeParameterSymbol : TypeSymbol
     {
-        Index = index;
+
+        #region Properties
+
+        public int Index { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public TypeParameterSymbol(string name, int index)
+            : base(name)
+        {
+            Index = index;
+        }
+
+        #endregion
+
+        #region Public Methods
+
+        public override string ToString() => Name;
+
+        #endregion
+
     }
-
-    public int Index { get; }
-
-    public override string ToString() => Name;
 }
