@@ -154,6 +154,8 @@ namespace ProLang.Syntax
                     return "$";
                 case SyntaxKind.DollarCurlyToken:
                     return "${";
+                case SyntaxKind.AtToken:
+                    return "@";
                 case SyntaxKind.LeftCurlyToken:
                     return "{";
                 case SyntaxKind.RightCurlyToken:
@@ -212,6 +214,11 @@ namespace ProLang.Syntax
         public static int GetUnaryOperatorPrecedence(this SyntaxKind kind)
         {
             return UnaryOperatorPrecedenceMap.TryGetValue(kind, out int precedence) ? precedence : 0;
+        }
+
+        public static bool IsKeyword(SyntaxKind kind)
+        {
+            return kind >= SyntaxKind.LetKeyword && kind <= SyntaxKind.ScriptKeyword;
         }
 
         #endregion

@@ -37,6 +37,7 @@ namespace ProLang.Syntax
         LessThanToken,//Can be used as open angle in html '<'div..
         GreaterThanToken,//Can be used as open angle in html ..div'>'
         DollarToken,// '$"
+        AtToken, // '@'
 
         AmpersandAmpersandToken, // '&&'
         PipePipeToken, // '||'
@@ -123,6 +124,9 @@ namespace ProLang.Syntax
 
 
         //nodes
+        AttributeList,
+        Attribute,
+        AttributeArgument,
         GlobalDeclaration,
         GlobalStatement,
         GlobalVariableDeclaration,

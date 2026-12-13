@@ -19,6 +19,9 @@ namespace ProLang.Lsp.Handlers
         /// <summary>Inside the string of an <c>import</c>.</summary>
         ImportPath,
 
+        /// <summary>Inside a <c>@[...]</c> attribute list, in attribute-name position.</summary>
+        Attribute,
+
         /// <summary>Inside a comment or a string — nothing to offer.</summary>
         None,
     }
@@ -144,6 +147,11 @@ namespace ProLang.Lsp.Handlers
                 };
             }
 
+            if (index >= 0 && IsAttributePosition(before, index))
+            {
+                return new CompletionContext(CompletionKind.Attribute) { Prefix = prefix };
+            }
+
             if (index >= 0 && IsTypePosition(before, index))
             {
                 return new CompletionContext(CompletionKind.Type) { Prefix = prefix };
@@ -223,6 +231,58 @@ namespace ProLang.Lsp.Handlers
             int closing = upToCursor.IndexOf('"', quote + 1);
 
             return closing >= 0 ? null : upToCursor[(quote + 1)..];
+        }
+
+        private static bool IsAttributePosition(IReadOnlyList<SyntaxToken> before, int index)
+        {
+            // Directly after `@[` or after a comma at top level inside `@[...]`.
+            if (before[index].Kind == SyntaxKind.LeftBracketToken
+                && index > 0
+                && before[index - 1].Kind == SyntaxKind.AtToken)
+            {
+                return true;
+            }
+
+            if (before[index].Kind != SyntaxKind.CommaToken)
+            {
+                return false;
+            }
+
+            int parenDepth = 0;
+            int bracketDepth = 0;
+
+            for (int i = index - 1; i >= 0; i--)
+            {
+                SyntaxKind kind = before[i].Kind;
+                if (kind == SyntaxKind.RightParenthesisToken)
+                {
+                    parenDepth++;
+                }
+                else if (kind == SyntaxKind.LeftParenthesisToken)
+                {
+                    if (parenDepth == 0)
+                    {
+                        return false;
+                    }
+
+                    parenDepth--;
+                }
+                else if (kind == SyntaxKind.RightBracketToken)
+                {
+                    bracketDepth++;
+                }
+                else if (kind == SyntaxKind.LeftBracketToken)
+                {
+                    if (bracketDepth == 0)
+                    {
+                        return i > 0 && before[i - 1].Kind == SyntaxKind.AtToken;
+                    }
+
+                    bracketDepth--;
+                }
+            }
+
+            return false;
         }
 
         private static bool IsComment(SyntaxToken token) =>

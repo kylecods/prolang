@@ -87,6 +87,63 @@ namespace ProLang.Parse
             Report(location, message);
         }
 
+        public void ReportAttributeDuplicate(TextLocation location, string attributeName)
+        {
+            string message = $"Duplicate attribute '@[{attributeName}]' is not allowed on the same declaration.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeDuplicateNamedArgument(TextLocation location, string attributeName, string argumentName)
+        {
+            string message = $"Attribute '@[{attributeName}]' specifies named argument '{argumentName}' more than once.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeInvalidArgument(TextLocation location, string attributeName, string reason)
+        {
+            string message = $"Invalid argument for attribute '@[{attributeName}]': {reason}";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeInvalidTarget(TextLocation location, string attributeName, string targetKind)
+        {
+            string message = $"Attribute '@[{attributeName}]' is not valid on {targetKind}.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeMutuallyExclusive(TextLocation location, string attributeName, string conflictingAttributeName)
+        {
+            string message = $"Attribute '@[{attributeName}]' cannot be combined with '@[{conflictingAttributeName}]' on the same declaration.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeNotValidOnDeclaration(TextLocation location, string tokenText)
+        {
+            string description = string.IsNullOrWhiteSpace(tokenText) ? "end of file" : $"'{tokenText}'";
+            string message = $"Attribute list cannot precede {description}; expected a function, struct, class, enum, imp, or global declaration.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributePositionalAfterNamed(TextLocation location, string attributeName)
+        {
+            string message = $"Positional argument cannot follow a named argument in attribute '@[{attributeName}]'.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeRequiresConstantArgument(TextLocation location, string attributeName)
+        {
+            string message = $"Arguments to attribute '@[{attributeName}]' must be compile-time constant literals.";
+
+            Report(location, message);
+        }
+
         public void ReportBadCharacter(TextLocation location, char character)
         {
             string message = $"Bad character input: '{character}'";

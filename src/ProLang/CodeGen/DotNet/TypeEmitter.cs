@@ -97,6 +97,12 @@ namespace ProLang.CodeGen.DotNet
                 attributes,
                 _references.GetRequiredType(isReference ? "System.Object" : "System.ValueType"));
 
+            if (!isReference && structSymbol.HasAttribute("packed"))
+            {
+                typeDef.PackingSize = 1;
+                typeDef.ClassSize = 0;
+            }
+
             // Registered before the fields are added, so that a struct containing itself by
             // reference — or two structs referring to each other — does not recurse forever.
             _structTypes[structSymbol.Name] = typeDef;

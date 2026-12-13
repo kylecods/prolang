@@ -1366,7 +1366,20 @@ namespace ProLang.Compiler
 
         private void EmitStructDefinition(StructSymbol s)
         {
-            Line($"struct {SanitizeStructName(s.Name)}_s {{");
+            string structAttr = string.Empty;
+            if (!s.IsReferenceType)
+            {
+                if (s.HasAttribute("packed"))
+                {
+                    structAttr = "__attribute__((packed)) ";
+                }
+                else if (s.GetAttribute("align") is { } alignAttr && alignAttr.GetIntArgument("bytes", positionalIndex: 0) is int alignBytes)
+                {
+                    structAttr = $"__attribute__((aligned({alignBytes}))) ";
+                }
+            }
+
+            Line($"struct {structAttr}{SanitizeStructName(s.Name)}_s {{");
             _indent++;
             foreach (StructField field in s.Fields)
             {

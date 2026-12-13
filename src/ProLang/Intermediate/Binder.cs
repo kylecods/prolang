@@ -525,6 +525,24 @@ namespace ProLang.Intermediate
 
         #region Private Methods
 
+        private ImmutableArray<AttributeData> BindAttributes(
+            ImmutableArray<AttributeListSyntax> lists,
+            ProLangAttributeTargets target)
+        {
+            return AttributeBinder.Bind(lists, target, EvaluateAttributeConstant, _diagnostics);
+        }
+
+        private (object? Value, TypeSymbol Type) EvaluateAttributeConstant(ExpressionSyntax syntax)
+        {
+            BoundExpression bound = BindExpression(syntax);
+            if (bound.Type == TypeSymbol.Error)
+            {
+                return (null, TypeSymbol.Error);
+            }
+
+            return (TryFoldConstant(bound), bound.Type);
+        }
+
         private BoundExpression BindArrayExpression(ArrayExpressionSyntax syntax, TypeSymbol? expectedType = null)
         {
             TypeSymbol elementType = TypeSymbol.Any;
@@ -1230,13 +1248,16 @@ namespace ProLang.Intermediate
                     }
                 }
 
-                members.Add(new EnumMember(memberName, nextValue));
+                ImmutableArray<AttributeData> memberAttributes = BindAttributes(memberSyntax.AttributeLists, ProLangAttributeTargets.EnumMember);
+                members.Add(new EnumMember(memberName, nextValue, memberAttributes));
                 nextValue++;
             }
 
+            ImmutableArray<AttributeData> enumAttributes = BindAttributes(syntax.AttributeLists, ProLangAttributeTargets.Enum);
             EnumSymbol enumSymbol = new EnumSymbol(name, members.ToImmutable())
             {
                 Documentation = DocumentationFor(syntax),
+                Attributes = enumAttributes,
             };
 
             if (_recorder is not null)
@@ -1477,13 +1498,18 @@ namespace ProLang.Intermediate
                     _diagnostics.ReportRequiredParameterAfterOptional(parameterSyntax.Location, parameterName);
                 }
 
+                ImmutableArray<AttributeData> parameterAttributes = BindAttributes(parameterSyntax.AttributeLists, ProLangAttributeTargets.Parameter);
+
                 if (!seenParameterNames.Add(parameterName))
                 {
                     _diagnostics.ReportParameterAlreadyDeclared(parameterSyntax.Location, parameterName);
                 }
                 else
                 {
-                    ParameterSymbol parameter = new ParameterSymbol(parameterName, parameterType, parameters.Count, defaultValue);
+                    ParameterSymbol parameter = new ParameterSymbol(parameterName, parameterType, parameters.Count, defaultValue)
+                    {
+                        Attributes = parameterAttributes,
+                    };
                     parameters.Add(parameter);
 
                     _recorder?.RecordSymbol(parameterSyntax.Identifier.Location, parameter, OccurrenceKind.Definition);
@@ -1524,6 +1550,8 @@ namespace ProLang.Intermediate
 
             string name = containingType is null ? simpleName : QualifyImpMember(containingType.Name, simpleName);
 
+            ImmutableArray<AttributeData> functionAttributes = BindAttributes(syntax.AttributeLists, ProLangAttributeTargets.Function);
+
             FunctionSymbol function = new FunctionSymbol(name, boundParameters, type, syntax,
                 typeParamSymbols.ToImmutable())
             {
@@ -1531,6 +1559,7 @@ namespace ProLang.Intermediate
                 ContainingTypeName = containingType?.Name,
                 SimpleName = simpleName,
                 IsInstanceMethod = isInstanceMethod,
+                Attributes = functionAttributes,
             };
 
             _recorder?.RecordSymbol(syntax.Identifier.Location, function, OccurrenceKind.Definition);
@@ -1683,6 +1712,7 @@ namespace ProLang.Intermediate
         /// </remarks>
         private void BindImpDeclaration(ImpDeclarationSyntax syntax)
         {
+            BindAttributes(syntax.AttributeLists, ProLangAttributeTargets.Imp);
             string typeName = syntax.Identifier.Text;
 
             // Enums live in their own table rather than with structs, and they erase to int, so they are
@@ -2372,13 +2402,18 @@ namespace ProLang.Intermediate
                 string fieldName = fieldSyntax.Identifier.Text;
                 TypeSymbol fieldType = BindTypeClause(fieldSyntax.Type);
 
+                ImmutableArray<AttributeData> fieldAttributes = BindAttributes(fieldSyntax.AttributeLists, ProLangAttributeTargets.Field);
+
                 if (!seenFieldNames.Add(fieldName))
                 {
                     _diagnostics.ReportDuplicateFieldName(fieldSyntax.Identifier.Location, name, fieldName);
                 }
                 else
                 {
-                    StructField field = new StructField(fieldName, fieldType);
+                    StructField field = new StructField(fieldName, fieldType)
+                    {
+                        Attributes = fieldAttributes,
+                    };
                     fields.Add(field);
 
                     _recorder?.RecordSymbol(fieldSyntax.Identifier.Location, field, OccurrenceKind.Definition);
@@ -2501,13 +2536,18 @@ namespace ProLang.Intermediate
             return new BoundUnaryExpression(boundOperator, boundOperand);
         }
 
-        private VariableSymbol BindVariable(SyntaxToken identifier, bool isReadonly, TypeSymbol type)
+        private VariableSymbol BindVariable(
+            SyntaxToken identifier,
+            bool isReadonly,
+            TypeSymbol type,
+            ImmutableArray<AttributeData> attributes = default)
         {
             string name = identifier.Text ?? "?";
             bool declare = !identifier.IsMissing;
+            ImmutableArray<AttributeData> boundAttributes = attributes.IsDefault ? ImmutableArray<AttributeData>.Empty : attributes;
             VariableSymbol variable = _function is null ?
-                (VariableSymbol)new GlobalVariableSymbol(name, isReadonly, type) :
-                new LocalVariableSymbol(name, isReadonly, type);
+                (VariableSymbol)new GlobalVariableSymbol(name, isReadonly, type) { Attributes = boundAttributes } :
+                new LocalVariableSymbol(name, isReadonly, type) { Attributes = boundAttributes };
 
             if (declare && !_scope.TryDeclareVariable(variable))
             {
@@ -2658,11 +2698,17 @@ namespace ProLang.Intermediate
                 typeParameters.Add(typeParam);
             }
 
+            ProLangAttributeTargets target = syntax.IsReferenceType
+                ? ProLangAttributeTargets.Class
+                : ProLangAttributeTargets.Struct;
+            ImmutableArray<AttributeData> structAttributes = BindAttributes(syntax.AttributeLists, target);
+
             StructSymbol structSymbol = StructSymbol.Declaring(
                 name,
                 typeParameters.ToImmutable(),
                 syntax.IsReferenceType,
-                DocumentationFor(syntax));
+                DocumentationFor(syntax),
+                structAttributes);
 
             _recorder?.RecordSymbol(syntax.Identifier.Location, structSymbol, OccurrenceKind.Definition);
 
@@ -2876,13 +2922,15 @@ namespace ProLang.Intermediate
             {
                 TypeSymbol? type = BindTypeClause(decl.TypeClause);
 
+                ImmutableArray<AttributeData> globalAttributes = BindAttributes(decl.AttributeLists, ProLangAttributeTargets.Global);
+
                 if (type is null)
                 {
                     _diagnostics.ReportGlobalRequiresType(decl.Identifier.Location, decl.Identifier.Text ?? "?");
                     continue;
                 }
 
-                BindVariable(decl.Identifier, false, type);
+                BindVariable(decl.Identifier, false, type, globalAttributes);
             }
         }
 

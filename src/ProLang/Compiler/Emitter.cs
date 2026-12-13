@@ -856,6 +856,18 @@ namespace ProLang.Compiler
 
             MethodDefinition method = new MethodDefinition(function.Name, CecilMethodAttributes.Static | CecilMethodAttributes.Public, functionType);
 
+            if (function.GetAttribute("inline") is { } inlineAttribute)
+            {
+                string? mode = inlineAttribute.GetStringArgument("mode", positionalIndex: 0);
+                method.ImplAttributes |= string.Equals(mode, "never", StringComparison.Ordinal)
+                    ? MethodImplAttributes.NoInlining
+                    : MethodImplAttributes.AggressiveInlining;
+            }
+            else if (function.HasAttribute("noinline"))
+            {
+                method.ImplAttributes |= MethodImplAttributes.NoInlining;
+            }
+
             foreach (ParameterSymbol parameter in function.Parameters)
             {
                 TypeReference parameterType = GetTypeReference(parameter.Type);

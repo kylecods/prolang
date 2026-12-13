@@ -23,6 +23,22 @@ namespace ProLang.Lsp.Handlers
         /// <c>script</c> is excluded: it belongs to the vestigial HTML mode and is not part of the
         /// language anyone writes.
         /// </remarks>
+        private static readonly (string Name, string Detail)[] KnownAttributeCompletions =
+        [
+            ("align", "align(N) — minimum alignment in bytes (power of two)"),
+            ("deprecated", "deprecated(\"reason\") — marks a declaration as deprecated"),
+            ("export", "export(\"symbol\") — exports a function or global symbol"),
+            ("extern", "extern(lib = \"...\", symbol = \"...\", abi = \"c\") — native FFI binding"),
+            ("inline", "inline / inline(\"always\" | \"never\" | \"hint\") — inlining hint"),
+            ("naked", "naked — omit function prologue and epilogue"),
+            ("noinline", "noinline — prevent function inlining"),
+            ("offset", "offset(N) — explicit field byte offset"),
+            ("packed", "packed — remove padding between struct fields"),
+            ("psp_import", "psp_import(module = \"...\", nid = 0x...) — PSP firmware NID import"),
+            ("section", "section(\".name\") — place function or global in a linker section"),
+            ("unused", "unused — suppress unused declaration or parameter warnings"),
+        ];
+
         private static readonly string[] Keywords =
         [
             "let", "func", "struct", "class", "imp", "enum", "import", "return",
@@ -42,6 +58,7 @@ namespace ProLang.Lsp.Handlers
             return context.Kind switch
             {
                 CompletionKind.None => [],
+                CompletionKind.Attribute => Attributes(),
                 CompletionKind.ImportPath => ImportPaths(analysis, context),
                 CompletionKind.Member => Members(analysis, context),
                 CompletionKind.Type => Types(analysis),
@@ -52,6 +69,24 @@ namespace ProLang.Lsp.Handlers
         #endregion
 
         #region Private Methods
+
+        private static List<CompletionItem> Attributes()
+        {
+            List<CompletionItem> items = new List<CompletionItem>(KnownAttributeCompletions.Length);
+
+            foreach ((string name, string detail) in KnownAttributeCompletions)
+            {
+                items.Add(new CompletionItem
+                {
+                    Label = name,
+                    Kind = Protocol.CompletionItemKind.Keyword,
+                    Detail = detail,
+                    SortText = "1" + name,
+                });
+            }
+
+            return items;
+        }
 
         private static MarkupContent? Documentation(Symbol symbol) =>
             string.IsNullOrWhiteSpace(symbol.Documentation)

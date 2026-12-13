@@ -185,6 +185,143 @@ namespace ProLang.Parse
             return current;
         }
 
+        private AttributeSyntax ParseAttribute()
+        {
+            SyntaxToken name = ParseAttributeNameToken();
+            SyntaxToken? openParen = null;
+            SeparatedSyntaxList<AttributeArgumentSyntax> arguments = new SeparatedSyntaxList<AttributeArgumentSyntax>(ImmutableArray<SyntaxNode>.Empty);
+            SyntaxToken? closeParen = null;
+
+            if (Current.Kind == SyntaxKind.LeftParenthesisToken)
+            {
+                openParen = Match(SyntaxKind.LeftParenthesisToken);
+                arguments = ParseAttributeArguments();
+                closeParen = Match(SyntaxKind.RightParenthesisToken);
+            }
+
+            return new AttributeSyntax(_syntaxTree, name, openParen, arguments, closeParen);
+        }
+
+        private AttributeArgumentSyntax ParseAttributeArgument()
+        {
+            SyntaxToken? nameToken = null;
+            SyntaxToken? equalsToken = null;
+
+            if ((Current.Kind == SyntaxKind.IdentifierToken || SyntaxFacts.IsKeyword(Current.Kind))
+                && Peek(1).Kind == SyntaxKind.EqualsToken)
+            {
+                nameToken = NextToken();
+                equalsToken = Match(SyntaxKind.EqualsToken);
+            }
+
+            ExpressionSyntax expression = ParseExpression();
+
+            return new AttributeArgumentSyntax(_syntaxTree, nameToken, equalsToken, expression);
+        }
+
+        private SeparatedSyntaxList<AttributeArgumentSyntax> ParseAttributeArguments()
+        {
+            ImmutableArray<SyntaxNode>.Builder nodesAndSeparators = ImmutableArray.CreateBuilder<SyntaxNode>();
+
+            while (Current.Kind != SyntaxKind.RightParenthesisToken && Current.Kind != SyntaxKind.EofToken)
+            {
+                SyntaxToken startToken = Current;
+                AttributeArgumentSyntax argument = ParseAttributeArgument();
+                nodesAndSeparators.Add(argument);
+
+                if (Current.Kind == SyntaxKind.CommaToken)
+                {
+                    SyntaxToken comma = Match(SyntaxKind.CommaToken);
+                    nodesAndSeparators.Add(comma);
+                }
+                else
+                {
+                    break;
+                }
+
+                if (Current == startToken)
+                {
+                    NextToken();
+                }
+            }
+
+            return new SeparatedSyntaxList<AttributeArgumentSyntax>(nodesAndSeparators.ToImmutable());
+        }
+
+        private AttributeListSyntax ParseAttributeList()
+        {
+            SyntaxToken atToken = Match(SyntaxKind.AtToken);
+            SyntaxToken openBracket = Match(SyntaxKind.LeftBracketToken);
+            ImmutableArray<SyntaxNode>.Builder nodesAndSeparators = ImmutableArray.CreateBuilder<SyntaxNode>();
+
+            if (Current.Kind == SyntaxKind.RightBracketToken)
+            {
+                // Reject empty `@[]` cleanly by expecting an attribute name.
+                AttributeSyntax missing = ParseAttribute();
+                nodesAndSeparators.Add(missing);
+            }
+            else
+            {
+                while (Current.Kind != SyntaxKind.RightBracketToken && Current.Kind != SyntaxKind.EofToken)
+                {
+                    SyntaxToken startToken = Current;
+                    AttributeSyntax attribute = ParseAttribute();
+                    nodesAndSeparators.Add(attribute);
+
+                    if (Current.Kind == SyntaxKind.CommaToken)
+                    {
+                        SyntaxToken comma = Match(SyntaxKind.CommaToken);
+                        nodesAndSeparators.Add(comma);
+                    }
+                    else
+                    {
+                        break;
+                    }
+
+                    if (Current == startToken)
+                    {
+                        NextToken();
+                    }
+                }
+            }
+
+            SyntaxToken closeBracket = Match(SyntaxKind.RightBracketToken);
+
+            return new AttributeListSyntax(
+                _syntaxTree,
+                atToken,
+                openBracket,
+                new SeparatedSyntaxList<AttributeSyntax>(nodesAndSeparators.ToImmutable()),
+                closeBracket);
+        }
+
+        private ImmutableArray<AttributeListSyntax> ParseAttributeLists()
+        {
+            if (Current.Kind != SyntaxKind.AtToken)
+            {
+                return ImmutableArray<AttributeListSyntax>.Empty;
+            }
+
+            ImmutableArray<AttributeListSyntax>.Builder lists = ImmutableArray.CreateBuilder<AttributeListSyntax>();
+
+            while (Current.Kind == SyntaxKind.AtToken)
+            {
+                lists.Add(ParseAttributeList());
+            }
+
+            return lists.ToImmutable();
+        }
+
+        private SyntaxToken ParseAttributeNameToken()
+        {
+            if (Current.Kind == SyntaxKind.IdentifierToken || SyntaxFacts.IsKeyword(Current.Kind))
+            {
+                return NextToken();
+            }
+
+            return Match(SyntaxKind.IdentifierToken);
+        }
+
         private StatementSyntax ParseAnyStatement()
         {
             StatementSyntax statement = Current.Kind switch
@@ -438,6 +575,38 @@ namespace ProLang.Parse
 
         private DeclarationSyntax ParseDeclaration()
         {
+            ImmutableArray<AttributeListSyntax> attributes = ParseAttributeLists();
+
+            if (Current.Kind == SyntaxKind.FunctionKeyword)
+            {
+                return ParseFunctionDeclaration(attributes);
+            }
+
+            if (Current.Kind == SyntaxKind.StructKeyword || Current.Kind == SyntaxKind.ClassKeyword)
+            {
+                return ParseStructDeclaration(attributes);
+            }
+
+            if (Current.Kind == SyntaxKind.ImpKeyword)
+            {
+                return ParseImpDeclaration(attributes);
+            }
+
+            if (Current.Kind == SyntaxKind.EnumKeyword)
+            {
+                return ParseEnumDeclaration(attributes);
+            }
+
+            if (Current.Kind == SyntaxKind.GlobalKeyword)
+            {
+                return ParseGlobalVariableDeclaration(attributes);
+            }
+
+            if (attributes.Length > 0)
+            {
+                _diagnostics.ReportAttributeNotValidOnDeclaration(attributes[0].Location, Current.Text);
+            }
+
             if (Current.Kind == SyntaxKind.ImportKeyword)
             {
                 return ParseImportDeclaration();
@@ -446,31 +615,6 @@ namespace ProLang.Parse
             if (Current.Kind == SyntaxKind.LessThanToken)
             {
                 return ParseHtmlDeclaration();
-            }
-
-            if (Current.Kind == SyntaxKind.FunctionKeyword)
-            {
-                return ParseFunctionDeclaration();
-            }
-
-            if (Current.Kind == SyntaxKind.StructKeyword || Current.Kind == SyntaxKind.ClassKeyword)
-            {
-                return ParseStructDeclaration();
-            }
-
-            if (Current.Kind == SyntaxKind.ImpKeyword)
-            {
-                return ParseImpDeclaration();
-            }
-
-            if (Current.Kind == SyntaxKind.EnumKeyword)
-            {
-                return ParseEnumDeclaration();
-            }
-
-            if (Current.Kind == SyntaxKind.GlobalKeyword)
-            {
-                return ParseGlobalVariableDeclaration();
             }
 
             return ParseGlobalStatement();
@@ -541,7 +685,7 @@ namespace ProLang.Parse
             return new ElseClauseSyntax(_syntaxTree, elseKeyword, regularBlock);
         }
 
-        private EnumDeclarationSyntax ParseEnumDeclaration()
+        private EnumDeclarationSyntax ParseEnumDeclaration(ImmutableArray<AttributeListSyntax> attributes = default)
         {
             SyntaxToken enumKeyword = Match(SyntaxKind.EnumKeyword);
             SyntaxToken identifier = Match(SyntaxKind.IdentifierToken);
@@ -552,6 +696,7 @@ namespace ProLang.Parse
             while (Current.Kind != SyntaxKind.RightCurlyToken && Current.Kind != SyntaxKind.EofToken)
             {
                 SyntaxToken startToken = Current;
+                ImmutableArray<AttributeListSyntax> memberAttributes = ParseAttributeLists();
                 SyntaxToken memberIdentifier = Match(SyntaxKind.IdentifierToken);
 
                 SyntaxToken? equalsToken = null;
@@ -569,7 +714,7 @@ namespace ProLang.Parse
                     NextToken();
                 }
 
-                members.Add(new EnumMemberSyntax(_syntaxTree, memberIdentifier, equalsToken, initializer));
+                members.Add(new EnumMemberSyntax(_syntaxTree, memberIdentifier, equalsToken, initializer, memberAttributes));
 
                 if (Current == startToken)
                 {
@@ -579,7 +724,7 @@ namespace ProLang.Parse
 
             SyntaxToken closeCurlyToken = Match(SyntaxKind.RightCurlyToken);
 
-            return new EnumDeclarationSyntax(_syntaxTree, enumKeyword, identifier, openCurlyToken, members.ToImmutable(), closeCurlyToken);
+            return new EnumDeclarationSyntax(_syntaxTree, enumKeyword, identifier, openCurlyToken, members.ToImmutable(), closeCurlyToken, attributes);
         }
 
         private ExpressionSyntax ParseExpression()
@@ -634,7 +779,7 @@ namespace ProLang.Parse
                 body);
         }
 
-        private DeclarationSyntax ParseFunctionDeclaration()
+        private DeclarationSyntax ParseFunctionDeclaration(ImmutableArray<AttributeListSyntax> attributes = default)
         {
             SyntaxToken functionKeyword = Match(SyntaxKind.FunctionKeyword);
             SyntaxToken identifier = Match(SyntaxKind.IdentifierToken);
@@ -658,7 +803,7 @@ namespace ProLang.Parse
 
             return new FunctionDeclarationSyntax(_syntaxTree, functionKeyword, identifier,
                 lessThanToken, typeParameters, greaterThanToken,
-                openParenthesisToken, parameters, closeParenthesisToken, type, (BlockStatementSyntax)body);
+                openParenthesisToken, parameters, closeParenthesisToken, type, (BlockStatementSyntax)body, attributes);
         }
 
         /// <summary>
@@ -724,7 +869,7 @@ namespace ProLang.Parse
             return new GlobalStatementSyntax(_syntaxTree, statement);
         }
 
-        private GlobalVariableDeclarationSyntax ParseGlobalVariableDeclaration()
+        private GlobalVariableDeclarationSyntax ParseGlobalVariableDeclaration(ImmutableArray<AttributeListSyntax> attributes = default)
         {
             SyntaxToken globalKeyword = Match(SyntaxKind.GlobalKeyword);
             SyntaxToken identifier = Match(SyntaxKind.IdentifierToken);
@@ -732,7 +877,7 @@ namespace ProLang.Parse
             SyntaxToken equalsToken = Match(SyntaxKind.EqualsToken);
             ExpressionSyntax expression = ParseExpression();
 
-            return new GlobalVariableDeclarationSyntax(_syntaxTree, globalKeyword, identifier, typeClause, equalsToken, expression);
+            return new GlobalVariableDeclarationSyntax(_syntaxTree, globalKeyword, identifier, typeClause, equalsToken, expression, attributes);
         }
 
         private HtmlDeclarationSyntax ParseHtmlDeclaration()
@@ -852,7 +997,7 @@ namespace ProLang.Parse
         /// syntactically an ordinary function and everything downstream that expects a
         /// <c>FunctionDeclarationSyntax</c> keeps working.
         /// </remarks>
-        private ImpDeclarationSyntax ParseImpDeclaration()
+        private ImpDeclarationSyntax ParseImpDeclaration(ImmutableArray<AttributeListSyntax> attributes = default)
         {
             SyntaxToken impKeyword = Match(SyntaxKind.ImpKeyword);
             SyntaxToken identifier = Match(SyntaxKind.IdentifierToken);
@@ -875,12 +1020,17 @@ namespace ProLang.Parse
             while (Current.Kind != SyntaxKind.RightCurlyToken && Current.Kind != SyntaxKind.EofToken)
             {
                 SyntaxToken startToken = Current;
+                ImmutableArray<AttributeListSyntax> memberAttributes = ParseAttributeLists();
 
                 if (Current.Kind == SyntaxKind.FunctionKeyword)
                 {
                     // ParseFunctionDeclaration is typed to the shared declaration base, but its only
                     // production is a function declaration.
-                    functions.Add((FunctionDeclarationSyntax)ParseFunctionDeclaration());
+                    functions.Add((FunctionDeclarationSyntax)ParseFunctionDeclaration(memberAttributes));
+                }
+                else if (memberAttributes.Length > 0)
+                {
+                    _diagnostics.ReportAttributeNotValidOnDeclaration(memberAttributes[0].Location, Current.Text);
                 }
 
                 // Same no-progress guard the struct parser uses: without it, a stray token inside the
@@ -893,7 +1043,7 @@ namespace ProLang.Parse
 
             SyntaxToken closeCurlyToken = Match(SyntaxKind.RightCurlyToken);
 
-            return new ImpDeclarationSyntax(_syntaxTree, impKeyword, identifier, lessThanToken, typeParameters, greaterThanToken, openCurlyToken, functions.ToImmutable(), closeCurlyToken);
+            return new ImpDeclarationSyntax(_syntaxTree, impKeyword, identifier, lessThanToken, typeParameters, greaterThanToken, openCurlyToken, functions.ToImmutable(), closeCurlyToken, attributes);
         }
 
         private ImportDeclarationSyntax ParseImportDeclaration()
@@ -996,6 +1146,7 @@ namespace ProLang.Parse
 
         private ParameterSyntax ParseParameter()
         {
+            ImmutableArray<AttributeListSyntax> attributes = ParseAttributeLists();
             SyntaxToken identifier = Match(SyntaxKind.IdentifierToken);
             TypeClauseSyntax type = ParseTypeClause();
 
@@ -1010,7 +1161,7 @@ namespace ProLang.Parse
                 defaultValue = ParseExpression();
             }
 
-            return new ParameterSyntax(_syntaxTree, identifier, type, equalsToken, defaultValue);
+            return new ParameterSyntax(_syntaxTree, identifier, type, equalsToken, defaultValue, attributes);
         }
 
         private SeparatedSyntaxList<ParameterSyntax> ParseParameterList()
@@ -1285,7 +1436,7 @@ namespace ProLang.Parse
             return new StructCreationExpressionSyntax(_syntaxTree, typeName, typeArguments, openCurlyToken, initializers.ToImmutable(), closeCurlyToken);
         }
 
-        private StructDeclarationSyntax ParseStructDeclaration()
+        private StructDeclarationSyntax ParseStructDeclaration(ImmutableArray<AttributeListSyntax> attributes = default)
         {
             // `class` and `struct` differ only in whether the type is a reference; everything after the
             // keyword parses identically, so they share this method and the node it produces.
@@ -1313,6 +1464,7 @@ namespace ProLang.Parse
             while (Current.Kind != SyntaxKind.RightCurlyToken && Current.Kind != SyntaxKind.EofToken)
             {
                 SyntaxToken startToken = Current;
+                ImmutableArray<AttributeListSyntax> fieldAttributes = ParseAttributeLists();
                 SyntaxToken fieldIdentifier = Match(SyntaxKind.IdentifierToken);
                 TypeClauseSyntax fieldType = ParseTypeClause();
                 // Accept both semicolons and commas as field separators
@@ -1321,7 +1473,7 @@ namespace ProLang.Parse
                     NextToken();
                 }
 
-                fields.Add(new FieldDeclarationSyntax(_syntaxTree, fieldIdentifier, fieldType));
+                fields.Add(new FieldDeclarationSyntax(_syntaxTree, fieldIdentifier, fieldType, fieldAttributes));
                 // Guard: if no progress was made, skip the offending token to avoid infinite loop
                 if (Current == startToken)
                 {
@@ -1331,7 +1483,7 @@ namespace ProLang.Parse
 
             SyntaxToken closeCurlyToken = Match(SyntaxKind.RightCurlyToken);
 
-            return new StructDeclarationSyntax(_syntaxTree, structKeyword, identifier, lessThanToken, typeParameters, greaterThanToken, openCurlyToken, fields.ToImmutable(), closeCurlyToken);
+            return new StructDeclarationSyntax(_syntaxTree, structKeyword, identifier, lessThanToken, typeParameters, greaterThanToken, openCurlyToken, fields.ToImmutable(), closeCurlyToken, attributes);
         }
 
         private ImmutableArray<TypeSyntax> ParseTypeArgumentList()

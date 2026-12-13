@@ -1002,6 +1002,19 @@ namespace ProLang.CodeGen.ZeroPsp
                 }
 
                 string methodName = FunctionName(function);
+                if (function.GetAttribute("inline") is { } inlineAttribute)
+                {
+                    string? mode = inlineAttribute.GetStringArgument("mode", positionalIndex: 0);
+                    string implOption = string.Equals(mode, "never", StringComparison.Ordinal)
+                        ? "NoInlining"
+                        : "AggressiveInlining";
+                    Line($"[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.{implOption})]");
+                }
+                else if (function.HasAttribute("noinline"))
+                {
+                    Line("[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]");
+                }
+
                 Line($"private static {TypeName(function.Type)} {methodName}({string.Join(", ", parameters)})");
                 Line("{");
                 _indent++;
@@ -1078,6 +1091,11 @@ namespace ProLang.CodeGen.ZeroPsp
         {
             foreach (StructSymbol structType in structTypes)
             {
+                if (!structType.IsReferenceType && structType.HasAttribute("packed"))
+                {
+                    Line("[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = 1)]");
+                }
+
                 string kind = structType.IsReferenceType ? "sealed unsafe class" : "unsafe struct";
                 Line($"internal {kind} {StructName(structType)}");
                 Line("{");

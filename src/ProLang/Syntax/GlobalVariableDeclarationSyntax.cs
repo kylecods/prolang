@@ -1,9 +1,13 @@
+using System.Collections.Immutable;
+
 namespace ProLang.Syntax
 {
     internal sealed class GlobalVariableDeclarationSyntax : DeclarationSyntax
     {
 
         #region Properties
+
+        public ImmutableArray<AttributeListSyntax> AttributeLists { get; }
 
         public override SyntaxKind Kind => SyntaxKind.GlobalVariableDeclaration;
 
@@ -21,9 +25,10 @@ namespace ProLang.Syntax
 
         #region Constructors
 
-        public GlobalVariableDeclarationSyntax(SyntaxTree syntaxTree, SyntaxToken globalKeyword, SyntaxToken identifier, TypeClauseSyntax? typeClause, SyntaxToken equalsToken, ExpressionSyntax? expression)
+        public GlobalVariableDeclarationSyntax(SyntaxTree syntaxTree, SyntaxToken globalKeyword, SyntaxToken identifier, TypeClauseSyntax? typeClause, SyntaxToken equalsToken, ExpressionSyntax? expression, ImmutableArray<AttributeListSyntax> attributeLists = default)
          : base(syntaxTree)
         {
+            AttributeLists = attributeLists.IsDefault ? ImmutableArray<AttributeListSyntax>.Empty : attributeLists;
             GlobalKeyword = globalKeyword;
             Identifier = identifier;
             TypeClause = typeClause;

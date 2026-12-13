@@ -332,6 +332,10 @@ namespace ProLang.Parse
                     _kind = SyntaxKind.DotToken;
                     _position++;
                     break;
+                case '@':
+                    _kind = SyntaxKind.AtToken;
+                    _position++;
+                    break;
                 default:
                     char c = Current;
                     if (char.IsLetter(c))

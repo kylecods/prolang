@@ -122,8 +122,14 @@ namespace ProLang.Symbols
             string name,
             ImmutableArray<TypeParameterSymbol> typeParameters,
             bool isReferenceType = false,
-            string? documentation = null) =>
-            new(name, typeParameters) { IsReferenceType = isReferenceType, Documentation = documentation };
+            string? documentation = null,
+            ImmutableArray<AttributeData> attributes = default) =>
+            new(name, typeParameters)
+            {
+                IsReferenceType = isReferenceType,
+                Documentation = documentation,
+                Attributes = attributes.IsDefault ? ImmutableArray<AttributeData>.Empty : attributes,
+            };
 
         public StructSymbol InstantiateGeneric(params TypeSymbol[] args)
         {
@@ -155,6 +161,7 @@ namespace ProLang.Symbols
                 // its template is a class, silently — TypeEmitter caches definitions by name, so nothing
                 // downstream would ever compare the two.
                 IsReferenceType = IsReferenceType,
+                Attributes = Attributes,
             };
 
             // Substituted on first read, not here. BindTypeSyntax instantiates while it is still binding
@@ -173,7 +180,10 @@ namespace ProLang.Symbols
                 foreach (StructField field in template.Fields)
                 {
                     TypeSymbol instantiatedType = SubstituteTypeParameters(field.Type, substitution);
-                    instantiatedFields.Add(new StructField(field.Name, instantiatedType));
+                    instantiatedFields.Add(new StructField(field.Name, instantiatedType)
+                    {
+                        Attributes = field.Attributes,
+                    });
                 }
 
                 return instantiatedFields.ToImmutable();

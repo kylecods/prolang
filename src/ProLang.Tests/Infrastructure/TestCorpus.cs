@@ -77,6 +77,8 @@ namespace ProLang.Tests.Infrastructure
             new("examples/16-pixel-editor/tests/run_tests.prl", CorpusKind.Runnable),
             new("examples/18-psp-cube/tests/run_tests.prl", CorpusKind.Runnable),
             new("examples/19-args/args-demo.prl", CorpusKind.Runnable),
+            new("examples/22-attributes/attributes.prl", CorpusKind.Runnable),
+            new("examples/22-attributes/generic_attributes.prl", CorpusKind.Runnable),
             new("tests/cast-comprehensive.prl", CorpusKind.Runnable),
             new("tests/cast-expression.prl", CorpusKind.Runnable),
             new("tests/cast-simple.prl", CorpusKind.Runnable),

@@ -98,6 +98,9 @@ namespace ProLang.Symbols
 
             ImmutableArray<ParameterSymbol> concreteParams = Parameters.Select(p =>
                 new ParameterSymbol(p.Name, SubstituteType(p.Type, substitution), p.Ordinal, p.DefaultValue)
+                {
+                    Attributes = p.Attributes,
+                }
             ).ToImmutableArray();
 
             TypeSymbol concreteReturn = SubstituteType(Type, substitution);
@@ -112,6 +115,7 @@ namespace ProLang.Symbols
                 ContainingTypeName = ContainingTypeName,
                 SimpleName = SimpleName,
                 IsInstanceMethod = IsInstanceMethod,
+                Attributes = Attributes,
             };
 
             return instantiated;
