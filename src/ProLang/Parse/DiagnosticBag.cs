@@ -626,6 +626,20 @@ namespace ProLang.Parse
         }
 
         /// <summary>
+        /// Reports a language or library feature that is not supported by the ZeroPsp PSP backend.
+        /// </summary>
+        /// <param name="message">Diagnostic description explaining what is unsupported on PSP.</param>
+        /// <remarks>
+        /// Emitted by <c>--emit-psp</c> when a program references desktop-only APIs such as .NET interop, WinForms, OpenGL, or maps.
+        /// </remarks>
+        public void ReportUnsupportedZeroPspFeature(string message)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(message);
+
+            Report(default, message);
+        }
+
+        /// <summary>
         /// A <c>/*</c> with no <c>*/</c>.
         /// </summary>
         /// <remarks>

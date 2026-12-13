@@ -13,7 +13,7 @@ $out = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else {
 $relative = [IO.Path]::GetRelativePath($artifactRoot, $out)
 if ($relative -notmatch '^safe-core-before(?:[-_][A-Za-z0-9_-]+)?$') { throw 'OutputDirectory must be a direct safe-core-before* child of artifacts/mips-cs.' }
 $src = Join-Path $checkoutRoot 'runtime/mips-cs'
-$portable = Join-Path $src 'portable/bin/Release/net10.0'
+$portable = Join-Path $src 'portable/bin/Release/net11.0'
 $psp = Join-Path $checkoutRoot 'artifacts/mips-cs/psp'
 $requiredPortable = @('Portable.dll','Portable.deps.json','Portable.runtimeconfig.json')
 $requiredPsp = @('EBOOT.PBP','program.dll','runtime.c','prolang-csharp-runtime.elf')

@@ -23,7 +23,7 @@ try {
         Copy-Item -LiteralPath "$repo/artifacts/mips-cs/psp/EBOOT.PBP" -Destination "$out/EBOOT.PBP" -Force
         $localSource = "$PSScriptRoot/fixtures/$case.prl"
         $source = if ($case -eq 'cube') { "$repo/examples/18-psp-cube/psp_cube.prl" } elseif (Test-Path -LiteralPath $localSource) { $localSource } else { "$repo/runtime/psp-v/fixtures/$case.prl" }
-        & dotnet src/ProLang/bin/Release/net10.0/ProLang.dll $source -o "$out/program.dll"
+        & dotnet src/ProLang/bin/Release/net11.0/ProLang.dll $source -o "$out/program.dll"
         if ($LASTEXITCODE) { throw "Fixture compilation failed: $case" }
         foreach ($name in 'runtime.log','first-frame.bmp','last-frame.bmp','jit-mips.bin') { if (Test-Path -LiteralPath "$out/$name") { Remove-Item -LiteralPath "$out/$name" } }
         Set-Content -LiteralPath "$out/test-frames.txt" -Value $Frames

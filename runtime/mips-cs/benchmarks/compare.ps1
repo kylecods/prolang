@@ -108,12 +108,12 @@ function Prepare-Desktop([string]$variant) {
         $buildExit = $LASTEXITCODE
     } finally { $env:APPDATA = $oldAppData }
     if ($buildExit -ne 0) { throw "Desktop $variant build failed" }
-    Hash-File "$variant/instrumented-portable" (Join-Path $dir 'bin/Release/net10.0/Portable.dll')
+    Hash-File "$variant/instrumented-portable" (Join-Path $dir 'bin/Release/net11.0/Portable.dll')
 }
 function Run-Desktop([string]$variant, [int]$sample) {
     $dir = Join-Path $out "desktop/$variant/$sample"
     New-Item -ItemType Directory -Force $dir | Out-Null
-    $binary = Join-Path $out "$variant/bin/Release/net10.0/Portable.dll"
+    $binary = Join-Path $out "$variant/bin/Release/net11.0/Portable.dll"
     $stdout = Join-Path $dir 'runtime.log'
     $stderr = Join-Path $dir 'stderr.log'
     $process = Start-Process -FilePath 'dotnet' -ArgumentList @("`"$binary`"", "`"$guest`"", "$Frames") -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden -PassThru

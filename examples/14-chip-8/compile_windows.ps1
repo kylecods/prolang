@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $root     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $prolang  = Join-Path $root "..\..\src\ProLang\ProLang.csproj"
 $outDir   = Join-Path $root "bin"
@@ -9,7 +9,7 @@ Write-Host "==> Building ProLang (+ WinFormsHelper stdlib)..." -ForegroundColor 
 dotnet build $prolang -c Debug --nologo -v q
 if ($LASTEXITCODE -ne 0) { throw "ProLang build failed" }
 
-$libDll = Join-Path (Split-Path $prolang -Parent) "bin\Debug\net10.0\lib\WinFormsHelper.dll"
+$libDll = Join-Path (Split-Path $prolang -Parent) "bin\Debug\net11.0\lib\WinFormsHelper.dll"
 if (-not (Test-Path $libDll)) {
     throw "WinFormsHelper.dll was not produced at '$libDll'. Ensure you are on Windows and the AfterTargets build step succeeded."
 }
@@ -35,10 +35,10 @@ foreach ($name in $examples) {
     $rcPath = Join-Path $outDir "$name.runtimeconfig.json"
     $rc = @{
         runtimeOptions = @{
-            tfm       = "net10.0"
+            tfm       = "net11.0"
             framework = @{
                 name    = "Microsoft.WindowsDesktop.App"
-                version = "10.0.0"
+                version = "11.0.0"
             }
         }
     } | ConvertTo-Json -Depth 5

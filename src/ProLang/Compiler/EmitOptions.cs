@@ -42,7 +42,7 @@ namespace ProLang.Compiler
         public const string DefaultFrameworkName = "Microsoft.NETCore.App";
 
         /// <summary>The framework version requested alongside <see cref="DefaultFrameworkName"/>.</summary>
-        public const string DefaultFrameworkVersion = "10.0.0";
+        public const string DefaultFrameworkVersion = "11.0.0";
 
         /// <summary>The framework that supplies Windows Forms and System.Drawing.</summary>
         public const string WindowsDesktopFrameworkName = "Microsoft.WindowsDesktop.App";

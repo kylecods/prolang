@@ -11,9 +11,9 @@ try {
         & dotnet build "$PSScriptRoot/portable/Portable.csproj" -c Release -p:NuGetAudit=false --nologo -v quiet
         if ($LASTEXITCODE) { throw 'Portable runtime build failed' }
     }
-    & dotnet "$PSScriptRoot/portable/bin/Release/net10.0/Portable.dll" --self-test
+    & dotnet "$PSScriptRoot/portable/bin/Release/net11.0/Portable.dll" --self-test
     if ($LASTEXITCODE) { throw 'Portable loader self-test failed' }
-    $runtime = "$PSScriptRoot/bin/Release/net10.0/ProLang.Mips.dll"
+    $runtime = "$PSScriptRoot/bin/Release/net11.0/ProLang.Mips.dll"
     function Invoke-Runtime([string[]]$RuntimeArgs) {
         if ($NativeExe) { & $NativeExe @RuntimeArgs } else { & dotnet $runtime @RuntimeArgs }
         if ($LASTEXITCODE) { throw "Runtime failed: $RuntimeArgs" }
@@ -22,14 +22,14 @@ try {
     foreach ($case in 'smoke', 'arithmetic', 'boxed', 'structs', 'psp_api', 'assert_fail', 'unsupported', 'div_zero', 'call_depth') {
         $dir = "$repo/artifacts/mips-cs/tests/$case"
         New-Item -ItemType Directory -Force $dir | Out-Null
-        & dotnet src/ProLang/bin/Release/net10.0/ProLang.dll "$repo/runtime/psp-v/fixtures/$case.prl" -o "$dir/program.dll"
+        & dotnet src/ProLang/bin/Release/net11.0/ProLang.dll "$repo/runtime/psp-v/fixtures/$case.prl" -o "$dir/program.dll"
         if ($LASTEXITCODE) { throw "Fixture compilation failed: $case" }
         if ($case -eq 'smoke') {
-            $single = (& dotnet "$PSScriptRoot/portable/bin/Release/net10.0/Portable.dll" "$dir/program.dll" | Out-String).Replace("`r`n", "`n").Replace("PROLANG OK`n", '')
-            $twice = (& dotnet "$PSScriptRoot/portable/bin/Release/net10.0/Portable.dll" --repeat "$dir/program.dll" | Out-String).Replace("`r`n", "`n")
+            $single = (& dotnet "$PSScriptRoot/portable/bin/Release/net11.0/Portable.dll" "$dir/program.dll" | Out-String).Replace("`r`n", "`n").Replace("PROLANG OK`n", '')
+            $twice = (& dotnet "$PSScriptRoot/portable/bin/Release/net11.0/Portable.dll" --repeat "$dir/program.dll" | Out-String).Replace("`r`n", "`n")
             if ($LASTEXITCODE -or $twice -cne ($single + $single)) { throw 'Portable same-process rerun differs' }
             Write-Host 'PASS portable same-process rerun'
-            $reset = & dotnet "$PSScriptRoot/portable/bin/Release/net10.0/Portable.dll" --reset-test "$dir/program.dll" | Out-String
+            $reset = & dotnet "$PSScriptRoot/portable/bin/Release/net11.0/Portable.dll" --reset-test "$dir/program.dll" | Out-String
             if ($LASTEXITCODE -or $reset -notmatch 'PASS portable malformed second load') { throw 'Portable malformed second load failed' }
         }
         foreach ($engine in 'il', 'mips', 'optimized') {
@@ -54,9 +54,9 @@ try {
     foreach ($case in 'array_bounds', 'gc_roots', 'cache_effects') {
         $dir = "$repo/artifacts/mips-cs/tests/$case"
         New-Item -ItemType Directory -Force $dir | Out-Null
-        & dotnet src/ProLang/bin/Release/net10.0/ProLang.dll "$PSScriptRoot/fixtures/$case.prl" -o "$dir/program.dll"
+        & dotnet src/ProLang/bin/Release/net11.0/ProLang.dll "$PSScriptRoot/fixtures/$case.prl" -o "$dir/program.dll"
         if ($LASTEXITCODE) { throw "Fixture compilation failed: $case" }
-        $actual = & dotnet "$PSScriptRoot/portable/bin/Release/net10.0/Portable.dll" "$dir/program.dll" 2>&1 | Out-String
+        $actual = & dotnet "$PSScriptRoot/portable/bin/Release/net11.0/Portable.dll" "$dir/program.dll" 2>&1 | Out-String
         $status = $LASTEXITCODE
         if ($case -eq 'array_bounds') {
             if (!$status -or $actual -notmatch 'array index out of bounds') { throw "Portable bounds check failed: $actual" }

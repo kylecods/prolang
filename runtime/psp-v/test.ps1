@@ -13,7 +13,7 @@ try {
     & $VCompiler -gc none -o artifacts/prolang-msil.exe $PSScriptRoot
     if ($LASTEXITCODE -ne 0) { throw 'V runtime build failed' }
     foreach ($case in 'smoke','arithmetic','boxed','structs','psp_api','assert_fail','unsupported','div_zero','call_depth') {
-        & dotnet src/ProLang/bin/Release/net10.0/ProLang.dll "$PSScriptRoot/fixtures/$case.prl" -o "artifacts/msil-$case/program.dll"
+        & dotnet src/ProLang/bin/Release/net11.0/ProLang.dll "$PSScriptRoot/fixtures/$case.prl" -o "artifacts/msil-$case/program.dll"
         if ($LASTEXITCODE -ne 0) { throw "Fixture compilation failed: $case" }
     }
     # Run the test file directly: avoids the separate V test tool's

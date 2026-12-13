@@ -4,7 +4,7 @@ namespace ProLang.Tests.Infrastructure
     /// Locates repository directories from the test assembly's output folder.
     /// </summary>
     /// <remarks>
-    /// Tests run out of <c>src/ProLang.Tests/bin/&lt;config&gt;/net10.0/</c>, so the repository root is
+    /// Tests run out of <c>src/ProLang.Tests/bin/&lt;config&gt;/net11.0/</c>, so the repository root is
     /// found by walking upwards until a directory containing both <c>src/</c> and <c>examples/</c>
     /// is seen. Anchoring on those two rather than on a fixed number of <c>..</c> segments keeps
     /// this working under <c>dotnet test</c>, the VS test runner, and any future output layout.

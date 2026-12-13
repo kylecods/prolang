@@ -41,12 +41,12 @@ try {
     if ($LASTEXITCODE) { throw 'C generation failed' }
 
     New-Item -ItemType Directory -Force $work | Out-Null
-    $portable = "$repo/runtime/mips-cs/portable/bin/Release/net10.0/Portable.dll"
+    $portable = "$repo/runtime/mips-cs/portable/bin/Release/net11.0/Portable.dll"
     if ($PlatformStage) {
         $legacy = ($PlatformStage -eq 'M4a').ToString().ToLowerInvariant()
         & dotnet build "$PSScriptRoot/platform/Platform.csproj" -c Release "-p:LegacyRenderer=$legacy" --nologo -v quiet
         if ($LASTEXITCODE) { throw 'PSP platform project build failed' }
-        $portable = "$PSScriptRoot/platform/bin/Release/net10.0/Platform.dll"
+        $portable = "$PSScriptRoot/platform/bin/Release/net11.0/Platform.dll"
     }
     $aotArgs = @($portable, "$work/aot.s", '--classes', ($Classes -join ','))
     if ($Optimize) { $aotArgs += '--optimize' }

@@ -88,7 +88,7 @@ a PATH entry for a command-line one:
 ### Working from a clone, without installing
 
 ```bash
-dotnet build src/ProLang.sln -c Release
+dotnet build ProLang.slnx -c Release
 dotnet run --project src/ProLang/ProLang.csproj -- examples/hello/hello.prl -o hello.dll
 dotnet hello.dll
 ```

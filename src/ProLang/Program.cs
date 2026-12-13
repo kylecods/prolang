@@ -29,10 +29,12 @@ namespace ProLang
             string? target = null;
             string? framework = null;
             string? iconPath = null;
+            string? zeroPspSdkPath = null;
             List<string> referencePaths = new List<string>();
             List<string> sourcePaths = new List<string>();
             bool helpRequested = false;
             bool appHost = false;
+            bool buildPsp = false;
             bool disassemble = false;
             bool emitC = false;
             bool emitPsp = false;
@@ -47,9 +49,11 @@ namespace ProLang
                 {"d|disassemble", "Compile sources and print IR disassembly to stdout", v => disassemble = true },
                 {"msil=", "Disassemble a compiled .dll and print MSIL listing to stdout", v => msilPath = v },
                 {"emit-c", "Transpile to C99 and write to .prolang/artifacts/", v => emitC = true },
-                {"emit-psp", "Transpile to C99 for PSP and write PSP wrapper + Makefile", v => emitPsp = true },
+                {"emit-psp", "Transpile to clean-room Zero C# targeting ZeroPsp.Sdk (EBOOT.PBP)", v => emitPsp = true },
+                {"build-psp", "Emit Zero C# PSP project and build EBOOT.PBP via ZeroPsp.Sdk (implies --emit-psp)", v => { emitPsp = true; buildPsp = true; } },
+                {"psp-sdk=", "Override {path} to the ZeroPsp.Sdk (csharp-psp-sdk) checkout", v => zeroPspSdkPath = v },
                 {"emit-csharp", "Render the lowered program as C# for inspection (does not compile)", v => emitCSharp = true },
-                {"c-output=", "Override output directory for C transpilation", v => cOutputDir = v },
+                {"c-output=", "Override output directory for C or PSP transpilation", v => cOutputDir = v },
                 {"target=", "Subsystem of the emitted assembly: {library} (default), console, or winexe", v => target = v },
                 {"framework=", "Shared framework to request: {name}, or the shorthand 'windowsdesktop'", v => framework = v },
                 {"apphost", "Also write a native launcher next to the assembly, so it runs without 'dotnet'", v => appHost = true },
@@ -156,7 +160,7 @@ namespace ProLang
                 }
             }
 
-            // PSP transpile mode
+            // PSP transpile mode (Zero C# + ZeroPsp.Sdk)
             if (emitPsp)
             {
                 if (moduleName is null)
@@ -172,14 +176,43 @@ namespace ProLang
 
                 try
                 {
-                    System.Collections.Immutable.ImmutableArray<Parse.Diagnostic> diagnostics = compilation.EmitPsp(moduleName, cOutputDir);
+                    System.Collections.Immutable.ImmutableArray<Parse.Diagnostic> diagnostics = compilation.EmitPsp(moduleName, cOutputDir, zeroPspSdkPath);
                     if (diagnostics.Any())
                     {
                         Console.Error.WriteDiagnostics(diagnostics);
                         return 1;
                     }
+
                     Console.WriteLine($"PSP output written to: {cOutputDir}");
-                    Console.WriteLine($"  Run: (cd {cOutputDir} && make -f Makefile.psp)");
+
+                    if (buildPsp)
+                    {
+                        CodeGen.ZeroPsp.ZeroPspBuildResult buildResult = CodeGen.ZeroPsp.ZeroPspBuilder.Build(cOutputDir, moduleName, zeroPspSdkPath);
+
+                        if (!buildResult.Succeeded)
+                        {
+                            Console.Error.WriteLine($"error: {buildResult.ErrorMessage}");
+
+                            if (!string.IsNullOrWhiteSpace(buildResult.StandardOutput))
+                            {
+                                Console.Error.WriteLine(buildResult.StandardOutput);
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(buildResult.StandardError))
+                            {
+                                Console.Error.WriteLine(buildResult.StandardError);
+                            }
+
+                            return 1;
+                        }
+
+                        Console.WriteLine($"Built PSP package: {buildResult.EbootPath}");
+
+                        return 0;
+                    }
+
+                    Console.WriteLine($"  Build: pwsh -NoProfile -File \"{Path.Combine(cOutputDir, "build-psp.ps1")}\"");
+
                     return 0;
                 }
                 catch (Exception ex)

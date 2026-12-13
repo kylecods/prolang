@@ -21,7 +21,7 @@ try {
     New-Item -ItemType Directory -Force $out | Out-Null
     & dotnet build src/ProLang/ProLang.csproj -c Release --nologo -v quiet
     if ($LASTEXITCODE -ne 0) { throw 'ProLang build failed' }
-    & dotnet src/ProLang/bin/Release/net10.0/ProLang.dll $Program -o "$out/program.dll"
+    & dotnet src/ProLang/bin/Release/net11.0/ProLang.dll $Program -o "$out/program.dll"
     if ($LASTEXITCODE -ne 0) { throw 'ProLang assembly compilation failed' }
     & $VCompiler -os linux -arch i386 -d psp -d no_backtrace -d no_segfault_handler -gc none -o "$out/runtime.c" "$PSScriptRoot"
     if ($LASTEXITCODE -ne 0) { throw 'V C generation failed' }

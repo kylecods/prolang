@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 using Mono.Cecil;
 
 namespace ProLang.CodeGen.DotNet
@@ -115,9 +117,85 @@ namespace ProLang.CodeGen.DotNet
             }
         }
 
+        /// <summary>
+        /// Returns the subdirectory of <paramref name="root"/> with the highest parsed version,
+        /// falling back to ordinal directory-name order when names are not version-formatted, or
+        /// <see langword="null"/> if there are none.
+        /// </summary>
+        /// <param name="root">The parent directory whose subdirectories are inspected.</param>
+        /// <returns>
+        /// The full path of the highest-versioned (or lexicographically greatest) subdirectory, or
+        /// <see langword="null"/> when <paramref name="root"/> does not exist or contains no subdirectories.
+        /// </returns>
+        /// <remarks>
+        /// Handles both numeric version directory names (such as <c>11.0.1</c> or <c>11.0.0-rc.1</c>)
+        /// and target framework moniker names (such as <c>net11.0</c>), preferring higher numeric
+        /// versions and stable releases over prereleases so multi-digit versions like <c>11.0.1</c>
+        /// sort above <c>8.0.34</c>.
+        /// </remarks>
+        internal static string? LatestSubdirectory(string root)
+        {
+            if (!Directory.Exists(root))
+            {
+                return null;
+            }
+
+            string[] directories = Directory.GetDirectories(root);
+
+            if (directories.Length == 0)
+            {
+                return null;
+            }
+
+            string best = directories[0];
+
+            for (int i = 1; i < directories.Length; i++)
+            {
+                if (CompareVersionedDirectoryNames(directories[i], best) > 0)
+                {
+                    best = directories[i];
+                }
+            }
+
+            return best;
+        }
+
         #endregion
 
         #region Private Methods
+
+        private static int CompareVersionedDirectoryNames(string leftPath, string rightPath)
+        {
+            string leftName = Path.GetFileName(leftPath);
+            string rightName = Path.GetFileName(rightPath);
+
+            bool leftParsed = TryParseDirectoryVersion(leftName, out Version? leftVersion, out bool leftPrerelease);
+            bool rightParsed = TryParseDirectoryVersion(rightName, out Version? rightVersion, out bool rightPrerelease);
+
+            if (leftParsed && rightParsed && leftVersion is not null && rightVersion is not null)
+            {
+                int versionOrder = leftVersion.CompareTo(rightVersion);
+
+                if (versionOrder != 0)
+                {
+                    return versionOrder;
+                }
+
+                if (leftPrerelease != rightPrerelease)
+                {
+                    return leftPrerelease ? -1 : 1;
+                }
+
+                return string.Compare(leftName, rightName, StringComparison.Ordinal);
+            }
+
+            if (leftParsed != rightParsed)
+            {
+                return leftParsed ? 1 : -1;
+            }
+
+            return string.Compare(leftName, rightName, StringComparison.Ordinal);
+        }
 
         /// <summary>
         /// Probes the well-known install layouts for a directory of reference assemblies.
@@ -143,7 +221,7 @@ namespace ProLang.CodeGen.DotNet
                 return null;
             }
 
-            // A reference pack holds ref/<tfm>/, e.g. ref/net10.0/.
+            // A reference pack holds ref/<tfm>/, e.g. ref/net11.0/.
             return LatestSubdirectory(Path.Combine(version, "ref"));
         }
 
@@ -154,22 +232,6 @@ namespace ProLang.CodeGen.DotNet
                 "dotnet", "shared", "Microsoft.NETCore.App");
 
             return LatestSubdirectory(root);
-        }
-
-        /// <summary>
-        /// Returns the lexicographically greatest subdirectory of <paramref name="root"/>, which for
-        /// version-named directories is the newest, or <see langword="null"/> if there are none.
-        /// </summary>
-        private static string? LatestSubdirectory(string root)
-        {
-            if (!Directory.Exists(root))
-            {
-                return null;
-            }
-
-            return Directory.GetDirectories(root)
-                .OrderByDescending(d => d, StringComparer.Ordinal)
-                .FirstOrDefault();
         }
 
         private static List<AssemblyDefinition> ReadRuntimeAssemblies()
@@ -210,6 +272,27 @@ namespace ProLang.CodeGen.DotNet
             }
 
             return assemblies;
+        }
+
+        private static bool TryParseDirectoryVersion(
+            string directoryName,
+            [NotNullWhen(true)] out Version? version,
+            out bool isPrerelease)
+        {
+            ReadOnlySpan<char> span = directoryName.AsSpan();
+
+            if (span.StartsWith("net", StringComparison.OrdinalIgnoreCase)
+                && span.Length > 3
+                && char.IsAsciiDigit(span[3]))
+            {
+                span = span[3..];
+            }
+
+            int dashIndex = span.IndexOf('-');
+            isPrerelease = dashIndex >= 0;
+            ReadOnlySpan<char> versionPart = isPrerelease ? span[..dashIndex] : span;
+
+            return Version.TryParse(versionPart, out version);
         }
 
         #endregion

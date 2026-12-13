@@ -1,4 +1,4 @@
-param([string]$Distro = 'Ubuntu')
+﻿param([string]$Distro = 'Ubuntu')
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath("$PSScriptRoot/../..")
 $out = "$repo/artifacts/mips-cs/psp-report"
@@ -140,7 +140,7 @@ foreach ($m in [regex]::Matches([IO.File]::ReadAllText($jitPath), 'METHOD (\d+) 
     $offset += $size
 }
 $methodMap | Set-Content -LiteralPath "$out/jit-methods.txt"
-& dotnet "$repo/src/ProLang/bin/Release/net10.0/ProLang.dll" "--msil=$repo/artifacts/mips-cs/psp-tests/jit/cube/program.dll" | Set-Content -LiteralPath "$out/cube-il.txt"
+& dotnet "$repo/src/ProLang/bin/Release/net11.0/ProLang.dll" "--msil=$repo/artifacts/mips-cs/psp-tests/jit/cube/program.dll" | Set-Content -LiteralPath "$out/cube-il.txt"
 if ($LASTEXITCODE) { throw 'Guest IL listing failed' }
 $wslOut = (& wsl -d $Distro --exec wslpath -a $out).Trim()
 & wsl -d $Distro --exec bash -lc 'export PSPDEV="$HOME/pspdev-tmp/pspdev"; "$PSPDEV/bin/psp-objdump" -D -b binary -m mips:allegrex "$1/jit-mips.bin" > "$1/jit-mips.txt"' -- $wslOut

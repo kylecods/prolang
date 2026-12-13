@@ -218,7 +218,7 @@ others also need WSL with the PSP SDK, and PPSSPP.
 
 ```powershell
 dotnet build runtime/mips-cs/portable/Portable.csproj -c Release --nologo -v quiet   # warnings are errors
-dotnet runtime/mips-cs/portable/bin/Release/net10.0/Portable.dll --self-test
+dotnet runtime/mips-cs/portable/bin/Release/net11.0/Portable.dll --self-test
 ./runtime/mips-cs/test.ps1
 ./runtime/mips-cs/golden.ps1 -Check
 ./runtime/mips-cs/build-psp.ps1 -Distro Ubuntu         # C# -> C -> psp-gcc -> EBOOT
@@ -335,7 +335,7 @@ the local array bounds and collection fixtures against their expected outcomes. 
 To run another supported assembly:
 
 ```powershell
-dotnet runtime/mips-cs/bin/Release/net10.0/ProLang.Mips.dll run program.dll --engine=optimized -- alpha beta
+dotnet runtime/mips-cs/bin/Release/net11.0/ProLang.Mips.dll run program.dll --engine=optimized -- alpha beta
 ```
 
 ## Profile the cube and inspect instructions

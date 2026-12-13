@@ -32,8 +32,8 @@ $golden = "$repo/artifacts/mips-cs/golden"
 $guestDir = "$golden/guests"
 $expectedDir = "$golden/expected"
 $actualDir = "$golden/actual"
-$compiler = "$repo/src/ProLang/bin/Release/net10.0/ProLang.dll"
-$portable = "$repo/runtime/mips-cs/portable/bin/Release/net10.0/Portable.dll"
+$compiler = "$repo/src/ProLang/bin/Release/net11.0/ProLang.dll"
+$portable = "$repo/runtime/mips-cs/portable/bin/Release/net11.0/Portable.dll"
 $cubeFrames = '600'
 
 $guests = @(

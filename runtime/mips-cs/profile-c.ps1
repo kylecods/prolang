@@ -4,7 +4,7 @@ $repo = [IO.Path]::GetFullPath("$PSScriptRoot/../..")
 $out = "$repo/artifacts/mips-cs/c-baseline"
 Push-Location $repo
 try {
-    & dotnet src/ProLang/bin/Release/net10.0/ProLang.dll examples/18-psp-cube/psp_cube.prl --emit-psp "--c-output=$out"
+    & dotnet src/ProLang/bin/Release/net11.0/ProLang.dll examples/18-psp-cube/psp_cube.prl --emit-psp "--c-output=$out"
     if ($LASTEXITCODE) { throw 'C cube generation failed' }
     # Newlib's <string.h> includes <strings.h>; the generated project used that same
     # basename. Keep this experiment's generated header out of the system include path.

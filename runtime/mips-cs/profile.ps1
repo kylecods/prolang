@@ -1,4 +1,4 @@
-param(
+﻿param(
     [int]$Frames = 60,
     [int]$Samples = 5,
     [string]$VLog,
@@ -23,16 +23,16 @@ try {
         & dotnet publish "$PSScriptRoot/ProLang.Mips.csproj" -c Release -r win-x64 -p:PublishAot=true -p:NuGetAudit=false -p:IlcGenerateMapFile=true --ignore-failed-sources -o "$out/native" --nologo -v minimal
         if ($LASTEXITCODE) { throw 'NativeAOT publish failed' }
     }
-    & dotnet src/ProLang/bin/Release/net10.0/ProLang.dll examples/18-psp-cube/psp_cube.prl -o "$out/cube/program.dll"
+    & dotnet src/ProLang/bin/Release/net11.0/ProLang.dll examples/18-psp-cube/psp_cube.prl -o "$out/cube/program.dll"
     if ($LASTEXITCODE) { throw 'Cube compilation failed' }
     # Every measured CoreCLR method uses its fully optimized compilation from the start.
     $env:DOTNET_TieredCompilation = '0'
     $env:DOTNET_ReadyToRun = '0'
-    $runtime = "$PSScriptRoot/bin/Release/net10.0/ProLang.Mips.dll"
+    $runtime = "$PSScriptRoot/bin/Release/net11.0/ProLang.Mips.dll"
     $native = "$out/native/ProLang.Mips.exe"
     # Cecil is already shipped with the compiler. This tooling reads the C# host's
     # original IL, before NativeAOT trimming, independently of guest IL decoding.
-    Add-Type -Path "$repo/src/ProLang/bin/Release/net10.0/Mono.Cecil.dll"
+    Add-Type -Path "$repo/src/ProLang/bin/Release/net11.0/Mono.Cecil.dll"
     $hostAssembly = [Mono.Cecil.AssemblyDefinition]::ReadAssembly($runtime)
     try {
         $hostIl = [Collections.Generic.List[string]]::new()

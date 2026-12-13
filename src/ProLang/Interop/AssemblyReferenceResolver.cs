@@ -27,7 +27,7 @@ namespace ProLang.Interop
     /// <para>
     /// Referencing a .NET library used to mean giving an exact path to a built <c>.dll</c>, which in
     /// practice meant hardcoding a build configuration and target framework —
-    /// <c>assembly:test_lib/bin/Debug/net10.0/MyLib.dll</c> — and re-editing the source whenever
+    /// <c>assembly:test_lib/bin/Debug/net11.0/MyLib.dll</c> — and re-editing the source whenever
     /// either changed. This accepts the shapes people actually want to write:
     /// </para>
     /// <list type="bullet">

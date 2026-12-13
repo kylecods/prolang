@@ -1855,7 +1855,7 @@ namespace ProLang.Compiler
             string runtimeConfig = $$"""
                 {
                   "runtimeOptions": {
-                    "tfm": "net10.0",
+                    "tfm": "net11.0",
                     "framework": {
                       "name": "{{_options.FrameworkName}}",
                       "version": "{{_options.FrameworkVersion}}"
