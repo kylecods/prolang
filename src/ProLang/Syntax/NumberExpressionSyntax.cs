@@ -1,14 +1,24 @@
-﻿namespace ProLang.Syntax;
-
-internal sealed class NumberExpressionSyntax : ExpressionSyntax
+namespace ProLang.Syntax
 {
-    public NumberExpressionSyntax(SyntaxTree syntaxTree,SyntaxToken numberToken) : base(syntaxTree)
+    internal sealed class NumberExpressionSyntax : ExpressionSyntax
     {
-        NumberToken = numberToken;
+
+        #region Properties
+
+        public override SyntaxKind Kind => SyntaxKind.NumberExpression;
+
+        public SyntaxToken NumberToken { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public NumberExpressionSyntax(SyntaxTree syntaxTree, SyntaxToken numberToken) : base(syntaxTree)
+        {
+            NumberToken = numberToken;
+        }
+
+        #endregion
+
     }
-    
-    public override SyntaxKind Kind => SyntaxKind.NumberExpression;
-    
-    public SyntaxToken NumberToken { get; }
-    
 }

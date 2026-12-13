@@ -1,12 +1,24 @@
-﻿namespace ProLang.Syntax;
-
-internal sealed class BreakStatementSyntax : StatementSyntax
+namespace ProLang.Syntax
 {
-    public BreakStatementSyntax(SyntaxTree syntaxTree,SyntaxToken keyword) : base(syntaxTree)
+    internal sealed class BreakStatementSyntax : StatementSyntax
     {
-        Keyword = keyword;
+
+        #region Properties
+
+        public override SyntaxKind Kind => SyntaxKind.BreakStatement;
+
+        public SyntaxToken Keyword { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public BreakStatementSyntax(SyntaxTree syntaxTree, SyntaxToken keyword) : base(syntaxTree)
+        {
+            Keyword = keyword;
+        }
+
+        #endregion
+
     }
-    public override SyntaxKind Kind => SyntaxKind.BreakStatement;
-    
-    public SyntaxToken Keyword { get; }
 }

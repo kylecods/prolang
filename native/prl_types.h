@@ -8,13 +8,15 @@
 typedef struct { char* data; INT32 len; } PrlString;
 
 /* Convert between PrlString (CEmitter contract) and String8 (native data structure). */
-static inline PrlString PrlString_From_String8(String8 s) {
+static inline PrlString PrlString_From_String8(String8 s)
+{
     PrlString r;
     r.data = (char*)s.str;
     r.len  = (INT32)s.size;
     return r;
 }
-static inline String8 String8_From_PrlString(PrlString s) {
+static inline String8 String8_From_PrlString(PrlString s)
+{
     String8 r;
     r.str  = (UINT8*)s.data;
     r.size = (UINT64)s.len;

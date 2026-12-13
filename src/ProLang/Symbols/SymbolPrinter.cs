@@ -1,9 +1,12 @@
-﻿using ProLang.Text;
+using ProLang.Text;
 
-namespace ProLang.Symbols;
-
+namespace ProLang.Symbols
+{
     internal static class SymbolPrinter
     {
+
+        #region Public Methods
+
         public static void WriteTo(Symbol symbol, TextWriter writer)
         {
             switch (symbol.Kind)
@@ -40,6 +43,62 @@ namespace ProLang.Symbols;
             }
         }
 
+        #endregion
+
+        #region Private Methods
+
+        private static string EscapeChar(char c) => c switch
+        {
+            '\'' => "\\'",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\t' => "\\t",
+            '\r' => "\\r",
+            '\0' => "\\0",
+            _ => c.ToString(),
+        };
+
+        private static void WriteConstantTo(object value, TextWriter writer)
+        {
+            switch (value)
+            {
+                case bool b:
+                    writer.WriteKeyword(b ? "true" : "false");
+                    break;
+                case string s:
+                    writer.WriteString($"\"{s}\"");
+                    break;
+                case char c:
+                    writer.WriteString($"'{EscapeChar(c)}'");
+                    break;
+                default:
+                    writer.WriteNumber(value.ToString() ?? string.Empty);
+                    break;
+            }
+        }
+
+        private static void WriteEnumMemberTo(EnumMemberSymbol symbol, TextWriter writer)
+        {
+            writer.WriteIdentifier(symbol.Declaring.Name);
+            writer.WritePunctuation(".");
+            writer.WriteIdentifier(symbol.Name);
+            writer.WritePunctuation(" = ");
+            writer.WriteNumber(symbol.Value.ToString());
+        }
+
+        private static void WriteEnumTo(EnumSymbol symbol, TextWriter writer)
+        {
+            writer.WriteKeyword("enum ");
+            writer.WriteIdentifier(symbol.Name);
+        }
+
+        private static void WriteFieldTo(StructField symbol, TextWriter writer)
+        {
+            writer.WriteIdentifier(symbol.Name);
+            writer.WritePunctuation(": ");
+            WriteTypeReferenceTo(symbol.Type, writer);
+        }
+
         private static void WriteFunctionTo(FunctionSymbol symbol, TextWriter writer)
         {
             writer.WriteKeyword("func ");
@@ -52,10 +111,12 @@ namespace ProLang.Symbols;
             {
                 writer.WritePunctuation("<");
 
-                for (var i = 0; i < symbol.TypeParameters.Length; i++)
+                for (int i = 0; i < symbol.TypeParameters.Length; i++)
                 {
                     if (i > 0)
+                    {
                         writer.WritePunctuation(", ");
+                    }
 
                     writer.WriteIdentifier(symbol.TypeParameters[i].Name);
                 }
@@ -68,14 +129,16 @@ namespace ProLang.Symbols;
             for (int i = 0; i < symbol.Parameters.Length; i++)
             {
                 if (i > 0)
+                {
                     writer.WritePunctuation(", ");
+                }
 
                 symbol.Parameters[i].WriteTo(writer);
             }
 
             writer.WritePunctuation(")");
 
-            if(symbol.Type != TypeSymbol.Void)
+            if (symbol.Type != TypeSymbol.Void)
             {
                 writer.WritePunctuation(": ");
                 WriteTypeReferenceTo(symbol.Type, writer);
@@ -92,10 +155,48 @@ namespace ProLang.Symbols;
 
         private static void WriteLocalVariableTo(LocalVariableSymbol symbol, TextWriter writer)
         {
-            writer.WriteKeyword("let " );
+            writer.WriteKeyword("let ");
             writer.WriteIdentifier(symbol.Name);
             writer.WritePunctuation(": ");
             WriteTypeReferenceTo(symbol.Type, writer);
+        }
+
+        private static void WriteParameterTo(ParameterSymbol symbol, TextWriter writer)
+        {
+            writer.WriteIdentifier(symbol.Name);
+            writer.WritePunctuation(": ");
+            WriteTypeReferenceTo(symbol.Type, writer);
+
+            // A default is what makes a parameter optional and what makes it nameable at a call
+            // site, so leaving it out of the signature hid the only two things a caller needs.
+            if (symbol.DefaultValue is not null)
+            {
+                writer.WritePunctuation(" = ");
+                WriteConstantTo(symbol.DefaultValue, writer);
+            }
+        }
+
+        private static void WriteStructTo(StructSymbol symbol, TextWriter writer)
+        {
+            // The keyword is the only cue that tells a reader whether assigning this type copies it
+            // or aliases it, so hover has to show the one that was written.
+            writer.WriteKeyword(symbol.IsReferenceType ? "class " : "struct ");
+            writer.WriteIdentifier(symbol.Name);
+
+            IEnumerable<string> typeParameters = symbol.IsGeneric
+                ? symbol.TypeParameters.Select(p => p.Name)
+                : symbol.TypeArgs.Select(a => a.ToString());
+
+            string[] rendered = typeParameters.ToArray();
+
+            if (rendered.Length == 0)
+            {
+                return;
+            }
+
+            writer.WritePunctuation("<");
+            writer.WriteIdentifier(string.Join(", ", rendered));
+            writer.WritePunctuation(">");
         }
 
         /// <summary>
@@ -118,65 +219,24 @@ namespace ProLang.Symbols;
             WriteTypeTo(type, writer);
         }
 
-        private static void WriteParameterTo(ParameterSymbol symbol, TextWriter writer)
-        {
-            writer.WriteIdentifier(symbol.Name);
-            writer.WritePunctuation(": ");
-            WriteTypeReferenceTo(symbol.Type, writer);
-
-            // A default is what makes a parameter optional and what makes it nameable at a call
-            // site, so leaving it out of the signature hid the only two things a caller needs.
-            if (symbol.DefaultValue != null)
-            {
-                writer.WritePunctuation(" = ");
-                WriteConstantTo(symbol.DefaultValue, writer);
-            }
-        }
-
-        private static void WriteConstantTo(object value, TextWriter writer)
-        {
-            switch (value)
-            {
-                case bool b:
-                    writer.WriteKeyword(b ? "true" : "false");
-                    break;
-                case string s:
-                    writer.WriteString($"\"{s}\"");
-                    break;
-                case char c:
-                    writer.WriteString($"'{EscapeChar(c)}'");
-                    break;
-                default:
-                    writer.WriteNumber(value.ToString() ?? string.Empty);
-                    break;
-            }
-        }
-
-        private static string EscapeChar(char c) => c switch
-        {
-            '\'' => "\\'",
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\t' => "\\t",
-            '\r' => "\\r",
-            '\0' => "\\0",
-            _ => c.ToString(),
-        };
-
         private static void WriteTypeTo(TypeSymbol symbol, TextWriter writer)
         {
             writer.WriteIdentifier(symbol.Name);
 
             // array<int> used to print as "array". The name alone is not the type.
             if (symbol.TypeArguments.Length == 0)
+            {
                 return;
+            }
 
             writer.WritePunctuation("<");
 
-            for (var i = 0; i < symbol.TypeArguments.Length; i++)
+            for (int i = 0; i < symbol.TypeArguments.Length; i++)
             {
                 if (i > 0)
+                {
                     writer.WritePunctuation(", ");
+                }
 
                 WriteTypeTo(symbol.TypeArguments[i], writer);
             }
@@ -184,46 +244,7 @@ namespace ProLang.Symbols;
             writer.WritePunctuation(">");
         }
 
-        private static void WriteStructTo(StructSymbol symbol, TextWriter writer)
-        {
-            // The keyword is the only cue that tells a reader whether assigning this type copies it
-            // or aliases it, so hover has to show the one that was written.
-            writer.WriteKeyword(symbol.IsReferenceType ? "class " : "struct ");
-            writer.WriteIdentifier(symbol.Name);
+        #endregion
 
-            var typeParameters = symbol.IsGeneric
-                ? symbol.TypeParameters.Select(p => p.Name)
-                : symbol.TypeArgs.Select(a => a.ToString());
-
-            var rendered = typeParameters.ToArray();
-
-            if (rendered.Length == 0)
-                return;
-
-            writer.WritePunctuation("<");
-            writer.WriteIdentifier(string.Join(", ", rendered));
-            writer.WritePunctuation(">");
-        }
-
-        private static void WriteEnumTo(EnumSymbol symbol, TextWriter writer)
-        {
-            writer.WriteKeyword("enum ");
-            writer.WriteIdentifier(symbol.Name);
-        }
-
-        private static void WriteFieldTo(StructField symbol, TextWriter writer)
-        {
-            writer.WriteIdentifier(symbol.Name);
-            writer.WritePunctuation(": ");
-            WriteTypeReferenceTo(symbol.Type, writer);
-        }
-
-        private static void WriteEnumMemberTo(EnumMemberSymbol symbol, TextWriter writer)
-        {
-            writer.WriteIdentifier(symbol.Declaring.Name);
-            writer.WritePunctuation(".");
-            writer.WriteIdentifier(symbol.Name);
-            writer.WritePunctuation(" = ");
-            writer.WriteNumber(symbol.Value.ToString());
-        }
     }
+}

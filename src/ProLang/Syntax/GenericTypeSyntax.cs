@@ -1,18 +1,33 @@
-namespace ProLang.Syntax;
-
-public sealed class GenericTypeSyntax : TypeSyntax
+namespace ProLang.Syntax
 {
-    public GenericTypeSyntax(SyntaxTree syntaxTree, SyntaxToken identifier, SyntaxToken lessThanToken, SeparatedSyntaxList<TypeSyntax> arguments, SyntaxToken greaterThanToken) : base(syntaxTree)
+    public sealed class GenericTypeSyntax : TypeSyntax
     {
-        Identifier = identifier;
-        LessThanToken = lessThanToken;
-        Arguments = arguments;
-        GreaterThanToken = greaterThanToken;
-    }
 
-    public override SyntaxKind Kind => SyntaxKind.GenericType;
-    public SyntaxToken Identifier { get; }
-    public SyntaxToken LessThanToken { get; }
-    public SeparatedSyntaxList<TypeSyntax> Arguments { get; }
-    public SyntaxToken GreaterThanToken { get; }
+        #region Properties
+
+        public override SyntaxKind Kind => SyntaxKind.GenericType;
+
+        public SyntaxToken Identifier { get; }
+
+        public SyntaxToken LessThanToken { get; }
+
+        public SeparatedSyntaxList<TypeSyntax> Arguments { get; }
+
+        public SyntaxToken GreaterThanToken { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public GenericTypeSyntax(SyntaxTree syntaxTree, SyntaxToken identifier, SyntaxToken lessThanToken, SeparatedSyntaxList<TypeSyntax> arguments, SyntaxToken greaterThanToken) : base(syntaxTree)
+        {
+            Identifier = identifier;
+            LessThanToken = lessThanToken;
+            Arguments = arguments;
+            GreaterThanToken = greaterThanToken;
+        }
+
+        #endregion
+
+    }
 }

@@ -36,7 +36,7 @@ import "dotnet:System"
    then `Release` over `Debug`, then most recently written
 
 Step 4 is what removes the need to write
-`assembly:test_lib/bin/Debug/net10.0/MyLib.dll` — a path that hardcodes a configuration and a
+`assembly:test_lib/bin/Debug/net11.0/MyLib.dll` — a path that hardcodes a configuration and a
 target framework, and silently breaks when either changes.
 
 A `.csproj` reference resolves through the project's own build output. If the project exists but
@@ -97,7 +97,7 @@ Nothing special is required — an ordinary class library:
 ```xml
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
   </PropertyGroup>
 </Project>
 ```

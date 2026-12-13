@@ -1,18 +1,32 @@
 using ProLang.Symbols;
 
-namespace ProLang.Intermediate;
-
-internal sealed class BoundArrayNewExpression : BoundExpression
+namespace ProLang.Intermediate
 {
-    public BoundArrayNewExpression(TypeSymbol elementType, BoundExpression sizeExpression)
+    internal sealed class BoundArrayNewExpression : BoundExpression
     {
-        ElementType = elementType;
-        SizeExpression = sizeExpression;
-        Type = TypeSymbol.Array.WithArgs(elementType);
-    }
 
-    public override BoundNodeKind Kind => BoundNodeKind.BoundArrayNewExpression;
-    public override TypeSymbol Type { get; }
-    public TypeSymbol ElementType { get; }
-    public BoundExpression SizeExpression { get; }
+        #region Properties
+
+        public TypeSymbol ElementType { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.BoundArrayNewExpression;
+
+        public BoundExpression SizeExpression { get; }
+
+        public override TypeSymbol Type { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public BoundArrayNewExpression(TypeSymbol elementType, BoundExpression sizeExpression)
+        {
+            ElementType = elementType;
+            SizeExpression = sizeExpression;
+            Type = TypeSymbol.Array.WithArgs(elementType);
+        }
+
+        #endregion
+
+    }
 }

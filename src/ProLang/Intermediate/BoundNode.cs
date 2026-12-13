@@ -1,17 +1,28 @@
-﻿using System.Reflection;
+using System.Reflection;
 
-namespace ProLang.Intermediate;
-
-public abstract class BoundNode
+namespace ProLang.Intermediate
 {
-    public abstract BoundNodeKind  Kind { get; }
-
-    public override string ToString()
+    public abstract class BoundNode
     {
-        using (var writer = new StringWriter())
+
+        #region Properties
+
+        public abstract BoundNodeKind Kind { get; }
+
+        #endregion
+
+        #region Public Methods
+
+        public override string ToString()
         {
-            this.WriteTo(writer);
-            return writer.ToString();
+            using (StringWriter writer = new StringWriter())
+            {
+                this.WriteTo(writer);
+                return writer.ToString();
+            }
         }
+
+        #endregion
+
     }
 }

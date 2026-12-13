@@ -1,143 +1,151 @@
-﻿using System.CodeDom.Compiler;
+using System.CodeDom.Compiler;
+
 using ProLang.Parse;
 
-namespace ProLang.Text;
-
-internal static class TextWriterExtensions
+namespace ProLang.Text
 {
-    public static bool IsConsoleOut(this TextWriter writer)
+    internal static class TextWriterExtensions
     {
-        if (writer == Console.Out)
+
+        #region Public Methods
+
+        public static bool IsConsoleOut(this TextWriter writer)
         {
-            return true;
+            if (writer == Console.Out)
+            {
+                return true;
+            }
+
+            if (writer is IndentedTextWriter iw && iw.InnerWriter.IsConsoleOut())
+            {
+                return true;
+            }
+
+            return false;
         }
 
-        if (writer is IndentedTextWriter iw && iw.InnerWriter.IsConsoleOut())
+        public static void ResetColor(this TextWriter writer)
         {
-            return true;
+            if (writer.IsConsoleOut())
+            {
+                Console.ResetColor();
+            }
         }
 
-        return false;
-    }
-
-    public static void SetForeground(this TextWriter writer, ConsoleColor color)
-    {
-        if (writer.IsConsoleOut())
+        public static void SetForeground(this TextWriter writer, ConsoleColor color)
         {
-            Console.ForegroundColor = color;
-        }
-    }
-
-    public static void ResetColor(this TextWriter writer)
-    {
-        if (writer.IsConsoleOut())
-        {
-            Console.ResetColor();
-        }
-    }
-
-    public static void WriteKeyword(this TextWriter writer, string text)
-    {
-        writer.SetForeground(ConsoleColor.Blue);
-        writer.Write(text);
-        writer.ResetColor();
-    }
-
-    public static void WriteIdentifier(this TextWriter writer, string text)
-    {
-        writer.SetForeground(ConsoleColor.DarkYellow);
-        writer.Write(text);
-        writer.ResetColor();
-    }
-
-    public static void WriteNumber(this TextWriter writer, string text)
-    {
-        writer.SetForeground(ConsoleColor.Cyan);
-        writer.Write(text);
-        writer.ResetColor();
-    }
-
-    public static void WriteString(this TextWriter writer, string text)
-    {
-        writer.SetForeground(ConsoleColor.Magenta);
-        writer.Write(text);
-        writer.ResetColor();
-    }
-
-    public static void WritePunctuation(this TextWriter writer, string text)
-    {
-        writer.SetForeground(ConsoleColor.DarkGray);
-        writer.Write(text);
-        writer.ResetColor();
-    }
-    
-    public static void WriteDiagnostics(this TextWriter writer, IEnumerable<Diagnostic> diagnostics)
-    {
-        foreach (var diagnostic in diagnostics.Where(d => d.Location.Text == null))
-        {
-            writer.SetForeground(ConsoleColor.DarkRed);
-            writer.WriteLine(diagnostic.Message);
-            writer.ResetColor();
+            if (writer.IsConsoleOut())
+            {
+                Console.ForegroundColor = color;
+            }
         }
 
-        foreach (var diagnostic in diagnostics.OrderBy(d => d.Location.Text != null)
-                     .ThenBy(d => d.Location.Span.Start)
-                     .ThenBy(d => d.Location.Span.Length))
+        public static void WriteDiagnostics(this TextWriter writer, IEnumerable<Diagnostic> diagnostics)
         {
-            var text = diagnostic.Location.Text;
-            if (text == null)
+            foreach (Diagnostic diagnostic in diagnostics.Where(d => d.Location.Text is null))
             {
                 writer.SetForeground(ConsoleColor.DarkRed);
                 writer.WriteLine(diagnostic.Message);
                 writer.ResetColor();
-                continue;
             }
-            
-            var fileName = diagnostic.Location.FileName;
-            var startLine = diagnostic.Location.StartLine + 1;
-            var startCharacter = diagnostic.Location.StartCharacter + 1;
-            var endLine = diagnostic.Location.EndLine + 1;
-            var endCharacter = diagnostic.Location.EndCharacter + 1;
 
-            var span = diagnostic.Location.Span;
-            
-            writer.WriteLine();
-
-            writer.SetForeground(ConsoleColor.DarkRed);
-            
-            writer.Write($"{fileName}({startLine},{startCharacter},{endLine},{endCharacter}): ");
-            writer.WriteLine(diagnostic);
-            writer.ResetColor();
-
-            try
+            foreach (Diagnostic diagnostic in diagnostics.OrderBy(d => d.Location.Text is not null)
+                         .ThenBy(d => d.Location.Span.Start)
+                         .ThenBy(d => d.Location.Span.Length))
             {
-                var lineIndex = text.GetLineIndex(span.Start);
-                var line = text.Lines[lineIndex];
-                
-                var prefixSpan = TextSpan.FromBounds(line.Start, span.Start);
-                var suffixSpan = TextSpan.FromBounds(span.End, line.End);
+                SourceText text = diagnostic.Location.Text;
+                if (text is null)
+                {
+                    writer.SetForeground(ConsoleColor.DarkRed);
+                    writer.WriteLine(diagnostic.Message);
+                    writer.ResetColor();
+                    continue;
+                }
 
-                var prefix = text.ToString(prefixSpan);
-                var error = text.ToString(span);
-                var suffix = text.ToString(suffixSpan);
-                
-                writer.Write("    ");
-                writer.Write(prefix);
+                string fileName = diagnostic.Location.FileName;
+                int startLine = diagnostic.Location.StartLine + 1;
+                int startCharacter = diagnostic.Location.StartCharacter + 1;
+                int endLine = diagnostic.Location.EndLine + 1;
+                int endCharacter = diagnostic.Location.EndCharacter + 1;
+
+                TextSpan span = diagnostic.Location.Span;
+
+                writer.WriteLine();
 
                 writer.SetForeground(ConsoleColor.DarkRed);
-                writer.Write(error);
+
+                writer.Write($"{fileName}({startLine},{startCharacter},{endLine},{endCharacter}): ");
+                writer.WriteLine(diagnostic);
                 writer.ResetColor();
-                
-                writer.Write(suffix);
+
+                try
+                {
+                    int lineIndex = text.GetLineIndex(span.Start);
+                    TextLine line = text.Lines[lineIndex];
+
+                    TextSpan prefixSpan = TextSpan.FromBounds(line.Start, span.Start);
+                    TextSpan suffixSpan = TextSpan.FromBounds(span.End, line.End);
+
+                    string prefix = text.ToString(prefixSpan);
+                    string error = text.ToString(span);
+                    string suffix = text.ToString(suffixSpan);
+
+                    writer.Write("    ");
+                    writer.Write(prefix);
+
+                    writer.SetForeground(ConsoleColor.DarkRed);
+                    writer.Write(error);
+                    writer.ResetColor();
+
+                    writer.Write(suffix);
+                }
+                catch
+                {
+                    // If we can't properly show the error context, just show the message
+                }
+
+                writer.WriteLine();
             }
-            catch
-            {
-                // If we can't properly show the error context, just show the message
-            }
-            
+
             writer.WriteLine();
         }
-        
-        writer.WriteLine();
+
+        public static void WriteIdentifier(this TextWriter writer, string text)
+        {
+            writer.SetForeground(ConsoleColor.DarkYellow);
+            writer.Write(text);
+            writer.ResetColor();
+        }
+
+        public static void WriteKeyword(this TextWriter writer, string text)
+        {
+            writer.SetForeground(ConsoleColor.Blue);
+            writer.Write(text);
+            writer.ResetColor();
+        }
+
+        public static void WriteNumber(this TextWriter writer, string text)
+        {
+            writer.SetForeground(ConsoleColor.Cyan);
+            writer.Write(text);
+            writer.ResetColor();
+        }
+
+        public static void WritePunctuation(this TextWriter writer, string text)
+        {
+            writer.SetForeground(ConsoleColor.DarkGray);
+            writer.Write(text);
+            writer.ResetColor();
+        }
+
+        public static void WriteString(this TextWriter writer, string text)
+        {
+            writer.SetForeground(ConsoleColor.Magenta);
+            writer.Write(text);
+            writer.ResetColor();
+        }
+
+        #endregion
+
     }
 }

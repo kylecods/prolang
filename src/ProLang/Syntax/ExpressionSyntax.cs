@@ -1,8 +1,15 @@
-﻿namespace ProLang.Syntax;
-
-internal abstract class ExpressionSyntax : SyntaxNode
+namespace ProLang.Syntax
 {
-    protected ExpressionSyntax(SyntaxTree syntaxTree) : base(syntaxTree)
+    internal abstract class ExpressionSyntax : SyntaxNode
     {
+
+        #region Constructors
+
+        protected ExpressionSyntax(SyntaxTree syntaxTree) : base(syntaxTree)
+        {
+        }
+
+        #endregion
+
     }
 }

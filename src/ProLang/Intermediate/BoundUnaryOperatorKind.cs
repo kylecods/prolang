@@ -1,9 +1,10 @@
-﻿namespace ProLang.Intermediate;
-
-internal enum BoundUnaryOperatorKind
+namespace ProLang.Intermediate
 {
-    Identity,
-    Negation,
-    LogicalNegation,
-    OnesComplement
+    internal enum BoundUnaryOperatorKind
+    {
+        Identity,
+        Negation,
+        LogicalNegation,
+        OnesComplement
+    }
 }

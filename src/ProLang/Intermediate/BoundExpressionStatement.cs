@@ -1,13 +1,24 @@
-﻿namespace ProLang.Intermediate;
-
-internal sealed class BoundExpressionStatement : BoundStatement
+namespace ProLang.Intermediate
 {
-    public BoundExpressionStatement(BoundExpression expression)
+    internal sealed class BoundExpressionStatement : BoundStatement
     {
-        Expression = expression;
-    }
 
-    public override BoundNodeKind Kind => BoundNodeKind.ExpressionStatement;
-    
-    public BoundExpression Expression { get; }
+        #region Properties
+
+        public BoundExpression Expression { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.ExpressionStatement;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundExpressionStatement(BoundExpression expression)
+        {
+            Expression = expression;
+        }
+
+        #endregion
+
+    }
 }

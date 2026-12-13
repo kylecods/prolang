@@ -1,181 +1,206 @@
-﻿using System.Collections.Immutable;
+using System.Collections.Immutable;
+
 using ProLang.Intermediate;
 using ProLang.Symbols;
 using ProLang.Syntax;
 
-namespace ProLang.Lowering;
-
-internal sealed class Lowerer : BoundTreeRewriter
+namespace ProLang.Lowering
 {
-    private int _labelCount;
-    
-    private Lowerer(){}
-
-    private BoundLabel GenerateLabel()
+    internal sealed class Lowerer : BoundTreeRewriter
     {
-        var name = $"Label{++_labelCount}";
-        return new BoundLabel(name);
-    }
 
-    public static BoundBlockStatement Lower(BoundStatement statement)
-    {
-        var lowerer = new Lowerer();
+        #region Fields
 
-        var result = lowerer.RewriteStatement(statement);
+        private int _labelCount;
 
-        return Flatten(result);
-    }
+        #endregion
 
-    private static BoundBlockStatement Flatten(BoundStatement statement)
-    {
-        var builder = ImmutableArray.CreateBuilder<BoundStatement>();
+        #region Constructors
 
-        var stack = new Stack<BoundStatement>();
-        
-        stack.Push(statement);
+        private Lowerer() { }
 
-        while (stack.Count > 0)
+        #endregion
+
+        #region Public Methods
+
+        public static BoundBlockStatement Lower(BoundStatement statement)
         {
-            var current = stack.Pop();
+            Lowerer lowerer = new Lowerer();
 
-            if (current is BoundBlockStatement block)
+            BoundStatement result = lowerer.RewriteStatement(statement);
+
+            return Flatten(result);
+        }
+
+        #endregion
+
+        #region Protected Methods
+
+        protected override BoundStatement RewriteForStatement(BoundForStatement node)
+        {
+            BoundVariableDeclaration variableDeclaration = new BoundVariableDeclaration(node.Variable, node.LowerBound);
+
+            BoundVariableExpression variableExpression = new BoundVariableExpression(node.Variable);
+
+            LocalVariableSymbol upperBoundSymbol = new LocalVariableSymbol("upperBound", true, TypeSymbol.Int);
+
+            BoundVariableDeclaration upperBoundDeclaration = new BoundVariableDeclaration(upperBoundSymbol, node.UpperBound);
+
+            BoundBinaryExpression condition = new BoundBinaryExpression(variableExpression,
+                BoundBinaryOperator.Bind(SyntaxKind.LessThanEqualToken, TypeSymbol.Int, TypeSymbol.Int)!,
+                new BoundVariableExpression(upperBoundSymbol)
+            );
+            BoundLabelStatement continueLabelStatement = new BoundLabelStatement(node.ContinueLabel);
+            BoundExpressionStatement increment = new BoundExpressionStatement(
+                new BoundAssignmentExpression(
+                    node.Variable,
+                    new BoundBinaryExpression(
+                        variableExpression,
+                        BoundBinaryOperator.Bind(SyntaxKind.PlusToken, TypeSymbol.Int, TypeSymbol.Int)!,
+                        new BoundLiteralExpression(1)
+                    )
+                )
+            );
+
+            BoundBlockStatement whileBody = new BoundBlockStatement(ImmutableArray.Create(node.Body, continueLabelStatement, increment));
+
+            BoundWhileStatement whileStatement = new BoundWhileStatement(condition, whileBody, node.BreakLabel, GenerateLabel());
+
+            BoundBlockStatement result =
+                new BoundBlockStatement(ImmutableArray.Create<BoundStatement>(variableDeclaration, upperBoundDeclaration, whileStatement));
+
+            return RewriteStatement(result);
+        }
+
+        protected override BoundStatement RewriteIfStatement(BoundIfStatement node)
+        {
+            if (node.ElseIfStatement is not null)
             {
-                foreach (var s in block.Statements.Reverse())
-                {
-                    stack.Push(s);
-                }
+                // Convert elif to an if-else structure: if(cond) { body } else { elif(cond) { body } }
+                // The elif might itself be followed by an else clause
+                BoundLabel elseLabel = GenerateLabel();
+                BoundLabel endLabel = GenerateLabel();
+
+                BoundConditionalGotoStatement gotoFalse = new BoundConditionalGotoStatement(elseLabel, node.Condition, false);
+                BoundGotoStatement gotoEndStatement = new BoundGotoStatement(endLabel);
+                BoundLabelStatement elseLabelStatement = new BoundLabelStatement(elseLabel);
+                BoundLabelStatement endLabelStatement = new BoundLabelStatement(endLabel);
+
+                // Convert the BoundElIfStatement to a BoundIfStatement
+                BoundElIfStatement elif = (BoundElIfStatement)node.ElseIfStatement;
+                BoundStatement elifAsIf = new BoundIfStatement(elif.Condition, elif.Body, null, node.ElseStatement);
+                // Recursively lower the converted if statement
+                elifAsIf = RewriteIfStatement((BoundIfStatement)elifAsIf);
+
+                BoundBlockStatement result = new BoundBlockStatement(ImmutableArray.Create<BoundStatement>(
+                    gotoFalse,
+                    node.Body,
+                    gotoEndStatement,
+                    elseLabelStatement,
+                    elifAsIf,
+                    endLabelStatement
+                ));
+
+                return RewriteStatement(result);
+            }
+            else if (node.ElseStatement is not null)
+            {
+                BoundLabel elseLabel = GenerateLabel();
+                BoundLabel endLabel = GenerateLabel();
+
+                BoundConditionalGotoStatement gotoFalse = new BoundConditionalGotoStatement(elseLabel, node.Condition, false);
+                BoundGotoStatement gotoEndStatement = new BoundGotoStatement(endLabel);
+                BoundLabelStatement elseLabelStatement = new BoundLabelStatement(elseLabel);
+                BoundLabelStatement endLabelStatement = new BoundLabelStatement(endLabel);
+
+                BoundBlockStatement result = new BoundBlockStatement(ImmutableArray.Create<BoundStatement>(
+                    gotoFalse,
+                    node.Body,
+                    gotoEndStatement,
+                    elseLabelStatement,
+                    node.ElseStatement,
+                    endLabelStatement
+                ));
+
+                return RewriteStatement(result);
             }
             else
             {
-                builder.Add(current);
+                BoundLabel endLabel = GenerateLabel();
+                BoundConditionalGotoStatement gotoFalse = new BoundConditionalGotoStatement(endLabel, node.Condition, false);
+                BoundLabelStatement endLabelStatement = new BoundLabelStatement(endLabel);
+
+                BoundBlockStatement result =
+                    new BoundBlockStatement(
+                        ImmutableArray.Create(gotoFalse, node.Body, endLabelStatement));
+
+                return RewriteStatement(result);
             }
         }
 
-        return new BoundBlockStatement(builder.ToImmutable());
-    }
-
-    protected override BoundStatement RewriteIfStatement(BoundIfStatement node)
-    {
-        if (node.ElseIfStatement != null)
+        protected override BoundStatement RewriteWhileStatement(BoundWhileStatement node)
         {
-            // Convert elif to an if-else structure: if(cond) { body } else { elif(cond) { body } }
-            // The elif might itself be followed by an else clause
-            var elseLabel = GenerateLabel();
-            var endLabel = GenerateLabel();
+            BoundLabel bodyLabel = GenerateLabel();
 
-            var gotoFalse = new BoundConditionalGotoStatement(elseLabel, node.Condition, false);
-            var gotoEndStatement = new BoundGotoStatement(endLabel);
-            var elseLabelStatement = new BoundLabelStatement(elseLabel);
-            var endLabelStatement = new BoundLabelStatement(endLabel);
+            BoundGotoStatement gotoContinue = new BoundGotoStatement(node.ContinueLabel);
+            BoundLabelStatement bodyLabelStatement = new BoundLabelStatement(bodyLabel);
 
-            // Convert the BoundElIfStatement to a BoundIfStatement
-            var elif = (BoundElIfStatement)node.ElseIfStatement;
-            BoundStatement elifAsIf = new BoundIfStatement(elif.Condition, elif.Body, null, node.ElseStatement);
-            // Recursively lower the converted if statement
-            elifAsIf = RewriteIfStatement((BoundIfStatement)elifAsIf);
+            BoundLabelStatement continueLabelStatement = new BoundLabelStatement(node.ContinueLabel);
+            BoundConditionalGotoStatement gotoTrue = new BoundConditionalGotoStatement(bodyLabel, node.Condition);
+            BoundLabelStatement breakLabelStatement = new BoundLabelStatement(node.BreakLabel);
 
-            var result = new BoundBlockStatement(ImmutableArray.Create<BoundStatement>(
-                gotoFalse,
+            BoundBlockStatement result = new BoundBlockStatement(ImmutableArray.Create<BoundStatement>(
+                gotoContinue,
+                bodyLabelStatement,
                 node.Body,
-                gotoEndStatement,
-                elseLabelStatement,
-                elifAsIf,
-                endLabelStatement
+                continueLabelStatement,
+                gotoTrue,
+                breakLabelStatement
             ));
 
             return RewriteStatement(result);
         }
-        else if (node.ElseStatement != null)
+
+        #endregion
+
+        #region Private Methods
+
+        private static BoundBlockStatement Flatten(BoundStatement statement)
         {
-            var elseLabel = GenerateLabel();
-            var endLabel = GenerateLabel();
+            ImmutableArray<BoundStatement>.Builder builder = ImmutableArray.CreateBuilder<BoundStatement>();
 
-            var gotoFalse = new BoundConditionalGotoStatement(elseLabel, node.Condition, false);
-            var gotoEndStatement = new BoundGotoStatement(endLabel);
-            var elseLabelStatement = new BoundLabelStatement(elseLabel);
-            var endLabelStatement = new BoundLabelStatement(endLabel);
+            Stack<BoundStatement> stack = new Stack<BoundStatement>();
 
-            var result = new BoundBlockStatement(ImmutableArray.Create<BoundStatement>(
-                gotoFalse,
-                node.Body,
-                gotoEndStatement,
-                elseLabelStatement,
-                node.ElseStatement,
-                endLabelStatement
-            ));
+            stack.Push(statement);
 
-            return RewriteStatement(result);
+            while (stack.Count > 0)
+            {
+                BoundStatement current = stack.Pop();
+
+                if (current is BoundBlockStatement block)
+                {
+                    foreach (BoundStatement s in block.Statements.Reverse())
+                    {
+                        stack.Push(s);
+                    }
+                }
+                else
+                {
+                    builder.Add(current);
+                }
+            }
+
+            return new BoundBlockStatement(builder.ToImmutable());
         }
-        else
+
+        private BoundLabel GenerateLabel()
         {
-            var endLabel = GenerateLabel();
-            var gotoFalse = new BoundConditionalGotoStatement(endLabel, node.Condition, false);
-            var endLabelStatement = new BoundLabelStatement(endLabel);
+            string name = $"Label{++_labelCount}";
 
-            var result =
-                new BoundBlockStatement(
-                    ImmutableArray.Create(gotoFalse, node.Body, endLabelStatement));
-
-            return RewriteStatement(result);
+            return new BoundLabel(name);
         }
-    }
 
-    protected override BoundStatement RewriteWhileStatement(BoundWhileStatement node)
-    {
-        var bodyLabel = GenerateLabel();
+        #endregion
 
-        var gotoContinue = new BoundGotoStatement(node.ContinueLabel);
-        var bodyLabelStatement = new BoundLabelStatement(bodyLabel);
-
-        var continueLabelStatement = new BoundLabelStatement(node.ContinueLabel);
-        var gotoTrue = new BoundConditionalGotoStatement(bodyLabel, node.Condition);
-        var breakLabelStatement = new BoundLabelStatement(node.BreakLabel);
-
-        var result = new BoundBlockStatement(ImmutableArray.Create<BoundStatement>(
-            gotoContinue,
-            bodyLabelStatement,
-            node.Body,
-            continueLabelStatement,
-            gotoTrue,
-            breakLabelStatement
-        ));
-
-        return RewriteStatement(result);
-    }
-
-    protected override BoundStatement RewriteForStatement(BoundForStatement node)
-    {
-        var variableDeclaration = new BoundVariableDeclaration(node.Variable, node.LowerBound);
-
-        var variableExpression = new BoundVariableExpression(node.Variable);
-        
-        var upperBoundSymbol = new LocalVariableSymbol("upperBound", true, TypeSymbol.Int);
-        
-        var upperBoundDeclaration = new BoundVariableDeclaration(upperBoundSymbol, node.UpperBound);
-
-        var condition = new BoundBinaryExpression(variableExpression,
-            BoundBinaryOperator.Bind(SyntaxKind.LessThanEqualToken, TypeSymbol.Int, TypeSymbol.Int)!,
-            new BoundVariableExpression(upperBoundSymbol)
-        );
-        var continueLabelStatement = new BoundLabelStatement(node.ContinueLabel);
-        var increment = new BoundExpressionStatement(
-            new BoundAssignmentExpression(
-                node.Variable,
-                new BoundBinaryExpression(
-                    variableExpression,
-                    BoundBinaryOperator.Bind(SyntaxKind.PlusToken, TypeSymbol.Int, TypeSymbol.Int)!,
-                    new BoundLiteralExpression(1)
-                )
-            )
-        );
-
-        var whileBody = new BoundBlockStatement(ImmutableArray.Create(node.Body,continueLabelStatement ,increment));
-
-        var whileStatement = new BoundWhileStatement(condition, whileBody,node.BreakLabel,GenerateLabel());
-
-        var result =
-            new BoundBlockStatement(ImmutableArray.Create<BoundStatement>(variableDeclaration,upperBoundDeclaration, whileStatement));
-
-        return RewriteStatement(result);
     }
 }

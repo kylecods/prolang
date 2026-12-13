@@ -20,15 +20,26 @@
  * left in a stopped state rather than exiting.
  */
 #if defined(__PSP__)
-static inline void prl_assert(bool condition, PrlString message) {
-    if (condition) { return; }
+static inline void prl_assert(bool condition, PrlString message)
+{
+    if (condition)
+    {
+        return;
+    }
     prl_psp_print(prl_string_from_lit("assertion failed:"));
     prl_psp_print(message);
-    for (;;) { prl_psp_vsync(); }
+    for (;;)
+    {
+        prl_psp_vsync();
+    }
 }
 #else
-static inline void prl_assert(bool condition, PrlString message) {
-    if (condition) { return; }
+static inline void prl_assert(bool condition, PrlString message)
+{
+    if (condition)
+    {
+        return;
+    }
     fflush(stdout);
     fputs("assertion failed: ", stderr);
     fwrite(message.data, 1, (size_t)message.len, stderr);

@@ -1,4 +1,4 @@
-# Build script for WinForms examples
+﻿# Build script for WinForms examples
 # Usage: .\build.ps1
 # Run each compiled example with: dotnet bin\<name>.dll
 #
@@ -24,7 +24,7 @@ Write-Host "==> Building ProLang (+ WinFormsHelper stdlib)..." -ForegroundColor 
 dotnet build $prolang -c Debug --nologo -v q
 if ($LASTEXITCODE -ne 0) { throw "ProLang build failed" }
 
-$libDll = Join-Path (Split-Path $prolang -Parent) "bin\Debug\net10.0\lib\WinFormsHelper.dll"
+$libDll = Join-Path (Split-Path $prolang -Parent) "bin\Debug\net11.0\lib\WinFormsHelper.dll"
 if (-not (Test-Path $libDll)) {
     throw "WinFormsHelper.dll was not produced at '$libDll'. Ensure you are on Windows and the AfterTargets build step succeeded."
 }

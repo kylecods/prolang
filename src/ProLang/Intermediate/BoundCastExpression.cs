@@ -1,18 +1,31 @@
 using ProLang.Symbols;
 
-namespace ProLang.Intermediate;
-
-internal sealed class BoundCastExpression : BoundExpression
+namespace ProLang.Intermediate
 {
-    public BoundCastExpression(BoundExpression expression, TypeSymbol targetType)
+    internal sealed class BoundCastExpression : BoundExpression
     {
-        Expression = expression;
-        TargetType = targetType;
+
+        #region Properties
+
+        public BoundExpression Expression { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.BoundCastExpression;
+
+        public TypeSymbol TargetType { get; }
+
+        public override TypeSymbol Type => TargetType;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundCastExpression(BoundExpression expression, TypeSymbol targetType)
+        {
+            Expression = expression;
+            TargetType = targetType;
+        }
+
+        #endregion
+
     }
-
-    public override BoundNodeKind Kind => BoundNodeKind.BoundCastExpression;
-    public override TypeSymbol Type => TargetType;
-
-    public BoundExpression Expression { get; }
-    public TypeSymbol TargetType { get; }
 }

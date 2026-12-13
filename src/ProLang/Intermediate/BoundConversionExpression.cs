@@ -1,18 +1,30 @@
-﻿using ProLang.Symbols;
+using ProLang.Symbols;
 
-namespace ProLang.Intermediate;
-
-internal sealed class BoundConversionExpression : BoundExpression
+namespace ProLang.Intermediate
 {
-    public BoundConversionExpression(TypeSymbol type, BoundExpression expression)
+    internal sealed class BoundConversionExpression : BoundExpression
     {
-        Type = type;
-        
-        Expression = expression;
-    }
 
-    public override BoundNodeKind Kind => BoundNodeKind.BoundConversionExpression;
-    public override TypeSymbol Type { get; }
-    
-    public BoundExpression Expression { get; }
+        #region Properties
+
+        public BoundExpression Expression { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.BoundConversionExpression;
+
+        public override TypeSymbol Type { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public BoundConversionExpression(TypeSymbol type, BoundExpression expression)
+        {
+            Type = type;
+
+            Expression = expression;
+        }
+
+        #endregion
+
+    }
 }

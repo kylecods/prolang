@@ -1,30 +1,46 @@
-﻿namespace ProLang.Text;
-
-public sealed class TextLine
+namespace ProLang.Text
 {
-    public TextLine(SourceText text, int start, int length, int lengthIncludingLineBreak)
+    public sealed class TextLine
     {
-        Text = text;
-        Start = start;
-        Length = length;
-        LengthIncludingLineBreak = lengthIncludingLineBreak;
-    }
-    public SourceText Text { get; }
-    
-    public int Start { get; }
-    
-    public int Length { get; }
 
-    public int End => Start + Length;
+        #region Properties
 
-    public int LengthIncludingLineBreak { get; }
+        public int End => Start + Length;
 
-    public TextSpan Span => new TextSpan(Start, Length);
+        public int Length { get; }
 
-    public TextSpan SpanIncludingLineBreak => new TextSpan(Start,LengthIncludingLineBreak);
+        public int LengthIncludingLineBreak { get; }
 
-    public override string ToString()
-    {
-        return Text.ToString(Span);
+        public TextSpan Span => new TextSpan(Start, Length);
+
+        public TextSpan SpanIncludingLineBreak => new TextSpan(Start, LengthIncludingLineBreak);
+
+        public int Start { get; }
+
+        public SourceText Text { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public TextLine(SourceText text, int start, int length, int lengthIncludingLineBreak)
+        {
+            Text = text;
+            Start = start;
+            Length = length;
+            LengthIncludingLineBreak = lengthIncludingLineBreak;
+        }
+
+        #endregion
+
+        #region Public Methods
+
+        public override string ToString()
+        {
+            return Text.ToString(Span);
+        }
+
+        #endregion
+
     }
 }

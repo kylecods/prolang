@@ -1,19 +1,31 @@
-﻿using ProLang.Symbols;
+using ProLang.Symbols;
 
-namespace ProLang.Intermediate;
-
-internal sealed class BoundUnaryExpression : BoundExpression
+namespace ProLang.Intermediate
 {
-    public BoundUnaryExpression(BoundUnaryOperator op, BoundExpression operand)
+    internal sealed class BoundUnaryExpression : BoundExpression
     {
-        Op = op;
-        Operand = operand;
-    }
 
-    public override BoundNodeKind Kind => BoundNodeKind.BoundUnaryExpression;
-    public override TypeSymbol Type => Op.Type;
-    
-    public BoundUnaryOperator Op { get; }
-    public BoundExpression Operand { get; }
-    
+        #region Properties
+
+        public override BoundNodeKind Kind => BoundNodeKind.BoundUnaryExpression;
+
+        public BoundUnaryOperator Op { get; }
+
+        public BoundExpression Operand { get; }
+
+        public override TypeSymbol Type => Op.Type;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundUnaryExpression(BoundUnaryOperator op, BoundExpression operand)
+        {
+            Op = op;
+            Operand = operand;
+        }
+
+        #endregion
+
+    }
 }

@@ -1,18 +1,29 @@
-﻿namespace ProLang.Syntax;
-
-internal sealed class ReturnStatementSyntax : StatementSyntax
+namespace ProLang.Syntax
 {
-    public ReturnStatementSyntax(SyntaxTree syntaxTree,SyntaxToken returnKeyword, ExpressionSyntax? expression)
-     : base(syntaxTree)
+    internal sealed class ReturnStatementSyntax : StatementSyntax
     {
-        ReturnKeyword = returnKeyword;
-        
-        Expression = expression;
-    }
 
-    public override SyntaxKind Kind => SyntaxKind.ReturnStatement;
-    
-    public SyntaxToken ReturnKeyword { get; }
-    
-    public ExpressionSyntax? Expression { get; }
+        #region Properties
+
+        public override SyntaxKind Kind => SyntaxKind.ReturnStatement;
+
+        public SyntaxToken ReturnKeyword { get; }
+
+        public ExpressionSyntax? Expression { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public ReturnStatementSyntax(SyntaxTree syntaxTree, SyntaxToken returnKeyword, ExpressionSyntax? expression)
+         : base(syntaxTree)
+        {
+            ReturnKeyword = returnKeyword;
+
+            Expression = expression;
+        }
+
+        #endregion
+
+    }
 }

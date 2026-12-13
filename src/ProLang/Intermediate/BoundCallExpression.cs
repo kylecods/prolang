@@ -1,21 +1,34 @@
-﻿using System.Collections.Immutable;
+using System.Collections.Immutable;
+
 using ProLang.Symbols;
 
-namespace ProLang.Intermediate;
-
-internal sealed class BoundCallExpression : BoundExpression
+namespace ProLang.Intermediate
 {
-    public BoundCallExpression(FunctionSymbol function, ImmutableArray<BoundExpression> arguments)
+    internal sealed class BoundCallExpression : BoundExpression
     {
-        Function = function;
 
-        Arguments = arguments;
+        #region Properties
+
+        public ImmutableArray<BoundExpression> Arguments { get; }
+
+        public FunctionSymbol Function { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.BoundCallExpression;
+
+        public override TypeSymbol Type => Function.Type;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundCallExpression(FunctionSymbol function, ImmutableArray<BoundExpression> arguments)
+        {
+            Function = function;
+
+            Arguments = arguments;
+        }
+
+        #endregion
+
     }
-
-    public override BoundNodeKind Kind => BoundNodeKind.BoundCallExpression;
-    public override TypeSymbol Type => Function.Type;
-    
-    public FunctionSymbol Function { get; }
-    
-    public ImmutableArray<BoundExpression> Arguments { get; }
 }

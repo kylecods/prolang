@@ -1,13 +1,28 @@
-﻿namespace ProLang.Intermediate;
-
-internal sealed class BoundLabel
+namespace ProLang.Intermediate
 {
-    internal BoundLabel(string name)
+    internal sealed class BoundLabel
     {
-        Name = name;
-    }
-    
-    public string Name { get; }
 
-    public override string ToString() => Name;
+        #region Properties
+
+        public string Name { get; }
+
+        #endregion
+
+        #region Constructors
+
+        internal BoundLabel(string name)
+        {
+            Name = name;
+        }
+
+        #endregion
+
+        #region Public Methods
+
+        public override string ToString() => Name;
+
+        #endregion
+
+    }
 }

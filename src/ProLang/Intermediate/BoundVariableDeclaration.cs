@@ -1,19 +1,30 @@
-﻿using ProLang.Symbols;
+using ProLang.Symbols;
 
-namespace ProLang.Intermediate;
-
-internal sealed class BoundVariableDeclaration : BoundStatement
+namespace ProLang.Intermediate
 {
-    public BoundVariableDeclaration(VariableSymbol variable, BoundExpression initializer)
+    internal sealed class BoundVariableDeclaration : BoundStatement
     {
-        Variable = variable;
-        
-        Initializer = initializer;
+
+        #region Properties
+
+        public BoundExpression Initializer { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.VariableDeclaration;
+
+        public VariableSymbol Variable { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public BoundVariableDeclaration(VariableSymbol variable, BoundExpression initializer)
+        {
+            Variable = variable;
+
+            Initializer = initializer;
+        }
+
+        #endregion
+
     }
-
-    public override BoundNodeKind Kind => BoundNodeKind.VariableDeclaration;
-
-    public VariableSymbol Variable { get; }
-    
-    public BoundExpression Initializer { get; }
 }

@@ -1,340 +1,393 @@
 using System.Collections.Immutable;
 
-namespace ProLang.Intermediate;
-
-internal abstract class BoundTreeRewriter
+namespace ProLang.Intermediate
 {
-    public virtual BoundStatement RewriteStatement(BoundStatement node)
+    internal abstract class BoundTreeRewriter
     {
-        switch (node.Kind)
+
+        #region Public Methods
+
+        public BoundExpression RewriteExpression(BoundExpression node)
         {
-            case BoundNodeKind.BlockStatement:
-                return RewriteBlockStatement((BoundBlockStatement)node);
-            case BoundNodeKind.VariableDeclaration:
-                return RewriteVariableDeclaration((BoundVariableDeclaration)node);
-            case BoundNodeKind.IfStatement:
-                return RewriteIfStatement((BoundIfStatement)node);
-            case BoundNodeKind.WhileStatement:
-                return RewriteWhileStatement((BoundWhileStatement)node);
-            case BoundNodeKind.ForStatement:
-                return RewriteForStatement((BoundForStatement)node);
-            case BoundNodeKind.LabelStatement:
-                return RewriteLabelStatement((BoundLabelStatement)node);
-            case BoundNodeKind.GotoStatement:
-                return RewriteGotoStatement((BoundGotoStatement)node);
-            case BoundNodeKind.ReturnStatement:
-                return RewriteReturnStatement((BoundReturnStatement)node);
-            case BoundNodeKind.ConditionalGotoStatement:
-                return RewriteConditionalGotoStatement((BoundConditionalGotoStatement)node);
-            case BoundNodeKind.ExpressionStatement:
-                return RewriteExpressionStatement((BoundExpressionStatement)node);
-            default:
-                throw new Exception($"Unexpected node: {node.Kind}");
-        }
-    }
-
-    private BoundStatement RewriteReturnStatement(BoundReturnStatement node)
-    {
-        var expression = node.Expression == null ? null : RewriteExpression(node.Expression);
-
-        if (expression == node.Expression)
-        {
-            return node;
-        }
-
-        return new BoundReturnStatement(expression);
-    }
-
-    protected virtual BoundStatement RewriteBlockStatement(BoundBlockStatement node)
-    {
-        ImmutableArray<BoundStatement>.Builder builder = null!;
-
-        for (int i = 0; i < node.Statements.Length; i++)
-        {
-            var oldStatement = node.Statements[i];
-
-            var newStatement = RewriteStatement(oldStatement);
-
-            if (newStatement != oldStatement)
+            switch (node.Kind)
             {
-                if (builder == null)
-                {
-                    builder = ImmutableArray.CreateBuilder<BoundStatement>(node.Statements.Length);
+                case BoundNodeKind.BoundErrorExpression:
+                    return RewriteErrorExpression((BoundErrorExpression)node);
+                case BoundNodeKind.BoundLiteralExpression:
+                    return RewriteLiteralExpression((BoundLiteralExpression)node);
+                case BoundNodeKind.BoundNullExpression:
+                    // Nothing to rewrite: it has no children and no value.
+                    return node;
+                case BoundNodeKind.BoundVariableExpression:
+                    return RewriteVariableExpression((BoundVariableExpression)node);
+                case BoundNodeKind.BoundAssignmentExpression:
+                    return RewriteAssignmentExpression((BoundAssignmentExpression)node);
+                case BoundNodeKind.BoundUnaryExpression:
+                    return RewriteUnaryExpression((BoundUnaryExpression)node);
+                case BoundNodeKind.BoundBinaryExpression:
+                    return RewriteBinaryExpression((BoundBinaryExpression)node);
+                case BoundNodeKind.BoundCallExpression:
+                    return RewriteCallExpression((BoundCallExpression)node);
+                case BoundNodeKind.BoundConversionExpression:
+                    return RewriteConversionExpression((BoundConversionExpression)node);
+                case BoundNodeKind.BoundArrayExpression:
+                    return RewriteArrayExpression((BoundArrayExpression)node);
+                case BoundNodeKind.BoundMapExpression:
+                    return RewriteMapExpression((BoundMapExpression)node);
+                case BoundNodeKind.BoundIndexExpression:
+                    return RewriteIndexExpression((BoundIndexExpression)node);
+                case BoundNodeKind.BoundIndexAssignmentExpression:
+                    return RewriteIndexAssignmentExpression((BoundIndexAssignmentExpression)node);
+                case BoundNodeKind.BoundStructCreationExpression:
+                    return RewriteStructCreationExpression((BoundStructCreationExpression)node);
+                case BoundNodeKind.BoundFieldAccessExpression:
+                    return RewriteFieldAccessExpression((BoundFieldAccessExpression)node);
+                case BoundNodeKind.BoundFieldAssignmentExpression:
+                    return RewriteFieldAssignmentExpression((BoundFieldAssignmentExpression)node);
+                case BoundNodeKind.BoundCastExpression:
+                    return RewriteCastExpression((BoundCastExpression)node);
+                case BoundNodeKind.BoundArrayNewExpression:
+                    return RewriteArrayNewExpression((BoundArrayNewExpression)node);
+                case BoundNodeKind.BoundEnumMemberExpression:
+                    // Enum member expressions are compile-time int constants — no rewriting needed.
+                    return node;
+                case BoundNodeKind.BoundFunctionReference:
+                    // A reference to a named function; it has no sub-expressions to rewrite.
+                    return node;
+                case BoundNodeKind.BoundIndirectCallExpression:
+                    return RewriteIndirectCallExpression((BoundIndirectCallExpression)node);
+                default:
+                    throw new Exception($"Unexpected node: {node.Kind}");
+            }
+        }
 
-                    for (int j = 0; j < i; j++)
+        public virtual BoundStatement RewriteStatement(BoundStatement node)
+        {
+            switch (node.Kind)
+            {
+                case BoundNodeKind.BlockStatement:
+                    return RewriteBlockStatement((BoundBlockStatement)node);
+                case BoundNodeKind.VariableDeclaration:
+                    return RewriteVariableDeclaration((BoundVariableDeclaration)node);
+                case BoundNodeKind.IfStatement:
+                    return RewriteIfStatement((BoundIfStatement)node);
+                case BoundNodeKind.WhileStatement:
+                    return RewriteWhileStatement((BoundWhileStatement)node);
+                case BoundNodeKind.ForStatement:
+                    return RewriteForStatement((BoundForStatement)node);
+                case BoundNodeKind.LabelStatement:
+                    return RewriteLabelStatement((BoundLabelStatement)node);
+                case BoundNodeKind.GotoStatement:
+                    return RewriteGotoStatement((BoundGotoStatement)node);
+                case BoundNodeKind.ReturnStatement:
+                    return RewriteReturnStatement((BoundReturnStatement)node);
+                case BoundNodeKind.ConditionalGotoStatement:
+                    return RewriteConditionalGotoStatement((BoundConditionalGotoStatement)node);
+                case BoundNodeKind.ExpressionStatement:
+                    return RewriteExpressionStatement((BoundExpressionStatement)node);
+                default:
+                    throw new Exception($"Unexpected node: {node.Kind}");
+            }
+        }
+
+        #endregion
+
+        #region Protected Methods
+
+        protected virtual BoundExpression RewriteArrayExpression(BoundArrayExpression node)
+        {
+            ImmutableArray<BoundExpression>.Builder? builder = null;
+
+            for (int i = 0; i < node.Elements.Length; i++)
+            {
+                BoundExpression oldElement = node.Elements[i];
+                BoundExpression newElement = RewriteExpression(oldElement);
+                if (newElement != oldElement)
+                {
+                    if (builder is null)
                     {
-                        builder.Add(node.Statements[j]);
+                        builder = ImmutableArray.CreateBuilder<BoundExpression>(node.Elements.Length);
+
+                        for (int j = 0; j < i; j++)
+                        {
+                            builder.Add(node.Elements[j]);
+                        }
                     }
+                }
+
+                if (builder is not null)
+                {
+                    builder.Add(newElement);
                 }
             }
 
-            if (builder != null)
+            if (builder is null)
             {
-                builder.Add(newStatement);
+                return node;
             }
+
+            return new BoundArrayExpression(builder.MoveToImmutable(), node.Type);
         }
 
-        if (builder == null)
+        protected virtual BoundExpression RewriteArrayNewExpression(BoundArrayNewExpression node)
         {
-            return node;
-        }
+            BoundExpression sizeExpression = RewriteExpression(node.SizeExpression);
 
-        return new BoundBlockStatement(builder.MoveToImmutable());
-    }
-    
-    protected virtual BoundStatement RewriteVariableDeclaration(BoundVariableDeclaration node)
-    {
-        var initializer = RewriteExpression(node.Initializer);
-
-        if (initializer == node.Initializer)
-        {
-            return node;
-        }
-
-        return new BoundVariableDeclaration(node.Variable, initializer);
-    }
-    
-    protected virtual BoundStatement RewriteIfStatement(BoundIfStatement node)
-    {
-        var condition = RewriteExpression(node.Condition);
-        var body = RewriteStatement(node.Body);
-        var elifStatement = node.ElseIfStatement == null ? null : RewriteStatement(node.ElseIfStatement);
-        var elseStatement = node.ElseStatement == null ? null : RewriteStatement(node.ElseStatement);
-
-        if (condition == node.Condition && body == node.Body && elifStatement == node.ElseIfStatement && elseStatement == node.ElseStatement)
-        {
-            return node;
-        }
-
-        return new BoundIfStatement(condition,body,elifStatement,elseStatement);
-    }
-    protected virtual BoundStatement RewriteForStatement(BoundForStatement node)
-    {
-        var lowerBound = RewriteExpression(node.LowerBound);
-        var upperBound = RewriteExpression(node.UpperBound);
-
-        var body = RewriteStatement(node.Body);
-
-        if (lowerBound == node.LowerBound && upperBound == node.UpperBound && body == node.Body)
-        {
-            return node;
-        }
-
-        return new BoundForStatement(node.Variable, lowerBound, upperBound, body, node.BreakLabel,node.ContinueLabel);
-    }
-
-    protected virtual BoundStatement RewriteWhileStatement(BoundWhileStatement node)
-    {
-        var condition = RewriteExpression(node.Condition);
-
-        var body = RewriteStatement(node.Body);
-
-        if (condition == node.Condition && body == node.Body)
-        {
-            return node;
-        }
-
-        return new BoundWhileStatement(condition, body,node.BreakLabel,node.ContinueLabel);
-    }
-    
-    protected virtual BoundStatement RewriteLabelStatement(BoundLabelStatement node)
-    {
-        return node;
-    }
-    
-    protected virtual BoundStatement RewriteGotoStatement(BoundGotoStatement node)
-    {
-        return node;
-    }
-    
-    protected virtual BoundStatement RewriteConditionalGotoStatement(BoundConditionalGotoStatement node)
-    {
-        var condition = RewriteExpression(node.Condition);
-
-        if (condition == node.Condition)
-        {
-            return node;
-        }
-
-        return new BoundConditionalGotoStatement(node.BoundLabel, condition, node.JumpIfTrue);
-    }
-    
-    protected BoundStatement RewriteExpressionStatement(BoundExpressionStatement node)
-    {
-        var expression = RewriteExpression(node.Expression);
-
-        if (expression == node.Expression)
-        {
-            return node;
-        }
-
-        return new BoundExpressionStatement(expression);
-    }
-
-    
-    public BoundExpression RewriteExpression(BoundExpression node)
-    {
-        switch (node.Kind)
-        {
-            case BoundNodeKind.BoundErrorExpression:
-                return RewriteErrorExpression((BoundErrorExpression)node);
-            case BoundNodeKind.BoundLiteralExpression:
-                return RewriteLiteralExpression((BoundLiteralExpression)node);
-            case BoundNodeKind.BoundNullExpression:
-                // Nothing to rewrite: it has no children and no value.
-                return node;
-            case BoundNodeKind.BoundVariableExpression:
-                return RewriteVariableExpression((BoundVariableExpression)node);
-            case BoundNodeKind.BoundAssignmentExpression:
-                return RewriteAssignmentExpression((BoundAssignmentExpression)node);
-            case BoundNodeKind.BoundUnaryExpression:
-                return RewriteUnaryExpression((BoundUnaryExpression)node);
-            case BoundNodeKind.BoundBinaryExpression:
-                return RewriteBinaryExpression((BoundBinaryExpression)node);
-            case BoundNodeKind.BoundCallExpression:
-                return RewriteCallExpression((BoundCallExpression)node);
-            case BoundNodeKind.BoundConversionExpression:
-                return RewriteConversionExpression((BoundConversionExpression)node);
-            case BoundNodeKind.BoundArrayExpression:
-                return RewriteArrayExpression((BoundArrayExpression)node);
-            case BoundNodeKind.BoundMapExpression:
-                return RewriteMapExpression((BoundMapExpression)node);
-            case BoundNodeKind.BoundIndexExpression:
-                return RewriteIndexExpression((BoundIndexExpression)node);
-            case BoundNodeKind.BoundIndexAssignmentExpression:
-                return RewriteIndexAssignmentExpression((BoundIndexAssignmentExpression)node);
-            case BoundNodeKind.BoundStructCreationExpression:
-                return RewriteStructCreationExpression((BoundStructCreationExpression)node);
-            case BoundNodeKind.BoundFieldAccessExpression:
-                return RewriteFieldAccessExpression((BoundFieldAccessExpression)node);
-            case BoundNodeKind.BoundFieldAssignmentExpression:
-                return RewriteFieldAssignmentExpression((BoundFieldAssignmentExpression)node);
-            case BoundNodeKind.BoundCastExpression:
-                return RewriteCastExpression((BoundCastExpression)node);
-            case BoundNodeKind.BoundArrayNewExpression:
-                return RewriteArrayNewExpression((BoundArrayNewExpression)node);
-            case BoundNodeKind.BoundEnumMemberExpression:
-                // Enum member expressions are compile-time int constants — no rewriting needed.
-                return node;
-            case BoundNodeKind.BoundFunctionReference:
-                // A reference to a named function; it has no sub-expressions to rewrite.
-                return node;
-            case BoundNodeKind.BoundIndirectCallExpression:
-                return RewriteIndirectCallExpression((BoundIndirectCallExpression)node);
-            default:
-                throw new Exception($"Unexpected node: {node.Kind}");
-        }
-    }
-
-    protected virtual BoundExpression RewriteArrayExpression(BoundArrayExpression node)
-    {
-        ImmutableArray<BoundExpression>.Builder? builder = null;
-
-        for (int i = 0; i < node.Elements.Length; i++)
-        {
-            var oldElement = node.Elements[i];
-            var newElement = RewriteExpression(oldElement);
-            if (newElement != oldElement)
+            if (sizeExpression == node.SizeExpression)
             {
-                if (builder == null)
-                {
-                    builder = ImmutableArray.CreateBuilder<BoundExpression>(node.Elements.Length);
+                return node;
+            }
 
-                    for (int j = 0; j < i; j++)
+            return new BoundArrayNewExpression(node.ElementType, sizeExpression);
+        }
+
+        protected virtual BoundExpression RewriteAssignmentExpression(BoundAssignmentExpression node)
+        {
+            BoundExpression expression = RewriteExpression(node.Expression);
+            if (expression == node.Expression)
+            {
+                return node;
+            }
+
+            return new BoundAssignmentExpression(node.Variable, expression);
+        }
+
+        protected virtual BoundExpression RewriteBinaryExpression(BoundBinaryExpression node)
+        {
+            BoundExpression left = RewriteExpression(node.Left);
+            BoundExpression right = RewriteExpression(node.Right);
+
+            if (left == node.Left && right == node.Right)
+            {
+                return node;
+            }
+
+            return new BoundBinaryExpression(left, node.Op, right);
+        }
+
+        protected virtual BoundStatement RewriteBlockStatement(BoundBlockStatement node)
+        {
+            ImmutableArray<BoundStatement>.Builder builder = null!;
+
+            for (int i = 0; i < node.Statements.Length; i++)
+            {
+                BoundStatement oldStatement = node.Statements[i];
+
+                BoundStatement newStatement = RewriteStatement(oldStatement);
+
+                if (newStatement != oldStatement)
+                {
+                    if (builder is null)
                     {
-                        builder.Add(node.Elements[j]);
+                        builder = ImmutableArray.CreateBuilder<BoundStatement>(node.Statements.Length);
+
+                        for (int j = 0; j < i; j++)
+                        {
+                            builder.Add(node.Statements[j]);
+                        }
                     }
+                }
+
+                if (builder is not null)
+                {
+                    builder.Add(newStatement);
                 }
             }
 
-            if (builder != null)
+            if (builder is null)
             {
-                builder.Add(newElement);
+                return node;
             }
+
+            return new BoundBlockStatement(builder.MoveToImmutable());
         }
 
-        if (builder == null)
+        protected virtual BoundExpression RewriteCallExpression(BoundCallExpression node)
         {
-            return node;
-        }
+            ImmutableArray<BoundExpression>.Builder? builder = null;
 
-        return new BoundArrayExpression(builder.MoveToImmutable(), node.Type);
-    }
-
-    protected virtual BoundExpression RewriteMapExpression(BoundMapExpression node)
-    {
-        ImmutableArray<(BoundExpression Key, BoundExpression Value)>.Builder? builder = null;
-
-        for (int i = 0; i < node.Entries.Length; i++)
-        {
-            var oldEntry = node.Entries[i];
-            var newKey = RewriteExpression(oldEntry.Key);
-            var newValue = RewriteExpression(oldEntry.Value);
-            if (newKey != oldEntry.Key || newValue != oldEntry.Value)
+            for (int i = 0; i < node.Arguments.Length; i++)
             {
-                if (builder == null)
+                BoundExpression oldArgument = node.Arguments[i];
+                BoundExpression newArgument = RewriteExpression(oldArgument);
+                if (newArgument != oldArgument)
                 {
-                    builder = ImmutableArray.CreateBuilder<(BoundExpression Key, BoundExpression Value)>(node.Entries.Length);
-
-                    for (int j = 0; j < i; j++)
+                    if (builder is null)
                     {
-                        builder.Add(node.Entries[j]);
+                        builder = ImmutableArray.CreateBuilder<BoundExpression>(node.Arguments.Length);
+
+                        for (int j = 0; j < i; j++)
+                        {
+                            builder.Add(node.Arguments[j]);
+                        }
                     }
+                }
+
+                if (builder is not null)
+                {
+                    builder.Add(newArgument);
                 }
             }
 
-            if (builder != null)
+            if (builder is null)
             {
-                builder.Add((newKey, newValue));
+                return node;
             }
+
+            return new BoundCallExpression(node.Function, builder.MoveToImmutable());
         }
 
-        if (builder == null)
+        protected virtual BoundExpression RewriteCastExpression(BoundCastExpression node)
         {
-            return node;
-        }
+            BoundExpression expression = RewriteExpression(node.Expression);
 
-        return new BoundMapExpression(builder.MoveToImmutable(), node.Type);
-    }
-
-    protected virtual BoundExpression RewriteIndexExpression(BoundIndexExpression node)
-    {
-        var expression = RewriteExpression(node.Expression);
-        var index = RewriteExpression(node.Index);
-
-        if (expression == node.Expression && index == node.Index)
-        {
-            return node;
-        }
-
-        return new BoundIndexExpression(expression, index, node.Type);
-    }
-
-    protected virtual BoundExpression RewriteIndexAssignmentExpression(BoundIndexAssignmentExpression node)
-    {
-        var lhs = RewriteExpression(node.LHS);
-        var index = RewriteExpression(node.Index);
-        var rhs = RewriteExpression(node.RHS);
-
-        if (lhs == node.LHS && index == node.Index && rhs == node.RHS)
-        {
-            return node;
-        }
-
-        return new BoundIndexAssignmentExpression(lhs, index, rhs);
-    }
-
-    protected virtual BoundExpression RewriteCallExpression(BoundCallExpression node)
-    {
-        ImmutableArray<BoundExpression>.Builder? builder = null;
-
-        for (int i = 0; i < node.Arguments.Length; i++)
-        {
-            var oldArgument = node.Arguments[i];
-            var newArgument = RewriteExpression(oldArgument);
-            if (newArgument != oldArgument)
+            if (expression == node.Expression)
             {
-                if (builder == null)
+                return node;
+            }
+
+            return new BoundCastExpression(expression, node.TargetType);
+        }
+
+        protected virtual BoundStatement RewriteConditionalGotoStatement(BoundConditionalGotoStatement node)
+        {
+            BoundExpression condition = RewriteExpression(node.Condition);
+
+            if (condition == node.Condition)
+            {
+                return node;
+            }
+
+            return new BoundConditionalGotoStatement(node.BoundLabel, condition, node.JumpIfTrue);
+        }
+
+        protected virtual BoundExpression RewriteConversionExpression(BoundConversionExpression node)
+        {
+            BoundExpression expression = RewriteExpression(node.Expression);
+
+            if (expression == node.Expression)
+            {
+                return node;
+            }
+
+            return new BoundConversionExpression(node.Type, expression);
+        }
+
+        protected virtual BoundExpression RewriteErrorExpression(BoundErrorExpression node)
+        {
+            return node;
+        }
+
+        protected BoundStatement RewriteExpressionStatement(BoundExpressionStatement node)
+        {
+            BoundExpression expression = RewriteExpression(node.Expression);
+
+            if (expression == node.Expression)
+            {
+                return node;
+            }
+
+            return new BoundExpressionStatement(expression);
+        }
+
+        protected virtual BoundExpression RewriteFieldAccessExpression(BoundFieldAccessExpression node)
+        {
+            BoundExpression expression = RewriteExpression(node.Expression);
+
+            if (expression == node.Expression)
+            {
+                return node;
+            }
+
+            return new BoundFieldAccessExpression(expression, node.FieldName, node.Field);
+        }
+
+        protected virtual BoundExpression RewriteFieldAssignmentExpression(BoundFieldAssignmentExpression node)
+        {
+            BoundExpression expression = RewriteExpression(node.Expression);
+            BoundExpression value = RewriteExpression(node.Value);
+
+            if (expression == node.Expression && value == node.Value)
+            {
+                return node;
+            }
+
+            return new BoundFieldAssignmentExpression(expression, node.FieldName, node.Field, value);
+        }
+
+        protected virtual BoundStatement RewriteForStatement(BoundForStatement node)
+        {
+            BoundExpression lowerBound = RewriteExpression(node.LowerBound);
+            BoundExpression upperBound = RewriteExpression(node.UpperBound);
+
+            BoundStatement body = RewriteStatement(node.Body);
+
+            if (lowerBound == node.LowerBound && upperBound == node.UpperBound && body == node.Body)
+            {
+                return node;
+            }
+
+            return new BoundForStatement(node.Variable, lowerBound, upperBound, body, node.BreakLabel, node.ContinueLabel);
+        }
+
+        protected virtual BoundStatement RewriteGotoStatement(BoundGotoStatement node)
+        {
+            return node;
+        }
+
+        protected virtual BoundStatement RewriteIfStatement(BoundIfStatement node)
+        {
+            BoundExpression condition = RewriteExpression(node.Condition);
+            BoundStatement body = RewriteStatement(node.Body);
+            BoundStatement? elifStatement = node.ElseIfStatement is null ? null : RewriteStatement(node.ElseIfStatement);
+            BoundStatement? elseStatement = node.ElseStatement is null ? null : RewriteStatement(node.ElseStatement);
+
+            if (condition == node.Condition && body == node.Body && elifStatement == node.ElseIfStatement && elseStatement == node.ElseStatement)
+            {
+                return node;
+            }
+
+            return new BoundIfStatement(condition, body, elifStatement, elseStatement);
+        }
+
+        protected virtual BoundExpression RewriteIndexAssignmentExpression(BoundIndexAssignmentExpression node)
+        {
+            BoundExpression lhs = RewriteExpression(node.LHS);
+            BoundExpression index = RewriteExpression(node.Index);
+            BoundExpression rhs = RewriteExpression(node.RHS);
+
+            if (lhs == node.LHS && index == node.Index && rhs == node.RHS)
+            {
+                return node;
+            }
+
+            return new BoundIndexAssignmentExpression(lhs, index, rhs);
+        }
+
+        protected virtual BoundExpression RewriteIndexExpression(BoundIndexExpression node)
+        {
+            BoundExpression expression = RewriteExpression(node.Expression);
+            BoundExpression index = RewriteExpression(node.Index);
+
+            if (expression == node.Expression && index == node.Index)
+            {
+                return node;
+            }
+
+            return new BoundIndexExpression(expression, index, node.Type);
+        }
+
+        protected virtual BoundExpression RewriteIndirectCallExpression(BoundIndirectCallExpression node)
+        {
+            BoundExpression target = RewriteExpression(node.Target);
+            ImmutableArray<BoundExpression>.Builder? builder = null;
+
+            for (int i = 0; i < node.Arguments.Length; i++)
+            {
+                BoundExpression oldArgument = node.Arguments[i];
+                BoundExpression newArgument = RewriteExpression(oldArgument);
+
+                if (newArgument != oldArgument && builder is null)
                 {
                     builder = ImmutableArray.CreateBuilder<BoundExpression>(node.Arguments.Length);
 
@@ -343,198 +396,161 @@ internal abstract class BoundTreeRewriter
                         builder.Add(node.Arguments[j]);
                     }
                 }
+
+                builder?.Add(newArgument);
             }
 
-            if (builder != null)
+            if (builder is null && target == node.Target)
             {
-                builder.Add(newArgument);
+                return node;
             }
+
+            ImmutableArray<BoundExpression> arguments = builder?.MoveToImmutable() ?? node.Arguments;
+
+            return new BoundIndirectCallExpression(target, node.FunctionType, arguments);
         }
 
-        if (builder == null)
+        protected virtual BoundStatement RewriteLabelStatement(BoundLabelStatement node)
         {
             return node;
         }
 
-        return new BoundCallExpression(node.Function, builder.MoveToImmutable());
-    }
-
-    protected virtual BoundExpression RewriteIndirectCallExpression(BoundIndirectCallExpression node)
-    {
-        var target = RewriteExpression(node.Target);
-        ImmutableArray<BoundExpression>.Builder? builder = null;
-
-        for (int i = 0; i < node.Arguments.Length; i++)
+        protected virtual BoundExpression RewriteLiteralExpression(BoundLiteralExpression node)
         {
-            var oldArgument = node.Arguments[i];
-            var newArgument = RewriteExpression(oldArgument);
+            return node;
+        }
 
-            if (newArgument != oldArgument && builder == null)
+        protected virtual BoundExpression RewriteMapExpression(BoundMapExpression node)
+        {
+            ImmutableArray<(BoundExpression Key, BoundExpression Value)>.Builder? builder = null;
+
+            for (int i = 0; i < node.Entries.Length; i++)
             {
-                builder = ImmutableArray.CreateBuilder<BoundExpression>(node.Arguments.Length);
-
-                for (int j = 0; j < i; j++)
+                (BoundExpression Key, BoundExpression Value) oldEntry = node.Entries[i];
+                BoundExpression newKey = RewriteExpression(oldEntry.Key);
+                BoundExpression newValue = RewriteExpression(oldEntry.Value);
+                if (newKey != oldEntry.Key || newValue != oldEntry.Value)
                 {
-                    builder.Add(node.Arguments[j]);
-                }
-            }
-
-            builder?.Add(newArgument);
-        }
-
-        if (builder == null && target == node.Target)
-        {
-            return node;
-        }
-
-        var arguments = builder?.MoveToImmutable() ?? node.Arguments;
-
-        return new BoundIndirectCallExpression(target, node.FunctionType, arguments);
-    }
-
-    protected virtual BoundExpression RewriteConversionExpression(BoundConversionExpression node)
-    {
-        var expression = RewriteExpression(node.Expression);
-
-        if (expression == node.Expression)
-        {
-            return node;
-        }
-
-        return new BoundConversionExpression(node.Type, expression);
-    }
-
-    protected virtual BoundExpression RewriteLiteralExpression(BoundLiteralExpression node)
-    {
-        return node;
-    }
-    
-    protected virtual BoundExpression RewriteVariableExpression(BoundVariableExpression node)
-    {
-        return node;
-    }
-    
-    protected virtual BoundExpression RewriteAssignmentExpression(BoundAssignmentExpression node)
-    {
-        var expression = RewriteExpression(node.Expression);
-        if (expression == node.Expression)
-        {
-            return node;
-        }
-
-        return new BoundAssignmentExpression(node.Variable, expression);
-    }
-    
-    protected virtual BoundExpression RewriteUnaryExpression(BoundUnaryExpression node)
-    {
-        var operand = RewriteExpression(node.Operand);
-
-        if (operand == node.Operand)
-        {
-            return node;
-        }
-
-        return new BoundUnaryExpression(node.Op, operand);
-    }
-    
-    
-    protected virtual BoundExpression RewriteBinaryExpression(BoundBinaryExpression node)
-    {
-        var left = RewriteExpression(node.Left);
-        var right = RewriteExpression(node.Right);
-
-        if (left == node.Left && right == node.Right)
-        {
-            return node;
-        }
-
-        return new BoundBinaryExpression(left, node.Op, right);
-    }
-    
-    protected virtual BoundExpression RewriteErrorExpression(BoundErrorExpression node)
-    {
-        return node;
-    }
-
-    protected virtual BoundExpression RewriteStructCreationExpression(BoundStructCreationExpression node)
-    {
-        ImmutableArray<BoundExpression>.Builder? builder = null;
-
-        for (int i = 0; i < node.FieldValues.Length; i++)
-        {
-            var oldFieldValue = node.FieldValues[i];
-            var newFieldValue = RewriteExpression(oldFieldValue);
-            if (newFieldValue != oldFieldValue)
-            {
-                if (builder == null)
-                {
-                    builder = ImmutableArray.CreateBuilder<BoundExpression>(node.FieldValues.Length);
-
-                    for (int j = 0; j < i; j++)
+                    if (builder is null)
                     {
-                        builder.Add(node.FieldValues[j]);
+                        builder = ImmutableArray.CreateBuilder<(BoundExpression Key, BoundExpression Value)>(node.Entries.Length);
+
+                        for (int j = 0; j < i; j++)
+                        {
+                            builder.Add(node.Entries[j]);
+                        }
                     }
                 }
+
+                if (builder is not null)
+                {
+                    builder.Add((newKey, newValue));
+                }
             }
 
-            if (builder != null)
+            if (builder is null)
             {
-                builder.Add(newFieldValue);
+                return node;
             }
+
+            return new BoundMapExpression(builder.MoveToImmutable(), node.Type);
         }
 
-        if (builder == null)
+        protected virtual BoundExpression RewriteStructCreationExpression(BoundStructCreationExpression node)
+        {
+            ImmutableArray<BoundExpression>.Builder? builder = null;
+
+            for (int i = 0; i < node.FieldValues.Length; i++)
+            {
+                BoundExpression oldFieldValue = node.FieldValues[i];
+                BoundExpression newFieldValue = RewriteExpression(oldFieldValue);
+                if (newFieldValue != oldFieldValue)
+                {
+                    if (builder is null)
+                    {
+                        builder = ImmutableArray.CreateBuilder<BoundExpression>(node.FieldValues.Length);
+
+                        for (int j = 0; j < i; j++)
+                        {
+                            builder.Add(node.FieldValues[j]);
+                        }
+                    }
+                }
+
+                if (builder is not null)
+                {
+                    builder.Add(newFieldValue);
+                }
+            }
+
+            if (builder is null)
+            {
+                return node;
+            }
+
+            return new BoundStructCreationExpression(node.StructType, builder.MoveToImmutable());
+        }
+
+        protected virtual BoundExpression RewriteUnaryExpression(BoundUnaryExpression node)
+        {
+            BoundExpression operand = RewriteExpression(node.Operand);
+
+            if (operand == node.Operand)
+            {
+                return node;
+            }
+
+            return new BoundUnaryExpression(node.Op, operand);
+        }
+
+        protected virtual BoundStatement RewriteVariableDeclaration(BoundVariableDeclaration node)
+        {
+            BoundExpression initializer = RewriteExpression(node.Initializer);
+
+            if (initializer == node.Initializer)
+            {
+                return node;
+            }
+
+            return new BoundVariableDeclaration(node.Variable, initializer);
+        }
+
+        protected virtual BoundExpression RewriteVariableExpression(BoundVariableExpression node)
         {
             return node;
         }
 
-        return new BoundStructCreationExpression(node.StructType, builder.MoveToImmutable());
-    }
-
-    protected virtual BoundExpression RewriteFieldAccessExpression(BoundFieldAccessExpression node)
-    {
-        var expression = RewriteExpression(node.Expression);
-
-        if (expression == node.Expression)
+        protected virtual BoundStatement RewriteWhileStatement(BoundWhileStatement node)
         {
-            return node;
+            BoundExpression condition = RewriteExpression(node.Condition);
+
+            BoundStatement body = RewriteStatement(node.Body);
+
+            if (condition == node.Condition && body == node.Body)
+            {
+                return node;
+            }
+
+            return new BoundWhileStatement(condition, body, node.BreakLabel, node.ContinueLabel);
         }
 
-        return new BoundFieldAccessExpression(expression, node.FieldName, node.Field);
-    }
+        #endregion
 
-    protected virtual BoundExpression RewriteFieldAssignmentExpression(BoundFieldAssignmentExpression node)
-    {
-        var expression = RewriteExpression(node.Expression);
-        var value = RewriteExpression(node.Value);
+        #region Private Methods
 
-        if (expression == node.Expression && value == node.Value)
+        private BoundStatement RewriteReturnStatement(BoundReturnStatement node)
         {
-            return node;
+            BoundExpression? expression = node.Expression is null ? null : RewriteExpression(node.Expression);
+
+            if (expression == node.Expression)
+            {
+                return node;
+            }
+
+            return new BoundReturnStatement(expression);
         }
 
-        return new BoundFieldAssignmentExpression(expression, node.FieldName, node.Field, value);
-    }
+        #endregion
 
-    protected virtual BoundExpression RewriteCastExpression(BoundCastExpression node)
-    {
-        var expression = RewriteExpression(node.Expression);
-
-        if (expression == node.Expression)
-        {
-            return node;
-        }
-
-        return new BoundCastExpression(expression, node.TargetType);
-    }
-
-    protected virtual BoundExpression RewriteArrayNewExpression(BoundArrayNewExpression node)
-    {
-        var sizeExpression = RewriteExpression(node.SizeExpression);
-
-        if (sizeExpression == node.SizeExpression)
-            return node;
-
-        return new BoundArrayNewExpression(node.ElementType, sizeExpression);
     }
 }

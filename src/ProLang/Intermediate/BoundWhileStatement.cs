@@ -1,17 +1,27 @@
-﻿namespace ProLang.Intermediate;
-
-internal sealed class BoundWhileStatement : BoundLoopStatement
+namespace ProLang.Intermediate
 {
-
-    public BoundWhileStatement(BoundExpression condition, BoundStatement body, BoundLabel breakLabel, BoundLabel continueLabel) : base(breakLabel, continueLabel)
+    internal sealed class BoundWhileStatement : BoundLoopStatement
     {
-        Condition = condition;
-        Body = body;
+
+        #region Properties
+
+        public BoundStatement Body { get; }
+
+        public BoundExpression Condition { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.WhileStatement;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundWhileStatement(BoundExpression condition, BoundStatement body, BoundLabel breakLabel, BoundLabel continueLabel) : base(breakLabel, continueLabel)
+        {
+            Condition = condition;
+            Body = body;
+        }
+
+        #endregion
+
     }
-
-    public override BoundNodeKind Kind => BoundNodeKind.WhileStatement;
-
-    public BoundExpression Condition { get; }
-
-    public BoundStatement Body { get; }
 }

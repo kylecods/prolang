@@ -47,7 +47,7 @@ $ErrorActionPreference = 'Stop'
 
 $root    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $project = Join-Path $root 'src\ProLang\ProLang.csproj'
-$outDir  = Join-Path $root "src\ProLang\bin\$Configuration\net10.0"
+$outDir  = Join-Path $root "src\ProLang\bin\$Configuration\net11.0"
 
 # .NET resolves a relative path against the *process* working directory, which PowerShell does not
 # keep in step with Get-Location, so a relative -Prefix would land somewhere unexpected. Resolving

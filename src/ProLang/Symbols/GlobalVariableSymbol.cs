@@ -1,10 +1,21 @@
-﻿namespace ProLang.Symbols;
-
-internal sealed class GlobalVariableSymbol : VariableSymbol
+namespace ProLang.Symbols
 {
-    public GlobalVariableSymbol(string name, bool isReadOnly, TypeSymbol type) : base(name, isReadOnly, type)
+    internal sealed class GlobalVariableSymbol : VariableSymbol
     {
-    }
 
-    public override SymbolKind Kind => SymbolKind.GlobalVariable;
+        #region Properties
+
+        public override SymbolKind Kind => SymbolKind.GlobalVariable;
+
+        #endregion
+
+        #region Constructors
+
+        public GlobalVariableSymbol(string name, bool isReadOnly, TypeSymbol type) : base(name, isReadOnly, type)
+        {
+        }
+
+        #endregion
+
+    }
 }

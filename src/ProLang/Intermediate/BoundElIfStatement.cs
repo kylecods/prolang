@@ -1,16 +1,27 @@
-﻿namespace ProLang.Intermediate;
-
-internal sealed class BoundElIfStatement : BoundStatement
+namespace ProLang.Intermediate
 {
-    public BoundElIfStatement(BoundExpression condition, BoundStatement body)
+    internal sealed class BoundElIfStatement : BoundStatement
     {
-        Condition = condition;
-        Body = body;
-    }
 
-    public override BoundNodeKind Kind => BoundNodeKind.ElIfStatement;
-    
-    public BoundExpression Condition { get; }
-    
-    public BoundStatement Body { get; }
+        #region Properties
+
+        public BoundStatement Body { get; }
+
+        public BoundExpression Condition { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.ElIfStatement;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundElIfStatement(BoundExpression condition, BoundStatement body)
+        {
+            Condition = condition;
+            Body = body;
+        }
+
+        #endregion
+
+    }
 }

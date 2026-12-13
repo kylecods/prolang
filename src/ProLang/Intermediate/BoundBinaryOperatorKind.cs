@@ -1,23 +1,24 @@
-﻿namespace ProLang.Intermediate;
-
-internal enum BoundBinaryOperatorKind
+namespace ProLang.Intermediate
 {
-    Addition,
-    Subtraction,
-    Multiplication,
-    Division,
-    Equals,
-    LogicalAnd,
-    LogicalOr,
-    NotEquals,
-    Modulo,
-    LessThan,
-    GreaterThan,
-    GreaterEqual,
-    LessEqual,
-    BitwiseOr,
-    BitwiseXor,
-    BitwiseAnd,
-    BitwiseLeftShift,
-    BitwiseRightShift
+    internal enum BoundBinaryOperatorKind
+    {
+        Addition,
+        Subtraction,
+        Multiplication,
+        Division,
+        Equals,
+        LogicalAnd,
+        LogicalOr,
+        NotEquals,
+        Modulo,
+        LessThan,
+        GreaterThan,
+        GreaterEqual,
+        LessEqual,
+        BitwiseOr,
+        BitwiseXor,
+        BitwiseAnd,
+        BitwiseLeftShift,
+        BitwiseRightShift
+    }
 }

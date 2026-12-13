@@ -1,18 +1,32 @@
 using ProLang.Symbols;
 
-namespace ProLang.Intermediate;
-
-internal sealed class BoundIndexExpression : BoundExpression
+namespace ProLang.Intermediate
 {
-    public BoundIndexExpression(BoundExpression expression, BoundExpression index, TypeSymbol type)
+    internal sealed class BoundIndexExpression : BoundExpression
     {
-        Expression = expression;
-        Index = index;
-        Type = type;
-    }
 
-    public override BoundNodeKind Kind => BoundNodeKind.BoundIndexExpression;
-    public override TypeSymbol Type { get; }
-    public BoundExpression Expression { get; }
-    public BoundExpression Index { get; }
+        #region Properties
+
+        public BoundExpression Expression { get; }
+
+        public BoundExpression Index { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.BoundIndexExpression;
+
+        public override TypeSymbol Type { get; }
+
+        #endregion
+
+        #region Constructors
+
+        public BoundIndexExpression(BoundExpression expression, BoundExpression index, TypeSymbol type)
+        {
+            Expression = expression;
+            Index = index;
+            Type = type;
+        }
+
+        #endregion
+
+    }
 }

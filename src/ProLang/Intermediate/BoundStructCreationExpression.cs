@@ -1,19 +1,33 @@
 using System.Collections.Immutable;
+
 using ProLang.Symbols;
 
-namespace ProLang.Intermediate;
-
-internal sealed class BoundStructCreationExpression : BoundExpression
+namespace ProLang.Intermediate
 {
-    public BoundStructCreationExpression(StructSymbol structType, ImmutableArray<BoundExpression> fieldValues)
+    internal sealed class BoundStructCreationExpression : BoundExpression
     {
-        StructType = structType;
-        FieldValues = fieldValues;
-    }
 
-    public override BoundNodeKind Kind => BoundNodeKind.BoundStructCreationExpression;
-    public override TypeSymbol Type => StructType;
-    
-    public StructSymbol StructType { get; }
-    public ImmutableArray<BoundExpression> FieldValues { get; }
+        #region Properties
+
+        public ImmutableArray<BoundExpression> FieldValues { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.BoundStructCreationExpression;
+
+        public StructSymbol StructType { get; }
+
+        public override TypeSymbol Type => StructType;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundStructCreationExpression(StructSymbol structType, ImmutableArray<BoundExpression> fieldValues)
+        {
+            StructType = structType;
+            FieldValues = fieldValues;
+        }
+
+        #endregion
+
+    }
 }

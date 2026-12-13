@@ -17,13 +17,14 @@ typedef struct
     void *ctx;
 } BaseMemory;
 
-typedef struct {
+typedef struct
+{
     BaseMemory *base;
     UINT8 *memory;
     UINT64 capacity;
     UINT64 pos;
     UINT64 commit_pos;
-}Arena;
+} Arena;
 
 /* The whole ProLang heap. Nothing is ever freed — see prl_memory.h — so this is the total a
    program may allocate across every array, every string concatenation, and every class it creates.
@@ -44,18 +45,27 @@ typedef struct {
    pointer-carrying records make it routine. */
 #define ARENA_ALIGNMENT ((UINT64)sizeof(void*))
 
-static void Change_Memory_Noop(void *ctx, void *ptr, UINT64 size) {
-    (void)ctx; (void)ptr; (void)size;
+static void Change_Memory_Noop(void *ctx, void *ptr, UINT64 size)
+{
+    (void)ctx;
+    (void)ptr;
+    (void)size;
 }
 
 /* Malloc-based memory backend for platforms without virtual memory (PSP, embedded). */
-static void* Malloc_Reserve(void *ctx, UINT64 size) {
-    (void)ctx; return malloc((size_t)size);
+static void* Malloc_Reserve(void *ctx, UINT64 size)
+{
+    (void)ctx;
+    return malloc((size_t)size);
 }
-static void Malloc_Release(void *ctx, void *ptr, UINT64 size) {
-    (void)ctx; (void)size; free(ptr);
+static void Malloc_Release(void *ctx, void *ptr, UINT64 size)
+{
+    (void)ctx;
+    (void)size;
+    free(ptr);
 }
-static BaseMemory MallocBaseMemory = {
+static BaseMemory MallocBaseMemory =
+{
     .reserve   = Malloc_Reserve,
     .commit    = Change_Memory_Noop,
     .decommit  = Change_Memory_Noop,
@@ -63,13 +73,15 @@ static BaseMemory MallocBaseMemory = {
     .ctx       = NULL,
 };
 
-static inline Arena Make_Arena_Reserve(BaseMemory *base, UINT64 reserve_size) {
+static inline Arena Make_Arena_Reserve(BaseMemory *base, UINT64 reserve_size)
+{
     Arena result = {0};
     result.base = base;
     result.memory = (UINT8*)base->reserve(base->ctx, reserve_size);
     result.capacity = reserve_size;
 
-    if (!result.memory) {
+    if (!result.memory)
+    {
         fprintf(stderr, "prolang: could not reserve %llu bytes for the runtime arena.\n",
                 (unsigned long long)reserve_size);
         abort();
@@ -78,15 +90,18 @@ static inline Arena Make_Arena_Reserve(BaseMemory *base, UINT64 reserve_size) {
     return result;
 }
 
-static inline Arena Make_Arena(BaseMemory *base) {
+static inline Arena Make_Arena(BaseMemory *base)
+{
     return Make_Arena_Reserve(base, DEFAULT_RESERVE);
 }
 
-static inline Arena Make_Malloc_Arena(void) {
+static inline Arena Make_Malloc_Arena(void)
+{
     return Make_Arena_Reserve(&MallocBaseMemory, DEFAULT_RESERVE);
 }
 
-static inline void Arena_Release(Arena *arena) {
+static inline void Arena_Release(Arena *arena)
+{
     BaseMemory *base = arena->base;
     base->release(base->ctx, arena->memory, arena->capacity);
 }
@@ -97,7 +112,8 @@ static inline void Arena_Release(Arena *arena) {
    data pointer and prl_string_concat into a string's, so the program carried on and died later at
    an unrelated read, with nothing connecting the crash to the allocation that failed. A message
    naming the arena is the difference between a five-minute fix and an afternoon. */
-static inline void Arena_Fail(UINT64 requested, UINT64 pos, UINT64 capacity) {
+static inline void Arena_Fail(UINT64 requested, UINT64 pos, UINT64 capacity)
+{
     fprintf(stderr,
             "prolang: out of arena memory (requested %llu bytes, %llu of %llu used).\n"
             "ProLang programs never free: every array, string and class allocation lives until the\n"
@@ -109,12 +125,14 @@ static inline void Arena_Fail(UINT64 requested, UINT64 pos, UINT64 capacity) {
     abort();
 }
 
-static inline void *Arena_Push(Arena *arena, UINT64 size) {
+static inline void *Arena_Push(Arena *arena, UINT64 size)
+{
     /* Align the cursor before handing anything out, so every block is suitably aligned for a
        pointer regardless of what odd-sized allocation came before it. */
     UINT64 aligned_pos = AlignUpPow2(arena->pos, ARENA_ALIGNMENT);
 
-    if (aligned_pos + size > arena->capacity) {
+    if (aligned_pos + size > arena->capacity)
+    {
         Arena_Fail(size, arena->pos, arena->capacity);
         return 0;
     }
@@ -125,7 +143,8 @@ static inline void *Arena_Push(Arena *arena, UINT64 size) {
     UINT64 p = arena->pos;
     UINT64 commit_p = arena->commit_pos;
 
-    if (p > commit_p) {
+    if (p > commit_p)
+    {
         UINT64 p_aligned = AlignUpPow2(p, COMMIT_BLOCK_SIZE);
         UINT64 next_commit_pos_clamped = ClampTop(p_aligned, arena->capacity);
         UINT64 commit_size = next_commit_pos_clamped - commit_p;
@@ -138,8 +157,10 @@ static inline void *Arena_Push(Arena *arena, UINT64 size) {
     return result;
 }
 
-static inline void Arena_Pop_To(Arena *arena, UINT64 pos) {
-    if (pos < arena->pos) {
+static inline void Arena_Pop_To(Arena *arena, UINT64 pos)
+{
+    if (pos < arena->pos)
+    {
         arena->pos = pos;
         UINT64 p = arena->pos;
         /* AlignUpPow2 takes the alignment, not alignment-1; passing KB(64)-1 rounded to a mask that
@@ -148,7 +169,8 @@ static inline void Arena_Pop_To(Arena *arena, UINT64 pos) {
         UINT64 p_aligned = AlignUpPow2(p, COMMIT_BLOCK_SIZE);
         UINT64 next_commit_pos_clamped = ClampTop(p_aligned, arena->capacity);
         UINT64 commit_p = arena->commit_pos;
-        if (next_commit_pos_clamped < commit_p) {
+        if (next_commit_pos_clamped < commit_p)
+        {
             UINT64 decommit_size = commit_p - next_commit_pos_clamped;
             BaseMemory *base = arena->base;
             base->decommit(base->ctx, arena->memory + commit_p, decommit_size);
@@ -157,20 +179,27 @@ static inline void Arena_Pop_To(Arena *arena, UINT64 pos) {
     }
 }
 
-static inline void *Arena_Push_Zero(Arena *arena, UINT64 size) {
+static inline void *Arena_Push_Zero(Arena *arena, UINT64 size)
+{
     UINT8 *p = (UINT8*)Arena_Push(arena, size);
-    if (p) {
+    if (p)
+    {
         UINT64 i;
-        for (i = 0; i < size; i++) p[i] = 0;
+        for (i = 0; i < size; i++)
+        {
+            p[i] = 0;
+        }
     }
     return p;
 }
 
-static inline void Arena_Align(Arena *arena, UINT64 pow2Align) {
+static inline void Arena_Align(Arena *arena, UINT64 pow2Align)
+{
     UINT64 p = arena->pos;
     UINT64 p_aligned = AlignUpPow2(p, pow2Align);
     UINT64 z = p_aligned - p;
-    if (z > 0) {
+    if (z > 0)
+    {
         Arena_Push(arena, z);
     }
 }
