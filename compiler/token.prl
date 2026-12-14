@@ -134,6 +134,12 @@ func sc_keyword_kind(word: string) : int
 
 func sc_lex(source: string) : List<ScToken>
 {
+    let ignored: List<string> = List<string>->new()
+    return sc_lex_into(source, ignored)
+}
+
+func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
+{
     let tokens: List<ScToken> = List<ScToken>->with_capacity(64)
     let n: int = source.length()
     let pos: int = 0
@@ -171,6 +177,8 @@ func sc_lex(source: string) : List<ScToken>
             }
             if (next == 42)
             {
+                let comment_line: int = line
+                let closed: bool = false
                 pos = pos + 2
                 while (pos + 1 < n)
                 {
@@ -181,9 +189,15 @@ func sc_lex(source: string) : List<ScToken>
                     if (source.charCode(pos) == 42 && source.charCode(pos + 1) == 47)
                     {
                         pos = pos + 2
+                        closed = true
                         break
                     }
                     pos = pos + 1
+                }
+                if (!closed)
+                {
+                    pos = n
+                    errors->push("line " + string(comment_line) + ": unterminated block comment")
                 }
                 continue
             }
@@ -208,9 +222,12 @@ func sc_lex(source: string) : List<ScToken>
         {
             let start: int = pos
             let val: uint32 = 0
+            let overflow: bool = false
+            let invalid_num: bool = false
             if (ch == 48 && pos + 1 < n && (source.charCode(pos + 1) == 120 || source.charCode(pos + 1) == 88))
             {
                 pos = pos + 2
+                let hex_digits: int = 0
                 while (pos < n)
                 {
                     let hv: int = sc_hex_digit_val(source.charCode(pos))
@@ -218,9 +235,21 @@ func sc_lex(source: string) : List<ScToken>
                     {
                         break
                     }
-                    let uhv: uint32 = hv
-                    val = (val * 16) + uhv
+                    hex_digits = hex_digits + 1
+                    if (val > 0x0FFFFFFF)
+                    {
+                        overflow = true
+                    }
+                    else
+                    {
+                        let uhv: uint32 = hv
+                        val = (val * 16) + uhv
+                    }
                     pos = pos + 1
+                }
+                if (hex_digits == 0)
+                {
+                    invalid_num = true
                 }
             }
             else
@@ -228,11 +257,26 @@ func sc_lex(source: string) : List<ScToken>
                 while (pos < n && sc_is_digit(source.charCode(pos)))
                 {
                     let dv: uint32 = source.charCode(pos) - 48
-                    val = (val * 10) + dv
+                    if (val > 214748364 || (val == 214748364 && dv > 7))
+                    {
+                        overflow = true
+                    }
+                    else
+                    {
+                        val = (val * 10) + dv
+                    }
                     pos = pos + 1
                 }
             }
             let raw: string = source.substring(start, pos)
+            if (invalid_num)
+            {
+                errors->push("line " + string(line) + ": invalid integer literal '" + raw + "'")
+            }
+            else if (overflow)
+            {
+                errors->push("line " + string(line) + ": integer literal overflow '" + raw + "'")
+            }
             tokens->push(ScToken { kind: TokKind.INT_LIT, text: raw, int_val: val, line: line })
             continue
         }
@@ -240,12 +284,30 @@ func sc_lex(source: string) : List<ScToken>
         // String literals "..."
         if (ch == 34)
         {
+            let str_line: int = line
+            let terminated: bool = false
             pos = pos + 1
             let start: int = pos
-            while (pos < n && source.charCode(pos) != 34)
+            while (pos < n)
             {
-                if (source.charCode(pos) == 92 && pos + 1 < n)
+                let sc: int = source.charCode(pos)
+                if (sc == 34)
                 {
+                    terminated = true
+                    break
+                }
+                if (sc == 10 || sc == 13)
+                {
+                    break
+                }
+                if (sc == 92 && pos + 1 < n)
+                {
+                    let esc_ch: int = source.charCode(pos + 1)
+                    if (esc_ch == 10 || esc_ch == 13)
+                    {
+                        pos = pos + 1
+                        break
+                    }
                     pos = pos + 2
                 }
                 else
@@ -254,43 +316,61 @@ func sc_lex(source: string) : List<ScToken>
                 }
             }
             let s: string = source.substring(start, pos)
-            if (pos < n)
+            if (terminated)
             {
                 pos = pos + 1
             }
-            tokens->push(ScToken { kind: TokKind.STR_LIT, text: s, int_val: 0, line: line })
+            else
+            {
+                errors->push("line " + string(str_line) + ": unterminated string literal")
+            }
+            tokens->push(ScToken { kind: TokKind.STR_LIT, text: s, int_val: 0, line: str_line })
             continue
         }
 
         // Character literals '...'
         if (ch == 39)
         {
+            let char_line: int = line
             pos = pos + 1
             let code: uint32 = 0
+            let char_ok: bool = false
             if (pos < n)
             {
                 let c0: int = source.charCode(pos)
-                if (c0 == 92 && pos + 1 < n)
+                if (c0 != 39 && c0 != 10 && c0 != 13)
                 {
-                    let esc: int = source.charCode(pos + 1)
-                    if (esc == 110) { code = 10 }
-                    else if (esc == 114) { code = 13 }
-                    else if (esc == 116) { code = 9 }
-                    else if (esc == 48) { code = 0 }
-                    else { code = esc }
-                    pos = pos + 2
-                }
-                else
-                {
-                    code = c0
-                    pos = pos + 1
+                    if (c0 == 92 && pos + 1 < n)
+                    {
+                        let esc: int = source.charCode(pos + 1)
+                        if (esc != 10 && esc != 13)
+                        {
+                            if (esc == 110) { code = 10 }
+                            else if (esc == 114) { code = 13 }
+                            else if (esc == 116) { code = 9 }
+                            else if (esc == 48) { code = 0 }
+                            else { code = esc }
+                            pos = pos + 2
+                            char_ok = true
+                        }
+                    }
+                    else if (c0 != 92)
+                    {
+                        code = c0
+                        pos = pos + 1
+                        char_ok = true
+                    }
                 }
             }
-            if (pos < n && source.charCode(pos) == 39)
+            if (char_ok && pos < n && source.charCode(pos) == 39)
             {
                 pos = pos + 1
             }
-            tokens->push(ScToken { kind: TokKind.CHAR_LIT, text: "", int_val: code, line: line })
+            else
+            {
+                errors->push("line " + string(char_line) + ": unterminated or invalid character literal")
+            }
+            tokens->push(ScToken { kind: TokKind.CHAR_LIT, text: "", int_val: code, line: char_line })
             continue
         }
 
@@ -368,6 +448,10 @@ func sc_lex(source: string) : List<ScToken>
         if (k != TokKind.EOF)
         {
             tokens->push(ScToken { kind: k, text: one, int_val: 0, line: line })
+        }
+        else
+        {
+            errors->push("line " + string(line) + ": unexpected character '" + one + "'")
         }
         pos = pos + 1
     }

@@ -753,16 +753,26 @@ imp ScCodegen
             return
         }
 
-        if (st.kind == ScStmtKind.ST_BREAK && self.break_label >= 0)
+        if (st.kind == ScStmtKind.ST_BREAK)
         {
+            if (self.break_label < 0)
+            {
+                self.out.errors->push("'break' statement outside of loop")
+                return
+            }
             let j_idx: int = self->emit_word(mips_j(0))
             self->emit_word(mips_nop())
             self.patches->push(ScPatch { word_index: j_idx, label_id: self.break_label, is_jump: true, call_symbol: "" })
             return
         }
 
-        if (st.kind == ScStmtKind.ST_CONTINUE && self.continue_label >= 0)
+        if (st.kind == ScStmtKind.ST_CONTINUE)
         {
+            if (self.continue_label < 0)
+            {
+                self.out.errors->push("'continue' statement outside of loop")
+                return
+            }
             let j_idx: int = self->emit_word(mips_j(0))
             self->emit_word(mips_nop())
             self.patches->push(ScPatch { word_index: j_idx, label_id: self.continue_label, is_jump: true, call_symbol: "" })
@@ -796,6 +806,7 @@ imp ScCodegen
         {
             let esz: int = 4
             let ekind: int = ScTypeKind.TY_INT
+            let declared_len: int = 0 - 1
             if (tid >= 0)
             {
                 let tn: ScTypeNode = self.prog.types->get(tid)
@@ -804,6 +815,7 @@ imp ScCodegen
                     let etid: int = self->resolve_type_idx(tn.elem_type)
                     ekind = self.prog.types->get(etid).kind
                     esz = self->scalar_byte_size(etid)
+                    declared_len = tn.fixed_len
                 }
             }
 
@@ -815,6 +827,12 @@ imp ScCodegen
             else
             {
                 count = init.extra
+            }
+
+            if (declared_len >= 0 && count != declared_len)
+            {
+                self.out.errors->push("fixed array length mismatch: expected " + string(declared_len) + " element(s), got " + string(count))
+                return
             }
 
             let base_off: int = self->alloc_slot(count * esz)
@@ -829,18 +847,22 @@ imp ScCodegen
                     i = i + 1
                 }
             }
-            else
+            else if (count > 0)
             {
                 self->emit_expr(init.lhs)
                 let val_slot: int = self->alloc_slot(4)
                 self->emit_word(mips_sw(2, val_slot, 30))
-                let i: int = 0
-                while (i < count)
-                {
-                    self->emit_word(mips_lw(2, val_slot, 30))
-                    self->emit_store_sized(2, 30, base_off + (i * esz), esz)
-                    i = i + 1
-                }
+                self->emit_word(mips_addiu(8, 30, base_off))
+                self->emit_load_imm(9, count)
+                self->emit_word(mips_lw(2, val_slot, 30))
+                let rep_lbl: int = self->new_label()
+                self->bind_label(rep_lbl)
+                self->emit_store_sized(2, 8, 0, esz)
+                self->emit_word(mips_addiu(8, 8, esz))
+                self->emit_word(mips_addiu(9, 9, 0 - 1))
+                let br_rep: int = self->emit_word(mips_bne(9, 0, 0))
+                self->emit_word(mips_nop())
+                self.patches->push(ScPatch { word_index: br_rep, label_id: rep_lbl, is_jump: false, call_symbol: "" })
             }
 
             self.locals->push(ScLocalVar {
@@ -1295,6 +1317,12 @@ imp ScCodegen
             self->emit_word(mips_sw(9, addr_slot, 30))
             self->emit_expr(e.extra)
             self->emit_word(mips_lw(9, addr_slot, 30))
+            if (e.op == TokKind.PLUSEQ || e.op == TokKind.MINUSEQ)
+            {
+                self->emit_load_sized(8, 9, 0, esz)
+                if (e.op == TokKind.PLUSEQ) { self->emit_word(mips_addu(2, 8, 2)) }
+                else { self->emit_word(mips_subu(2, 8, 2)) }
+            }
             self->emit_store_sized(2, 9, 0, esz)
             return
         }
@@ -1315,6 +1343,12 @@ imp ScCodegen
             self->emit_word(mips_sw(2, addr_slot, 30))
             self->emit_expr(e.rhs)
             self->emit_word(mips_lw(8, addr_slot, 30))
+            if (e.op == TokKind.PLUSEQ || e.op == TokKind.MINUSEQ)
+            {
+                self->emit_load_sized(9, 8, foff, fsz)
+                if (e.op == TokKind.PLUSEQ) { self->emit_word(mips_addu(2, 9, 2)) }
+                else { self->emit_word(mips_subu(2, 9, 2)) }
+            }
             self->emit_store_sized(2, 8, foff, fsz)
             return
         }
@@ -1327,6 +1361,12 @@ imp ScCodegen
             self->emit_word(mips_sw(2, addr_slot, 30))
             self->emit_expr(e.rhs)
             self->emit_word(mips_lw(8, addr_slot, 30))
+            if (e.op == TokKind.PLUSEQ || e.op == TokKind.MINUSEQ)
+            {
+                self->emit_load_sized(9, 8, 0, esz)
+                if (e.op == TokKind.PLUSEQ) { self->emit_word(mips_addu(2, 9, 2)) }
+                else { self->emit_word(mips_subu(2, 9, 2)) }
+            }
             self->emit_store_sized(2, 8, 0, esz)
             return
         }
@@ -1553,6 +1593,11 @@ imp ScCodegen
         if (fidx >= 0)
         {
             let callee: ScFuncDecl = self.prog.funcs->get(fidx)
+            if (args->len() != callee.params->len())
+            {
+                self.out.errors->push("function '" + callee.name + "' expects " + string(callee.params->len()) + " argument(s), got " + string(args->len()))
+                return
+            }
             if (callee.type_param != "")
             {
                 let concrete: int = self->resolve_type_idx(e.type_idx)

@@ -19,11 +19,38 @@ func sc_loader_is_builtin_mod(name: string) : bool
     return name == "io" || name == "fs" || name == "test" || name == "math" || name == "time" || name == "console"
 }
 
+func sc_loader_is_alpha(ch: int) : bool
+{
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+func sc_loader_ascii_lower(s: string) : string
+{
+    let lowers: string = "abcdefghijklmnopqrstuvwxyz"
+    let n: int = s.length()
+    let out: string = ""
+    let i: int = 0
+    while (i < n)
+    {
+        let ch: int = s.charCode(i)
+        if (ch >= 65 && ch <= 90)
+        {
+            out = out + lowers.substring(ch - 65, ch - 64)
+        }
+        else
+        {
+            out = out + s.substring(i, i + 1)
+        }
+        i = i + 1
+    }
+    return out
+}
+
 func sc_loader_ends_with_prl(path: string) : bool
 {
     let n: int = path.length()
     if (n < 4) { return false }
-    return path.substring(n - 4, n) == ".prl"
+    return sc_loader_ascii_lower(path.substring(n - 4, n)) == ".prl"
 }
 
 func sc_loader_dir_of(path: string) : string
@@ -48,20 +75,117 @@ func sc_loader_dir_of(path: string) : string
 func sc_loader_normalize(path: string) : string
 {
     let n: int = path.length()
-    let out: string = ""
+    let prefix: string = ""
     let i: int = 0
+
+    if (n >= 2)
+    {
+        let c0: int = path.charCode(0)
+        let c1: int = path.charCode(1)
+        if (sc_loader_is_alpha(c0) && c1 == 58)
+        {
+            if (n >= 3)
+            {
+                let c2: int = path.charCode(2)
+                if (c2 == 47 || c2 == 92)
+                {
+                    prefix = path.substring(0, 2) + "/"
+                    i = 3
+                }
+                else
+                {
+                    prefix = path.substring(0, 2)
+                    i = 2
+                }
+            }
+            else
+            {
+                prefix = path.substring(0, 2)
+                i = 2
+            }
+        }
+        else if ((c0 == 47 || c0 == 92) && (c1 == 47 || c1 == 92))
+        {
+            prefix = "//"
+            i = 2
+        }
+        else if (c0 == 47 || c0 == 92)
+        {
+            prefix = "/"
+            i = 1
+        }
+    }
+    else if (n == 1)
+    {
+        let c0: int = path.charCode(0)
+        if (c0 == 47 || c0 == 92)
+        {
+            prefix = "/"
+            i = 1
+        }
+    }
+
+    let segs: List<string> = List<string>->new()
     while (i < n)
     {
-        let ch: int = path.charCode(i)
-        if (ch == 92)
+        while (i < n)
         {
-            out = out + "/"
+            let ch: int = path.charCode(i)
+            if (ch != 47 && ch != 92) { break }
+            i = i + 1
         }
-        else
+        let start: int = i
+        while (i < n)
         {
-            out = out + path.substring(i, i + 1)
+            let ch: int = path.charCode(i)
+            if (ch == 47 || ch == 92) { break }
+            i = i + 1
         }
-        i = i + 1
+        if (i > start)
+        {
+            let seg: string = path.substring(start, i)
+            if (seg == ".")
+            {
+                // skip current-dir segment
+            }
+            else if (seg == "..")
+            {
+                if (segs->len() > 0)
+                {
+                    if (segs->get(segs->len() - 1) != "..")
+                    {
+                        segs->pop()
+                    }
+                    else if (prefix == "")
+                    {
+                        segs->push("..")
+                    }
+                }
+                else if (prefix == "")
+                {
+                    segs->push("..")
+                }
+            }
+            else
+            {
+                segs->push(seg)
+            }
+        }
+    }
+
+    if (segs->len() == 0)
+    {
+        if (prefix != "") { return prefix }
+        return "."
+    }
+
+    let out: string = prefix
+    let si: int = 0
+    while (si < segs->len())
+    {
+        if (si > 0) { out = out + "/" }
+        out = out + segs->get(si)
+        si = si + 1
     }
     return out
 }
@@ -86,16 +210,29 @@ func sc_loader_find_std_dir(entry_path: string, explicit_std: string) : string
 func sc_loader_visit(prog: ScProgram, file_path: string, std_dir: string, visited: HashMap<string, int>)
 {
     let norm: string = sc_loader_normalize(file_path)
-    if (visited->contains(norm))
+    let visit_key: string = sc_loader_ascii_lower(norm)
+    if (visited->contains(visit_key))
     {
         return
     }
-    visited->set(norm, 1)
+    visited->set(visit_key, 1)
 
     if (!fileExists(norm))
     {
         prog.errors->push("import file not found: " + norm)
         return
+    }
+
+    let raw: [uint8] = readFileBytes(norm)
+    let bi: int = 0
+    while (bi < raw.len)
+    {
+        if (raw[bi] == 0)
+        {
+            prog.errors->push("source file contains NUL byte: " + norm)
+            return
+        }
+        bi = bi + 1
     }
 
     let source: string = readFile(norm)

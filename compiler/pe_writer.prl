@@ -65,7 +65,10 @@ func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
 {
     let section_align: int = 0x1000
     let file_align: int = 0x0200
-    let headers_size: int = 0x0200
+    let has_data: bool = (x64_out.data_size > 0)
+    let num_sections_i: int = 3
+    if (has_data) { num_sections_i = 4 }
+    let headers_size: int = sc_pe_align_up(392 + (num_sections_i * 40), file_align)
     let text_rva: int = 0x1000
 
     let code_len: int = x64_out.code->len()
@@ -223,16 +226,18 @@ func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
     let rdata_virt_size: int = rdata->len()
     if (rdata_virt_size == 0) { rdata_virt_size = 1 }
     let rdata_raw_size: int = sc_pe_align_up(rdata_virt_size, file_align)
-    let has_data: bool = (x64_out.data_size > 0)
     let data_rva: int = rdata_rva + sc_pe_align_up(rdata_virt_size, section_align)
     let data_virt_size: int = x64_out.data_size
     let data_raw_size: int = 0
-    let size_of_image: int = data_rva
+    let reloc_rva: int = data_rva
     if (has_data)
     {
         data_raw_size = sc_pe_align_up(data_virt_size, file_align)
-        size_of_image = data_rva + sc_pe_align_up(data_virt_size, section_align)
+        reloc_rva = data_rva + sc_pe_align_up(data_virt_size, section_align)
     }
+    let reloc_virt_size: int = 12
+    let reloc_raw_size: int = sc_pe_align_up(reloc_virt_size, file_align)
+    let size_of_image: int = reloc_rva + sc_pe_align_up(reloc_virt_size, section_align)
 
     // ── 2. Patch RIP-relative IAT, RDATA & DATA displacements inside x64_out.code ─
     let pi: int = 0
@@ -264,7 +269,7 @@ func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
     }
 
     // ── 3. Emit PE32+ Headers + Sections ──────────────────────────────────────
-    let pe: ByteBuffer = ByteBuffer->with_capacity(headers_size + text_raw_size + rdata_raw_size + data_raw_size)
+    let pe: ByteBuffer = ByteBuffer->with_capacity(headers_size + text_raw_size + rdata_raw_size + data_raw_size + reloc_raw_size)
 
     // 3a. DOS Header (128 bytes, e_lfanew = 0x80 at offset 0x3C)
     pe->push_u8(0x4D) // 'M'
@@ -280,10 +285,9 @@ func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
     pe->push_u8(0x00)
 
     // 3c. COFF File Header (20 bytes)
-    let num_sections: uint16 = 2
-    if (has_data) { num_sections = 3 }
+    let num_sections: uint16 = num_sections_i
     pe->push_u16_le(0x8664)       // Machine: AMD64
-    pe->push_u16_le(num_sections) // NumberOfSections (.text, .rdata[, .data])
+    pe->push_u16_le(num_sections) // NumberOfSections (.text, .rdata[, .data], .reloc)
     pe->push_u32_le(0)            // TimeDateStamp
     pe->push_u32_le(0)            // PointerToSymbolTable
     pe->push_u32_le(0)            // NumberOfSymbols
@@ -295,7 +299,7 @@ func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
     pe->push_u8(1)          // MajorLinkerVersion
     pe->push_u8(0)          // MinorLinkerVersion
     pe->push_u32_le(text_raw_size)
-    pe->push_u32_le(rdata_raw_size + data_raw_size)
+    pe->push_u32_le(rdata_raw_size + data_raw_size + reloc_raw_size)
     pe->push_u32_le(0)      // SizeOfUninitializedData
     pe->push_u32_le(text_rva + x64_out.entry_offset) // AddressOfEntryPoint
     pe->push_u32_le(text_rva)                        // BaseOfCode
@@ -315,7 +319,7 @@ func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
     pe->push_u32_le(headers_size)
     pe->push_u32_le(0)      // CheckSum
     pe->push_u16_le(3)      // Subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI (Console)
-    pe->push_u16_le(0x0100) // DllCharacteristics: NX_COMPAT (no base relocs required)
+    pe->push_u16_le(0x0160) // DllCharacteristics: HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
     sc_pe_push_u64_pair(pe, 0x00100000, 0) // SizeOfStackReserve = 1 MB
     sc_pe_push_u64_pair(pe, 0x00001000, 0) // SizeOfStackCommit = 4 KB
     sc_pe_push_u64_pair(pe, 0x00100000, 0) // SizeOfHeapReserve = 1 MB
@@ -328,6 +332,7 @@ func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
     if (idt_total_size > 0) { idt_rva_u32 = rdata_rva + idt_start_off }
     let iat_rva_u32: uint32 = 0
     if (iat_total_size > 0) { iat_rva_u32 = rdata_rva + iat_start_off }
+    let reloc_rva_u32: uint32 = reloc_rva
 
     let d: int = 0
     while (d < 16)
@@ -336,6 +341,11 @@ func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
         {
             pe->push_u32_le(idt_rva_u32)
             pe->push_u32_le(idt_total_size)
+        }
+        else if (d == 5)
+        {
+            pe->push_u32_le(reloc_rva_u32)
+            pe->push_u32_le(reloc_virt_size)
         }
         else if (d == 12)
         {
@@ -389,7 +399,19 @@ func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
         pe->push_u32_le(0xC0000040) // CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE
     }
 
-    // Pad headers to FileAlignment (0x200)
+    // 3f3. Section Header: .reloc (40 bytes) for ASLR / HIGH_ENTROPY_VA
+    sc_pe_push_name8(pe, ".reloc")
+    pe->push_u32_le(reloc_virt_size)
+    pe->push_u32_le(reloc_rva)
+    pe->push_u32_le(reloc_raw_size)
+    pe->push_u32_le(headers_size + text_raw_size + rdata_raw_size + data_raw_size)
+    pe->push_u32_le(0)
+    pe->push_u32_le(0)
+    pe->push_u16_le(0)
+    pe->push_u16_le(0)
+    pe->push_u32_le(0x42000040) // CNT_INITIALIZED_DATA | MEM_DISCARDABLE | MEM_READ
+
+    // Pad headers to headers_size
     pe->align_to(file_align)
 
     // 3g. .text payload
@@ -405,6 +427,13 @@ func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
     {
         pe->push_zeros(data_raw_size)
     }
+
+    // 3j. .reloc payload: minimal 12-byte base relocation block (no absolute fixups needed)
+    pe->push_u32_le(text_rva)
+    pe->push_u32_le(12)
+    pe->push_u16_le(0)
+    pe->push_u16_le(0)
+    pe->align_to(file_align)
 
     return pe
 }

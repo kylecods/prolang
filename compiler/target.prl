@@ -79,10 +79,32 @@ func sc_read_u32_le(bytes: [uint8], off: int) : uint32
     return w
 }
 
+func sc_range_in_bounds(offset: int, size: int, total_len: int) : bool
+{
+    if (offset < 0 || size < 0 || total_len < 0)
+    {
+        return false
+    }
+    if (offset > total_len || size > total_len)
+    {
+        return false
+    }
+    return offset <= total_len - size
+}
+
+func sc_add_checked(a: int, b: int, limit: int) : int
+{
+    if (a < 0 || b < 0 || limit < 0 || a > limit || b > limit - a)
+    {
+        return 0 - 1
+    }
+    return a + b
+}
+
 func sc_cstr_equals(bytes: [uint8], offset: int, expected: string) : bool
 {
     let n: int = expected.length()
-    if (offset < 0 || offset + n >= bytes.len)
+    if (!sc_range_in_bounds(offset, n + 1, bytes.len))
     {
         return false
     }
@@ -127,16 +149,35 @@ func sc_extract_elf32_text(bytes: [uint8]) : ScElfExtract
     {
         return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "invalid ELF section header table" }
     }
+    if (shoff > bytes.len)
+    {
+        return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "ELF section header table out of file bounds" }
+    }
+    let max_shnum: int = (bytes.len - shoff) / shentsize
+    if (shnum > max_shnum)
+    {
+        return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "ELF section header table out of file bounds" }
+    }
 
     let shstr_hdr: int = shoff + (shstrndx * shentsize)
     let shstr_off: int = sc_read_u32_le(bytes, shstr_hdr + 16)
+    let shstr_size: int = sc_read_u32_le(bytes, shstr_hdr + 20)
+    if (!sc_range_in_bounds(shstr_off, shstr_size, bytes.len))
+    {
+        return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "ELF section string table out of file bounds" }
+    }
+    let shstr_end: int = shstr_off + shstr_size
 
+    let text_found: bool = false
     let text_off: int = 0 - 1
     let text_size: int = 0
+    let sym_found: bool = false
     let sym_off: int = 0 - 1
     let sym_size: int = 0
     let sym_entsize: int = 16
+    let str_found: bool = false
     let str_off: int = 0 - 1
+    let str_size: int = 0
 
     let i: int = 0
     while (i < shnum)
@@ -147,38 +188,60 @@ func sc_extract_elf32_text(bytes: [uint8]) : ScElfExtract
         let s_size: int = sc_read_u32_le(bytes, hdr + 20)
         let s_entsz: int = sc_read_u32_le(bytes, hdr + 36)
 
-        if (sc_cstr_equals(bytes, shstr_off + name_off, ".text"))
+        let name_pos: int = sc_add_checked(shstr_off, name_off, shstr_end)
+        if (name_pos >= 0)
         {
-            text_off = s_off
-            text_size = s_size
-        }
-        else if (sc_cstr_equals(bytes, shstr_off + name_off, ".symtab"))
-        {
-            sym_off = s_off
-            sym_size = s_size
-            if (s_entsz > 0) { sym_entsize = s_entsz }
-        }
-        else if (sc_cstr_equals(bytes, shstr_off + name_off, ".strtab"))
-        {
-            str_off = s_off
+            if (sc_cstr_equals(bytes, name_pos, ".text"))
+            {
+                text_found = true
+                text_off = s_off
+                text_size = s_size
+            }
+            else if (sc_cstr_equals(bytes, name_pos, ".symtab"))
+            {
+                sym_found = true
+                sym_off = s_off
+                sym_size = s_size
+                if (s_entsz < 0)
+                {
+                    return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "invalid ELF symbol table entry size" }
+                }
+                if (s_entsz > 0) { sym_entsize = s_entsz }
+            }
+            else if (sc_cstr_equals(bytes, name_pos, ".strtab"))
+            {
+                str_found = true
+                str_off = s_off
+                str_size = s_size
+            }
         }
         i = i + 1
     }
 
-    if (text_off < 0)
+    if (!text_found)
     {
         return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "ELF object contains no .text section" }
     }
+    if (!sc_range_in_bounds(text_off, text_size, bytes.len))
+    {
+        return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "ELF .text section out of file bounds" }
+    }
 
     let main_off: int = 0
-    if (sym_off >= 0 && str_off >= 0)
+    if (sym_found && str_found)
     {
+        if (sym_entsize < 16 || !sc_range_in_bounds(sym_off, sym_size, bytes.len) || !sc_range_in_bounds(str_off, str_size, bytes.len))
+        {
+            return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "ELF symbol table out of file bounds" }
+        }
+        let str_end: int = str_off + str_size
         let pos: int = 0
-        while (pos + sym_entsize <= sym_size)
+        while (pos <= sym_size - sym_entsize)
         {
             let st_name: int = sc_read_u32_le(bytes, sym_off + pos)
             let st_value: int = sc_read_u32_le(bytes, sym_off + pos + 4)
-            if (sc_cstr_equals(bytes, str_off + st_name, "main"))
+            let sym_name_pos: int = sc_add_checked(str_off, st_name, str_end)
+            if (sym_name_pos >= 0 && sc_cstr_equals(bytes, sym_name_pos, "main"))
             {
                 main_off = st_value
                 break
@@ -193,7 +256,7 @@ func sc_extract_elf32_text(bytes: [uint8]) : ScElfExtract
 func sc_name8_equals(bytes: [uint8], offset: int, expected: string) : bool
 {
     let n: int = expected.length()
-    if (offset < 0 || offset + 8 > bytes.len || n > 8)
+    if (!sc_range_in_bounds(offset, 8, bytes.len) || n > 8)
     {
         return false
     }
@@ -223,7 +286,7 @@ func sc_extract_pe64_text(bytes: [uint8]) : ScPeExtract
     }
 
     let pe_off: int = sc_read_u32_le(bytes, 0x3C)
-    if (pe_off < 0 || pe_off + 24 > bytes.len)
+    if (!sc_range_in_bounds(pe_off, 24, bytes.len))
     {
         return ScPeExtract { is_pe: false, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "" }
     }
@@ -241,7 +304,7 @@ func sc_extract_pe64_text(bytes: [uint8]) : ScPeExtract
     let num_sections: int = sc_read_u16_le(bytes, pe_off + 6)
     let opt_hdr_size: int = sc_read_u16_le(bytes, pe_off + 20)
     let opt_off: int = pe_off + 24
-    if (opt_hdr_size < 24 || opt_off + opt_hdr_size > bytes.len)
+    if (opt_hdr_size < 24 || !sc_range_in_bounds(opt_off, opt_hdr_size, bytes.len))
     {
         return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "invalid PE optional header" }
     }
@@ -252,17 +315,24 @@ func sc_extract_pe64_text(bytes: [uint8]) : ScPeExtract
     let si: int = 0
     while (si < num_sections)
     {
+        if (sec_off > bytes.len) { break }
+        let max_pe_sec: int = (bytes.len - sec_off) / 40
+        if (si > max_pe_sec) { break }
         let sh: int = sec_off + (si * 40)
-        if (sh + 40 > bytes.len) { break }
+        if (!sc_range_in_bounds(sh, 40, bytes.len)) { break }
         if (sc_name8_equals(bytes, sh, ".text"))
         {
             let virt_size: int = sc_read_u32_le(bytes, sh + 8)
             let virt_addr: uint32 = sc_read_u32_le(bytes, sh + 12)
             let raw_size: int = sc_read_u32_le(bytes, sh + 16)
             let raw_ptr: int = sc_read_u32_le(bytes, sh + 20)
+            if (virt_size < 0 || raw_size < 0 || raw_ptr < 0)
+            {
+                return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: entry_rva, error: "PE .text section out of file bounds" }
+            }
             let sz: int = virt_size
-            if (sz <= 0 || sz > raw_size) { sz = raw_size }
-            if (raw_ptr < 0 || raw_ptr + sz > bytes.len)
+            if (sz == 0 || sz > raw_size) { sz = raw_size }
+            if (!sc_range_in_bounds(raw_ptr, sz, bytes.len))
             {
                 return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: entry_rva, error: "PE .text section out of file bounds" }
             }
@@ -290,15 +360,17 @@ func sc_extract_coff64_text(bytes: [uint8]) : ScPeExtract
     }
     let sec_off: int = 20
     let si: int = 0
+    let max_coff_sec: int = (bytes.len - sec_off) / 40
     while (si < num_sections)
     {
+        if (si > max_coff_sec) { break }
         let sh: int = sec_off + (si * 40)
-        if (sh + 40 > bytes.len) { break }
+        if (!sc_range_in_bounds(sh, 40, bytes.len)) { break }
         if (sc_name8_equals(bytes, sh, ".text"))
         {
             let raw_size: int = sc_read_u32_le(bytes, sh + 16)
             let raw_ptr: int = sc_read_u32_le(bytes, sh + 20)
-            if (raw_ptr < 0 || raw_ptr + raw_size > bytes.len)
+            if (!sc_range_in_bounds(raw_ptr, raw_size, bytes.len))
             {
                 return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "COFF .text section out of file bounds" }
             }
@@ -327,16 +399,34 @@ func sc_extract_elf64_x64_text(bytes: [uint8]) : ScPeExtract
     }
 
     let shoff: int = sc_read_u32_le(bytes, 40)
+    let shoff_hi: uint32 = sc_read_u32_le(bytes, 44)
     let shentsize: int = sc_read_u16_le(bytes, 58)
     let shnum: int = sc_read_u16_le(bytes, 60)
     let shstrndx: int = sc_read_u16_le(bytes, 62)
-    if (shoff <= 0 || shentsize < 64 || shnum <= 0 || shstrndx >= shnum)
+    if (shoff_hi != 0 || shoff <= 0 || shentsize < 64 || shnum <= 0 || shstrndx >= shnum)
     {
         return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "invalid ELF64 section header table" }
+    }
+    if (shoff > bytes.len)
+    {
+        return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "ELF64 section header table out of file bounds" }
+    }
+    let max_shnum64: int = (bytes.len - shoff) / shentsize
+    if (shnum > max_shnum64)
+    {
+        return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "ELF64 section header table out of file bounds" }
     }
 
     let shstr_hdr: int = shoff + (shstrndx * shentsize)
     let shstr_off: int = sc_read_u32_le(bytes, shstr_hdr + 24)
+    let shstr_off_hi: uint32 = sc_read_u32_le(bytes, shstr_hdr + 28)
+    let shstr_size: int = sc_read_u32_le(bytes, shstr_hdr + 32)
+    let shstr_size_hi: uint32 = sc_read_u32_le(bytes, shstr_hdr + 36)
+    if (shstr_off_hi != 0 || shstr_size_hi != 0 || !sc_range_in_bounds(shstr_off, shstr_size, bytes.len))
+    {
+        return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "ELF64 section string table out of file bounds" }
+    }
+    let shstr_end: int = shstr_off + shstr_size
 
     let i: int = 0
     while (i < shnum)
@@ -344,10 +434,13 @@ func sc_extract_elf64_x64_text(bytes: [uint8]) : ScPeExtract
         let hdr: int = shoff + (i * shentsize)
         let name_off: int = sc_read_u32_le(bytes, hdr)
         let s_off: int = sc_read_u32_le(bytes, hdr + 24)
+        let s_off_hi: uint32 = sc_read_u32_le(bytes, hdr + 28)
         let s_size: int = sc_read_u32_le(bytes, hdr + 32)
-        if (sc_cstr_equals(bytes, shstr_off + name_off, ".text"))
+        let s_size_hi: uint32 = sc_read_u32_le(bytes, hdr + 36)
+        let name_pos: int = sc_add_checked(shstr_off, name_off, shstr_end)
+        if (name_pos >= 0 && sc_cstr_equals(bytes, name_pos, ".text"))
         {
-            if (s_off < 0 || s_off + s_size > bytes.len)
+            if (s_off_hi != 0 || s_size_hi != 0 || !sc_range_in_bounds(s_off, s_size, bytes.len))
             {
                 return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "ELF64 .text section out of file bounds" }
             }
