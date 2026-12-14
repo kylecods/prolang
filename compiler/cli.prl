@@ -1,0 +1,412 @@
+/*
+ * Unified Self-Hosted ProLang Compiler & Toolchain Executable (`prolangc`).
+ *
+ * Subcommands:
+ *   prolangc build <input.prl> [-o <out.o|out.bin>] [--target mips|psp|x86_64]
+ *                  [--format elf|bin] [--base <HEX>] [--disasm] [--run]
+ *   prolangc disasm <file.o|file.bin|HEX...> [--base <HEX>] [--validate]
+ *   prolangc run <input.prl|file.o|file.bin> [--base <HEX>]
+ *   prolangc version
+ *   prolangc help
+ */
+
+import "io"
+import "fs"
+import "test"
+import "collections/list"
+import "collections/bytebuf"
+import "mips"
+import "main.prl"
+import "target.prl"
+
+func cli_hex_val(ch: int) : int
+{
+    if (ch >= 48 && ch <= 57) { return ch - 48 }
+    if (ch >= 65 && ch <= 70) { return ch - 65 + 10 }
+    if (ch >= 97 && ch <= 102) { return ch - 97 + 10 }
+    return 0 - 1
+}
+
+func cli_parse_hex_u32(text: string) : uint32
+{
+    let n: int = text.length()
+    let start: int = 0
+    if (n >= 2 && text.charCode(0) == 48 && (text.charCode(1) == 120 || text.charCode(1) == 88))
+    {
+        start = 2
+    }
+
+    let acc: uint32 = 0
+    let i: int = start
+    while (i < n)
+    {
+        let v: int = cli_hex_val(text.charCode(i))
+        if (v >= 0)
+        {
+            let uv: uint32 = v
+            acc = (acc * 16) + uv
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+func cli_ends_with(text: string, suffix: string) : bool
+{
+    let tn: int = text.length()
+    let sn: int = suffix.length()
+    if (sn > tn) { return false }
+    return text.substring(tn - sn, tn) == suffix
+}
+
+func cli_print_help()
+{
+    print("prolangc 0.1.0 — Self-Hosted ProLang Compiler & MIPS/Allegrex Toolchain")
+    print("")
+    print("Usage:")
+    print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64]")
+    print("                 [--format elf|bin] [--base <HEX>] [--disasm] [--run]")
+    print("  prolangc disasm <file.o|file.bin|HEX_WORD...> [--base <HEX>] [--validate]")
+    print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
+    print("  prolangc version")
+    print("  prolangc help")
+}
+
+func cli_cmd_build(args: [string])
+{
+    let input_path: string = ""
+    let output_path: string = ""
+    let target_str: string = "mips"
+    let format_str: string = "elf"
+    let base_pc: uint32 = 0x08900000
+    let show_disasm: bool = false
+    let run_vm: bool = false
+
+    let i: int = 1
+    while (i < args.len)
+    {
+        let arg: string = args[i]
+        if (arg == "-o" && i + 1 < args.len)
+        {
+            i = i + 1
+            output_path = args[i]
+        }
+        else if (arg == "--target" && i + 1 < args.len)
+        {
+            i = i + 1
+            target_str = args[i]
+        }
+        else if (arg == "--format" && i + 1 < args.len)
+        {
+            i = i + 1
+            format_str = args[i]
+        }
+        else if (arg == "--base" && i + 1 < args.len)
+        {
+            i = i + 1
+            base_pc = cli_parse_hex_u32(args[i])
+        }
+        else if (arg == "--disasm" || arg == "--emit-asm")
+        {
+            show_disasm = true
+        }
+        else if (arg == "--run")
+        {
+            run_vm = true
+        }
+        else if (input_path == "")
+        {
+            input_path = arg
+        }
+        i = i + 1
+    }
+
+    if (input_path == "")
+    {
+        assert(false, "prolangc build: missing input .prl file")
+    }
+
+    let target: int = sc_parse_target(target_str)
+    if (target == ScTargetArch.TARGET_X86_64)
+    {
+        assert(false, "prolangc build: target 'x86_64' is registered in the target seam and not yet implemented (use --target mips|psp)")
+    }
+    if (target != ScTargetArch.TARGET_MIPS_ALLEGREX)
+    {
+        assert(false, "prolangc build: unknown target '" + target_str + "' (expected mips, psp, allegrex, or x86_64)")
+    }
+
+    if (!fileExists(input_path))
+    {
+        assert(false, "prolangc build: input file not found: " + input_path)
+    }
+
+    let source: string = readFile(input_path)
+    let prog: ScProgram = sc_parse(source)
+    if (prog.errors->len() > 0)
+    {
+        let ei: int = 0
+        while (ei < prog.errors->len())
+        {
+            print("parse error: " + prog.errors->get(ei))
+            ei = ei + 1
+        }
+        assert(false, "prolangc build: parsing failed with " + string(prog.errors->len()) + " error(s)")
+    }
+
+    let mips_out: ScMipsOutput = sc_compile_to_mips(prog, base_pc)
+    if (mips_out.errors->len() > 0)
+    {
+        let ci: int = 0
+        while (ci < mips_out.errors->len())
+        {
+            print("codegen error: " + mips_out.errors->get(ci))
+            ci = ci + 1
+        }
+        assert(false, "prolangc build: codegen failed with " + string(mips_out.errors->len()) + " error(s)")
+    }
+
+    // Disassemble & structurally validate every emitted instruction before writing output!
+    let insts: List<MipsInst> = mips_disasm_bytes(mips_out.code->as_slice(), base_pc)
+    let val_errs: List<string> = mips_validate_stream(insts->as_slice())
+    if (val_errs->len() > 0)
+    {
+        let vi: int = 0
+        while (vi < val_errs->len())
+        {
+            print("validate error: " + val_errs->get(vi))
+            vi = vi + 1
+        }
+        assert(false, "prolangc build: MIPS validation failed with " + string(val_errs->len()) + " error(s)")
+    }
+
+    let allegrex_count: int = 0
+    let ii: int = 0
+    while (ii < insts->len())
+    {
+        let inst: MipsInst = insts->get(ii)
+        if (inst.is_allegrex)
+        {
+            allegrex_count = allegrex_count + 1
+        }
+        if (show_disasm)
+        {
+            print(mips_format_line(inst))
+        }
+        ii = ii + 1
+    }
+
+    if (output_path != "")
+    {
+        if (format_str == "bin")
+        {
+            writeFileBytes(output_path, mips_out.code->as_slice())
+            print("wrote " + string(mips_out.code->len()) + " bytes (flat bin, " + sc_target_name(target) + ") -> " + output_path)
+        }
+        else
+        {
+            let elf: ByteBuffer = sc_emit_elf32_mips(mips_out)
+            writeFileBytes(output_path, elf->as_slice())
+            print("wrote " + string(elf->len()) + " bytes (ELF32-LE MIPS, " + sc_target_name(target) + ") -> " + output_path)
+        }
+    }
+
+    print("compiled " + input_path + ": " + string(insts->len()) + " instructions (" + string(allegrex_count) + " allegrex), " + string(mips_out.symbols->len()) + " symbols, " + string(mips_out.relocs->len()) + " relocs, 0 validation errors")
+
+    if (run_vm)
+    {
+        let res: ScVmResult = sc_vm_run(mips_out, 200000)
+        if (res.error != "")
+        {
+            assert(false, "prolangc run: VM error: " + res.error)
+        }
+        print("vm result: $v0=" + string(res.v0) + " (" + string(res.steps) + " steps)")
+    }
+}
+
+func cli_cmd_disasm(args: [string])
+{
+    let base_pc: uint32 = 0
+    let validate: bool = false
+    let file_path: string = ""
+    let hex_words: List<uint32> = List<uint32>->new()
+
+    let i: int = 1
+    while (i < args.len)
+    {
+        let arg: string = args[i]
+        if (arg == "--validate")
+        {
+            validate = true
+        }
+        else if (arg == "--base" && i + 1 < args.len)
+        {
+            i = i + 1
+            base_pc = cli_parse_hex_u32(args[i])
+        }
+        else if (file_path == "" && fileExists(arg))
+        {
+            file_path = arg
+        }
+        else
+        {
+            hex_words->push(cli_parse_hex_u32(arg))
+        }
+        i = i + 1
+    }
+
+    let insts: List<MipsInst> = List<MipsInst>->new()
+    if (file_path != "")
+    {
+        let raw: [uint8] = readFileBytes(file_path)
+        let elf: ScElfExtract = sc_extract_elf32_text(raw)
+        if (elf.is_elf)
+        {
+            if (!elf.ok)
+            {
+                assert(false, "prolangc disasm: " + elf.error)
+            }
+            let text_slice: [uint8] = raw[elf.text_offset..elf.text_offset + elf.text_size]
+            insts = mips_disasm_bytes(text_slice, base_pc)
+        }
+        else
+        {
+            insts = mips_disasm_bytes(raw, base_pc)
+        }
+    }
+    else
+    {
+        insts = mips_disasm_words(hex_words->as_slice(), base_pc)
+    }
+
+    let j: int = 0
+    while (j < insts->len())
+    {
+        print(mips_format_line(insts->get(j)))
+        j = j + 1
+    }
+
+    if (validate)
+    {
+        let errs: List<string> = mips_validate_stream(insts->as_slice())
+        if (errs->len() == 0)
+        {
+            print("OK: 0 validation errors (" + string(insts->len()) + " instructions)")
+        }
+        else
+        {
+            let k: int = 0
+            while (k < errs->len())
+            {
+                print("ERROR: " + errs->get(k))
+                k = k + 1
+            }
+            assert(false, "prolangc disasm: validation failed with " + string(errs->len()) + " error(s)")
+        }
+    }
+}
+
+func cli_cmd_run(args: [string])
+{
+    let input_path: string = ""
+    let base_pc: uint32 = 0x08900000
+
+    let i: int = 1
+    while (i < args.len)
+    {
+        let arg: string = args[i]
+        if (arg == "--base" && i + 1 < args.len)
+        {
+            i = i + 1
+            base_pc = cli_parse_hex_u32(args[i])
+        }
+        else if (input_path == "")
+        {
+            input_path = arg
+        }
+        i = i + 1
+    }
+
+    if (input_path == "")
+    {
+        assert(false, "prolangc run: missing input file (.prl, .o, or .bin)")
+    }
+    if (!fileExists(input_path))
+    {
+        assert(false, "prolangc run: file not found: " + input_path)
+    }
+
+    if (cli_ends_with(input_path, ".prl"))
+    {
+        let source: string = readFile(input_path)
+        let report: ScPipelineReport = sc_run_pipeline(source, base_pc, true, false)
+        assert(report.parse_errors == 0 && report.codegen_errors == 0 && report.validate_errors == 0 && report.vm_error == "",
+            "prolangc run: compilation/execution failed (parse=" + string(report.parse_errors)
+            + " codegen=" + string(report.codegen_errors) + " validate=" + string(report.validate_errors)
+            + " vm_err=" + report.vm_error + ")")
+        print("vm result: $v0=" + string(report.vm_v0) + " (" + string(report.vm_steps) + " steps)")
+        return
+    }
+
+    let raw: [uint8] = readFileBytes(input_path)
+    let code_slice: [uint8] = raw
+    let entry_off: int = 0
+    let elf: ScElfExtract = sc_extract_elf32_text(raw)
+    if (elf.is_elf)
+    {
+        if (!elf.ok)
+        {
+            assert(false, "prolangc run: " + elf.error)
+        }
+        code_slice = raw[elf.text_offset..elf.text_offset + elf.text_size]
+        entry_off = elf.main_offset
+    }
+
+    let insts: List<MipsInst> = mips_disasm_bytes(code_slice, base_pc)
+    let errs: List<string> = mips_validate_stream(insts->as_slice())
+    assert(errs->len() == 0, "prolangc run: binary failed MIPS validation")
+
+    let entry_pc: uint32 = base_pc + entry_off
+    let vm: ScMipsVm = ScMipsVm->new(code_slice, base_pc, entry_pc)
+    let res: ScVmResult = vm->run(200000)
+    assert(res.error == "", "prolangc run: VM error: " + res.error)
+    print("vm result: $v0=" + string(res.v0) + " (" + string(res.steps) + " steps)")
+}
+
+func main(args: [string])
+{
+    if (args.len == 0)
+    {
+        cli_print_help()
+        return
+    }
+
+    let cmd: string = args[0]
+    if (cmd == "help" || cmd == "--help" || cmd == "-h")
+    {
+        cli_print_help()
+        return
+    }
+    if (cmd == "version" || cmd == "--version")
+    {
+        print("prolangc 0.1.0 (targets: mipsel-allegrex; planned: x86_64)")
+        return
+    }
+    if (cmd == "build")
+    {
+        cli_cmd_build(args)
+        return
+    }
+    if (cmd == "disasm")
+    {
+        cli_cmd_disasm(args)
+        return
+    }
+    if (cmd == "run")
+    {
+        cli_cmd_run(args)
+        return
+    }
+
+    assert(false, "prolangc: unknown command '" + cmd + "' (run 'prolangc help')")
+}

@@ -377,10 +377,17 @@ namespace ProLang.Symbols
         };
 
         public static readonly FunctionSymbol WriteFile = new("writeFile",
-            [new ParameterSymbol("path", TypeSymbol.String, 0), new ParameterSymbol("contents", TypeSymbol.String, 0)],
+            [new ParameterSymbol("path", TypeSymbol.String, 0), new ParameterSymbol("contents", TypeSymbol.String, 1)],
             TypeSymbol.Void)
         {
             Documentation = "Writes `contents` to `path`, replacing the file if it already exists.",
+        };
+
+        public static readonly FunctionSymbol WriteFileBytes = new("writeFileBytes",
+            [new ParameterSymbol("path", TypeSymbol.String, 0), new ParameterSymbol("data", new SliceTypeSymbol(TypeSymbol.UInt8, isMutable: false), 1)],
+            TypeSymbol.Void)
+        {
+            Documentation = "Writes the raw bytes in `data` (`[uint8]`) to `path`, creating or replacing the file.",
         };
 
         #endregion

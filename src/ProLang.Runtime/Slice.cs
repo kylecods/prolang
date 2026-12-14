@@ -59,6 +59,16 @@ namespace ProLang.Runtime
         #region Public Methods
 
         /// <summary>
+        /// Returns a read-only span over the active segment of this slice without copying.
+        /// </summary>
+        public ReadOnlySpan<T> AsReadOnlySpan()
+        {
+            return _array is null || _length == 0
+                ? ReadOnlySpan<T>.Empty
+                : _array.AsSpan(_offset, _length);
+        }
+
+        /// <summary>
         /// Returns a fresh <typeparamref name="T"/> array of <paramref name="length"/> elements copied from
         /// <paramref name="source"/>, preserving value semantics for fixed arrays <c>[T; N]</c>.
         /// </summary>

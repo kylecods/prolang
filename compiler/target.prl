@@ -1,0 +1,179 @@
+/*
+ * Multi-target backend registry and ELF32-LE MIPS reader (`compiler/target.prl`).
+ *
+ * Establishes the target selection seam so `x86_64` (and future architectures) plug cleanly
+ * into the same frontend, AST, monomorphizer, and CLI driver without restructuring `prolangc`.
+ */
+
+enum ScTargetArch
+{
+    TARGET_UNKNOWN = 0,
+    TARGET_MIPS_ALLEGREX = 1,
+    TARGET_X86_64 = 2
+}
+
+struct ScElfExtract
+{
+    is_elf: bool;
+    ok: bool;
+    text_offset: int;
+    text_size: int;
+    main_offset: int;
+    error: string;
+}
+
+func sc_parse_target(name: string) : int
+{
+    if (name == "mips" || name == "mips32" || name == "mipsel" || name == "allegrex" || name == "psp")
+    {
+        return ScTargetArch.TARGET_MIPS_ALLEGREX
+    }
+    if (name == "x86_64" || name == "x64" || name == "amd64" || name == "x86-64")
+    {
+        return ScTargetArch.TARGET_X86_64
+    }
+    return ScTargetArch.TARGET_UNKNOWN
+}
+
+func sc_target_name(arch: int) : string
+{
+    if (arch == ScTargetArch.TARGET_MIPS_ALLEGREX)
+    {
+        return "mipsel-allegrex"
+    }
+    if (arch == ScTargetArch.TARGET_X86_64)
+    {
+        return "x86_64"
+    }
+    return "unknown"
+}
+
+func sc_read_u16_le(bytes: [uint8], off: int) : uint32
+{
+    let b0: uint32 = bytes[off]
+    let b1: uint32 = bytes[off + 1]
+    return allegrex_ins(b0, b1, 8, 8)
+}
+
+func sc_read_u32_le(bytes: [uint8], off: int) : uint32
+{
+    let b0: uint32 = bytes[off]
+    let b1: uint32 = bytes[off + 1]
+    let b2: uint32 = bytes[off + 2]
+    let b3: uint32 = bytes[off + 3]
+    let w: uint32 = allegrex_ins(b0, b1, 8, 8)
+    w = allegrex_ins(w, b2, 16, 8)
+    w = allegrex_ins(w, b3, 24, 8)
+    return w
+}
+
+func sc_cstr_equals(bytes: [uint8], offset: int, expected: string) : bool
+{
+    let n: int = expected.length()
+    if (offset < 0 || offset + n >= bytes.len)
+    {
+        return false
+    }
+    let i: int = 0
+    while (i < n)
+    {
+        let b: int = bytes[offset + i]
+        if (b != expected.charCode(i))
+        {
+            return false
+        }
+        i = i + 1
+    }
+    return bytes[offset + n] == 0
+}
+
+// Inspects `bytes`: if it begins with `\x7FELF`, extracts `.text` and locates `main` from `.symtab`.
+func sc_extract_elf32_text(bytes: [uint8]) : ScElfExtract
+{
+    if (bytes.len < 52 || bytes[0] != 0x7F || bytes[1] != 69 || bytes[2] != 76 || bytes[3] != 70)
+    {
+        return ScElfExtract { is_elf: false, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "" }
+    }
+
+    if (bytes[4] != 1 || bytes[5] != 1)
+    {
+        return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "only 32-bit little-endian ELF objects are supported" }
+    }
+
+    let e_machine: uint32 = sc_read_u16_le(bytes, 18)
+    if (e_machine != 8)
+    {
+        return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "unsupported ELF e_machine=" + string(e_machine) + " (expected EM_MIPS=8)" }
+    }
+
+    let shoff: int = sc_read_u32_le(bytes, 32)
+    let shentsize: int = sc_read_u16_le(bytes, 46)
+    let shnum: int = sc_read_u16_le(bytes, 48)
+    let shstrndx: int = sc_read_u16_le(bytes, 50)
+
+    if (shoff <= 0 || shentsize < 40 || shnum <= 0 || shstrndx >= shnum)
+    {
+        return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "invalid ELF section header table" }
+    }
+
+    let shstr_hdr: int = shoff + (shstrndx * shentsize)
+    let shstr_off: int = sc_read_u32_le(bytes, shstr_hdr + 16)
+
+    let text_off: int = 0 - 1
+    let text_size: int = 0
+    let sym_off: int = 0 - 1
+    let sym_size: int = 0
+    let sym_entsize: int = 16
+    let str_off: int = 0 - 1
+
+    let i: int = 0
+    while (i < shnum)
+    {
+        let hdr: int = shoff + (i * shentsize)
+        let name_off: int = sc_read_u32_le(bytes, hdr)
+        let s_off: int = sc_read_u32_le(bytes, hdr + 16)
+        let s_size: int = sc_read_u32_le(bytes, hdr + 20)
+        let s_entsz: int = sc_read_u32_le(bytes, hdr + 36)
+
+        if (sc_cstr_equals(bytes, shstr_off + name_off, ".text"))
+        {
+            text_off = s_off
+            text_size = s_size
+        }
+        else if (sc_cstr_equals(bytes, shstr_off + name_off, ".symtab"))
+        {
+            sym_off = s_off
+            sym_size = s_size
+            if (s_entsz > 0) { sym_entsize = s_entsz }
+        }
+        else if (sc_cstr_equals(bytes, shstr_off + name_off, ".strtab"))
+        {
+            str_off = s_off
+        }
+        i = i + 1
+    }
+
+    if (text_off < 0)
+    {
+        return ScElfExtract { is_elf: true, ok: false, text_offset: 0, text_size: 0, main_offset: 0, error: "ELF object contains no .text section" }
+    }
+
+    let main_off: int = 0
+    if (sym_off >= 0 && str_off >= 0)
+    {
+        let pos: int = 0
+        while (pos + sym_entsize <= sym_size)
+        {
+            let st_name: int = sc_read_u32_le(bytes, sym_off + pos)
+            let st_value: int = sc_read_u32_le(bytes, sym_off + pos + 4)
+            if (sc_cstr_equals(bytes, str_off + st_name, "main"))
+            {
+                main_off = st_value
+                break
+            }
+            pos = pos + sym_entsize
+        }
+    }
+
+    return ScElfExtract { is_elf: true, ok: true, text_offset: text_off, text_size: text_size, main_offset: main_off, error: "" }
+}

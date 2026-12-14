@@ -31,6 +31,9 @@ namespace ProLang.CodeGen.DotNet
         /// <summary>Metadata full name of the console operations type.</summary>
         public const string ConsoleOps = "ProLang.Runtime.ConsoleOps";
 
+        /// <summary>Metadata full name of the binary file I/O helpers.</summary>
+        public const string FileOps = "ProLang.Runtime.FileOps";
+
         /// <summary>Metadata full name of the deterministic hash helpers backing <c>prolang_hash</c>.</summary>
         public const string HashOps = "ProLang.Runtime.HashOps";
 
