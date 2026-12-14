@@ -44,6 +44,8 @@ namespace ProLang.Intermediate
                     return RewriteSliceExpression((BoundSliceExpression)node);
                 case BoundNodeKind.BoundLengthExpression:
                     return RewriteLengthExpression((BoundLengthExpression)node);
+                case BoundNodeKind.BoundHashExpression:
+                    return RewriteHashExpression((BoundHashExpression)node);
                 case BoundNodeKind.BoundStructCreationExpression:
                     return RewriteStructCreationExpression((BoundStructCreationExpression)node);
                 case BoundNodeKind.BoundFieldAccessExpression:
@@ -109,6 +111,17 @@ namespace ProLang.Intermediate
             }
 
             return new BoundArrayRepeatExpression(value, node.Count, node.FixedType);
+        }
+
+        protected virtual BoundExpression RewriteHashExpression(BoundHashExpression node)
+        {
+            BoundExpression operand = RewriteExpression(node.Operand);
+            if (operand == node.Operand)
+            {
+                return node;
+            }
+
+            return new BoundHashExpression(operand, node.ValueType);
         }
 
         protected virtual BoundExpression RewriteLengthExpression(BoundLengthExpression node)

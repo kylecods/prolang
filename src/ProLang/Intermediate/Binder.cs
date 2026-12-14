@@ -361,6 +361,9 @@ namespace ProLang.Intermediate
                     return BindParenthesizedExpression((ParenthesisExpressionSyntax)syntax);
                 case SyntaxKind.NameExpression:
                     return BindNameExpression((NameExpressionSyntax)syntax);
+                case SyntaxKind.GenericNameExpression:
+                    _diagnostics.ReportUndefinedName(((GenericNameExpressionSyntax)syntax).IdentifierToken.Location, ((GenericNameExpressionSyntax)syntax).IdentifierToken.Text);
+                    return new BoundErrorExpression();
                 case SyntaxKind.AssignmentExpression:
                     return BindAssignmentExpression((AssignmentExpressionSyntax)syntax);
                 case SyntaxKind.LiteralExpression:
@@ -384,7 +387,7 @@ namespace ProLang.Intermediate
                 case SyntaxKind.MethodCallExpression:
                     return BindMethodCallExpression((MethodCallExpressionSyntax)syntax);
                 case SyntaxKind.ArrowCallExpression:
-                    return BindArrowCallExpression((ArrowCallExpressionSyntax)syntax);
+                    return BindArrowCallExpression((ArrowCallExpressionSyntax)syntax, expectedType);
                 case SyntaxKind.ArrowAccessExpression:
                     return BindArrowAccessExpression((ArrowAccessExpressionSyntax)syntax);
                 case SyntaxKind.StructCreationExpression:
@@ -666,7 +669,7 @@ namespace ProLang.Intermediate
         {
             string memberName = syntax.Name.Text;
 
-            if (!TryResolveArrowReceiverAsType(syntax.Expression, out string? typeName))
+            if (!TryResolveArrowReceiverAsType(syntax.Expression, out string? typeName, out _))
             {
                 // A value on the left would mean a bound method, and a ProLang function value is a bare
                 // pointer with a null delegate target — there is nowhere to keep the receiver.
@@ -690,7 +693,7 @@ namespace ProLang.Intermediate
             return BindFunctionReference(function, syntax.Name.Location);
         }
 
-        private BoundExpression BindArrowCallExpression(ArrowCallExpressionSyntax syntax)
+        private BoundExpression BindArrowCallExpression(ArrowCallExpressionSyntax syntax, TypeSymbol? expectedType = null)
         {
             string memberName = syntax.Name.Text;
 
@@ -720,10 +723,15 @@ namespace ProLang.Intermediate
 
             BoundExpression? receiver = null;
             string typeName;
+            TypeSymbol[] receiverTypeArgs = [];
 
-            if (TryResolveArrowReceiverAsType(syntax.Expression, out typeName))
+            if (TryResolveArrowReceiverAsType(syntax.Expression, out typeName, out ImmutableArray<TypeSyntax> receiverTypeSyntaxes))
             {
-                // `Rect->new(...)` — nothing to bind on the left.
+                // `Rect->new(...)` or `List<int>->new(...)` — nothing to bind on the left.
+                if (receiverTypeSyntaxes.Length > 0)
+                {
+                    receiverTypeArgs = receiverTypeSyntaxes.Select(t => BindTypeSyntax(t)).ToArray();
+                }
             }
             else
             {
@@ -740,6 +748,10 @@ namespace ProLang.Intermediate
                 }
 
                 typeName = key;
+                if (receiver.Type is StructSymbol { OriginalGeneric: not null } instantiatedReceiver)
+                {
+                    receiverTypeArgs = instantiatedReceiver.TypeArgs.ToArray();
+                }
             }
 
             if (!_scope.TryLookupFunction(QualifyImpMember(typeName, memberName), out FunctionSymbol? function) || function is null)
@@ -777,11 +789,13 @@ namespace ProLang.Intermediate
                 function,
                 receiver,
                 syntax.Expression.Location,
+                receiverTypeArgs,
                 syntax.TypeArguments,
                 [.. argumentSyntaxes.Select(a => a.Location)],
                 argumentNames,
                 boundArguments,
-                namedArgumentCount);
+                namedArgumentCount,
+                expectedType);
         }
 
         private BoundExpression BindAssignmentExpression(AssignmentExpressionSyntax syntax)
@@ -966,6 +980,17 @@ namespace ProLang.Intermediate
                 }
             }
 
+            // Built-in generic hash & equality intrinsics (primitives/strings + structural ->hash()/->equals() hooks).
+            if (string.Equals(syntax.Identifier.Text, "prolang_hash", StringComparison.Ordinal))
+            {
+                return BindProLangHashCall(syntax, argumentSyntaxes, namedArgumentCount);
+            }
+
+            if (string.Equals(syntax.Identifier.Text, "prolang_equals", StringComparison.Ordinal))
+            {
+                return BindProLangEqualsCall(syntax, argumentSyntaxes, namedArgumentCount);
+            }
+
             // Special case: array_new(size) creates a zero-initialized fixed-length array
             if (syntax.Identifier.Text == "array_new" && syntax.Arguments.Count == 1 && namedArgumentCount == 0)
             {
@@ -1035,11 +1060,13 @@ namespace ProLang.Intermediate
                 function!,
                 receiver: null,
                 receiverLocation: default,
+                receiverTypeArgs: [],
                 syntax.TypeArguments,
                 [.. syntax.Arguments.Select(a => a.Location)],
                 argumentNames,
                 boundArguments,
-                namedArgumentCount);
+                namedArgumentCount,
+                expectedType);
         }
 
         private BoundExpression BindCastExpression(CastExpressionSyntax syntax)
@@ -1569,9 +1596,24 @@ namespace ProLang.Intermediate
         private void BindFunctionDeclaration(FunctionDeclarationSyntax syntax) =>
             BindFunctionDeclaration(syntax, containingType: null);
 
-        private void BindFunctionDeclaration(FunctionDeclarationSyntax syntax, TypeSymbol? containingType)
+        private void BindFunctionDeclaration(
+            FunctionDeclarationSyntax syntax,
+            TypeSymbol? containingType,
+            ImmutableArray<TypeParameterSymbol> impTypeParameters = default)
         {
             ImmutableArray<TypeParameterSymbol>.Builder typeParamSymbols = ImmutableArray.CreateBuilder<TypeParameterSymbol>();
+            int impTypeParamCount = 0;
+
+            if (!impTypeParameters.IsDefaultOrEmpty)
+            {
+                foreach (TypeParameterSymbol impTp in impTypeParameters)
+                {
+                    typeParamSymbols.Add(impTp);
+                }
+
+                impTypeParamCount = impTypeParameters.Length;
+            }
+
             foreach (SyntaxToken tp in syntax.TypeParameters)
             {
                 typeParamSymbols.Add(new TypeParameterSymbol(tp.Text, typeParamSymbols.Count));
@@ -1650,10 +1692,17 @@ namespace ProLang.Intermediate
                 && boundParameters.Length > 0
                 && boundParameters[0].Name == SelfParameterName;
 
-            if (isInstanceMethod && boundParameters[0].Type != containingType)
+            TypeSymbol? expectedSelfType = containingType;
+            if (containingType is StructSymbol { IsGeneric: true } genericTarget && impTypeParamCount > 0)
+            {
+                TypeSymbol[] selfTypeArgs = impTypeParameters.Cast<TypeSymbol>().ToArray();
+                expectedSelfType = genericTarget.InstantiateGeneric(selfTypeArgs);
+            }
+
+            if (isInstanceMethod && boundParameters[0].Type != expectedSelfType)
             {
                 _diagnostics.ReportSelfParameterTypeMismatch(
-                    syntax.Parameters[0].Location, containingType!.Name, boundParameters[0].Type);
+                    syntax.Parameters[0].Location, expectedSelfType!.ToString(), boundParameters[0].Type);
             }
 
             if (containingType is null && boundParameters.Length > 0 && boundParameters[0].Name == SelfParameterName)
@@ -1672,6 +1721,7 @@ namespace ProLang.Intermediate
                 ContainingTypeName = containingType?.Name,
                 SimpleName = simpleName,
                 IsInstanceMethod = isInstanceMethod,
+                ImpTypeParameterCount = impTypeParamCount,
                 Attributes = functionAttributes,
             };
 
@@ -1843,19 +1893,31 @@ namespace ProLang.Intermediate
                 return;
             }
 
-            // Parsed so the node shape never has to change, rejected so that it is not shipped before
-            // inference can see through a struct instantiation.
-            if (syntax.TypeParameters.Count > 0 || (target is StructSymbol { IsGeneric: true }))
+            int expectedTypeParamCount = target is StructSymbol structTarget ? structTarget.TypeParameters.Length : 0;
+
+            if (syntax.TypeParameters.Count != expectedTypeParamCount)
             {
-                _diagnostics.ReportGenericImpNotSupported(syntax.Identifier.Location, typeName);
+                _diagnostics.ReportGenericImpArityMismatch(
+                    syntax.Identifier.Location,
+                    typeName,
+                    expectedTypeParamCount,
+                    syntax.TypeParameters.Count);
                 return;
             }
+
+            ImmutableArray<TypeParameterSymbol>.Builder impTypeParams = ImmutableArray.CreateBuilder<TypeParameterSymbol>(syntax.TypeParameters.Count);
+            foreach (SyntaxToken tp in syntax.TypeParameters)
+            {
+                impTypeParams.Add(new TypeParameterSymbol(tp.Text, impTypeParams.Count));
+            }
+
+            ImmutableArray<TypeParameterSymbol> boundImpTypeParams = impTypeParams.ToImmutable();
 
             _recorder?.RecordSymbol(syntax.Identifier.Location, target, OccurrenceKind.Reference);
 
             foreach (FunctionDeclarationSyntax member in syntax.Functions)
             {
-                BindFunctionDeclaration(member, target);
+                BindFunctionDeclaration(member, target, boundImpTypeParams);
             }
         }
 
@@ -2344,17 +2406,230 @@ namespace ProLang.Intermediate
         /// default filling and type inference all see a complete positional list and need no special case.
         /// </para>
         /// </remarks>
+        private BoundExpression BindProLangEqualsCall(
+            CallExpressionSyntax syntax,
+            ExpressionSyntax[] argumentSyntaxes,
+            int namedArgumentCount)
+        {
+            if (namedArgumentCount > 0)
+            {
+                _diagnostics.ReportNamedArgumentNotSupported(syntax.Identifier.Location, "prolang_equals");
+                return new BoundErrorExpression();
+            }
+
+            if (argumentSyntaxes.Length != 2)
+            {
+                _diagnostics.ReportWrongArgumentCount(syntax.Location, "prolang_equals", 2, argumentSyntaxes.Length);
+                return new BoundErrorExpression();
+            }
+
+            TypeSymbol? explicitType = null;
+            if (syntax.TypeArguments.Length == 1)
+            {
+                explicitType = BindTypeSyntax(syntax.TypeArguments[0]);
+            }
+            else if (syntax.TypeArguments.Length > 1)
+            {
+                _diagnostics.ReportWrongArgumentCount(syntax.Location, "prolang_equals", 1, syntax.TypeArguments.Length);
+                return new BoundErrorExpression();
+            }
+
+            BoundExpression left = explicitType is not null ? BindExpression(argumentSyntaxes[0], explicitType) : BindExpression(argumentSyntaxes[0]);
+            BoundExpression right = explicitType is not null ? BindExpression(argumentSyntaxes[1], explicitType) : BindExpression(argumentSyntaxes[1]);
+            TypeSymbol valueType = explicitType ?? left.Type;
+
+            if (valueType == TypeSymbol.Error || left.Type == TypeSymbol.Error || right.Type == TypeSymbol.Error)
+            {
+                return new BoundErrorExpression();
+            }
+
+            left = BindConversion(argumentSyntaxes[0].Location, left, valueType);
+            right = BindConversion(argumentSyntaxes[1].Location, right, valueType);
+
+            if (valueType is TypeParameterSymbol)
+            {
+                return new BoundLiteralExpression(false);
+            }
+
+            if (IsBuiltInHashableType(valueType))
+            {
+                BoundBinaryOperator? eqOp = BoundBinaryOperator.Bind(SyntaxKind.EqualsEqualsToken, valueType, valueType);
+                if (eqOp is not null)
+                {
+                    return new BoundBinaryExpression(left, eqOp, right);
+                }
+            }
+
+            if (valueType is StructSymbol structType)
+            {
+                string impKey = ImpKeyFor(structType) ?? structType.Name;
+                if (_scope.TryLookupFunction(QualifyImpMember(impKey, "equals"), out FunctionSymbol? eqMethod)
+                    && eqMethod is not null
+                    && eqMethod.IsInstanceMethod
+                    && eqMethod.Parameters.Length == 2)
+                {
+                    FunctionSymbol concrete = eqMethod;
+                    if (eqMethod.IsGeneric)
+                    {
+                        TypeSymbol[] typeArgs = structType.OriginalGeneric is not null ? structType.TypeArgs.ToArray() : [];
+                        if (typeArgs.Length == eqMethod.TypeParameters.Length)
+                        {
+                            concrete = eqMethod.InstantiateGeneric(typeArgs);
+                            if (!ContainsAnyTypeParameter(typeArgs))
+                            {
+                                if (_sharedInstantiations is not null && _sharedInstantiations.TryGetValue(concrete.Name, out (FunctionSymbol Symbol, BoundBlockStatement Body) cached) && cached.Symbol is not null)
+                                {
+                                    concrete = cached.Symbol;
+                                }
+                                else
+                                {
+                                    EnsureInstantiated(concrete);
+                                }
+                            }
+                        }
+                    }
+
+                    if (concrete.Type == TypeSymbol.Bool
+                        && concrete.Parameters[0].Type == structType
+                        && concrete.Parameters[1].Type == structType)
+                    {
+                        return new BoundCallExpression(concrete, ImmutableArray.Create(left, right));
+                    }
+                }
+
+                _diagnostics.ReportMissingEqualsHook(syntax.Location, structType);
+                return new BoundErrorExpression();
+            }
+
+            _diagnostics.ReportUnsupportedHashOrEqualsType(syntax.Location, "prolang_equals", valueType);
+
+            return new BoundErrorExpression();
+        }
+
+        private BoundExpression BindProLangHashCall(
+            CallExpressionSyntax syntax,
+            ExpressionSyntax[] argumentSyntaxes,
+            int namedArgumentCount)
+        {
+            if (namedArgumentCount > 0)
+            {
+                _diagnostics.ReportNamedArgumentNotSupported(syntax.Identifier.Location, "prolang_hash");
+                return new BoundErrorExpression();
+            }
+
+            if (argumentSyntaxes.Length != 1)
+            {
+                _diagnostics.ReportWrongArgumentCount(syntax.Location, "prolang_hash", 1, argumentSyntaxes.Length);
+                return new BoundErrorExpression();
+            }
+
+            TypeSymbol? explicitType = null;
+            if (syntax.TypeArguments.Length == 1)
+            {
+                explicitType = BindTypeSyntax(syntax.TypeArguments[0]);
+            }
+            else if (syntax.TypeArguments.Length > 1)
+            {
+                _diagnostics.ReportWrongArgumentCount(syntax.Location, "prolang_hash", 1, syntax.TypeArguments.Length);
+                return new BoundErrorExpression();
+            }
+
+            BoundExpression operand = explicitType is not null ? BindExpression(argumentSyntaxes[0], explicitType) : BindExpression(argumentSyntaxes[0]);
+            TypeSymbol valueType = explicitType ?? operand.Type;
+
+            if (valueType == TypeSymbol.Error || operand.Type == TypeSymbol.Error)
+            {
+                return new BoundErrorExpression();
+            }
+
+            operand = BindConversion(argumentSyntaxes[0].Location, operand, valueType);
+
+            if (valueType is TypeParameterSymbol)
+            {
+                return new BoundHashExpression(operand, valueType);
+            }
+
+            if (IsBuiltInHashableType(valueType))
+            {
+                return new BoundHashExpression(operand, valueType);
+            }
+
+            if (valueType is StructSymbol structType)
+            {
+                string impKey = ImpKeyFor(structType) ?? structType.Name;
+                if (_scope.TryLookupFunction(QualifyImpMember(impKey, "hash"), out FunctionSymbol? hashMethod)
+                    && hashMethod is not null
+                    && hashMethod.IsInstanceMethod
+                    && hashMethod.Parameters.Length == 1)
+                {
+                    FunctionSymbol concrete = hashMethod;
+                    if (hashMethod.IsGeneric)
+                    {
+                        TypeSymbol[] typeArgs = structType.OriginalGeneric is not null ? structType.TypeArgs.ToArray() : [];
+                        if (typeArgs.Length == hashMethod.TypeParameters.Length)
+                        {
+                            concrete = hashMethod.InstantiateGeneric(typeArgs);
+                            if (!ContainsAnyTypeParameter(typeArgs))
+                            {
+                                if (_sharedInstantiations is not null && _sharedInstantiations.TryGetValue(concrete.Name, out (FunctionSymbol Symbol, BoundBlockStatement Body) cached) && cached.Symbol is not null)
+                                {
+                                    concrete = cached.Symbol;
+                                }
+                                else
+                                {
+                                    EnsureInstantiated(concrete);
+                                }
+                            }
+                        }
+                    }
+
+                    if (concrete.Type == TypeSymbol.Int && concrete.Parameters[0].Type == structType)
+                    {
+                        return new BoundCallExpression(concrete, ImmutableArray.Create(operand));
+                    }
+                }
+
+                _diagnostics.ReportMissingHashHook(syntax.Location, structType);
+                return new BoundErrorExpression();
+            }
+
+            _diagnostics.ReportUnsupportedHashOrEqualsType(syntax.Location, "prolang_hash", valueType);
+
+            return new BoundErrorExpression();
+        }
+
+        private static bool IsBuiltInHashableType(TypeSymbol type)
+        {
+            return type == TypeSymbol.Int
+                || type == TypeSymbol.Int8
+                || type == TypeSymbol.UInt8
+                || type == TypeSymbol.Int16
+                || type == TypeSymbol.UInt16
+                || type == TypeSymbol.UInt32
+                || type == TypeSymbol.Int64
+                || type == TypeSymbol.UInt64
+                || type == TypeSymbol.Bool
+                || type == TypeSymbol.Char
+                || type == TypeSymbol.Float32
+                || type == TypeSymbol.Float64
+                || type == TypeSymbol.Float
+                || type == TypeSymbol.String
+                || type is EnumSymbol;
+        }
+
         private BoundExpression BindResolvedCall(
             TextLocation callLocation,
             TextLocation nameLocation,
             FunctionSymbol function,
             BoundExpression? receiver,
             TextLocation receiverLocation,
+            TypeSymbol[] receiverTypeArgs,
             ImmutableArray<TypeSyntax> explicitTypeArguments,
             TextLocation[] argumentLocations,
             SyntaxToken?[] argumentNames,
             ImmutableArray<BoundExpression>.Builder boundArguments,
-            int namedArgumentCount)
+            int namedArgumentCount,
+            TypeSymbol? expectedType = null)
         {
             // Named arguments are a ProLang-function feature. Interop overloads are picked by metadata
             // signature, where a parameter's name is not part of the contract it publishes.
@@ -2382,32 +2657,90 @@ namespace ProLang.Intermediate
             // Generic function instantiation
             if (function.IsGeneric)
             {
-                TypeSymbol[] typeArgs;
-                if (explicitTypeArguments.Length > 0)
+                int totalParams = function.TypeParameters.Length;
+                TypeSymbol?[] resolved = new TypeSymbol?[totalParams];
+
+                if (receiverTypeArgs.Length > 0)
                 {
-                    typeArgs = explicitTypeArguments.Select(t => BindTypeSyntax(t)).ToArray();
-                }
-                else
-                {
-                    typeArgs = InferTypeArguments(function, orderedArguments.ToImmutable());
+                    if (receiverTypeArgs.Length != function.ImpTypeParameterCount)
+                    {
+                        _diagnostics.ReportWrongArgumentCount(callLocation, function.DisplayName,
+                            function.ImpTypeParameterCount, receiverTypeArgs.Length);
+                        return new BoundErrorExpression();
+                    }
+
+                    for (int i = 0; i < receiverTypeArgs.Length; i++)
+                    {
+                        resolved[i] = receiverTypeArgs[i];
+                    }
                 }
 
-                if (typeArgs.Length != function.TypeParameters.Length)
+                if (explicitTypeArguments.Length > 0)
                 {
-                    _diagnostics.ReportWrongArgumentCount(callLocation, function.DisplayName,
-                        function.TypeParameters.Length, typeArgs.Length);
-                    return new BoundErrorExpression();
+                    int startOffset;
+                    if (receiverTypeArgs.Length == 0 && explicitTypeArguments.Length == totalParams)
+                    {
+                        startOffset = 0;
+                    }
+                    else if (receiverTypeArgs.Length + explicitTypeArguments.Length == totalParams)
+                    {
+                        startOffset = receiverTypeArgs.Length;
+                    }
+                    else
+                    {
+                        int expectedExplicit = receiverTypeArgs.Length == 0
+                            ? totalParams
+                            : totalParams - receiverTypeArgs.Length;
+                        _diagnostics.ReportWrongArgumentCount(callLocation, function.DisplayName,
+                            expectedExplicit, explicitTypeArguments.Length);
+                        return new BoundErrorExpression();
+                    }
+
+                    for (int i = 0; i < explicitTypeArguments.Length; i++)
+                    {
+                        resolved[startOffset + i] = BindTypeSyntax(explicitTypeArguments[i]);
+                    }
+                }
+
+                bool hasMissing = false;
+                for (int i = 0; i < totalParams; i++)
+                {
+                    if (resolved[i] is null)
+                    {
+                        hasMissing = true;
+                        break;
+                    }
+                }
+
+                if (hasMissing)
+                {
+                    InferTypeArguments(function, orderedArguments.ToImmutable(), expectedType, resolved);
+                }
+
+                TypeSymbol[] typeArgs = new TypeSymbol[totalParams];
+                for (int i = 0; i < totalParams; i++)
+                {
+                    if (resolved[i] is null)
+                    {
+                        _diagnostics.ReportCouldNotInferTypeArgument(callLocation, function.DisplayName, function.TypeParameters[i].Name);
+                        return new BoundErrorExpression();
+                    }
+
+                    typeArgs[i] = resolved[i]!;
                 }
 
                 function = function.InstantiateGeneric(typeArgs);
-                // Reuse cached symbol if already instantiated (ensures reference equality for emitter)
-                if (_sharedInstantiations is not null && _sharedInstantiations.TryGetValue(function.Name, out (FunctionSymbol Symbol, BoundBlockStatement Body) cached) && cached.Symbol is not null)
+                if (!ContainsAnyTypeParameter(typeArgs))
                 {
-                    function = cached.Symbol;
-                }
-                else
-                {
-                    EnsureInstantiated(function);
+                    // Reuse cached symbol if already instantiated (ensures reference equality for emitter)
+                    if (_sharedInstantiations is not null && _sharedInstantiations.TryGetValue(function.Name, out (FunctionSymbol Symbol, BoundBlockStatement Body) cached) && cached.Symbol is not null)
+                    {
+                        function = cached.Symbol;
+                    }
+                    else
+                    {
+                        EnsureInstantiated(function);
+                    }
                 }
             }
 
@@ -2979,8 +3312,8 @@ namespace ProLang.Intermediate
                 return;
             }
 
-            // Reserve the slot to prevent re-entrant binding of the same instantiation
-            _sharedInstantiations[concrete.Name] = default;
+            // Reserve the slot with the concrete symbol so self-recursive generic calls reuse the same FunctionSymbol instance.
+            _sharedInstantiations[concrete.Name] = (concrete, null!);
 
             Dictionary<string, TypeSymbol> typeBindings = generic.TypeParameters
                 .Zip(concrete.TypeArguments)
@@ -2993,21 +3326,135 @@ namespace ProLang.Intermediate
             _diagnostics.AddRange(instBinder.Diagnostics);
         }
 
-        private static void ExtractTypeArgs(TypeSymbol paramType, TypeSymbol argType,
-            ImmutableArray<TypeParameterSymbol> typeParams, TypeSymbol[] result)
+        private static bool ContainsAnyTypeParameter(TypeSymbol[] types)
         {
+            foreach (TypeSymbol type in types)
+            {
+                if (ContainsTypeParameter(type))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ContainsTypeParameter(TypeSymbol type)
+        {
+            if (type is TypeParameterSymbol)
+            {
+                return true;
+            }
+
+            if (type is StructSymbol { OriginalGeneric: not null } structSym)
+            {
+                foreach (TypeSymbol arg in structSym.TypeArgs)
+                {
+                    if (ContainsTypeParameter(arg))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (type is FunctionTypeSymbol funcType)
+            {
+                foreach (TypeSymbol p in funcType.ParameterTypes)
+                {
+                    if (ContainsTypeParameter(p))
+                    {
+                        return true;
+                    }
+                }
+
+                return ContainsTypeParameter(funcType.ReturnType);
+            }
+
+            foreach (TypeSymbol arg in type.TypeArguments)
+            {
+                if (ContainsTypeParameter(arg))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static void ExtractTypeArgs(TypeSymbol paramType, TypeSymbol argType,
+            ImmutableArray<TypeParameterSymbol> typeParams, TypeSymbol?[] result)
+        {
+            if (argType == TypeSymbol.Error || argType == TypeSymbol.Null)
+            {
+                return;
+            }
+
             if (paramType is TypeParameterSymbol tp)
             {
                 int idx = tp.Index;
-                if (idx < result.Length && result[idx] is null)
+                if (idx >= 0 && idx < result.Length && result[idx] is null)
                 {
                     result[idx] = argType;
                 }
 
                 return;
             }
-            // Recurse into type arguments (e.g., DynArray<T> matched against DynArray<int>)
-            if (paramType.TypeArguments.Length == argType.TypeArguments.Length)
+
+            // Generic struct/class instantiation: match `Struct<T>` against `Struct<int>` using TypeArgs.
+            if (paramType is StructSymbol paramStruct && argType is StructSymbol argStruct
+                && paramStruct.OriginalGeneric is not null && argStruct.OriginalGeneric is not null
+                && paramStruct.OriginalGeneric == argStruct.OriginalGeneric
+                && paramStruct.TypeArgs.Length == argStruct.TypeArgs.Length)
+            {
+                for (int i = 0; i < paramStruct.TypeArgs.Length; i++)
+                {
+                    ExtractTypeArgs(paramStruct.TypeArgs[i], argStruct.TypeArgs[i], typeParams, result);
+                }
+
+                return;
+            }
+
+            // Slice parameter `[T]` or `mut [T]` matched against `[E; N]`, `[E]`, `mut [E]`, or legacy `array<E>`.
+            if (paramType is SliceTypeSymbol paramSlice)
+            {
+                if (argType is SliceTypeSymbol argSlice)
+                {
+                    ExtractTypeArgs(paramSlice.ElementType, argSlice.ElementType, typeParams, result);
+                }
+                else if (argType is FixedArrayTypeSymbol argFixed)
+                {
+                    ExtractTypeArgs(paramSlice.ElementType, argFixed.ElementType, typeParams, result);
+                }
+                else if (argType.Name == "array" && argType.TypeArguments.Length == 1)
+                {
+                    ExtractTypeArgs(paramSlice.ElementType, argType.TypeArguments[0], typeParams, result);
+                }
+
+                return;
+            }
+
+            // Fixed array parameter `[T; N]` matched against `[E; N]`.
+            if (paramType is FixedArrayTypeSymbol paramFixed && argType is FixedArrayTypeSymbol argFixedExact)
+            {
+                ExtractTypeArgs(paramFixed.ElementType, argFixedExact.ElementType, typeParams, result);
+                return;
+            }
+
+            // Function type parameter `func(T) : U` matched against `func(int) : string`.
+            if (paramType is FunctionTypeSymbol paramFunc && argType is FunctionTypeSymbol argFunc
+                && paramFunc.ParameterTypes.Length == argFunc.ParameterTypes.Length)
+            {
+                for (int i = 0; i < paramFunc.ParameterTypes.Length; i++)
+                {
+                    ExtractTypeArgs(paramFunc.ParameterTypes[i], argFunc.ParameterTypes[i], typeParams, result);
+                }
+
+                ExtractTypeArgs(paramFunc.ReturnType, argFunc.ReturnType, typeParams, result);
+                return;
+            }
+
+            // Recurse into generic TypeArguments (e.g., array<T>, map<K, V>).
+            if (paramType.TypeArguments.Length > 0 && paramType.TypeArguments.Length == argType.TypeArguments.Length)
             {
                 for (int i = 0; i < paramType.TypeArguments.Length; i++)
                 {
@@ -3095,21 +3542,21 @@ namespace ProLang.Intermediate
             _ => type.Name,
         };
 
-        private TypeSymbol[] InferTypeArguments(FunctionSymbol generic, ImmutableArray<BoundExpression> args)
+        private static void InferTypeArguments(
+            FunctionSymbol generic,
+            ImmutableArray<BoundExpression> args,
+            TypeSymbol? expectedReturnType,
+            TypeSymbol?[] result)
         {
-            // Build substitution by matching arg types against param types
-            TypeSymbol[] result = new TypeSymbol[generic.TypeParameters.Length];
             for (int i = 0; i < generic.Parameters.Length && i < args.Length; i++)
             {
                 ExtractTypeArgs(generic.Parameters[i].Type, args[i].Type, generic.TypeParameters, result);
             }
-            // Fill any unresolved with Any
-            for (int i = 0; i < result.Length; i++)
-            {
-                result[i] ??= TypeSymbol.Any;
-            }
 
-            return result;
+            if (expectedReturnType is not null)
+            {
+                ExtractTypeArgs(generic.Type, expectedReturnType, generic.TypeParameters, result);
+            }
         }
 
         private TypeSymbol? LookupType(string name)
@@ -3647,18 +4094,32 @@ namespace ProLang.Intermediate
         /// to tell <c>StringBuilder.new()</c> from an instance call, so the two operators never disagree
         /// about what <c>Foo</c> means.
         /// </remarks>
-        private bool TryResolveArrowReceiverAsType(ExpressionSyntax receiverSyntax, out string typeName)
+        private bool TryResolveArrowReceiverAsType(
+            ExpressionSyntax receiverSyntax,
+            out string typeName,
+            out ImmutableArray<TypeSyntax> receiverTypeArguments)
         {
             typeName = string.Empty;
+            receiverTypeArguments = ImmutableArray<TypeSyntax>.Empty;
 
-            if (receiverSyntax is not NameExpressionSyntax nameExpr)
+            SyntaxToken identifierToken;
+            if (receiverSyntax is NameExpressionSyntax nameExpr)
+            {
+                identifierToken = nameExpr.IdentifierToken;
+            }
+            else if (receiverSyntax is GenericNameExpressionSyntax genericNameExpr)
+            {
+                identifierToken = genericNameExpr.IdentifierToken;
+                receiverTypeArguments = genericNameExpr.TypeArguments;
+            }
+            else
             {
                 return false;
             }
 
-            string candidate = nameExpr.IdentifierToken.Text;
+            string candidate = identifierToken.Text;
 
-            if (_scope.TryLookupVariable(candidate, out _))
+            if (receiverTypeArguments.IsEmpty && _scope.TryLookupVariable(candidate, out _))
             {
                 return false;
             }
@@ -3675,7 +4136,7 @@ namespace ProLang.Intermediate
                 return false;
             }
 
-            _recorder?.RecordSymbol(nameExpr.IdentifierToken.Location, type, OccurrenceKind.Reference);
+            _recorder?.RecordSymbol(identifierToken.Location, type, OccurrenceKind.Reference);
             typeName = type.Name;
 
             return true;

@@ -743,6 +743,9 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundLengthExpression:
                     EmitLengthExpression(scope, (BoundLengthExpression)node);
                     break;
+                case BoundNodeKind.BoundHashExpression:
+                    EmitHashExpression(scope, (BoundHashExpression)node);
+                    break;
                 case BoundNodeKind.BoundMapExpression:
                     EmitMapExpression(scope, (BoundMapExpression)node);
                     break;
@@ -1079,6 +1082,30 @@ namespace ProLang.Compiler
                 TypeReference collectionType = GetTypeReference(node.Expression.Type);
                 MethodReference getMethod = GetGenericMethod(collectionType, "get_Item", 1);
                 scope.IL.Emit(OpCodes.Callvirt, getMethod);
+            }
+        }
+
+        private void EmitHashExpression(MethodBodyScope scope, BoundHashExpression node)
+        {
+            EmitExpression(scope, node.Operand);
+
+            (string methodName, string paramType) = node.ValueType switch
+            {
+                _ when node.ValueType == TypeSymbol.String => ("HashString", "System.String"),
+                _ when node.ValueType == TypeSymbol.Bool => ("HashBool", "System.Boolean"),
+                _ when node.ValueType == TypeSymbol.Char => ("HashChar", "System.Char"),
+                _ when node.ValueType == TypeSymbol.UInt32 => ("HashUInt", "System.UInt32"),
+                _ when node.ValueType == TypeSymbol.Int64 => ("HashLong", "System.Int64"),
+                _ when node.ValueType == TypeSymbol.UInt64 => ("HashULong", "System.UInt64"),
+                _ when node.ValueType == TypeSymbol.Float32 => ("HashFloat32", "System.Single"),
+                _ when node.ValueType == TypeSymbol.Float64 || node.ValueType == TypeSymbol.Float => ("HashFloat64", "System.Double"),
+                _ => ("HashInt", "System.Int32"),
+            };
+
+            MethodReference? hashMethod = ResolveMethod(RuntimeLibrary.HashOps, methodName, [paramType]);
+            if (hashMethod is not null)
+            {
+                scope.IL.Emit(OpCodes.Call, hashMethod);
             }
         }
 

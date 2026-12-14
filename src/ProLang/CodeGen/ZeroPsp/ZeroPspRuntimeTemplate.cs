@@ -297,6 +297,80 @@ namespace ProLang.CodeGen.ZeroPsp
                         return result;
                     }
 
+                    public static int HashBool(bool value)
+                    {
+                        return value ? 1231 : 1237;
+                    }
+
+                    public static int HashChar(char value)
+                    {
+                        return HashInt(value);
+                    }
+
+                    public static int HashFloat32(float value)
+                    {
+                        float normalized = value == 0.0f ? 0.0f : value;
+                        unsafe
+                        {
+                            return HashInt(*(int*)&normalized);
+                        }
+                    }
+
+                    public static int HashFloat64(double value)
+                    {
+                        double normalized = value == 0.0 ? 0.0 : value;
+                        unsafe
+                        {
+                            return HashLong(*(long*)&normalized);
+                        }
+                    }
+
+                    public static int HashInt(int value)
+                    {
+                        uint x = unchecked((uint)value);
+                        x ^= x >> 16;
+                        x = unchecked(x * 0x85EBCA6BU);
+                        x ^= x >> 13;
+                        x = unchecked(x * 0xC2B2AE35U);
+                        x ^= x >> 16;
+                        return unchecked((int)x);
+                    }
+
+                    public static int HashLong(long value)
+                    {
+                        ulong u = unchecked((ulong)value);
+                        int lo = HashInt(unchecked((int)u));
+                        int hi = HashInt(unchecked((int)(u >> 32)));
+                        return unchecked((int)(((uint)lo * 16777619U) ^ (uint)hi));
+                    }
+
+                    public static int HashString(string? value)
+                    {
+                        if (value is null)
+                        {
+                            return 0;
+                        }
+
+                        uint hash = 2166136261U;
+                        for (int i = 0; i < value.Length; i++)
+                        {
+                            hash ^= value[i];
+                            hash = unchecked(hash * 16777619U);
+                        }
+
+                        return unchecked((int)hash);
+                    }
+
+                    public static int HashUInt(uint value)
+                    {
+                        return HashInt(unchecked((int)value));
+                    }
+
+                    public static int HashULong(ulong value)
+                    {
+                        return HashLong(unchecked((long)value));
+                    }
+
                     public static void Assert(bool condition, string? message)
                     {
                         if (condition)

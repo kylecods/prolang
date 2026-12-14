@@ -230,6 +230,9 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundLengthExpression:
                     CollectFromExpression(((BoundLengthExpression)expr).Target);
                     break;
+                case BoundNodeKind.BoundHashExpression:
+                    CollectFromExpression(((BoundHashExpression)expr).Operand);
+                    break;
                 case BoundNodeKind.BoundBinaryExpression:
                     BoundBinaryExpression b = (BoundBinaryExpression)expr;
                     CollectFromExpression(b.Left);
@@ -592,6 +595,29 @@ namespace ProLang.Compiler
             _sb.Append($"{EmitTypeName(expr.FixedType.ElementType)} _prl_val = ");
             EmitExpression(expr.Value);
             _sb.Append($"; for (int32_t _prl_i = 0; _prl_i < {count}; _prl_i++) {{ _prl_rep.data[_prl_i] = _prl_val; }} _prl_rep; }})");
+        }
+
+        private void EmitHashExpression(BoundHashExpression expr)
+        {
+            if (expr.ValueType == TypeSymbol.String)
+            {
+                _sb.Append("({ PrlString _prl_s = ");
+                EmitExpression(expr.Operand);
+                _sb.Append("; uint32_t _prl_h = 2166136261u; for (int32_t _prl_i = 0; _prl_i < _prl_s.len; _prl_i++) { _prl_h ^= (uint8_t)_prl_s.data[_prl_i]; _prl_h *= 16777619u; } (int32_t)_prl_h; })");
+                return;
+            }
+
+            if (expr.ValueType == TypeSymbol.Bool)
+            {
+                _sb.Append("((");
+                EmitExpression(expr.Operand);
+                _sb.Append(") ? 1231 : 1237)");
+                return;
+            }
+
+            _sb.Append("({ uint32_t _prl_x = (uint32_t)(");
+            EmitExpression(expr.Operand);
+            _sb.Append("); _prl_x ^= _prl_x >> 16; _prl_x *= 0x85EBCA6Bu; _prl_x ^= _prl_x >> 13; _prl_x *= 0xC2B2AE35u; _prl_x ^= _prl_x >> 16; (int32_t)_prl_x; })");
         }
 
         private void EmitSliceExpression(BoundSliceExpression expr)
@@ -990,6 +1016,9 @@ namespace ProLang.Compiler
                     _sb.Append("(");
                     EmitExpression(((BoundLengthExpression)expr).Target);
                     _sb.Append(").len");
+                    break;
+                case BoundNodeKind.BoundHashExpression:
+                    EmitHashExpression((BoundHashExpression)expr);
                     break;
                 case BoundNodeKind.BoundIndexExpression:
                     EmitIndexExpression((BoundIndexExpression)expr);

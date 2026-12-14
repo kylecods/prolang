@@ -605,6 +605,7 @@ namespace ProLang.CodeGen.CSharp
                     length.Target.Type is SliceTypeSymbol sliceLen
                         ? $"ProLang.Runtime.Slice<{TypeName(sliceLen.ElementType)}>.GetLength({Expression(length.Target)})"
                         : $"{Receiver(length.Target)}.Length",
+                BoundHashExpression hash => HashExpression(hash),
                 BoundSliceExpression slice => SliceExpression(slice),
                 BoundMapExpression map => MapExpression(map),
                 BoundIndexExpression index =>
@@ -816,6 +817,24 @@ namespace ProLang.CodeGen.CSharp
             return isAssignment && rendered.StartsWith('(') && rendered.EndsWith(')')
                 ? rendered[1..^1]
                 : rendered;
+        }
+
+        private string HashExpression(BoundHashExpression node)
+        {
+            string method = node.ValueType switch
+            {
+                _ when node.ValueType == TypeSymbol.String => "HashString",
+                _ when node.ValueType == TypeSymbol.Bool => "HashBool",
+                _ when node.ValueType == TypeSymbol.Char => "HashChar",
+                _ when node.ValueType == TypeSymbol.UInt32 => "HashUInt",
+                _ when node.ValueType == TypeSymbol.Int64 => "HashLong",
+                _ when node.ValueType == TypeSymbol.UInt64 => "HashULong",
+                _ when node.ValueType == TypeSymbol.Float32 => "HashFloat32",
+                _ when node.ValueType == TypeSymbol.Float64 || node.ValueType == TypeSymbol.Float => "HashFloat64",
+                _ => "HashInt",
+            };
+
+            return $"ProLang.Runtime.HashOps.{method}({Expression(node.Operand)})";
         }
 
         private string SliceExpression(BoundSliceExpression node)

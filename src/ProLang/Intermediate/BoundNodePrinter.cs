@@ -122,6 +122,11 @@ namespace ProLang.Intermediate
                     ((BoundLengthExpression)node).Target.WriteTo(writer);
                     writer.WritePunctuation(".len");
                     break;
+                case BoundNodeKind.BoundHashExpression:
+                    writer.WritePunctuation("prolang_hash(");
+                    ((BoundHashExpression)node).Operand.WriteTo(writer);
+                    writer.WritePunctuation(")");
+                    break;
                 default:
                     throw new Exception($"Unexpected node {node.Kind}");
             }

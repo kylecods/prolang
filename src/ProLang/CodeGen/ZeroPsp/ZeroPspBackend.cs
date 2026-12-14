@@ -698,6 +698,9 @@ namespace ProLang.CodeGen.ZeroPsp
                 case BoundLengthExpression length:
                     CollectTypesFromExpression(length.Target, addType);
                     break;
+                case BoundHashExpression hash:
+                    CollectTypesFromExpression(hash.Operand, addType);
+                    break;
                 case BoundIndexExpression index:
                     CollectTypesFromExpression(index.Expression, addType);
                     CollectTypesFromExpression(index.Index, addType);
@@ -1163,6 +1166,7 @@ namespace ProLang.CodeGen.ZeroPsp
                     length.Target.Type is SliceTypeSymbol sliceLen
                         ? $"PrlSlice<{TypeName(sliceLen.ElementType)}>.GetLength({Expression(length.Target)})"
                         : $"ProLangZeroPspRuntime.ArrayLength({Expression(length.Target)})",
+                BoundHashExpression hash => HashExpression(hash),
                 BoundSliceExpression slice => SliceExpression(slice),
                 BoundIndexExpression index =>
                     index.Expression.Type is SliceTypeSymbol sliceIdx
@@ -1183,6 +1187,24 @@ namespace ProLang.CodeGen.ZeroPsp
                 BoundIndirectCallExpression indirectCall => IndirectCall(indirectCall),
                 _ => Unsupported(node),
             };
+
+        private string HashExpression(BoundHashExpression node)
+        {
+            string method = node.ValueType switch
+            {
+                _ when node.ValueType == TypeSymbol.String => "HashString",
+                _ when node.ValueType == TypeSymbol.Bool => "HashBool",
+                _ when node.ValueType == TypeSymbol.Char => "HashChar",
+                _ when node.ValueType == TypeSymbol.UInt32 => "HashUInt",
+                _ when node.ValueType == TypeSymbol.Int64 => "HashLong",
+                _ when node.ValueType == TypeSymbol.UInt64 => "HashULong",
+                _ when node.ValueType == TypeSymbol.Float32 => "HashFloat32",
+                _ when node.ValueType == TypeSymbol.Float64 || node.ValueType == TypeSymbol.Float => "HashFloat64",
+                _ => "HashInt",
+            };
+
+            return $"ProLangZeroPspRuntime.{method}({Expression(node.Operand)})";
+        }
 
         private string SliceExpression(BoundSliceExpression node)
         {
@@ -1707,6 +1729,9 @@ namespace ProLang.CodeGen.ZeroPsp
                     break;
                 case BoundLengthExpression length:
                     ValidateExpression(length.Target, reported);
+                    break;
+                case BoundHashExpression hash:
+                    ValidateExpression(hash.Operand, reported);
                     break;
                 case BoundMapExpression:
                     ReportOnce("The 'map<K, V>' type is not supported on the ZeroPsp target.", reported);

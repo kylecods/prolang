@@ -34,6 +34,12 @@ namespace ProLang.Symbols
         public bool IsGeneric => TypeParameters.Length > 0;
 
         /// <summary>
+        /// Number of leading entries in <see cref="TypeParameters"/> inherited from the enclosing generic
+        /// <c>imp Type&lt;...&gt;</c> block.
+        /// </summary>
+        public int ImpTypeParameterCount { get; init; }
+
+        /// <summary>
         /// Whether the first parameter is <c>self</c>, making this callable on a value.
         /// </summary>
         /// <remarks>
@@ -115,6 +121,7 @@ namespace ProLang.Symbols
                 ContainingTypeName = ContainingTypeName,
                 SimpleName = SimpleName,
                 IsInstanceMethod = IsInstanceMethod,
+                ImpTypeParameterCount = ImpTypeParameterCount,
                 Attributes = Attributes,
             };
 
@@ -137,6 +144,16 @@ namespace ProLang.Symbols
             {
                 TypeSymbol[] substitutedArgs = structSym.TypeArgs.Select(a => SubstituteType(a, substitution)).ToArray();
                 return structSym.OriginalGeneric.InstantiateGeneric(substitutedArgs);
+            }
+
+            if (type is FunctionTypeSymbol funcType)
+            {
+                ImmutableArray<TypeSymbol> paramTypes = funcType.ParameterTypes
+                    .Select(p => SubstituteType(p, substitution))
+                    .ToImmutableArray();
+                TypeSymbol retType = SubstituteType(funcType.ReturnType, substitution);
+
+                return new FunctionTypeSymbol(paramTypes, retType);
             }
 
             if (type.TypeArguments.Length > 0)

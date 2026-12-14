@@ -99,6 +99,7 @@ namespace ProLang.Syntax
         UnaryExpression,
         AssignmentExpression,
         NameExpression,
+        GenericNameExpression,
         CallExpression,
         ArrayExpression,
         ArrayRepeatExpression,

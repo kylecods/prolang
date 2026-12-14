@@ -141,7 +141,7 @@ namespace ProLang.CodeGen.DotNet
             }
 
             TypeReference resolved = Resolve(type);
-            _knownTypes.Add(type, resolved);
+            _knownTypes[type] = resolved;
 
             return resolved;
         }

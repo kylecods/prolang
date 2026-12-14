@@ -149,7 +149,7 @@ namespace ProLang.Symbols
                 throw new ArgumentException($"Expected {TypeParameters.Length} type arguments, got {args.Length}");
             }
 
-            string instantiatedName = $"{Name}<{string.Join(", ", args.Select(a => a.Name))}>";
+            string instantiatedName = $"{Name}<{string.Join(", ", args.Select(a => a.ToString()))}>";
             ImmutableArray<TypeSymbol> typeArgs = args.ToImmutableArray();
             StructSymbol template = this;
 
@@ -201,6 +201,25 @@ namespace ProLang.Symbols
             if (type is TypeParameterSymbol typeParam && substitution.TryGetValue(typeParam, out TypeSymbol? concreteType))
             {
                 return concreteType;
+            }
+
+            if (type is StructSymbol structSym && structSym.OriginalGeneric is not null)
+            {
+                TypeSymbol[] substitutedStructArgs = structSym.TypeArgs
+                    .Select(a => SubstituteTypeParameters(a, substitution))
+                    .ToArray();
+
+                return structSym.OriginalGeneric.InstantiateGeneric(substitutedStructArgs);
+            }
+
+            if (type is FunctionTypeSymbol funcType)
+            {
+                ImmutableArray<TypeSymbol> paramTypes = funcType.ParameterTypes
+                    .Select(p => SubstituteTypeParameters(p, substitution))
+                    .ToImmutableArray();
+                TypeSymbol retType = SubstituteTypeParameters(funcType.ReturnType, substitution);
+
+                return new FunctionTypeSymbol(paramTypes, retType);
             }
 
             if (type.TypeArguments.Length > 0)

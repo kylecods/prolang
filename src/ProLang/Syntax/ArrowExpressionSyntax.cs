@@ -121,4 +121,44 @@ namespace ProLang.Syntax
         #endregion
 
     }
+
+    /// <summary>
+    /// A generic type reference in expression position, such as <c>List&lt;int&gt;</c> in <c>List&lt;int&gt;-&gt;new()</c>.
+    /// </summary>
+    internal sealed class GenericNameExpressionSyntax : ExpressionSyntax
+    {
+
+        #region Properties
+
+        public SyntaxToken IdentifierToken { get; }
+
+        public SyntaxToken LessThanToken { get; }
+
+        public ImmutableArray<TypeSyntax> TypeArguments { get; }
+
+        public SyntaxToken GreaterThanToken { get; }
+
+        public override SyntaxKind Kind => SyntaxKind.GenericNameExpression;
+
+        #endregion
+
+        #region Constructors
+
+        public GenericNameExpressionSyntax(
+            SyntaxTree syntaxTree,
+            SyntaxToken identifierToken,
+            SyntaxToken lessThanToken,
+            ImmutableArray<TypeSyntax> typeArguments,
+            SyntaxToken greaterThanToken)
+            : base(syntaxTree)
+        {
+            IdentifierToken = identifierToken;
+            LessThanToken = lessThanToken;
+            TypeArguments = typeArguments;
+            GreaterThanToken = greaterThanToken;
+        }
+
+        #endregion
+
+    }
 }

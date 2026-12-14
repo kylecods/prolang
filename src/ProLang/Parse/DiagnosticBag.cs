@@ -221,6 +221,43 @@ namespace ProLang.Parse
             Report(location, message);
         }
 
+        public void ReportCouldNotInferTypeArgument(TextLocation location, string functionName, string typeParameterName)
+        {
+            string message = $"Could not infer type argument '{typeParameterName}' for '{functionName}'; specify it explicitly.";
+
+            Report(location, message);
+        }
+
+        public void ReportGenericImpArityMismatch(TextLocation location, string typeName, int expected, int actual)
+        {
+            string message = expected == 0
+                ? $"Non-generic type '{typeName}' cannot have type parameters in an 'imp' block."
+                : $"'imp' block for generic type '{typeName}' must declare {expected} type parameter(s), got {actual}.";
+
+            Report(location, message);
+        }
+
+        public void ReportMissingEqualsHook(TextLocation location, TypeSymbol type)
+        {
+            string message = $"Type '{type}' does not implement 'func equals(self: {type}, other: {type}) : bool' required by 'prolang_equals'.";
+
+            Report(location, message);
+        }
+
+        public void ReportMissingHashHook(TextLocation location, TypeSymbol type)
+        {
+            string message = $"Type '{type}' does not implement 'func hash(self: {type}) : int' required by 'prolang_hash'.";
+
+            Report(location, message);
+        }
+
+        public void ReportUnsupportedHashOrEqualsType(TextLocation location, string intrinsicName, TypeSymbol type)
+        {
+            string message = $"Type '{type}' is not supported by '{intrinsicName}'.";
+
+            Report(location, message);
+        }
+
         public void ReportCannotConvert(TextLocation location, TypeSymbol fromType, TypeSymbol toType)
         {
             string message = $"Cannot convert type '{fromType}' to '{toType}'.";

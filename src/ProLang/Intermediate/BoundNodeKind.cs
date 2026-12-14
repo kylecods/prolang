@@ -33,6 +33,7 @@ namespace ProLang.Intermediate
         BoundIndexAssignmentExpression,
         BoundSliceExpression,
         BoundLengthExpression,
+        BoundHashExpression,
         BoundStructCreationExpression,
         BoundFieldAccessExpression,
         BoundFieldAssignmentExpression,

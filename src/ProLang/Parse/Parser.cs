@@ -135,7 +135,8 @@ namespace ProLang.Parse
         {
             closeOffset = 0;
             int i = startOffset;
-            int depth = 1;
+            int angleDepth = 1;
+            int bracketDepth = 0;
             while (true)
             {
                 SyntaxKind kind = Peek(i).Kind;
@@ -144,21 +145,29 @@ namespace ProLang.Parse
                     return false;
                 }
 
-                if (kind == SyntaxKind.LessThanToken)
+                if (kind == SyntaxKind.LeftBracketToken)
                 {
-                    depth++;
+                    bracketDepth++;
                 }
-                else if (kind == SyntaxKind.GreaterThanToken)
+                else if (kind == SyntaxKind.RightBracketToken)
                 {
-                    depth--;
-                    if (depth == 0)
+                    bracketDepth--;
+                }
+                else if (bracketDepth == 0 && kind == SyntaxKind.LessThanToken)
+                {
+                    angleDepth++;
+                }
+                else if (bracketDepth == 0 && kind == SyntaxKind.GreaterThanToken)
+                {
+                    angleDepth--;
+                    if (angleDepth == 0)
                     {
                         closeOffset = i;
                         return Peek(i + 1).Kind == followedBy;
                     }
                 }
                 i++;
-                if (i > 32)
+                if (i > 64)
                 {
                     return false; // safety limit
                 }
@@ -1042,11 +1051,25 @@ namespace ProLang.Parse
         private ImpDeclarationSyntax ParseImpDeclaration(ImmutableArray<AttributeListSyntax> attributes = default)
         {
             SyntaxToken impKeyword = Match(SyntaxKind.ImpKeyword);
+
+            // Allow optional leading `imp<T> Box<T>` in addition to `imp Box<T>`.
+            SyntaxToken? leadingLess = null;
+            SeparatedSyntaxList<SyntaxToken>? leadingTypeParameters = null;
+            SyntaxToken? leadingGreater = null;
+
+            if (Current.Kind == SyntaxKind.LessThanToken)
+            {
+                leadingLess = Match(SyntaxKind.LessThanToken);
+                leadingTypeParameters = ParseTypeParameterList();
+                leadingGreater = Match(SyntaxKind.GreaterThanToken);
+            }
+
             SyntaxToken identifier = Match(SyntaxKind.IdentifierToken);
 
-            SyntaxToken? lessThanToken = null;
-            SeparatedSyntaxList<SyntaxToken> typeParameters = new SeparatedSyntaxList<SyntaxToken>(ImmutableArray<SyntaxNode>.Empty);
-            SyntaxToken? greaterThanToken = null;
+            SyntaxToken? lessThanToken = leadingLess;
+            SeparatedSyntaxList<SyntaxToken> typeParameters = leadingTypeParameters
+                ?? new SeparatedSyntaxList<SyntaxToken>(ImmutableArray<SyntaxNode>.Empty);
+            SyntaxToken? greaterThanToken = leadingGreater;
 
             if (Current.Kind == SyntaxKind.LessThanToken)
             {
@@ -1153,10 +1176,22 @@ namespace ProLang.Parse
                 return ParseCallExpression();
             }
 
-            if (Peek(0).Kind == SyntaxKind.IdentifierToken && Peek(1).Kind == SyntaxKind.LessThanToken
-                && LookAheadGenericEnd(SyntaxKind.LeftParenthesisToken, out _))
+            if (Peek(0).Kind == SyntaxKind.IdentifierToken && Peek(1).Kind == SyntaxKind.LessThanToken)
             {
-                return ParseCallExpression();
+                if (LookAheadGenericEnd(SyntaxKind.LeftParenthesisToken, out _))
+                {
+                    return ParseCallExpression();
+                }
+
+                if (LookAheadGenericEnd(SyntaxKind.MinusGreaterThanToken, out _))
+                {
+                    SyntaxToken identifier = Match(SyntaxKind.IdentifierToken);
+                    SyntaxToken lessThan = Match(SyntaxKind.LessThanToken);
+                    ImmutableArray<TypeSyntax> typeArguments = ParseTypeArgumentList();
+                    SyntaxToken greaterThan = Match(SyntaxKind.GreaterThanToken);
+
+                    return new GenericNameExpressionSyntax(_syntaxTree, identifier, lessThan, typeArguments, greaterThan);
+                }
             }
 
             return ParseNameExpression();
