@@ -119,6 +119,11 @@ namespace ProLang.Intermediate
                 case BoundNodeKind.BoundArrayNewExpression:
                     writer.WritePunctuation($"array_new({((BoundArrayNewExpression)node).ElementType})");
                     break;
+                case BoundNodeKind.BoundSliceAllocExpression:
+                    writer.WritePunctuation($"slice_alloc<{((BoundSliceAllocExpression)node).ElementType}>(");
+                    ((BoundSliceAllocExpression)node).SizeExpression.WriteTo(writer);
+                    writer.WritePunctuation(")");
+                    break;
                 case BoundNodeKind.BoundArrayRepeatExpression:
                     WriteArrayRepeatExpression((BoundArrayRepeatExpression)node, writer);
                     break;

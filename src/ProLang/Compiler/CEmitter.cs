@@ -209,6 +209,10 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundArrayNewExpression:
                     NoteArrayType(((BoundArrayNewExpression)expr).Type);
                     break;
+                case BoundNodeKind.BoundSliceAllocExpression:
+                    NoteArrayType(((BoundSliceAllocExpression)expr).Type);
+                    CollectFromExpression(((BoundSliceAllocExpression)expr).SizeExpression);
+                    break;
                 case BoundNodeKind.BoundArrayRepeatExpression:
                     BoundArrayRepeatExpression repeat = (BoundArrayRepeatExpression)expr;
                     NoteArrayType(repeat.Type);
@@ -1173,6 +1177,13 @@ namespace ProLang.Compiler
                     break;
                 case BoundNodeKind.BoundArrayNewExpression:
                     EmitArrayNew((BoundArrayNewExpression)expr);
+                    break;
+                case BoundNodeKind.BoundSliceAllocExpression:
+                    BoundSliceAllocExpression sliceAlloc = (BoundSliceAllocExpression)expr;
+                    string sliceSuffix = GetArraySuffix(sliceAlloc.ElementType);
+                    _sb.Append($"prl_array_new_{sliceSuffix}(");
+                    EmitExpression(sliceAlloc.SizeExpression);
+                    _sb.Append(")");
                     break;
                 case BoundNodeKind.BoundArrayExpression:
                     EmitArrayLiteral((BoundArrayExpression)expr);

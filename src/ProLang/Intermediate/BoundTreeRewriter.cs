@@ -66,6 +66,8 @@ namespace ProLang.Intermediate
                     return RewriteCastExpression((BoundCastExpression)node);
                 case BoundNodeKind.BoundArrayNewExpression:
                     return RewriteArrayNewExpression((BoundArrayNewExpression)node);
+                case BoundNodeKind.BoundSliceAllocExpression:
+                    return RewriteSliceAllocExpression((BoundSliceAllocExpression)node);
                 case BoundNodeKind.BoundEnumMemberExpression:
                     // Enum member expressions are compile-time int constants — no rewriting needed.
                     return node;
@@ -279,6 +281,18 @@ namespace ProLang.Intermediate
             }
 
             return new BoundArrayNewExpression(node.ElementType, sizeExpression);
+        }
+
+        protected virtual BoundExpression RewriteSliceAllocExpression(BoundSliceAllocExpression node)
+        {
+            BoundExpression sizeExpression = RewriteExpression(node.SizeExpression);
+
+            if (sizeExpression == node.SizeExpression)
+            {
+                return node;
+            }
+
+            return new BoundSliceAllocExpression(node.ElementType, sizeExpression);
         }
 
         protected virtual BoundExpression RewriteAssignmentExpression(BoundAssignmentExpression node)

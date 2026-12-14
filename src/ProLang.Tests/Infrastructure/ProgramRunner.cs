@@ -49,7 +49,7 @@ namespace ProLang.Tests.Infrastructure
         #region Public Methods
 
         /// <summary>Executes <paramref name="assemblyPath"/> with stdin closed.</summary>
-        public static RunResult Run(string assemblyPath, TimeSpan? timeout = null)
+        public static RunResult Run(string assemblyPath, TimeSpan? timeout = null, string[]? arguments = null)
         {
             ProcessStartInfo startInfo = new ProcessStartInfo
             {
@@ -62,6 +62,13 @@ namespace ProLang.Tests.Infrastructure
                 WorkingDirectory = Path.GetDirectoryName(assemblyPath)!,
             };
             startInfo.ArgumentList.Add(assemblyPath);
+            if (arguments is not null)
+            {
+                foreach (string arg in arguments)
+                {
+                    startInfo.ArgumentList.Add(arg);
+                }
+            }
 
             using Process process = Process.Start(startInfo)
                 ?? throw new InvalidOperationException($"Failed to start 'dotnet {assemblyPath}'.");

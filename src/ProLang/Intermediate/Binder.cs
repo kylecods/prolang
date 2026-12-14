@@ -263,9 +263,10 @@ namespace ProLang.Intermediate
                         else
                         {
                             ParameterSymbol param = userMain.Parameters[0];
-                            // Check if parameter is array<string>
+                            // Accept `[string]`, `mut [string]`, or legacy `array<string>`.
                             TypeSymbol arrayStringType = new TypeSymbol("array", ImmutableArray.Create(TypeSymbol.String));
-                            if (param.Type != arrayStringType)
+                            bool isStringSlice = param.Type is SliceTypeSymbol sliceParam && sliceParam.ElementType == TypeSymbol.String;
+                            if (param.Type != arrayStringType && !isStringSlice)
                             {
                                 validSignature = false;
                             }
@@ -1196,6 +1197,32 @@ namespace ProLang.Intermediate
             if (AllegrexIntrinsics.TryGetValue(syntax.Identifier.Text, out (TypeSymbol ReturnType, TypeSymbol[] ParameterTypes) allegrexSpec))
             {
                 return BindAllegrexIntrinsicCall(syntax, allegrexSpec, argumentSyntaxes, namedArgumentCount);
+            }
+
+            // Allocate a zero-initialized mutable slice: slice_alloc<T>(count) : mut [T]
+            if (string.Equals(syntax.Identifier.Text, "slice_alloc", StringComparison.Ordinal)
+                && syntax.Arguments.Count == 1
+                && namedArgumentCount == 0)
+            {
+                BoundExpression sizeArg = BindConversion(argumentSyntaxes[0], TypeSymbol.Int);
+                TypeSymbol? elementType = null;
+
+                if (syntax.TypeArguments.Length == 1)
+                {
+                    elementType = BindTypeSyntax(syntax.TypeArguments[0]);
+                }
+                else if (expectedType is SliceTypeSymbol expectedSlice)
+                {
+                    elementType = expectedSlice.ElementType;
+                }
+
+                if (elementType is null || elementType == TypeSymbol.Error)
+                {
+                    _diagnostics.ReportCouldNotInferTypeArgument(syntax.Identifier.Location, "slice_alloc", "T");
+                    return new BoundErrorExpression();
+                }
+
+                return new BoundSliceAllocExpression(elementType, sizeArg);
             }
 
             // Special case: array_new(size) creates a zero-initialized fixed-length array

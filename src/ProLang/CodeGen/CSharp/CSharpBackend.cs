@@ -613,6 +613,8 @@ namespace ProLang.CodeGen.CSharp
                     $"new {TypeName(array.Type)} {{ {string.Join(", ", array.Elements.Select(Expression))} }}",
                 BoundArrayNewExpression arrayNew =>
                     $"new {TypeName(arrayNew.ElementType)}[{Expression(arrayNew.SizeExpression)}]",
+                BoundSliceAllocExpression sliceAlloc =>
+                    $"ProLang.Runtime.Slice<{TypeName(sliceAlloc.ElementType)}>.FromArray(new {TypeName(sliceAlloc.ElementType)}[{Expression(sliceAlloc.SizeExpression)}])",
                 BoundArrayRepeatExpression repeat =>
                     $"ProLang.Runtime.Slice<{TypeName(repeat.FixedType.ElementType)}>.Repeat({Expression(repeat.Value)}, {repeat.Count})",
                 BoundLengthExpression length =>

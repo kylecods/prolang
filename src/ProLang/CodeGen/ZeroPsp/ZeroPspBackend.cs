@@ -693,6 +693,10 @@ namespace ProLang.CodeGen.ZeroPsp
                     addType(arrayNew.ElementType);
                     CollectTypesFromExpression(arrayNew.SizeExpression, addType);
                     break;
+                case BoundSliceAllocExpression sliceAlloc:
+                    addType(sliceAlloc.ElementType);
+                    CollectTypesFromExpression(sliceAlloc.SizeExpression, addType);
+                    break;
                 case BoundArrayRepeatExpression repeat:
                     addType(repeat.FixedType.ElementType);
                     CollectTypesFromExpression(repeat.Value, addType);
@@ -1230,6 +1234,8 @@ namespace ProLang.CodeGen.ZeroPsp
                 BoundArrayExpression array => ArrayExpression(array),
                 BoundArrayNewExpression arrayNew =>
                     $"ProLangZeroPspRuntime.ArrayNew<{TypeName(arrayNew.ElementType)}>({Coerce(arrayNew.SizeExpression, TypeSymbol.Int)})",
+                BoundSliceAllocExpression sliceAlloc =>
+                    $"PrlSlice<{TypeName(sliceAlloc.ElementType)}>.FromArray(ProLangZeroPspRuntime.ArrayNew<{TypeName(sliceAlloc.ElementType)}>({Coerce(sliceAlloc.SizeExpression, TypeSymbol.Int)}))",
                 BoundArrayRepeatExpression repeat =>
                     $"ProLangZeroPspRuntime.Repeat<{TypeName(repeat.FixedType.ElementType)}>({Coerce(repeat.Value, repeat.FixedType.ElementType)}, {repeat.Count})",
                 BoundLengthExpression length =>
@@ -1818,6 +1824,10 @@ namespace ProLang.CodeGen.ZeroPsp
                 case BoundArrayNewExpression arrayNew:
                     ValidateType(arrayNew.ElementType, reported);
                     ValidateExpression(arrayNew.SizeExpression, reported);
+                    break;
+                case BoundSliceAllocExpression sliceAlloc:
+                    ValidateType(sliceAlloc.ElementType, reported);
+                    ValidateExpression(sliceAlloc.SizeExpression, reported);
                     break;
                 case BoundArrayRepeatExpression repeat:
                     ValidateType(repeat.FixedType.ElementType, reported);

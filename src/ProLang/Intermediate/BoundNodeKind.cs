@@ -45,6 +45,7 @@ namespace ProLang.Intermediate
         BoundFieldAssignmentExpression,
         BoundCastExpression,
         BoundArrayNewExpression,
+        BoundSliceAllocExpression,
         BoundEnumMemberExpression,
         BoundFunctionReference,
         BoundIndirectCallExpression,

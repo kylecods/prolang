@@ -110,4 +110,40 @@ namespace ProLang.Intermediate
         #endregion
 
     }
+
+    /// <summary>
+    /// Bound form of <c>slice_alloc&lt;T&gt;(count)</c>, allocating a zero-initialized mutable slice <c>mut [T]</c>.
+    /// </summary>
+    internal sealed class BoundSliceAllocExpression : BoundExpression
+    {
+
+        #region Properties
+
+        public TypeSymbol ElementType { get; }
+
+        public override BoundNodeKind Kind => BoundNodeKind.BoundSliceAllocExpression;
+
+        public BoundExpression SizeExpression { get; }
+
+        public SliceTypeSymbol SliceType { get; }
+
+        public override TypeSymbol Type => SliceType;
+
+        #endregion
+
+        #region Constructors
+
+        public BoundSliceAllocExpression(TypeSymbol elementType, BoundExpression sizeExpression)
+        {
+            ArgumentNullException.ThrowIfNull(elementType);
+            ArgumentNullException.ThrowIfNull(sizeExpression);
+
+            ElementType = elementType;
+            SizeExpression = sizeExpression;
+            SliceType = new SliceTypeSymbol(elementType, isMutable: true);
+        }
+
+        #endregion
+
+    }
 }

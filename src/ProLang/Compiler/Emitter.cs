@@ -938,6 +938,9 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundArrayNewExpression:
                     EmitArrayNewExpression(scope, (BoundArrayNewExpression)node);
                     break;
+                case BoundNodeKind.BoundSliceAllocExpression:
+                    EmitSliceAllocExpression(scope, (BoundSliceAllocExpression)node);
+                    break;
                 case BoundNodeKind.BoundEnumMemberExpression:
                     scope.IL.Emit(OpCodes.Ldc_I4, ((BoundEnumMemberExpression)node).Member.Value);
                     break;
@@ -1435,6 +1438,14 @@ namespace ProLang.Compiler
             scope.IL.Emit(OpCodes.Conv_I4);
         }
 
+        private void EmitSliceAllocExpression(MethodBodyScope scope, BoundSliceAllocExpression node)
+        {
+            TypeReference elementTypeRef = GetTypeReference(node.ElementType);
+            EmitExpression(scope, node.SizeExpression);
+            scope.IL.Emit(OpCodes.Newarr, elementTypeRef);
+            scope.IL.Emit(OpCodes.Call, GetSliceMethod(node.ElementType, "FromArray", 1));
+        }
+
         private void EmitSliceExpression(MethodBodyScope scope, BoundSliceExpression node)
         {
             EmitExpression(scope, node.Target);
@@ -1618,7 +1629,11 @@ namespace ProLang.Compiler
             || node.Type == TypeSymbol.Char)
             {
                 // A char rides the stack in int32 form, as everything narrower than int32 does.
-                int value = node.Value is char ch ? ch : Convert.ToInt32(node.Value);
+                int value = node.Value is char ch
+                    ? ch
+                    : node.Value is uint u32
+                        ? unchecked((int)u32)
+                        : Convert.ToInt32(node.Value);
 
                 scope.IL.Emit(OpCodes.Ldc_I4, value);
             }
@@ -1631,7 +1646,9 @@ namespace ProLang.Compiler
             else if (node.Type == TypeSymbol.Int64
             || node.Type == TypeSymbol.UInt64)
             {
-                long value = (long)node.Value;
+                long value = node.Value is ulong u64
+                    ? unchecked((long)u64)
+                    : Convert.ToInt64(node.Value);
 
                 scope.IL.Emit(OpCodes.Ldc_I8, value);
             }
@@ -2084,9 +2101,12 @@ namespace ProLang.Compiler
 
             if (userMainFunction.Parameters.Any())
             {
-                // __UserMain expects array<string> parameter - pass args directly
-                // (string[] from CLR maps directly to array<string> in ProLang IL)
-                scope.IL.Emit(OpCodes.Ldarg_0);  // Load args parameter
+                scope.IL.Emit(OpCodes.Ldarg_0);
+                if (userMainFunction.Parameters[0].Type is SliceTypeSymbol)
+                {
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(TypeSymbol.String, "FromArray", 1));
+                }
+
                 scope.IL.Emit(OpCodes.Call, _methods[userMainFunction]);
             }
             else
