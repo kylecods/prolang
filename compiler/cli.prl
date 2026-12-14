@@ -21,6 +21,8 @@ import "main.prl"
 import "target.prl"
 import "x64_codegen.prl"
 import "pe_writer.prl"
+import "coff_writer.prl"
+import "elf64_writer.prl"
 
 func cli_hex_val(ch: int) : int
 {
@@ -64,12 +66,12 @@ func cli_ends_with(text: string, suffix: string) : bool
 
 func cli_print_help()
 {
-    print("prolangc 0.2.0 — Self-Hosted ProLang Compiler (MIPS/Allegrex & x86-64 Windows PE)")
+    print("prolangc 0.2.0 — Self-Hosted ProLang Compiler (MIPS/Allegrex & x86-64 PE/COFF/ELF64)")
     print("")
     print("Usage:")
-    print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64]")
-    print("                 [--format elf|pe|bin] [--base <HEX>] [--disasm] [--run]")
-    print("  prolangc disasm <file.exe|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
+    print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]")
+    print("                 [--format elf|pe|coff|obj|bin] [--abi win64|sysv] [--base <HEX>] [--disasm] [--run]")
+    print("  prolangc disasm <file.exe|file.obj|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
     print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
     print("  prolangc version")
     print("  prolangc help")
@@ -81,6 +83,8 @@ func cli_cmd_build(args: [string])
     let output_path: string = ""
     let target_str: string = "mips"
     let format_str: string = "elf"
+    let format_explicit: bool = false
+    let abi_str: string = ""
     let base_pc: uint32 = 0x08900000
     let show_disasm: bool = false
     let run_vm: bool = false
@@ -103,6 +107,12 @@ func cli_cmd_build(args: [string])
         {
             i = i + 1
             format_str = args[i]
+            format_explicit = true
+        }
+        else if (arg == "--abi" && i + 1 < args.len)
+        {
+            i = i + 1
+            abi_str = args[i]
         }
         else if (arg == "--base" && i + 1 < args.len)
         {
@@ -155,7 +165,37 @@ func cli_cmd_build(args: [string])
 
     if (target == ScTargetArch.TARGET_X86_64)
     {
-        let x64_out: ScX64Output = sc_compile_to_x64(prog)
+        // Resolve output format & ABI for x86_64
+        let eff_fmt: string = "pe"
+        if (format_explicit)
+        {
+            eff_fmt = format_str
+        }
+        else if (target_str == "x86_64-linux" || target_str == "x86_64-elf" || cli_ends_with(output_path, ".o"))
+        {
+            eff_fmt = "elf"
+        }
+        else if (cli_ends_with(output_path, ".obj"))
+        {
+            eff_fmt = "coff"
+        }
+
+        let is_coff: bool = (eff_fmt == "coff" || eff_fmt == "obj")
+        let is_elf64: bool = (eff_fmt == "elf" || eff_fmt == "elf64")
+        let is_obj: bool = (is_coff || is_elf64)
+
+        let abi: int = ScX64Abi.ABI_WIN64
+        if (abi_str == "sysv" || (abi_str == "" && (is_elf64 || target_str == "x86_64-linux" || target_str == "x86_64-elf")))
+        {
+            abi = ScX64Abi.ABI_SYSV
+        }
+        let emit_mode: int = ScX64EmitMode.MODE_PE_EXE
+        if (is_obj)
+        {
+            emit_mode = ScX64EmitMode.MODE_OBJ
+        }
+
+        let x64_out: ScX64Output = sc_compile_to_x64_ex(prog, abi, emit_mode)
         if (x64_out.errors->len() > 0)
         {
             let ci: int = 0
@@ -167,11 +207,28 @@ func cli_cmd_build(args: [string])
             assert(false, "prolangc build: x86_64 codegen failed with " + string(x64_out.errors->len()) + " error(s)")
         }
 
-        // Build PE32+ executable (this also patches RIP-relative IAT & .rdata displacements in x64_out.code)
-        let pe: ByteBuffer = sc_emit_pe64_exe(x64_out)
+        let container: ByteBuffer = ByteBuffer->new()
+        let kind_label: string = "PE32+ x86_64 .exe"
+        let x64_base: uint32 = 0x1000
+        if (is_coff)
+        {
+            container = sc_emit_coff64_obj(x64_out)
+            kind_label = "COFF x86_64 .obj"
+            x64_base = 0
+        }
+        else if (is_elf64)
+        {
+            container = sc_emit_elf64_x64(x64_out)
+            kind_label = "ELF64-LE x86_64 .o"
+            x64_base = 0
+        }
+        else
+        {
+            // Build PE32+ executable (this also patches RIP-relative IAT & .rdata displacements in x64_out.code)
+            container = sc_emit_pe64_exe(x64_out)
+        }
 
         // Disassemble & structurally validate every emitted x86-64 instruction before writing!
-        let x64_base: uint32 = 0x1000
         let x64_insts: List<X64Inst> = x64_disasm_bytes(x64_out.code->as_slice(), x64_base)
         let x64_errs: List<string> = x64_validate_stream(x64_insts->as_slice())
         if (x64_errs->len() > 0)
@@ -201,19 +258,19 @@ func cli_cmd_build(args: [string])
 
         if (output_path != "")
         {
-            if (format_str == "bin")
+            if (eff_fmt == "bin")
             {
                 writeFileBytes(output_path, x64_out.code->as_slice())
                 print("wrote " + string(x64_out.code->len()) + " bytes (flat bin, x86_64) -> " + output_path)
             }
             else
             {
-                writeFileBytes(output_path, pe->as_slice())
-                print("wrote " + string(pe->len()) + " bytes (PE32+ x86_64 .exe) -> " + output_path)
+                writeFileBytes(output_path, container->as_slice())
+                print("wrote " + string(container->len()) + " bytes (" + kind_label + ") -> " + output_path)
             }
         }
 
-        print("compiled " + input_path + ": " + string(x64_insts->len()) + " x86_64 instructions (" + string(x64_out.code->len()) + " bytes), " + string(x64_out.imports->len()) + " imports, 0 validation errors")
+        print("compiled " + input_path + ": " + string(x64_insts->len()) + " x86_64 instructions (" + string(x64_out.code->len()) + " bytes), " + string(x64_out.defined_funcs->len()) + " symbols, " + string(x64_out.imports->len()) + " imports, 0 validation errors")
         return
     }
 
@@ -332,6 +389,14 @@ func cli_cmd_disasm(args: [string])
     {
         let raw: [uint8] = readFileBytes(file_path)
         let pe: ScPeExtract = sc_extract_pe64_text(raw)
+        if (!pe.is_pe)
+        {
+            pe = sc_extract_coff64_text(raw)
+        }
+        if (!pe.is_pe)
+        {
+            pe = sc_extract_elf64_x64_text(raw)
+        }
         if (pe.is_pe || force_x64)
         {
             let text_slice: [uint8] = raw

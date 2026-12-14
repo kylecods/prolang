@@ -39,7 +39,8 @@ func sc_parse_target(name: string) : int
     {
         return ScTargetArch.TARGET_MIPS_ALLEGREX
     }
-    if (name == "x86_64" || name == "x64" || name == "amd64" || name == "x86-64")
+    if (name == "x86_64" || name == "x64" || name == "amd64" || name == "x86-64"
+        || name == "x86_64-windows" || name == "x86_64-linux" || name == "x86_64-elf")
     {
         return ScTargetArch.TARGET_X86_64
     }
@@ -271,4 +272,89 @@ func sc_extract_pe64_text(bytes: [uint8]) : ScPeExtract
     }
 
     return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: entry_rva, error: "PE executable contains no .text section" }
+}
+
+// Inspects `bytes`: if it begins with AMD64 COFF header (`Machine == 0x8664`, `OptHdr == 0`), extracts `.text`.
+func sc_extract_coff64_text(bytes: [uint8]) : ScPeExtract
+{
+    if (bytes.len < 60)
+    {
+        return ScPeExtract { is_pe: false, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "" }
+    }
+    let machine: uint32 = sc_read_u16_le(bytes, 0)
+    let num_sections: int = sc_read_u16_le(bytes, 2)
+    let opt_hdr_size: int = sc_read_u16_le(bytes, 16)
+    if (machine != 0x8664 || opt_hdr_size != 0 || num_sections <= 0 || num_sections > 64)
+    {
+        return ScPeExtract { is_pe: false, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "" }
+    }
+    let sec_off: int = 20
+    let si: int = 0
+    while (si < num_sections)
+    {
+        let sh: int = sec_off + (si * 40)
+        if (sh + 40 > bytes.len) { break }
+        if (sc_name8_equals(bytes, sh, ".text"))
+        {
+            let raw_size: int = sc_read_u32_le(bytes, sh + 16)
+            let raw_ptr: int = sc_read_u32_le(bytes, sh + 20)
+            if (raw_ptr < 0 || raw_ptr + raw_size > bytes.len)
+            {
+                return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "COFF .text section out of file bounds" }
+            }
+            return ScPeExtract { is_pe: true, ok: true, text_offset: raw_ptr, text_size: raw_size, text_rva: 0, entry_rva: 0, error: "" }
+        }
+        si = si + 1
+    }
+    return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "COFF object contains no .text section" }
+}
+
+// Inspects `bytes`: if it begins with ELF64-LE `EM_X86_64` (`62`), extracts `.text`.
+func sc_extract_elf64_x64_text(bytes: [uint8]) : ScPeExtract
+{
+    if (bytes.len < 64 || bytes[0] != 0x7F || bytes[1] != 69 || bytes[2] != 76 || bytes[3] != 70)
+    {
+        return ScPeExtract { is_pe: false, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "" }
+    }
+    if (bytes[4] != 2 || bytes[5] != 1)
+    {
+        return ScPeExtract { is_pe: false, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "" }
+    }
+    let e_machine: uint32 = sc_read_u16_le(bytes, 18)
+    if (e_machine != 62)
+    {
+        return ScPeExtract { is_pe: false, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "" }
+    }
+
+    let shoff: int = sc_read_u32_le(bytes, 40)
+    let shentsize: int = sc_read_u16_le(bytes, 58)
+    let shnum: int = sc_read_u16_le(bytes, 60)
+    let shstrndx: int = sc_read_u16_le(bytes, 62)
+    if (shoff <= 0 || shentsize < 64 || shnum <= 0 || shstrndx >= shnum)
+    {
+        return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "invalid ELF64 section header table" }
+    }
+
+    let shstr_hdr: int = shoff + (shstrndx * shentsize)
+    let shstr_off: int = sc_read_u32_le(bytes, shstr_hdr + 24)
+
+    let i: int = 0
+    while (i < shnum)
+    {
+        let hdr: int = shoff + (i * shentsize)
+        let name_off: int = sc_read_u32_le(bytes, hdr)
+        let s_off: int = sc_read_u32_le(bytes, hdr + 24)
+        let s_size: int = sc_read_u32_le(bytes, hdr + 32)
+        if (sc_cstr_equals(bytes, shstr_off + name_off, ".text"))
+        {
+            if (s_off < 0 || s_off + s_size > bytes.len)
+            {
+                return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "ELF64 .text section out of file bounds" }
+            }
+            return ScPeExtract { is_pe: true, ok: true, text_offset: s_off, text_size: s_size, text_rva: 0, entry_rva: 0, error: "" }
+        }
+        i = i + 1
+    }
+
+    return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "ELF64 object contains no .text section" }
 }

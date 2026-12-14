@@ -1,0 +1,237 @@
+/*
+ * Windows x86-64 COFF Relocatable Object Emitter (`compiler/coff_writer.prl`).
+ *
+ * Emits standard AMD64 COFF `.obj` files (`Machine = 0x8664`) directly from `ScX64Output`
+ * so ProLang modules link cleanly with C/C++ objects via `lld-link`, `link.exe`, or `zig cc`:
+ *   - 20-byte COFF File Header
+ *   - 2 Section Headers (`.text`, `.rdata`)
+ *   - `.text` bytes (with in-place addends for `IMAGE_REL_AMD64_REL32`) + `.text` relocations
+ *   - `.rdata` bytes (string literals)
+ *   - 18-byte COFF Symbol Table records (section symbols, defined globals/statics, externals)
+ *   - COFF String Table for symbol names longer than 8 bytes
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "collections/bytebuf"
+import "x64_codegen.prl"
+
+struct ScCoffReloc
+{
+    vaddr: uint32;
+    sym_idx: uint32;
+    rel_type: uint16;
+}
+
+func sc_coff_push_name8(buf: ByteBuffer, name: string)
+{
+    let n: int = name.length()
+    let i: int = 0
+    while (i < 8)
+    {
+        if (i < n)
+        {
+            let ch: uint32 = name.charCode(i)
+            buf->push_u8(allegrex_ext(ch, 0, 8))
+        }
+        else
+        {
+            buf->push_u8(0)
+        }
+        i = i + 1
+    }
+}
+
+func sc_coff_push_sym(
+    symtab: ByteBuffer,
+    strtab: ByteBuffer,
+    name: string,
+    value: uint32,
+    section_num: uint16,
+    sym_type: uint16,
+    storage_class: uint8)
+{
+    if (name.length() <= 8)
+    {
+        sc_coff_push_name8(symtab, name)
+    }
+    else
+    {
+        // COFF long symbol name: 4 zero bytes + 4-byte offset into string table (includes 4-byte size prefix)
+        let str_off: uint32 = strtab->len()
+        strtab->push_ascii(name)
+        strtab->push_u8(0)
+        symtab->push_u32_le(0)
+        symtab->push_u32_le(str_off)
+    }
+    symtab->push_u32_le(value)
+    symtab->push_u16_le(section_num)
+    symtab->push_u16_le(sym_type)
+    symtab->push_u8(storage_class)
+    symtab->push_u8(0) // NumberOfAuxSymbols
+}
+
+func sc_emit_coff64_obj(x64_out: ScX64Output) : ByteBuffer
+{
+    // Copy .text so we can patch in-place COFF addends without mutating caller's buffer destructively
+    let text_buf: ByteBuffer = ByteBuffer->with_capacity(x64_out.code->len() + 16)
+    text_buf->push_bytes(x64_out.code->as_slice())
+
+    let rdata_buf: ByteBuffer = ByteBuffer->with_capacity(x64_out.rdata->len() + 16)
+    rdata_buf->push_bytes(x64_out.rdata->as_slice())
+    if (rdata_buf->len() == 0)
+    {
+        rdata_buf->push_zeros(8) // Keep .rdata non-empty for uniform section numbering
+    }
+
+    // 1. Build COFF Symbol Table + String Table
+    let symtab: ByteBuffer = ByteBuffer->new()
+    let strtab: ByteBuffer = ByteBuffer->new()
+    strtab->push_u32_le(4) // Placeholder for total string table length (patched below)
+
+    let sym_count: int = 0
+    // Symbol 0: .text section symbol (section 1, STATIC = 3)
+    sc_coff_push_sym(symtab, strtab, ".text", 0, 1, 0, 3)
+    let sym_text_idx: int = sym_count
+    sym_count = sym_count + 1
+
+    // Symbol 1: .rdata section symbol (section 2, STATIC = 3)
+    sc_coff_push_sym(symtab, strtab, ".rdata", 0, 2, 0, 3)
+    let sym_rdata_idx: int = sym_count
+    sym_count = sym_count + 1
+
+    // Defined functions in .text (section 1, DT_FUNC = 0x20, EXTERNAL = 2 or STATIC = 3)
+    let defined_names: HashMap<string, int> = HashMap<string, int>->new()
+    let fi: int = 0
+    while (fi < x64_out.defined_funcs->len())
+    {
+        let fn: ScX64FuncSym = x64_out.defined_funcs->get(fi)
+        let sclass: uint8 = 2 // IMAGE_SYM_CLASS_EXTERNAL
+        if (!fn.is_global) { sclass = 3 } // IMAGE_SYM_CLASS_STATIC
+        sc_coff_push_sym(symtab, strtab, fn.name, fn.offset, 1, 0x20, sclass)
+        defined_names->set(fn.name, sym_count)
+        sym_count = sym_count + 1
+        fi = fi + 1
+    }
+
+    // Undefined external symbols (imports) -> section 0 (IMAGE_SYM_UNDEFINED), DT_FUNC = 0x20, EXTERNAL = 2
+    let ext_sym_idx: HashMap<string, int> = HashMap<string, int>->new()
+    let ii: int = 0
+    while (ii < x64_out.imports->len())
+    {
+        let imp_entry: ScX64Import = x64_out.imports->get(ii)
+        if (!ext_sym_idx->contains(imp_entry.symbol_name) && !defined_names->contains(imp_entry.symbol_name))
+        {
+            sc_coff_push_sym(symtab, strtab, imp_entry.symbol_name, 0, 0, 0x20, 2)
+            ext_sym_idx->set(imp_entry.symbol_name, sym_count)
+            sym_count = sym_count + 1
+        }
+        ii = ii + 1
+    }
+
+    // Patch total COFF string table byte size at offset 0
+    strtab->patch_u32_le(0, strtab->len())
+
+    // 2. Build .text relocations (IMAGE_REL_AMD64_REL32 = 4)
+    let relocs: List<ScCoffReloc> = List<ScCoffReloc>->new()
+    let pi: int = 0
+    while (pi < x64_out.patches->len())
+    {
+        let p: ScX64Patch = x64_out.patches->get(pi)
+        if (p.kind == ScX64PatchKind.PATCH_EXT_CALL)
+        {
+            let sidx: int = ext_sym_idx->get_or(p.target_name, 0)
+            text_buf->patch_u32_le(p.code_offset, 0) // REL32 addend = 0
+            relocs->push(ScCoffReloc { vaddr: p.code_offset, sym_idx: sidx, rel_type: 4 })
+        }
+        else if (p.kind == ScX64PatchKind.PATCH_RDATA)
+        {
+            // COFF REL32 uses in-place addend inside .text for offset within .rdata!
+            let addend: uint32 = p.index
+            text_buf->patch_u32_le(p.code_offset, addend)
+            relocs->push(ScCoffReloc { vaddr: p.code_offset, sym_idx: sym_rdata_idx, rel_type: 4 })
+        }
+        pi = pi + 1
+    }
+
+    // Keep sym_text_idx referenced
+    let unused_t: int = sym_text_idx
+
+    // 3. Compute section & table file offsets
+    // Header (20) + 2 Section Headers (80) = 100
+    let text_raw_ptr: int = 20 + (2 * 40)
+    let text_raw_size: int = text_buf->len()
+    let reloc_ptr: int = text_raw_ptr + text_raw_size
+    let reloc_bytes: int = relocs->len() * 10
+    let rdata_raw_ptr: int = reloc_ptr + reloc_bytes
+    // Align .rdata to 4 bytes
+    let rdata_pad: int = 0
+    if ((rdata_raw_ptr & 3) != 0)
+    {
+        rdata_pad = 4 - (rdata_raw_ptr & 3)
+        rdata_raw_ptr = rdata_raw_ptr + rdata_pad
+    }
+    let rdata_raw_size: int = rdata_buf->len()
+    let symtab_ptr: int = rdata_raw_ptr + rdata_raw_size
+
+    let coff: ByteBuffer = ByteBuffer->with_capacity(symtab_ptr + symtab->len() + strtab->len() + 32)
+
+    // 3a. 20-byte COFF File Header
+    coff->push_u16_le(0x8664)    // Machine: AMD64
+    coff->push_u16_le(2)         // NumberOfSections (.text, .rdata)
+    coff->push_u32_le(0)         // TimeDateStamp
+    coff->push_u32_le(symtab_ptr) // PointerToSymbolTable
+    coff->push_u32_le(sym_count)  // NumberOfSymbols
+    coff->push_u16_le(0)         // SizeOfOptionalHeader (0 for .obj)
+    coff->push_u16_le(0)         // Characteristics
+
+    // 3b. Section Header 1: .text (40 bytes)
+    let text_reloc_ptr_hdr: uint32 = 0
+    if (relocs->len() > 0) { text_reloc_ptr_hdr = reloc_ptr }
+    sc_coff_push_name8(coff, ".text")
+    coff->push_u32_le(0)                 // VirtualSize (0 in .obj)
+    coff->push_u32_le(0)                 // VirtualAddress
+    coff->push_u32_le(text_raw_size)
+    coff->push_u32_le(text_raw_ptr)
+    coff->push_u32_le(text_reloc_ptr_hdr)
+    coff->push_u32_le(0)                 // PointerToLinenumbers
+    coff->push_u16_le(relocs->len())     // NumberOfRelocations
+    coff->push_u16_le(0)                 // NumberOfLinenumbers
+    coff->push_u32_le(0x60500020)        // CNT_CODE | ALIGN_16BYTES | MEM_EXECUTE | MEM_READ
+
+    // 3c. Section Header 2: .rdata (40 bytes)
+    sc_coff_push_name8(coff, ".rdata")
+    coff->push_u32_le(0)
+    coff->push_u32_le(0)
+    coff->push_u32_le(rdata_raw_size)
+    coff->push_u32_le(rdata_raw_ptr)
+    coff->push_u32_le(0)
+    coff->push_u32_le(0)
+    coff->push_u16_le(0)
+    coff->push_u16_le(0)
+    coff->push_u32_le(0x40300040)        // CNT_INITIALIZED_DATA | ALIGN_4BYTES | MEM_READ
+
+    // 3d. .text raw data
+    coff->push_bytes(text_buf->as_slice())
+
+    // 3e. .text COFF relocation records (10 bytes each)
+    let ri: int = 0
+    while (ri < relocs->len())
+    {
+        let r: ScCoffReloc = relocs->get(ri)
+        coff->push_u32_le(r.vaddr)
+        coff->push_u32_le(r.sym_idx)
+        coff->push_u16_le(r.rel_type)
+        ri = ri + 1
+    }
+
+    // 3f. Padding + .rdata raw data
+    if (rdata_pad > 0) { coff->push_zeros(rdata_pad) }
+    coff->push_bytes(rdata_buf->as_slice())
+
+    // 3g. Symbol table + String table
+    coff->push_bytes(symtab->as_slice())
+    coff->push_bytes(strtab->as_slice())
+
+    return coff
+}

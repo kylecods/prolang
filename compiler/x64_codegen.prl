@@ -14,12 +14,33 @@ import "x64/enc"
 import "token.prl"
 import "ast.prl"
 
+enum ScX64Abi
+{
+    ABI_WIN64 = 1,
+    ABI_SYSV = 2
+}
+
+enum ScX64EmitMode
+{
+    MODE_PE_EXE = 1,
+    MODE_OBJ = 2
+}
+
 enum ScX64PatchKind
 {
     PATCH_LABEL = 1,
     PATCH_CALL = 2,
     PATCH_IAT = 3,
-    PATCH_RDATA = 4
+    PATCH_RDATA = 4,
+    PATCH_EXT_CALL = 5
+}
+
+struct ScX64FuncSym
+{
+    name: string;
+    offset: int;
+    size: int;
+    is_global: bool;
 }
 
 struct ScX64Import
@@ -34,8 +55,8 @@ struct ScX64Patch
     code_offset: int;   // byte offset of the 4-byte disp32/rel32 in `code`
     kind: int;          // ScX64PatchKind
     label_id: int;      // for PATCH_LABEL
-    target_name: string; // for PATCH_CALL
-    index: int;         // import index (PATCH_IAT) or rdata offset (PATCH_RDATA)
+    target_name: string; // for PATCH_CALL / PATCH_EXT_CALL
+    index: int;         // import index (PATCH_IAT / PATCH_EXT_CALL) or rdata offset (PATCH_RDATA)
 }
 
 struct ScX64Local
@@ -62,24 +83,30 @@ class ScX64Output
     code: ByteBuffer;
     rdata: ByteBuffer;
     imports: List<ScX64Import>;
+    defined_funcs: List<ScX64FuncSym>;
     patches: List<ScX64Patch>;
     func_offsets: HashMap<string, int>;
     errors: List<string>;
     entry_offset: int;
+    abi: int;
+    emit_mode: int;
 }
 
 imp ScX64Output
 {
-    func new() : ScX64Output
+    func new(abi: int, emit_mode: int) : ScX64Output
     {
         return ScX64Output {
             code: ByteBuffer->new(),
             rdata: ByteBuffer->new(),
             imports: List<ScX64Import>->new(),
+            defined_funcs: List<ScX64FuncSym>->new(),
             patches: List<ScX64Patch>->new(),
             func_offsets: HashMap<string, int>->new(),
             errors: List<string>->new(),
-            entry_offset: 0
+            entry_offset: 0,
+            abi: abi,
+            emit_mode: emit_mode
         }
     }
 }
@@ -88,8 +115,11 @@ class ScX64Codegen
 {
     prog: ScProgram;
     out: ScX64Output;
+    abi: int;
+    emit_mode: int;
     locals: List<ScX64Local>;
     next_local_bytes: int;
+    max_out_bytes: int;
     labels: List<int>;          // label_id -> byte offset in code (-1 until bound)
     import_map: HashMap<string, int>;
     extern_func_to_imp: HashMap<string, int>;
@@ -104,17 +134,21 @@ class ScX64Codegen
     imp_exit_process: int;
     imp_get_std_handle: int;
     imp_write_file: int;
+    imp_puts: int;
 }
 
 imp ScX64Codegen
 {
-    func new(prog: ScProgram) : ScX64Codegen
+    func new(prog: ScProgram, abi: int, emit_mode: int) : ScX64Codegen
     {
         return ScX64Codegen {
             prog: prog,
-            out: ScX64Output->new(),
+            out: ScX64Output->new(abi, emit_mode),
+            abi: abi,
+            emit_mode: emit_mode,
             locals: List<ScX64Local>->new(),
             next_local_bytes: 0,
+            max_out_bytes: 0,
             labels: List<int>->new(),
             import_map: HashMap<string, int>->new(),
             extern_func_to_imp: HashMap<string, int>->new(),
@@ -128,7 +162,8 @@ imp ScX64Codegen
             continue_label: 0 - 1,
             imp_exit_process: 0 - 1,
             imp_get_std_handle: 0 - 1,
-            imp_write_file: 0 - 1
+            imp_write_file: 0 - 1,
+            imp_puts: 0 - 1
         }
     }
 
@@ -160,7 +195,27 @@ imp ScX64Codegen
     func add_rdata_string(self: ScX64Codegen, text: string, append_newline: bool) : int
     {
         let off: int = self.out.rdata->len()
-        self.out.rdata->push_ascii(text)
+        let n: int = text.length()
+        let i: int = 0
+        while (i < n)
+        {
+            let ch: int = text.charCode(i)
+            if (ch == 92 && i + 1 < n)
+            {
+                let nxt: int = text.charCode(i + 1)
+                if (nxt == 110) { self.out.rdata->push_u8(10) }      // \n
+                else if (nxt == 114) { self.out.rdata->push_u8(13) } // \r
+                else if (nxt == 116) { self.out.rdata->push_u8(9) }  // \t
+                else if (nxt == 48) { self.out.rdata->push_u8(0) }   // \0
+                else { self.out.rdata->push_u8(nxt & 0xFF) }
+                i = i + 2
+            }
+            else
+            {
+                self.out.rdata->push_u8(ch & 0xFF)
+                i = i + 1
+            }
+        }
         if (append_newline)
         {
             self.out.rdata->push_u8(10) // '\n'
@@ -207,10 +262,34 @@ imp ScX64Codegen
 
     func emit_call_iat(self: ScX64Codegen, import_idx: int)
     {
+        if (self.emit_mode == ScX64EmitMode.MODE_OBJ)
+        {
+            let imp_info: ScX64Import = self.out.imports->get(import_idx)
+            let off: int = x64_call_rel32(self.out.code, 0)
+            self.out.patches->push(ScX64Patch {
+                code_offset: off, kind: ScX64PatchKind.PATCH_EXT_CALL, label_id: 0 - 1, target_name: imp_info.symbol_name, index: import_idx
+            })
+            return
+        }
         let off: int = x64_call_rip_ind(self.out.code, 0)
         self.out.patches->push(ScX64Patch {
             code_offset: off, kind: ScX64PatchKind.PATCH_IAT, label_id: 0 - 1, target_name: "", index: import_idx
         })
+    }
+
+    func program_uses_print(self: ScX64Codegen) : bool
+    {
+        let i: int = 0
+        while (i < self.prog.exprs->len())
+        {
+            let e: ScExprNode = self.prog.exprs->get(i)
+            if (e.kind == ScExprKind.EX_CALL && e.text == "print")
+            {
+                return true
+            }
+            i = i + 1
+        }
+        return false
     }
 
     func emit_lea_rdata(self: ScX64Codegen, dst_reg: int, rdata_off: int)
@@ -265,6 +344,9 @@ imp ScX64Codegen
         if (tn.kind == ScTypeKind.TY_UINT8) { return "u8" }
         if (tn.kind == ScTypeKind.TY_INT16) { return "i16" }
         if (tn.kind == ScTypeKind.TY_UINT16) { return "u16" }
+        if (tn.kind == ScTypeKind.TY_INT64) { return "i64" }
+        if (tn.kind == ScTypeKind.TY_UINT64) { return "u64" }
+        if (tn.kind == ScTypeKind.TY_STRING) { return "str" }
         if (tn.kind == ScTypeKind.TY_POINTER) { return "ptr_" + self->type_name_for_mangle(tn.elem_type) }
         if (tn.kind == ScTypeKind.TY_SLICE) { return "slice_" + self->type_name_for_mangle(tn.elem_type) }
         if (tn.kind == ScTypeKind.TY_NAMED) { return tn.name }
@@ -278,7 +360,7 @@ imp ScX64Codegen
         let tn: ScTypeNode = self.prog.types->get(tid)
         if (tn.kind == ScTypeKind.TY_UINT8 || tn.kind == ScTypeKind.TY_BOOL) { return 1 }
         if (tn.kind == ScTypeKind.TY_INT16 || tn.kind == ScTypeKind.TY_UINT16) { return 2 }
-        if (tn.kind == ScTypeKind.TY_POINTER) { return 8 }
+        if (tn.kind == ScTypeKind.TY_POINTER || tn.kind == ScTypeKind.TY_INT64 || tn.kind == ScTypeKind.TY_UINT64 || tn.kind == ScTypeKind.TY_STRING) { return 8 }
         if (tn.kind == ScTypeKind.TY_SLICE) { return 16 }
         if (tn.kind == ScTypeKind.TY_FIXED_ARRAY)
         {
@@ -405,17 +487,28 @@ imp ScX64Codegen
 
     func emit_runtime_helpers(self: ScX64Codegen)
     {
-        // 1. _start entry trampoline (at offset 0 of .text)
-        self.out.entry_offset = self.out.code->len()
-        self.out.func_offsets->set("_start", self.out.entry_offset)
-        x64_sub_ri32(self.out.code, X64Reg.RSP, 40) // 8 align + 32 shadow
-        self->emit_call_func("main")
-        x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
-        self->emit_call_iat(self.imp_exit_process)
-        x64_int3(self.out.code)
+        if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
+        {
+            // 1. _start entry trampoline (at offset 0 of .text)
+            self.out.entry_offset = self.out.code->len()
+            let s0: int = self.out.code->len()
+            self.out.func_offsets->set("_start", s0)
+            x64_sub_ri32(self.out.code, X64Reg.RSP, 40) // 8 align + 32 shadow
+            self->emit_call_func("main")
+            x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+            self->emit_call_iat(self.imp_exit_process)
+            x64_int3(self.out.code)
+            self.out.defined_funcs->push(ScX64FuncSym { name: "_start", offset: s0, size: self.out.code->len() - s0, is_global: true })
+        }
+
+        if (self.abi == ScX64Abi.ABI_SYSV)
+        {
+            return
+        }
 
         // 2. __prl_write_stdout(rcx = ptr, rdx = len)
-        self.out.func_offsets->set("__prl_write_stdout", self.out.code->len())
+        let ws_off: int = self.out.code->len()
+        self.out.func_offsets->set("__prl_write_stdout", ws_off)
         x64_push(self.out.code, X64Reg.RBP)
         x64_mov_rr(self.out.code, X64Reg.RBP, X64Reg.RSP)
         x64_sub_ri32(self.out.code, X64Reg.RSP, 80) // locals [-8,-16,-24] + 5th arg [rsp+32] + shadow [rsp+0..31]
@@ -433,10 +526,12 @@ imp ScX64Codegen
         x64_mov_rr(self.out.code, X64Reg.RSP, X64Reg.RBP)
         x64_pop(self.out.code, X64Reg.RBP)
         x64_ret(self.out.code)
+        self.out.defined_funcs->push(ScX64FuncSym { name: "__prl_write_stdout", offset: ws_off, size: self.out.code->len() - ws_off, is_global: false })
 
         // 3. __prl_print_int(rcx = signed 64-bit integer)
         // Converts rcx to decimal ASCII + '\n' in [rbp - 32 .. rbp - 1] and writes to stdout.
-        self.out.func_offsets->set("__prl_print_int", self.out.code->len())
+        let pi_off: int = self.out.code->len()
+        self.out.func_offsets->set("__prl_print_int", pi_off)
         x64_push(self.out.code, X64Reg.RBP)
         x64_mov_rr(self.out.code, X64Reg.RBP, X64Reg.RSP)
         x64_sub_ri32(self.out.code, X64Reg.RSP, 80) // buf [rbp-32..-1] + shadow
@@ -486,16 +581,33 @@ imp ScX64Codegen
         x64_mov_rr(self.out.code, X64Reg.RSP, X64Reg.RBP)
         x64_pop(self.out.code, X64Reg.RBP)
         x64_ret(self.out.code)
+        self.out.defined_funcs->push(ScX64FuncSym { name: "__prl_print_int", offset: pi_off, size: self.out.code->len() - pi_off, is_global: false })
     }
 
     // ── Whole-program compilation ─────────────────────────────────────────────
 
     func compile(self: ScX64Codegen) : ScX64Output
     {
-        // Core kernel32 imports for process exit & minimal print()
-        self.imp_exit_process = self->add_import("kernel32.dll", "ExitProcess", "__ExitProcess")
-        self.imp_get_std_handle = self->add_import("kernel32.dll", "GetStdHandle", "__GetStdHandle")
-        self.imp_write_file = self->add_import("kernel32.dll", "WriteFile", "__WriteFile")
+        let need_print: bool = self->program_uses_print()
+        if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
+        {
+            // Core kernel32 imports for process exit & minimal print()
+            self.imp_exit_process = self->add_import("kernel32.dll", "ExitProcess", "__ExitProcess")
+            self.imp_get_std_handle = self->add_import("kernel32.dll", "GetStdHandle", "__GetStdHandle")
+            self.imp_write_file = self->add_import("kernel32.dll", "WriteFile", "__WriteFile")
+        }
+        else if (need_print)
+        {
+            if (self.abi == ScX64Abi.ABI_WIN64)
+            {
+                self.imp_get_std_handle = self->add_import("kernel32.dll", "GetStdHandle", "__GetStdHandle")
+                self.imp_write_file = self->add_import("kernel32.dll", "WriteFile", "__WriteFile")
+            }
+            else
+            {
+                self.imp_puts = self->add_import("libc", "puts", "__puts")
+            }
+        }
 
         // Register user @[extern(...)] and @[psp_import(...)] functions
         let fi: int = 0
@@ -529,8 +641,11 @@ imp ScX64Codegen
             fi = fi + 1
         }
 
-        // Emit _start + __prl_write_stdout + __prl_print_int
-        self->emit_runtime_helpers()
+        // Emit runtime helpers when building PE .exe or when print() is used in Win64 object
+        if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE || (need_print && self.abi == ScX64Abi.ABI_WIN64))
+        {
+            self->emit_runtime_helpers()
+        }
 
         // Emit no-op stub for any @[psp_import] function so cross-platform samples compile cleanly
         fi = 0
@@ -539,9 +654,11 @@ imp ScX64Codegen
             let fn: ScFuncDecl = self.prog.funcs->get(fi)
             if (fn.is_extern && !self.extern_func_to_imp->contains(fn.name))
             {
-                self.out.func_offsets->set(fn.name, self.out.code->len())
+                let st_off: int = self.out.code->len()
+                self.out.func_offsets->set(fn.name, st_off)
                 x64_xor_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
                 x64_ret(self.out.code)
+                self.out.defined_funcs->push(ScX64FuncSym { name: fn.name, offset: st_off, size: self.out.code->len() - st_off, is_global: false })
             }
             fi = fi + 1
         }
@@ -600,10 +717,44 @@ imp ScX64Codegen
         return self.out
     }
 
+    func store_incoming_param_slot(self: ScX64Codegen, slot_idx: int, dest_disp: int)
+    {
+        if (self.abi == ScX64Abi.ABI_SYSV)
+        {
+            let sysv_regs: [int; 6] = [7, 6, 2, 1, 8, 9] // rdi, rsi, rdx, rcx, r8, r9
+            if (slot_idx < 6)
+            {
+                x64_mov_mr64(self.out.code, X64Reg.RBP, dest_disp, sysv_regs[slot_idx])
+            }
+            else
+            {
+                let caller_disp: int = 16 + ((slot_idx - 6) * 8)
+                x64_mov_rm64(self.out.code, X64Reg.RAX, X64Reg.RBP, caller_disp)
+                x64_mov_mr64(self.out.code, X64Reg.RBP, dest_disp, X64Reg.RAX)
+            }
+            return
+        }
+
+        let win_regs: [int; 4] = [1, 2, 8, 9] // rcx, rdx, r8, r9
+        if (slot_idx < 4)
+        {
+            x64_mov_mr64(self.out.code, X64Reg.RBP, dest_disp, win_regs[slot_idx])
+        }
+        else
+        {
+            // Windows x64: [rbp+0]=saved rbp, [rbp+8]=retaddr, [rbp+16..47]=32B shadow, [rbp+48]=5th arg
+            let caller_disp: int = 48 + ((slot_idx - 4) * 8)
+            x64_mov_rm64(self.out.code, X64Reg.RAX, X64Reg.RBP, caller_disp)
+            x64_mov_mr64(self.out.code, X64Reg.RBP, dest_disp, X64Reg.RAX)
+        }
+    }
+
     func compile_function(self: ScX64Codegen, fn: ScFuncDecl, emit_name: string, tparam: string, concrete_ty: int)
     {
         self.locals->clear()
         self.next_local_bytes = 0
+        self.max_out_bytes = 32
+        if (self.abi == ScX64Abi.ABI_SYSV) { self.max_out_bytes = 0 }
         self.cur_type_param = tparam
         self.cur_concrete_type = concrete_ty
         self.cur_ret_void = (self.prog.types->get(self->resolve_type_idx(fn.ret_type)).kind == ScTypeKind.TY_VOID)
@@ -611,7 +762,8 @@ imp ScX64Codegen
         self.break_label = 0 - 1
         self.continue_label = 0 - 1
 
-        self.out.func_offsets->set(emit_name, self.out.code->len())
+        let func_start: int = self.out.code->len()
+        self.out.func_offsets->set(emit_name, func_start)
 
         // Prologue: push rbp; mov rbp, rsp; sub rsp, <frame_size patched below>
         x64_push(self.out.code, X64Reg.RBP)
@@ -622,8 +774,6 @@ imp ScX64Codegen
         let frame_patch_off: int = self.out.code->len()
         self.out.code->push_i32_le(48)
 
-        // Windows x64 arg registers: rcx(1), rdx(2), r8(8), r9(9)
-        let arg_regs: [int; 4] = [1, 2, 8, 9]
         let reg_idx: int = 0
         let pi: int = 0
         while (pi < fn.params->len())
@@ -638,8 +788,8 @@ imp ScX64Codegen
                 let elem_tid: int = self->resolve_type_idx(tn.elem_type)
                 let elem_tn: ScTypeNode = self.prog.types->get(elem_tid)
                 let esz: int = self->scalar_byte_size(elem_tid)
-                x64_mov_mr64(self.out.code, X64Reg.RBP, disp, arg_regs[reg_idx])
-                x64_mov_mr64(self.out.code, X64Reg.RBP, disp + 8, arg_regs[reg_idx + 1])
+                self->store_incoming_param_slot(reg_idx, disp)
+                self->store_incoming_param_slot(reg_idx + 1, disp + 8)
                 reg_idx = reg_idx + 2
                 self.locals->push(ScX64Local {
                     name: p.name, rbp_disp: disp, type_kind: ScTypeKind.TY_SLICE,
@@ -649,7 +799,7 @@ imp ScX64Codegen
             else
             {
                 let disp: int = self->alloc_slot(8)
-                x64_mov_mr64(self.out.code, X64Reg.RBP, disp, arg_regs[reg_idx])
+                self->store_incoming_param_slot(reg_idx, disp)
                 reg_idx = reg_idx + 1
                 let ekind: int = ScTypeKind.TY_INT
                 let esz: int = 4
@@ -686,14 +836,19 @@ imp ScX64Codegen
         x64_pop(self.out.code, X64Reg.RBP)
         x64_ret(self.out.code)
 
-        // Patch 16-byte aligned frame_size (locals + 32-byte Windows x64 shadow space)
-        let raw_frame: int = self.next_local_bytes + 32
+        // Patch 16-byte aligned frame_size (locals + outgoing shadow & stack-arg area)
+        let raw_frame: int = self.next_local_bytes + self.max_out_bytes
         let rem16: int = raw_frame & 15
         let frame_size: int = raw_frame
         if (rem16 != 0) { frame_size = raw_frame + (16 - rem16) }
-        if (frame_size < 48) { frame_size = 48 }
+        if (self.abi == ScX64Abi.ABI_WIN64 && frame_size < 48) { frame_size = 48 }
+        if (frame_size < 16) { frame_size = 16 }
         let fu: uint32 = frame_size
         self.out.code->patch_u32_le(frame_patch_off, fu)
+
+        self.out.defined_funcs->push(ScX64FuncSym {
+            name: emit_name, offset: func_start, size: self.out.code->len() - func_start, is_global: true
+        })
     }
 
     // ── Statements ────────────────────────────────────────────────────────────
@@ -1453,15 +1608,27 @@ imp ScX64Codegen
         let args: List<int> = self.prog->get_expr_list(e.list_idx)
         let name: string = e.text
 
-        // Minimal native print(...) via kernel32.dll WriteFile!
+        // Minimal native print(...) via kernel32.dll WriteFile (Win64) or libc puts (SysV)!
         if (name == "print" && args->len() == 1)
         {
             let arg_node: ScExprNode = self.prog.exprs->get(args->get(0))
+            if (self.abi == ScX64Abi.ABI_SYSV)
+            {
+                if (arg_node.kind == ScExprKind.EX_STR && self.imp_puts >= 0)
+                {
+                    let roff: int = self->add_rdata_string(arg_node.text, false)
+                    self->emit_lea_rdata(X64Reg.RDI, roff)
+                    self->emit_call_iat(self.imp_puts)
+                    return
+                }
+                return
+            }
             if (arg_node.kind == ScExprKind.EX_STR)
             {
                 let roff: int = self->add_rdata_string(arg_node.text, true)
+                let byte_len: int = (self.out.rdata->len() - roff) - 1
                 self->emit_lea_rdata(X64Reg.RCX, roff)
-                x64_mov_ri32(self.out.code, X64Reg.RDX, arg_node.text.length() + 1)
+                x64_mov_ri32(self.out.code, X64Reg.RDX, byte_len)
                 self->emit_call_func("__prl_write_stdout")
                 return
             }
@@ -1713,21 +1880,67 @@ imp ScX64Codegen
             ai = ai + 1
         }
 
-        let arg_regs: [int; 4] = [1, 2, 8, 9]
-        let ri: int = 0
-        while (ri < arg_disps->len() && ri < 4)
+        let total_slots: int = arg_disps->len()
+        if (self.abi == ScX64Abi.ABI_SYSV)
         {
-            x64_mov_rm64(self.out.code, arg_regs[ri], X64Reg.RBP, arg_disps->get(ri))
-            ri = ri + 1
+            // System V AMD64: first 6 args in rdi, rsi, rdx, rcx, r8, r9; 7th+ at [rsp + 0], [rsp + 8], ...
+            let sysv_regs: [int; 6] = [7, 6, 2, 1, 8, 9]
+            let ri: int = 0
+            while (ri < total_slots && ri < 6)
+            {
+                x64_mov_rm64(self.out.code, sysv_regs[ri], X64Reg.RBP, arg_disps->get(ri))
+                ri = ri + 1
+            }
+            if (total_slots > 6)
+            {
+                let si: int = 6
+                while (si < total_slots)
+                {
+                    let stack_off: int = (si - 6) * 8
+                    x64_mov_rm64(self.out.code, X64Reg.RAX, X64Reg.RBP, arg_disps->get(si))
+                    x64_mov_mr64(self.out.code, X64Reg.RSP, stack_off, X64Reg.RAX)
+                    si = si + 1
+                }
+                let needed_out: int = (total_slots - 6) * 8
+                if (needed_out > self.max_out_bytes) { self.max_out_bytes = needed_out }
+            }
+        }
+        else
+        {
+            // Windows x64: first 4 args in rcx, rdx, r8, r9; 5th+ at [rsp + 32], [rsp + 40], ...
+            let win_regs: [int; 4] = [1, 2, 8, 9]
+            let ri: int = 0
+            while (ri < total_slots && ri < 4)
+            {
+                x64_mov_rm64(self.out.code, win_regs[ri], X64Reg.RBP, arg_disps->get(ri))
+                ri = ri + 1
+            }
+            if (total_slots > 4)
+            {
+                let si: int = 4
+                while (si < total_slots)
+                {
+                    let stack_off: int = 32 + ((si - 4) * 8)
+                    x64_mov_rm64(self.out.code, X64Reg.RAX, X64Reg.RBP, arg_disps->get(si))
+                    x64_mov_mr64(self.out.code, X64Reg.RSP, stack_off, X64Reg.RAX)
+                    si = si + 1
+                }
+                let needed_out: int = 32 + ((total_slots - 4) * 8)
+                if (needed_out > self.max_out_bytes) { self.max_out_bytes = needed_out }
+            }
         }
 
-        // External Windows DLL call via IAT vs internal direct call
+        // External call (PE IAT or relocatable object symbol) vs internal direct call
         if (self.extern_func_to_imp->contains(target_sym))
         {
+            if (self.abi == ScX64Abi.ABI_SYSV)
+            {
+                // System V ABI requires AL = number of XMM vector args for variadic functions
+                x64_xor_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
+            }
             let imp_id: int = self.extern_func_to_imp->get_or(target_sym, 0)
             self->emit_call_iat(imp_id)
             // Sign-extend 32-bit int return values (e.g. ucrtbase!abs) cleanly if needed:
-            // For uint32/int returns, Windows x64 guarantees eax holds the 32-bit result.
             if (fidx >= 0)
             {
                 let rtid: int = self->resolve_type_idx(self.prog.funcs->get(fidx).ret_type)
@@ -1744,6 +1957,12 @@ imp ScX64Codegen
 
 func sc_compile_to_x64(prog: ScProgram) : ScX64Output
 {
-    let cg: ScX64Codegen = ScX64Codegen->new(prog)
+    let cg: ScX64Codegen = ScX64Codegen->new(prog, ScX64Abi.ABI_WIN64, ScX64EmitMode.MODE_PE_EXE)
+    return cg->compile()
+}
+
+func sc_compile_to_x64_ex(prog: ScProgram, abi: int, emit_mode: int) : ScX64Output
+{
+    let cg: ScX64Codegen = ScX64Codegen->new(prog, abi, emit_mode)
     return cg->compile()
 }
