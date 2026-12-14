@@ -243,15 +243,27 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
             let src: int = (modrm & 7) | (rex_b << 3)
             return x64_make_inst(pc, (pos + 1) - start, X64OpKind.BSR32, dst, src, 0, 0, 0, 0, 0)
         }
-        // movsx r64, r8/r16 (0F BE / 0F BF)
-        if ((op2 == 0xBE || op2 == 0xBF) && pos < bytes.len && ((bytes[pos] >> 6) & 3) == 3)
+        // movsx r64, r8/r16 (0F BE / 0F BF) or movsx r64, word [mem] (0F BF mem)
+        if ((op2 == 0xBE || op2 == 0xBF) && pos < bytes.len)
         {
-            let modrm: int = bytes[pos]
-            let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
-            let src: int = (modrm & 7) | (rex_b << 3)
-            let kind: int = X64OpKind.MOVSX_B
-            if (op2 == 0xBF) { kind = X64OpKind.MOVSX_W }
-            return x64_make_inst(pc, (pos + 1) - start, kind, dst, src, 0, 0, 0, 0, 0)
+            if (((bytes[pos] >> 6) & 3) == 3)
+            {
+                let modrm: int = bytes[pos]
+                let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
+                let src: int = (modrm & 7) | (rex_b << 3)
+                let kind: int = X64OpKind.MOVSX_B
+                if (op2 == 0xBF) { kind = X64OpKind.MOVSX_W }
+                return x64_make_inst(pc, (pos + 1) - start, kind, dst, src, 0, 0, 0, 0, 0)
+            }
+            if (op2 == 0xBF)
+            {
+                let reg: int = ((bytes[pos] >> 3) & 7) | (rex_r << 3)
+                let mem: X64MemDecode = x64_decode_modrm_mem(bytes, pos, rex_b)
+                if (mem.ok)
+                {
+                    return x64_make_inst(pc, mem.next_off - start, X64OpKind.MOVSX_WM, reg, 0, mem.base, mem.disp, 0, 0, 0)
+                }
+            }
         }
         // movzx r32, byte/word [mem] (0F B6 / 0F B7)
         if ((op2 == 0xB6 || op2 == 0xB7) && pos < bytes.len)
@@ -362,10 +374,18 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
         }
     }
 
-    // movsxd r64, r32 (63 /r)
-    if (op == 0x63 && m == 3)
+    // movsxd r64, r32 or dword [mem] (63 /r)
+    if (op == 0x63)
     {
-        return x64_make_inst(pc, (pos + 1) - start, X64OpKind.MOVSXD, reg_f, rm_f, 0, 0, 0, 0, 0)
+        if (m == 3)
+        {
+            return x64_make_inst(pc, (pos + 1) - start, X64OpKind.MOVSXD, reg_f, rm_f, 0, 0, 0, 0, 0)
+        }
+        let mem: X64MemDecode = x64_decode_modrm_mem(bytes, pos, rex_b)
+        if (mem.ok)
+        {
+            return x64_make_inst(pc, mem.next_off - start, X64OpKind.MOVSXD_M, reg_f, 0, mem.base, mem.disp, 0, 0, 0)
+        }
     }
 
     // Register-register ALU & MOV (mod == 3)
@@ -454,6 +474,8 @@ func x64_format_inst(inst: X64Inst) : string
     if (k == X64OpKind.MOVSX_B)  { return "movsx " + x64_reg64_name(inst.dst) + ", " + x64_reg8_name(inst.src) }
     if (k == X64OpKind.MOVSX_W)  { return "movsx " + x64_reg64_name(inst.dst) + ", " + x64_reg16_name(inst.src) }
     if (k == X64OpKind.MOVSXD)   { return "movsxd " + x64_reg64_name(inst.dst) + ", " + x64_reg32_name(inst.src) }
+    if (k == X64OpKind.MOVSXD_M) { return "movsxd " + x64_reg64_name(inst.dst) + ", dword ptr " + x64_format_mem(inst.base, inst.disp) }
+    if (k == X64OpKind.MOVSX_WM) { return "movsx " + x64_reg64_name(inst.dst) + ", word ptr " + x64_format_mem(inst.base, inst.disp) }
     if (k == X64OpKind.LEA_DISP) { return "lea " + x64_reg64_name(inst.dst) + ", " + x64_format_mem(inst.base, inst.disp) }
     if (k == X64OpKind.LEA_RIP)  { return "lea " + x64_reg64_name(inst.dst) + ", [rip + " + string(inst.disp) + "] ; 0x" + x64_hex_u64(inst.target) }
 
