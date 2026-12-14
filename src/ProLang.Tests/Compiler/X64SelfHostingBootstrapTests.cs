@@ -50,6 +50,63 @@ namespace ProLang.Tests.Compiler
         }
 
         [Fact]
+        public void NativeStage2Compiler_CompilesAndRunsSnakeExampleWithGlobalsCharElifAndConsole()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("x64_stage2_snake");
+            string stage1Exe = BuildStage1ProLangC(scratch.Path);
+            string stage2Exe = BootstrapStage2(stage1Exe, scratch.Path);
+            string stdDir = Path.Combine(TestPaths.RepoRoot, "std");
+
+            string snakeSrc = Path.Combine(TestPaths.RepoRoot, "examples", "12-snake", "snake.prl");
+            string snakeExe = Path.Combine(scratch.Path, "snake_native.exe");
+
+            RunResult buildSnake = RunExecutable(stage2Exe, ["build", snakeSrc, "--target", "x86_64", "--std", stdDir, "-o", snakeExe]);
+            Assert.True(buildSnake.Succeeded, buildSnake.Describe());
+            Assert.True(File.Exists(snakeExe));
+            Assert.Contains("0 validation errors", buildSnake.StandardOutput, StringComparison.Ordinal);
+
+            RunResult disasmSnake = RunExecutable(stage2Exe, ["disasm", snakeExe, "--validate"]);
+            Assert.True(disasmSnake.Succeeded, disasmSnake.Describe());
+            Assert.Contains("OK: 0 validation errors", disasmSnake.StandardOutput, StringComparison.Ordinal);
+
+            // Launch native snake.exe briefly to verify frames render & snake advances deterministically
+            ProcessStartInfo psi = new ProcessStartInfo
+            {
+                FileName = snakeExe,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = scratch.Path,
+            };
+            using Process proc = Process.Start(psi)
+                ?? throw new InvalidOperationException($"Failed to launch '{snakeExe}'.");
+            Thread.Sleep(450);
+            bool stillRunning = !proc.HasExited;
+            if (stillRunning)
+            {
+                proc.Kill(entireProcessTree: true);
+            }
+            string stdout = proc.StandardOutput.ReadToEnd();
+            string stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit(5_000);
+
+            Assert.True(stillRunning, $"snake.exe exited unexpectedly with code {proc.ExitCode}; stderr={stderr}");
+            Assert.Equal(string.Empty, stderr);
+            Assert.True(stdout.Length >= 1600, $"Expected at least 2 rendered 40x20 frames, got {stdout.Length} chars.");
+
+            string frame1 = stdout.Substring(0, 800);
+            string frame2 = stdout.Substring(800, 800);
+            int head1 = frame1.IndexOf('@');
+            int food1 = frame1.IndexOf('*');
+            int head2 = frame2.IndexOf('@');
+            Assert.Equal((28, 8), (head1 % 40, head1 / 40));
+            Assert.Equal((31, 14), (food1 % 40, food1 / 40));
+            Assert.Equal((28, 9), (head2 % 40, head2 / 40));
+        }
+
+        [Fact]
         public void NativeStage2Compiler_CompilesPhaseCCollectionsArgsAndFsProgramNatively()
         {
             using ScratchDirectory scratch = ScratchDirectory.Create("x64_phase_c_features");

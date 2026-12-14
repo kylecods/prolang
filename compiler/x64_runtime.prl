@@ -36,7 +36,8 @@ enum ScX64PatchKind
     PATCH_CALL = 2,
     PATCH_IAT = 3,
     PATCH_RDATA = 4,
-    PATCH_EXT_CALL = 5
+    PATCH_EXT_CALL = 5,
+    PATCH_DATA = 6
 }
 
 struct ScX64FuncSym
@@ -67,6 +68,7 @@ class ScX64Output
 {
     code: ByteBuffer;
     rdata: ByteBuffer;
+    data_size: int;
     imports: List<ScX64Import>;
     defined_funcs: List<ScX64FuncSym>;
     patches: List<ScX64Patch>;
@@ -84,6 +86,7 @@ imp ScX64Output
         return ScX64Output {
             code: ByteBuffer->new(),
             rdata: ByteBuffer->new(),
+            data_size: 0,
             imports: List<ScX64Import>->new(),
             defined_funcs: List<ScX64FuncSym>->new(),
             patches: List<ScX64Patch>->new(),
@@ -109,6 +112,12 @@ struct ScX64RtIds
     imp_close_handle: int;
     imp_get_file_attrs_a: int;
     imp_get_cmd_line_a: int;
+    imp_sleep: int;
+    imp_set_cursor_info: int;
+    imp_set_cursor_pos: int;
+    imp_set_text_attr: int;
+    imp_peek_console_input: int;
+    imp_read_console_input: int;
     rdata_true_off: int;
     rdata_false_off: int;
     rdata_nl_off: int;
@@ -176,7 +185,7 @@ func sc_rt_end_fn(out: ScX64Output, name: string, start: int, is_global: bool)
     out.defined_funcs->push(ScX64FuncSym { name: name, offset: start, size: out.code->len() - start, is_global: is_global })
 }
 
-func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtIds, emit_start: bool, main_takes_args: bool)
+func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtIds, emit_start: bool, main_takes_args: bool, has_globals: bool)
 {
     let code: ByteBuffer = out.code
 
@@ -186,6 +195,10 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
         out.entry_offset = code->len()
         let s0: int = sc_rt_begin_fn(out, "_start")
         x64_sub_ri32(code, X64Reg.RSP, 40) // 8 align + 32 shadow
+        if (has_globals)
+        {
+            sc_rt_call(out, "__prl_init_globals")
+        }
         if (main_takes_args)
         {
             sc_rt_call(out, "__prl_parse_argv")
@@ -800,4 +813,206 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_pop(code, X64Reg.RBP)
     x64_ret(code)
     sc_rt_end_fn(out, "__prl_parse_argv", f_av, false)
+
+    // 22. __prl_char_to_str(rcx = char byte) : rax = 2-byte NUL-terminated heap string
+    let f_c2s: int = sc_rt_begin_fn(out, "__prl_char_to_str")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 48)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
+    x64_mov_ri32(code, X64Reg.RCX, 2)
+    sc_rt_call(out, "__prl_alloc")
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
+    x64_mov_mr8(code, X64Reg.RAX, 0, X64Reg.RCX)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_char_to_str", f_c2s, false)
+
+    // 23. __prl_console_write(rcx = cstr) — writes string to stdout WITHOUT trailing newline
+    let f_cw: int = sc_rt_begin_fn(out, "__prl_console_write")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 48)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
+    sc_rt_call(out, "__prl_strlen")
+    x64_mov_rr(code, X64Reg.RDX, X64Reg.RAX)
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
+    sc_rt_call(out, "__prl_write_stdout")
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_console_write", f_cw, false)
+
+    // 24. __prl_console_hide_cursor()
+    let f_chc: int = sc_rt_begin_fn(out, "__prl_console_hide_cursor")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 48)
+    x64_mov_ri32(code, X64Reg.RAX, 1)
+    x64_mov_mr32(code, X64Reg.RBP, -8, X64Reg.RAX) // dwSize = 1
+    x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
+    x64_mov_mr32(code, X64Reg.RBP, -4, X64Reg.RAX) // bVisible = FALSE
+    x64_mov_ri32(code, X64Reg.RCX, -11)
+    sc_rt_call_iat(out, rt.imp_get_std_handle)
+    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
+    x64_lea_disp(code, X64Reg.RDX, X64Reg.RBP, -8)
+    sc_rt_call_iat(out, rt.imp_set_cursor_info)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_console_hide_cursor", f_chc, false)
+
+    // 25. __prl_console_set_cursor(rcx = x, rdx = y)
+    let f_csc: int = sc_rt_begin_fn(out, "__prl_console_set_cursor")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 48)
+    x64_and_ri32(code, X64Reg.RCX, 0xFFFF)
+    x64_and_ri32(code, X64Reg.RDX, 0xFFFF)
+    x64_shl_imm(code, X64Reg.RDX, 16)
+    x64_or_rr(code, X64Reg.RCX, X64Reg.RDX)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX) // packed COORD
+    x64_mov_ri32(code, X64Reg.RCX, -11)
+    sc_rt_call_iat(out, rt.imp_get_std_handle)
+    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
+    sc_rt_call_iat(out, rt.imp_set_cursor_pos)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_console_set_cursor", f_csc, false)
+
+    // 26. __prl_console_set_color(rcx = color_attr)
+    let f_ccl: int = sc_rt_begin_fn(out, "__prl_console_set_color")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 48)
+    x64_and_ri32(code, X64Reg.RCX, 0xFFFF)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
+    x64_mov_ri32(code, X64Reg.RCX, -11)
+    sc_rt_call_iat(out, rt.imp_get_std_handle)
+    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
+    sc_rt_call_iat(out, rt.imp_set_text_attr)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_console_set_color", f_ccl, false)
+
+    // 27. __prl_console_reset_color()
+    let f_crc: int = sc_rt_begin_fn(out, "__prl_console_reset_color")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 32)
+    x64_mov_ri32(code, X64Reg.RCX, 7)
+    sc_rt_call(out, "__prl_console_set_color")
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_console_reset_color", f_crc, false)
+
+    // 28. __prl_console_key_available() : rax = 1 if key-down pending else 0
+    // INPUT_RECORD (20 bytes) at [rbp-32..-13], count DWORD at [rbp-40], hIn at [rbp-8]
+    let f_cka: int = sc_rt_begin_fn(out, "__prl_console_key_available")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 80)
+    x64_mov_ri32(code, X64Reg.RCX, -10) // STD_INPUT_HANDLE
+    sc_rt_call_iat(out, rt.imp_get_std_handle)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RAX)
+    let lbl_ka_loop: int = sc_rt_new_lbl(labels)
+    let lbl_ka_false: int = sc_rt_new_lbl(labels)
+    let lbl_ka_true: int = sc_rt_new_lbl(labels)
+    let lbl_ka_drop: int = sc_rt_new_lbl(labels)
+    sc_rt_bind_lbl(out, labels, lbl_ka_loop)
+    x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
+    x64_mov_mr32(code, X64Reg.RBP, -40, X64Reg.RAX)
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
+    x64_lea_disp(code, X64Reg.RDX, X64Reg.RBP, -32)
+    x64_mov_ri32(code, X64Reg.R8, 1)
+    x64_lea_disp(code, X64Reg.R9, X64Reg.RBP, -40)
+    sc_rt_call_iat(out, rt.imp_peek_console_input)
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.E, lbl_ka_false)
+    x64_mov_rm32(code, X64Reg.RAX, X64Reg.RBP, -40)
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.E, lbl_ka_false)
+    // Check EventType == KEY_EVENT (1) and bKeyDown != 0
+    x64_movzx_rm16(code, X64Reg.RAX, X64Reg.RBP, -32)
+    x64_cmp_ri32(code, X64Reg.RAX, 1)
+    sc_rt_jcc(out, X64Cc.NE, lbl_ka_drop)
+    x64_mov_rm32(code, X64Reg.RAX, X64Reg.RBP, -28)
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.NE, lbl_ka_true)
+    // Discard non-keydown event so the queue advances cleanly
+    sc_rt_bind_lbl(out, labels, lbl_ka_drop)
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
+    x64_lea_disp(code, X64Reg.RDX, X64Reg.RBP, -32)
+    x64_mov_ri32(code, X64Reg.R8, 1)
+    x64_lea_disp(code, X64Reg.R9, X64Reg.RBP, -40)
+    sc_rt_call_iat(out, rt.imp_read_console_input)
+    sc_rt_jmp(out, lbl_ka_loop)
+    sc_rt_bind_lbl(out, labels, lbl_ka_true)
+    x64_mov_ri32(code, X64Reg.RAX, 1)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_bind_lbl(out, labels, lbl_ka_false)
+    x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_console_key_available", f_cka, false)
+
+    // 29. __prl_console_read_key() : rax = Win32 wVirtualKeyCode (matches ConsoleKey)
+    let f_crk: int = sc_rt_begin_fn(out, "__prl_console_read_key")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 80)
+    x64_mov_ri32(code, X64Reg.RCX, -10)
+    sc_rt_call_iat(out, rt.imp_get_std_handle)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RAX)
+    let lbl_rk_loop: int = sc_rt_new_lbl(labels)
+    let lbl_rk_fail: int = sc_rt_new_lbl(labels)
+    sc_rt_bind_lbl(out, labels, lbl_rk_loop)
+    x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
+    x64_mov_mr32(code, X64Reg.RBP, -40, X64Reg.RAX)
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
+    x64_lea_disp(code, X64Reg.RDX, X64Reg.RBP, -32)
+    x64_mov_ri32(code, X64Reg.R8, 1)
+    x64_lea_disp(code, X64Reg.R9, X64Reg.RBP, -40)
+    sc_rt_call_iat(out, rt.imp_read_console_input)
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.E, lbl_rk_fail)
+    x64_mov_rm32(code, X64Reg.RAX, X64Reg.RBP, -40)
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.E, lbl_rk_fail)
+    x64_movzx_rm16(code, X64Reg.RAX, X64Reg.RBP, -32)
+    x64_cmp_ri32(code, X64Reg.RAX, 1)
+    sc_rt_jcc(out, X64Cc.NE, lbl_rk_loop)
+    x64_mov_rm32(code, X64Reg.RAX, X64Reg.RBP, -28)
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.E, lbl_rk_loop)
+    x64_movzx_rm16(code, X64Reg.RAX, X64Reg.RBP, -22) // wVirtualKeyCode at offset +10 (-32 + 10 = -22)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_bind_lbl(out, labels, lbl_rk_fail)
+    x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_console_read_key", f_crk, false)
+
+    // 30. __prl_thread_sleep(rcx = milliseconds)
+    let f_slp: int = sc_rt_begin_fn(out, "__prl_thread_sleep")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 32)
+    sc_rt_call_iat(out, rt.imp_sleep)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_thread_sleep", f_slp, false)
 }
