@@ -56,6 +56,7 @@ namespace ProLang.Syntax
                 { "as", SyntaxKind.AsKeyword },
                 { "enum", SyntaxKind.EnumKeyword },
                 { "global", SyntaxKind.GlobalKeyword },
+                { "mut", SyntaxKind.MutKeyword },
             }.ToFrozenDictionary(StringComparer.Ordinal);
 
         private static readonly FrozenDictionary<string, SyntaxKind>.AlternateLookup<ReadOnlySpan<char>> KeywordSpanLookup =
@@ -170,6 +171,8 @@ namespace ProLang.Syntax
                     return ",";
                 case SyntaxKind.DotToken:
                     return ".";
+                case SyntaxKind.DotDotToken:
+                    return "..";
                 case SyntaxKind.IfKeyword:
                     return "if";
                 case SyntaxKind.ElIfKeyword:
@@ -206,6 +209,8 @@ namespace ProLang.Syntax
                     return "enum";
                 case SyntaxKind.GlobalKeyword:
                     return "global";
+                case SyntaxKind.MutKeyword:
+                    return "mut";
                 default:
                     return null;
             }

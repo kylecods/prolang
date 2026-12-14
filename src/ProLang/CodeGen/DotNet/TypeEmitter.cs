@@ -36,6 +36,8 @@ namespace ProLang.CodeGen.DotNet
 
         private readonly ReferenceResolver _references;
 
+        private TypeReference? _sliceType;
+
         /// <summary>
         /// Emitted struct definitions, keyed by name.
         /// </summary>
@@ -211,6 +213,18 @@ namespace ProLang.CodeGen.DotNet
                     // The type is not in the loaded reference set — the value still behaves as `any`
                     // does, which is what it was typed as before DotNetTypeSymbol existed.
                     ?? _references.GetRequiredType("System.Object");
+            }
+
+            if (type is FixedArrayTypeSymbol fixedArray)
+            {
+                return new ArrayType(GetReference(fixedArray.ElementType));
+            }
+
+            if (type is SliceTypeSymbol slice)
+            {
+                TypeReference sliceOpenType = _sliceType ??= _references.GetRequiredType(RuntimeLibrary.Slice);
+
+                return sliceOpenType.MakeGenericInstanceType(GetReference(slice.ElementType));
             }
 
             if (type.TypeArguments.Length > 0)

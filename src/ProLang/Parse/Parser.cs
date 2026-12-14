@@ -414,10 +414,52 @@ namespace ProLang.Parse
         private ExpressionSyntax ParseArrayLiteral()
         {
             SyntaxToken leftBracket = Match(SyntaxKind.LeftBracketToken);
-            SeparatedSyntaxList<ExpressionSyntax> elements = ParseArrayElements();
+
+            if (Current.Kind == SyntaxKind.RightBracketToken)
+            {
+                SyntaxToken emptyRightBracket = Match(SyntaxKind.RightBracketToken);
+                return new ArrayExpressionSyntax(
+                    _syntaxTree,
+                    leftBracket,
+                    new SeparatedSyntaxList<ExpressionSyntax>(ImmutableArray<SyntaxNode>.Empty),
+                    emptyRightBracket);
+            }
+
+            ExpressionSyntax first = ParseExpression();
+
+            // Repeat initializer: `[value; count]`
+            if (Current.Kind == SyntaxKind.SemiColonToken)
+            {
+                SyntaxToken semiColon = Match(SyntaxKind.SemiColonToken);
+                ExpressionSyntax count = ParseExpression();
+                SyntaxToken repeatRightBracket = Match(SyntaxKind.RightBracketToken);
+
+                return new ArrayRepeatExpressionSyntax(_syntaxTree, leftBracket, first, semiColon, count, repeatRightBracket);
+            }
+
+            ImmutableArray<SyntaxNode>.Builder nodesAndSeparators = ImmutableArray.CreateBuilder<SyntaxNode>();
+            nodesAndSeparators.Add(first);
+
+            while (Current.Kind == SyntaxKind.CommaToken)
+            {
+                SyntaxToken comma = Match(SyntaxKind.CommaToken);
+                nodesAndSeparators.Add(comma);
+
+                if (Current.Kind == SyntaxKind.RightBracketToken || Current.Kind == SyntaxKind.EofToken)
+                {
+                    break;
+                }
+
+                nodesAndSeparators.Add(ParseExpression());
+            }
+
             SyntaxToken rightBracket = Match(SyntaxKind.RightBracketToken);
 
-            return new ArrayExpressionSyntax(_syntaxTree, leftBracket, elements, rightBracket);
+            return new ArrayExpressionSyntax(
+                _syntaxTree,
+                leftBracket,
+                new SeparatedSyntaxList<ExpressionSyntax>(nodesAndSeparators.ToImmutable()),
+                rightBracket);
         }
 
         private TypeSyntax ParseArraySuffix(TypeSyntax baseType)
@@ -1207,9 +1249,30 @@ namespace ProLang.Parse
                 if (Current.Kind == SyntaxKind.LeftBracketToken)
                 {
                     SyntaxToken leftBracket = Match(SyntaxKind.LeftBracketToken);
-                    ExpressionSyntax index = ParseExpression();
-                    SyntaxToken rightBracket = Match(SyntaxKind.RightBracketToken);
-                    expression = new IndexExpressionSyntax(_syntaxTree, expression, leftBracket, index, rightBracket);
+
+                    if (Current.Kind == SyntaxKind.DotDotToken)
+                    {
+                        SyntaxToken dotDot = Match(SyntaxKind.DotDotToken);
+                        ExpressionSyntax? end = Current.Kind != SyntaxKind.RightBracketToken ? ParseExpression() : null;
+                        SyntaxToken rightBracket = Match(SyntaxKind.RightBracketToken);
+                        expression = new SliceExpressionSyntax(_syntaxTree, expression, leftBracket, null, dotDot, end, rightBracket);
+                    }
+                    else
+                    {
+                        ExpressionSyntax indexOrStart = ParseExpression();
+                        if (Current.Kind == SyntaxKind.DotDotToken)
+                        {
+                            SyntaxToken dotDot = Match(SyntaxKind.DotDotToken);
+                            ExpressionSyntax? end = Current.Kind != SyntaxKind.RightBracketToken ? ParseExpression() : null;
+                            SyntaxToken rightBracket = Match(SyntaxKind.RightBracketToken);
+                            expression = new SliceExpressionSyntax(_syntaxTree, expression, leftBracket, indexOrStart, dotDot, end, rightBracket);
+                        }
+                        else
+                        {
+                            SyntaxToken rightBracket = Match(SyntaxKind.RightBracketToken);
+                            expression = new IndexExpressionSyntax(_syntaxTree, expression, leftBracket, indexOrStart, rightBracket);
+                        }
+                    }
                 }
                 else if (Current.Kind == SyntaxKind.MinusGreaterThanToken && Peek(1).Kind == SyntaxKind.IdentifierToken)
                 {
@@ -1510,6 +1573,35 @@ namespace ProLang.Parse
             if (Current.Kind == SyntaxKind.FunctionKeyword)
             {
                 return ParseFunctionType();
+            }
+
+            if (Current.Kind == SyntaxKind.MutKeyword)
+            {
+                SyntaxToken mutKeyword = Match(SyntaxKind.MutKeyword);
+                SyntaxToken openBracket = Match(SyntaxKind.LeftBracketToken);
+                TypeSyntax elementType = ParseTypeSyntax();
+                SyntaxToken closeBracket = Match(SyntaxKind.RightBracketToken);
+
+                return new SliceTypeSyntax(_syntaxTree, mutKeyword, openBracket, elementType, closeBracket);
+            }
+
+            if (Current.Kind == SyntaxKind.LeftBracketToken)
+            {
+                SyntaxToken openBracket = Match(SyntaxKind.LeftBracketToken);
+                TypeSyntax elementType = ParseTypeSyntax();
+
+                if (Current.Kind == SyntaxKind.SemiColonToken)
+                {
+                    SyntaxToken semiColon = Match(SyntaxKind.SemiColonToken);
+                    ExpressionSyntax lengthExpression = ParseExpression();
+                    SyntaxToken closeBracket = Match(SyntaxKind.RightBracketToken);
+
+                    return new FixedArrayTypeSyntax(_syntaxTree, openBracket, elementType, semiColon, lengthExpression, closeBracket);
+                }
+
+                SyntaxToken sliceCloseBracket = Match(SyntaxKind.RightBracketToken);
+
+                return new SliceTypeSyntax(_syntaxTree, null, openBracket, elementType, sliceCloseBracket);
             }
 
             SyntaxToken identifier = Match(SyntaxKind.IdentifierToken);

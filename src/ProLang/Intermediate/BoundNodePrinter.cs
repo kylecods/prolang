@@ -112,6 +112,16 @@ namespace ProLang.Intermediate
                 case BoundNodeKind.BoundArrayNewExpression:
                     writer.WritePunctuation($"array_new({((BoundArrayNewExpression)node).ElementType})");
                     break;
+                case BoundNodeKind.BoundArrayRepeatExpression:
+                    WriteArrayRepeatExpression((BoundArrayRepeatExpression)node, writer);
+                    break;
+                case BoundNodeKind.BoundSliceExpression:
+                    WriteSliceExpression((BoundSliceExpression)node, writer);
+                    break;
+                case BoundNodeKind.BoundLengthExpression:
+                    ((BoundLengthExpression)node).Target.WriteTo(writer);
+                    writer.WritePunctuation(".len");
+                    break;
                 default:
                     throw new Exception($"Unexpected node {node.Kind}");
             }
@@ -138,6 +148,25 @@ namespace ProLang.Intermediate
 
                 element.WriteTo(writer);
             }
+            writer.WritePunctuation("]");
+        }
+
+        private static void WriteArrayRepeatExpression(BoundArrayRepeatExpression node, IndentedTextWriter writer)
+        {
+            writer.WritePunctuation("[");
+            node.Value.WriteTo(writer);
+            writer.WritePunctuation("; ");
+            writer.WriteNumber(node.Count.ToString());
+            writer.WritePunctuation("]");
+        }
+
+        private static void WriteSliceExpression(BoundSliceExpression node, IndentedTextWriter writer)
+        {
+            node.Target.WriteTo(writer);
+            writer.WritePunctuation("[");
+            node.Start?.WriteTo(writer);
+            writer.WritePunctuation("..");
+            node.End?.WriteTo(writer);
             writer.WritePunctuation("]");
         }
 

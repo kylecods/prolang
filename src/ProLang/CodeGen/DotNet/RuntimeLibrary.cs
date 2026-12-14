@@ -36,6 +36,9 @@ namespace ProLang.CodeGen.DotNet
 
         public const string PspOps = "ProLang.Runtime.PspOps";
 
+        /// <summary>Metadata full name of the generic slice type backing <c>[T]</c> and <c>mut [T]</c>.</summary>
+        public const string Slice = "ProLang.Runtime.Slice`1";
+
         /// <summary>Metadata full name of the string operations type.</summary>
         public const string StringOps = "ProLang.Runtime.StringOps";
 

@@ -366,9 +366,17 @@ namespace ProLang.Compiler
             scope.IL.Emit(OpCodes.Newarr, elementTypeRef);
         }
 
+        private void EmitArrayRepeatExpression(MethodBodyScope scope, BoundArrayRepeatExpression node)
+        {
+            EmitExpression(scope, node.Value);
+            scope.IL.Emit(OpCodes.Ldc_I4, node.Count);
+            MethodReference repeatMethod = GetSliceMethod(node.FixedType.ElementType, "Repeat", 2);
+            scope.IL.Emit(OpCodes.Call, repeatMethod);
+        }
+
         private void EmitAssignmentExpression(MethodBodyScope scope, BoundAssignmentExpression node)
         {
-            EmitExpression(scope, node.Expression);
+            EmitExpressionForDestination(scope, node.Expression, node.Variable.Type);
             scope.IL.Emit(OpCodes.Dup);
 
             if (node.Variable is ParameterSymbol parameter)
@@ -550,9 +558,13 @@ namespace ProLang.Compiler
                 return;
             }
 
-            foreach (BoundExpression argument in node.Arguments)
+            for (int i = 0; i < node.Arguments.Length; i++)
             {
-                EmitExpression(scope, argument);
+                BoundExpression argument = node.Arguments[i];
+                TypeSymbol destType = i < node.Function.Parameters.Length
+                    ? node.Function.Parameters[i].Type
+                    : argument.Type;
+                EmitExpressionForDestination(scope, argument, destType);
             }
 
             if (IntrinsicRegistry.TryGet(node.Function, out Intrinsic? intrinsic))
@@ -624,6 +636,17 @@ namespace ProLang.Compiler
 
             TypeSymbol fromType = node.Expression.Type;
             TypeSymbol toType = node.Type;
+
+            if (toType is SliceTypeSymbol sliceTo)
+            {
+                if (fromType is FixedArrayTypeSymbol || fromType.Name == "array")
+                {
+                    MethodReference fromArray = GetSliceMethod(sliceTo.ElementType, "FromArray", 1);
+                    scope.IL.Emit(OpCodes.Call, fromArray);
+                }
+
+                return;
+            }
 
             if (toType == TypeSymbol.String)
             {
@@ -711,6 +734,15 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundArrayExpression:
                     EmitArrayExpression(scope, (BoundArrayExpression)node);
                     break;
+                case BoundNodeKind.BoundArrayRepeatExpression:
+                    EmitArrayRepeatExpression(scope, (BoundArrayRepeatExpression)node);
+                    break;
+                case BoundNodeKind.BoundSliceExpression:
+                    EmitSliceExpression(scope, (BoundSliceExpression)node);
+                    break;
+                case BoundNodeKind.BoundLengthExpression:
+                    EmitLengthExpression(scope, (BoundLengthExpression)node);
+                    break;
                 case BoundNodeKind.BoundMapExpression:
                     EmitMapExpression(scope, (BoundMapExpression)node);
                     break;
@@ -797,7 +829,7 @@ namespace ProLang.Compiler
                 return;
             }
 
-            EmitExpression(scope, node.Value);
+            EmitExpressionForDestination(scope, node.Value, node.Field.Type);
 
             // The assignment is an expression, so the assigned value has to be left behind. It is
             // stashed rather than duplicated under the address, because stfld wants the value on
@@ -987,14 +1019,26 @@ namespace ProLang.Compiler
 
         private void EmitIndexAssignmentExpression(MethodBodyScope scope, BoundIndexAssignmentExpression node)
         {
-            if (node.LHS.Type.Name == "array")
+            if (node.LHS.Type is SliceTypeSymbol sliceType)
             {
-                TypeReference elementTypeRef = node.LHS.Type.TypeArguments.Length > 0
-                    ? GetTypeReference(node.LHS.Type.TypeArguments[0])
-                    : GetCachedType("System.Object");
                 EmitExpression(scope, node.LHS);
                 EmitExpression(scope, node.Index);
-                EmitExpression(scope, node.RHS);
+                EmitExpressionForDestination(scope, node.RHS, sliceType.ElementType);
+                MethodReference setMethod = GetSliceMethod(sliceType.ElementType, "Set", 3);
+                scope.IL.Emit(OpCodes.Call, setMethod);
+                scope.IL.Emit(OpCodes.Ldnull);
+                return;
+            }
+
+            if (node.LHS.Type is FixedArrayTypeSymbol || node.LHS.Type.Name == "array")
+            {
+                TypeSymbol elementSymbol = node.LHS.Type is FixedArrayTypeSymbol fa
+                    ? fa.ElementType
+                    : (node.LHS.Type.TypeArguments.Length > 0 ? node.LHS.Type.TypeArguments[0] : TypeSymbol.Any);
+                TypeReference elementTypeRef = GetTypeReference(elementSymbol);
+                EmitExpression(scope, node.LHS);
+                EmitExpression(scope, node.Index);
+                EmitExpressionForDestination(scope, node.RHS, elementSymbol);
                 EmitStelemForType(scope, elementTypeRef);
                 // stelem is void; push null as dummy return value
                 scope.IL.Emit(OpCodes.Ldnull);
@@ -1016,7 +1060,14 @@ namespace ProLang.Compiler
             EmitExpression(scope, node.Expression);
             EmitExpression(scope, node.Index);
 
-            if (node.Expression.Type.Name == "array")
+            if (node.Expression.Type is SliceTypeSymbol sliceType)
+            {
+                MethodReference getMethod = GetSliceMethod(sliceType.ElementType, "Get", 2);
+                scope.IL.Emit(OpCodes.Call, getMethod);
+                return;
+            }
+
+            if (node.Expression.Type is FixedArrayTypeSymbol || node.Expression.Type.Name == "array")
             {
                 TypeReference elementTypeRef = node.Expression.Type.TypeArguments.Length > 0
                     ? GetTypeReference(node.Expression.Type.TypeArguments[0])
@@ -1031,6 +1082,103 @@ namespace ProLang.Compiler
             }
         }
 
+        private void EmitLengthExpression(MethodBodyScope scope, BoundLengthExpression node)
+        {
+            if (node.Target.Type is FixedArrayTypeSymbol fixedArray)
+            {
+                EmitExpression(scope, node.Target);
+                scope.IL.Emit(OpCodes.Pop);
+                scope.IL.Emit(OpCodes.Ldc_I4, fixedArray.Length);
+                return;
+            }
+
+            if (node.Target.Type is SliceTypeSymbol sliceType)
+            {
+                EmitExpression(scope, node.Target);
+                MethodReference getLen = GetSliceMethod(sliceType.ElementType, "GetLength", 1);
+                scope.IL.Emit(OpCodes.Call, getLen);
+                return;
+            }
+
+            EmitExpression(scope, node.Target);
+            scope.IL.Emit(OpCodes.Ldlen);
+            scope.IL.Emit(OpCodes.Conv_I4);
+        }
+
+        private void EmitSliceExpression(MethodBodyScope scope, BoundSliceExpression node)
+        {
+            EmitExpression(scope, node.Target);
+            TypeSymbol elem = node.SliceType.ElementType;
+
+            if (node.Target.Type is SliceTypeSymbol)
+            {
+                if (node.Start is null && node.End is null)
+                {
+                    return;
+                }
+
+                if (node.Start is not null && node.End is not null)
+                {
+                    EmitExpression(scope, node.Start);
+                    EmitExpression(scope, node.End);
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "SubSlice", 3));
+                }
+                else if (node.Start is not null)
+                {
+                    EmitExpression(scope, node.Start);
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "SubSliceFrom", 2));
+                }
+                else
+                {
+                    EmitExpression(scope, node.End!);
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "SubSliceTo", 2));
+                }
+
+                return;
+            }
+
+            if (node.Start is null && node.End is null)
+            {
+                scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "FromArray", 1));
+            }
+            else if (node.Start is not null && node.End is not null)
+            {
+                EmitExpression(scope, node.Start);
+                EmitExpression(scope, node.End);
+                scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "FromArrayRange", 3));
+            }
+            else if (node.Start is not null)
+            {
+                EmitExpression(scope, node.Start);
+                scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "FromArrayFrom", 2));
+            }
+            else
+            {
+                EmitExpression(scope, node.End!);
+                scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "FromArrayTo", 2));
+            }
+        }
+
+        private void EmitExpressionForDestination(MethodBodyScope scope, BoundExpression expr, TypeSymbol destinationType)
+        {
+            EmitExpression(scope, expr);
+
+            if (destinationType is FixedArrayTypeSymbol fixedDest
+                && expr is not (BoundArrayExpression or BoundArrayRepeatExpression))
+            {
+                scope.IL.Emit(OpCodes.Ldc_I4, fixedDest.Length);
+                MethodReference cloneMethod = GetSliceMethod(fixedDest.ElementType, "CloneFixed", 2);
+                scope.IL.Emit(OpCodes.Call, cloneMethod);
+            }
+        }
+
+        private MethodReference GetSliceMethod(TypeSymbol elementType, string methodName, int parameterCount)
+        {
+            TypeReference sliceInstanceType = GetTypeReference(new SliceTypeSymbol(elementType, false));
+
+            return GetGenericMethod(sliceInstanceType, methodName, parameterCount);
+        }
+
         /// <summary>
         /// Emits a call through a function value: push the delegate, push the arguments, then
         /// <c>Invoke</c>.
@@ -1039,9 +1187,13 @@ namespace ProLang.Compiler
         {
             EmitExpression(scope, node.Target);
 
-            foreach (BoundExpression argument in node.Arguments)
+            for (int i = 0; i < node.Arguments.Length; i++)
             {
-                EmitExpression(scope, argument);
+                BoundExpression argument = node.Arguments[i];
+                TypeSymbol destType = i < node.FunctionType.ParameterTypes.Length
+                    ? node.FunctionType.ParameterTypes[i]
+                    : argument.Type;
+                EmitExpressionForDestination(scope, argument, destType);
             }
 
             TypeReference delegateType = GetTypeReference(node.FunctionType);
@@ -1240,7 +1392,7 @@ namespace ProLang.Compiler
         {
             if (node.Expression is not null)
             {
-                EmitExpression(scope, node.Expression);
+                EmitExpressionForDestination(scope, node.Expression, node.Expression.Type);
             }
 
             scope.IL.Emit(OpCodes.Ret);
@@ -1395,7 +1547,7 @@ namespace ProLang.Compiler
 
                 int fieldIndex = structSymbol.Fields.IndexOf(field);
                 BoundExpression fieldValue = node.FieldValues[fieldIndex];
-                EmitExpression(scope, fieldValue);
+                EmitExpressionForDestination(scope, fieldValue, field.Type);
 
                 TypeReference fieldType = GetTypeReference(field.Type);
 
@@ -1517,7 +1669,7 @@ namespace ProLang.Compiler
             // initializer runs here, storing into the field rather than a local.
             if (node.Variable is GlobalVariableSymbol)
             {
-                EmitExpression(scope, node.Initializer);
+                EmitExpressionForDestination(scope, node.Initializer, node.Variable.Type);
                 scope.IL.Emit(OpCodes.Stsfld, MakeGlobalFieldReference(node.Variable));
                 return;
             }
@@ -1534,7 +1686,7 @@ namespace ProLang.Compiler
                 scope.IL.Emit(OpCodes.Initobj, typeReference);
             }
 
-            EmitExpression(scope, node.Initializer);
+            EmitExpressionForDestination(scope, node.Initializer, node.Variable.Type);
 
             if (node.Variable.Type == TypeSymbol.Any && typeReference.IsValueType)
             {
@@ -1829,7 +1981,7 @@ namespace ProLang.Compiler
 
                 // ldelema yields the address of the element in the array itself, so the write
                 // lands in the array rather than in a copy of the element.
-                case BoundIndexExpression index when index.Expression.Type.Name == "array":
+                case BoundIndexExpression index when index.Expression.Type is FixedArrayTypeSymbol || index.Expression.Type.Name == "array":
                     TypeReference elementType = index.Expression.Type.TypeArguments.Length > 0
                         ? GetTypeReference(index.Expression.Type.TypeArguments[0])
                         : GetCachedType("System.Object");
@@ -1837,6 +1989,12 @@ namespace ProLang.Compiler
                     EmitExpression(scope, index.Expression);
                     EmitExpression(scope, index.Index);
                     scope.IL.Emit(OpCodes.Ldelema, elementType);
+                    return true;
+
+                case BoundIndexExpression sliceIndex when sliceIndex.Expression.Type is SliceTypeSymbol sliceType:
+                    EmitExpression(scope, sliceIndex.Expression);
+                    EmitExpression(scope, sliceIndex.Index);
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(sliceType.ElementType, "GetRef", 2));
                     return true;
 
                 case BoundFieldAccessExpression field when field.Expression.Type is StructSymbol:

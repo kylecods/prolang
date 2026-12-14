@@ -329,8 +329,16 @@ namespace ProLang.Parse
                     _position++;
                     break;
                 case '.':
-                    _kind = SyntaxKind.DotToken;
                     _position++;
+                    if (Current == '.')
+                    {
+                        _position++;
+                        _kind = SyntaxKind.DotDotToken;
+                    }
+                    else
+                    {
+                        _kind = SyntaxKind.DotToken;
+                    }
                     break;
                 case '@':
                     _kind = SyntaxKind.AtToken;

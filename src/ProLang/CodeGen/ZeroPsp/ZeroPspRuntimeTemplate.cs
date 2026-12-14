@@ -271,6 +271,32 @@ namespace ProLang.CodeGen.ZeroPsp
                         return new T[size < 0 ? 0 : size];
                     }
 
+                    public static T[] CloneFixed<T>(T[]? source, int length)
+                    {
+                        T[] copy = new T[length];
+                        if (source is not null)
+                        {
+                            int count = source.Length < length ? source.Length : length;
+                            for (int i = 0; i < count; i++)
+                            {
+                                copy[i] = source[i];
+                            }
+                        }
+
+                        return copy;
+                    }
+
+                    public static T[] Repeat<T>(T value, int count)
+                    {
+                        T[] result = new T[count];
+                        for (int i = 0; i < count; i++)
+                        {
+                            result[i] = value;
+                        }
+
+                        return result;
+                    }
+
                     public static void Assert(bool condition, string? message)
                     {
                         if (condition)
@@ -938,6 +964,136 @@ namespace ProLang.CodeGen.ZeroPsp
                                 _ = IoFileMgrForUser.sceIoWrite(fd, ptr, count + 1);
                             }
                         }
+                    }
+
+                    #endregion
+                }
+
+                internal readonly struct PrlSlice<T>
+                {
+                    #region Fields
+
+                    private readonly T[]? _array;
+                    private readonly int _length;
+                    private readonly int _offset;
+
+                    #endregion
+
+                    #region Properties
+
+                    public int Length => _length;
+
+                    #endregion
+
+                    #region Constructors
+
+                    public PrlSlice(T[] array, int offset, int length)
+                    {
+                        _array = array;
+                        _offset = offset;
+                        _length = length;
+                    }
+
+                    #endregion
+
+                    #region Public Methods
+
+                    public static PrlSlice<T> FromArray(T[]? array)
+                    {
+                        if (array is null || array.Length == 0)
+                        {
+                            return default;
+                        }
+
+                        return new PrlSlice<T>(array, 0, array.Length);
+                    }
+
+                    public static PrlSlice<T> FromArrayFrom(T[]? array, int start)
+                    {
+                        return FromArrayRange(array, start, array is null ? 0 : array.Length);
+                    }
+
+                    public static PrlSlice<T> FromArrayRange(T[]? array, int start, int end)
+                    {
+                        int arrayLen = array is null ? 0 : array.Length;
+                        if (start < 0 || end < start || end > arrayLen)
+                        {
+                            throw new ArgumentOutOfRangeException();
+                        }
+
+                        int length = end - start;
+                        if (length == 0 || array is null)
+                        {
+                            return default;
+                        }
+
+                        return new PrlSlice<T>(array, start, length);
+                    }
+
+                    public static PrlSlice<T> FromArrayTo(T[]? array, int end)
+                    {
+                        return FromArrayRange(array, 0, end);
+                    }
+
+                    public static T Get(PrlSlice<T> slice, int index)
+                    {
+                        if ((uint)index >= (uint)slice._length || slice._array is null)
+                        {
+                            throw new IndexOutOfRangeException();
+                        }
+
+                        return slice._array[slice._offset + index];
+                    }
+
+                    public static int GetLength(PrlSlice<T> slice)
+                    {
+                        return slice._length;
+                    }
+
+                    public static ref T GetRef(PrlSlice<T> slice, int index)
+                    {
+                        if ((uint)index >= (uint)slice._length || slice._array is null)
+                        {
+                            throw new IndexOutOfRangeException();
+                        }
+
+                        return ref slice._array[slice._offset + index];
+                    }
+
+                    public static void Set(PrlSlice<T> slice, int index, T value)
+                    {
+                        if ((uint)index >= (uint)slice._length || slice._array is null)
+                        {
+                            throw new IndexOutOfRangeException();
+                        }
+
+                        slice._array[slice._offset + index] = value;
+                    }
+
+                    public static PrlSlice<T> SubSlice(PrlSlice<T> slice, int start, int end)
+                    {
+                        if (start < 0 || end < start || end > slice._length)
+                        {
+                            throw new ArgumentOutOfRangeException();
+                        }
+
+                        int length = end - start;
+                        if (length == 0 || slice._array is null)
+                        {
+                            return default;
+                        }
+
+                        return new PrlSlice<T>(slice._array, slice._offset + start, length);
+                    }
+
+                    public static PrlSlice<T> SubSliceFrom(PrlSlice<T> slice, int start)
+                    {
+                        return SubSlice(slice, start, slice._length);
+                    }
+
+                    public static PrlSlice<T> SubSliceTo(PrlSlice<T> slice, int end)
+                    {
+                        return SubSlice(slice, 0, end);
                     }
 
                     #endregion

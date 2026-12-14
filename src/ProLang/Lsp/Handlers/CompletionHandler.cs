@@ -284,6 +284,18 @@ namespace ProLang.Lsp.Handlers
                     BuiltInFunctions.StringIndexOf,
                 ]),
 
+                not null when type is FixedArrayTypeSymbol or SliceTypeSymbol =>
+                [
+                    new CompletionItem
+                    {
+                        Label = "len",
+                        Kind = Protocol.CompletionItemKind.Field,
+                        Detail = "int — number of elements",
+                        SortText = "1len",
+                    },
+                    .. IntrinsicMethods([BuiltInFunctions.ArrayLength]),
+                ],
+
                 not null when type.Name == "array" => IntrinsicMethods([BuiltInFunctions.ArrayLength]),
 
                 _ => [],

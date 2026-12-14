@@ -221,6 +221,29 @@ namespace ProLang.Symbols
 
         private static void WriteTypeTo(TypeSymbol symbol, TextWriter writer)
         {
+            if (symbol is FixedArrayTypeSymbol fixedArray)
+            {
+                writer.WritePunctuation("[");
+                WriteTypeTo(fixedArray.ElementType, writer);
+                writer.WritePunctuation("; ");
+                writer.WriteNumber(fixedArray.Length.ToString());
+                writer.WritePunctuation("]");
+                return;
+            }
+
+            if (symbol is SliceTypeSymbol slice)
+            {
+                if (slice.IsMutable)
+                {
+                    writer.WriteKeyword("mut ");
+                }
+
+                writer.WritePunctuation("[");
+                WriteTypeTo(slice.ElementType, writer);
+                writer.WritePunctuation("]");
+                return;
+            }
+
             writer.WriteIdentifier(symbol.Name);
 
             // array<int> used to print as "array". The name alone is not the type.

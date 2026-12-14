@@ -373,10 +373,14 @@ namespace ProLang.Intermediate
                     return BindCallExpression((CallExpressionSyntax)syntax, expectedType);
                 case SyntaxKind.ArrayExpression:
                     return BindArrayExpression((ArrayExpressionSyntax)syntax, expectedType);
+                case SyntaxKind.ArrayRepeatExpression:
+                    return BindArrayRepeatExpression((ArrayRepeatExpressionSyntax)syntax, expectedType);
                 case SyntaxKind.MapExpression:
                     return BindMapExpression((MapExpressionSyntax)syntax, expectedType);
                 case SyntaxKind.IndexExpression:
                     return BindIndexExpression((IndexExpressionSyntax)syntax);
+                case SyntaxKind.SliceExpression:
+                    return BindSliceExpression((SliceExpressionSyntax)syntax);
                 case SyntaxKind.MethodCallExpression:
                     return BindMethodCallExpression((MethodCallExpressionSyntax)syntax);
                 case SyntaxKind.ArrowCallExpression:
@@ -545,23 +549,114 @@ namespace ProLang.Intermediate
 
         private BoundExpression BindArrayExpression(ArrayExpressionSyntax syntax, TypeSymbol? expectedType = null)
         {
-            TypeSymbol elementType = TypeSymbol.Any;
+            if (expectedType is FixedArrayTypeSymbol expectedFixed)
+            {
+                if (syntax.Elements.Count != expectedFixed.Length)
+                {
+                    _diagnostics.ReportFixedArrayLengthMismatch(syntax.Location, expectedFixed, expectedFixed.Length, syntax.Elements.Count);
+                }
+
+                ImmutableArray<BoundExpression>.Builder fixedElements = ImmutableArray.CreateBuilder<BoundExpression>(syntax.Elements.Count);
+                foreach (ExpressionSyntax element in syntax.Elements)
+                {
+                    BoundExpression boundElement = BindExpression(element, expectedFixed.ElementType);
+                    fixedElements.Add(BindConversion(element.Location, boundElement, expectedFixed.ElementType));
+                }
+
+                return new BoundArrayExpression(fixedElements.ToImmutable(), expectedFixed);
+            }
+
+            if (expectedType is SliceTypeSymbol expectedSlice)
+            {
+                ImmutableArray<BoundExpression>.Builder sliceElements = ImmutableArray.CreateBuilder<BoundExpression>(syntax.Elements.Count);
+                foreach (ExpressionSyntax element in syntax.Elements)
+                {
+                    BoundExpression boundElement = BindExpression(element, expectedSlice.ElementType);
+                    sliceElements.Add(BindConversion(element.Location, boundElement, expectedSlice.ElementType));
+                }
+
+                FixedArrayTypeSymbol backingFixed = new FixedArrayTypeSymbol(expectedSlice.ElementType, sliceElements.Count);
+
+                return new BoundArrayExpression(sliceElements.ToImmutable(), backingFixed);
+            }
+
             if (expectedType is not null && expectedType.Name == "array" && expectedType.TypeArguments.Length == 1)
             {
-                elementType = expectedType.TypeArguments[0];
+                TypeSymbol legacyElementType = expectedType.TypeArguments[0];
+                ImmutableArray<BoundExpression>.Builder legacyElements = ImmutableArray.CreateBuilder<BoundExpression>(syntax.Elements.Count);
+                foreach (ExpressionSyntax element in syntax.Elements)
+                {
+                    BoundExpression boundElement = BindExpression(element, legacyElementType);
+                    legacyElements.Add(BindConversion(element.Location, boundElement, legacyElementType));
+                }
+
+                return new BoundArrayExpression(legacyElements.ToImmutable(), TypeSymbol.Array.WithArgs(legacyElementType));
             }
 
-            ImmutableArray<BoundExpression>.Builder boundElements = ImmutableArray.CreateBuilder<BoundExpression>();
-            foreach (ExpressionSyntax element in syntax.Elements)
+            if (syntax.Elements.Count == 0)
             {
-                BoundExpression boundElement = BindExpression(element);
-                BoundExpression convertedElement = BindConversion(element.Location, boundElement, elementType);
-                boundElements.Add(convertedElement);
+                _diagnostics.ReportCannotInferEmptyArrayElementType(syntax.Location);
+
+                return new BoundErrorExpression();
             }
 
-            TypeSymbol resultType = TypeSymbol.Array.WithArgs(elementType);
+            ImmutableArray<BoundExpression>.Builder inferredElements = ImmutableArray.CreateBuilder<BoundExpression>(syntax.Elements.Count);
+            BoundExpression first = BindExpression(syntax.Elements[0]);
+            TypeSymbol inferredElementType = first.Type == TypeSymbol.Error ? TypeSymbol.Error : first.Type;
+            inferredElements.Add(first);
 
-            return new BoundArrayExpression(boundElements.ToImmutable(), resultType);
+            for (int i = 1; i < syntax.Elements.Count; i++)
+            {
+                ExpressionSyntax element = syntax.Elements[i];
+                BoundExpression boundElement = BindExpression(element, inferredElementType);
+                inferredElements.Add(BindConversion(element.Location, boundElement, inferredElementType));
+            }
+
+            FixedArrayTypeSymbol inferredFixed = new FixedArrayTypeSymbol(inferredElementType, inferredElements.Count);
+
+            return new BoundArrayExpression(inferredElements.ToImmutable(), inferredFixed);
+        }
+
+        private BoundExpression BindArrayRepeatExpression(ArrayRepeatExpressionSyntax syntax, TypeSymbol? expectedType = null)
+        {
+            (object? countObj, TypeSymbol countType) = EvaluateAttributeConstant(syntax.CountExpression);
+            if (countObj is not int count || count < 0)
+            {
+                if (countType != TypeSymbol.Error)
+                {
+                    _diagnostics.ReportFixedArrayLengthMustBeNonNegativeConstant(syntax.CountExpression.Location);
+                }
+
+                return new BoundErrorExpression();
+            }
+
+            TypeSymbol? expectedElemType = expectedType switch
+            {
+                FixedArrayTypeSymbol fa => fa.ElementType,
+                SliceTypeSymbol sl => sl.ElementType,
+                _ => null,
+            };
+
+            BoundExpression boundValue = expectedElemType is not null
+                ? BindExpression(syntax.ValueExpression, expectedElemType)
+                : BindExpression(syntax.ValueExpression);
+            TypeSymbol elementType = expectedElemType ?? boundValue.Type;
+
+            if (expectedElemType is not null)
+            {
+                boundValue = BindConversion(syntax.ValueExpression.Location, boundValue, expectedElemType);
+            }
+
+            if (expectedType is FixedArrayTypeSymbol expectedFixed && count != expectedFixed.Length)
+            {
+                _diagnostics.ReportFixedArrayLengthMismatch(syntax.Location, expectedFixed, expectedFixed.Length, count);
+
+                return new BoundArrayRepeatExpression(boundValue, count, expectedFixed);
+            }
+
+            FixedArrayTypeSymbol fixedType = new FixedArrayTypeSymbol(elementType, count);
+
+            return new BoundArrayRepeatExpression(boundValue, count, fixedType);
         }
 
         /// <summary>
@@ -747,6 +842,12 @@ namespace ProLang.Intermediate
             }
             else if (boundLhs is BoundIndexExpression indexExpression)
             {
+                if (indexExpression.Expression.Type is SliceTypeSymbol { IsMutable: false } readOnlySlice)
+                {
+                    _diagnostics.ReportCannotMutateReadOnlySlice(syntax.Left.Location, readOnlySlice);
+                    return new BoundErrorExpression();
+                }
+
                 BoundExpression expression = indexExpression.Expression;
                 BoundExpression index = indexExpression.Index;
                 TypeSymbol valueType = indexExpression.Type;
@@ -756,6 +857,12 @@ namespace ProLang.Intermediate
             }
             else if (boundLhs is BoundFieldAccessExpression fieldAccess)
             {
+                if (IsThroughReadOnlySlice(fieldAccess.Expression, out SliceTypeSymbol? readOnlySlice))
+                {
+                    _diagnostics.ReportCannotMutateReadOnlySlice(syntax.Left.Location, readOnlySlice!);
+                    return new BoundErrorExpression();
+                }
+
                 BoundExpression value = BindConversion(syntax.Right.Location, boundRhs, fieldAccess.Field.Type);
                 return new BoundFieldAssignmentExpression(fieldAccess.Expression, fieldAccess.FieldName, fieldAccess.Field, value);
             }
@@ -1379,6 +1486,12 @@ namespace ProLang.Intermediate
 
             string fieldName = syntax.FieldName.Text;
 
+            if (string.Equals(fieldName, "len", StringComparison.Ordinal)
+                && (expression.Type is FixedArrayTypeSymbol or SliceTypeSymbol || expression.Type.Name == "array"))
+            {
+                return new BoundLengthExpression(expression);
+            }
+
             // If the expression type is already a StructSymbol (e.g., a concrete generic instantiation),
             // use it directly without going through the scope name lookup.
             StructSymbol? structType;
@@ -1751,9 +1864,24 @@ namespace ProLang.Intermediate
             BoundExpression expression = BindExpression(syntax.Expression);
             BoundExpression index = BindExpression(syntax.Index);
 
+            if (expression.Type == TypeSymbol.Error)
+            {
+                return new BoundErrorExpression();
+            }
+
             TypeSymbol resultType = TypeSymbol.Any;
 
-            if (expression.Type.Name == "array")
+            if (expression.Type is FixedArrayTypeSymbol fixedArray)
+            {
+                index = BindConversion(syntax.Index.Location, index, TypeSymbol.Int);
+                resultType = fixedArray.ElementType;
+            }
+            else if (expression.Type is SliceTypeSymbol slice)
+            {
+                index = BindConversion(syntax.Index.Location, index, TypeSymbol.Int);
+                resultType = slice.ElementType;
+            }
+            else if (expression.Type.Name == "array")
             {
                 index = BindConversion(syntax.Index.Location, index, TypeSymbol.Int);
                 if (expression.Type.TypeArguments.Length == 1)
@@ -1773,6 +1901,57 @@ namespace ProLang.Intermediate
             }
 
             return new BoundIndexExpression(expression, index, resultType);
+        }
+
+        private BoundExpression BindSliceExpression(SliceExpressionSyntax syntax)
+        {
+            BoundExpression target = BindExpression(syntax.Expression);
+            if (target.Type == TypeSymbol.Error)
+            {
+                return new BoundErrorExpression();
+            }
+
+            TypeSymbol elementType;
+            bool isMutable;
+
+            if (target.Type is FixedArrayTypeSymbol fixedArray)
+            {
+                elementType = fixedArray.ElementType;
+                isMutable = true;
+            }
+            else if (target.Type is SliceTypeSymbol slice)
+            {
+                elementType = slice.ElementType;
+                isMutable = slice.IsMutable;
+            }
+            else if (target.Type.Name == "array")
+            {
+                elementType = target.Type.TypeArguments.Length == 1 ? target.Type.TypeArguments[0] : TypeSymbol.Any;
+                isMutable = true;
+            }
+            else
+            {
+                _diagnostics.ReportCannotSliceType(syntax.Expression.Location, target.Type);
+                return new BoundErrorExpression();
+            }
+
+            BoundExpression? start = null;
+            if (syntax.StartExpression is not null)
+            {
+                BoundExpression boundStart = BindExpression(syntax.StartExpression, TypeSymbol.Int);
+                start = BindConversion(syntax.StartExpression.Location, boundStart, TypeSymbol.Int);
+            }
+
+            BoundExpression? end = null;
+            if (syntax.EndExpression is not null)
+            {
+                BoundExpression boundEnd = BindExpression(syntax.EndExpression, TypeSymbol.Int);
+                end = BindConversion(syntax.EndExpression.Location, boundEnd, TypeSymbol.Int);
+            }
+
+            SliceTypeSymbol resultType = new SliceTypeSymbol(elementType, isMutable);
+
+            return new BoundSliceExpression(target, start, end, resultType);
         }
 
         /// <summary>
@@ -1938,6 +2117,24 @@ namespace ProLang.Intermediate
                 if (instanceMethod is not null)
                 {
                     return BindDotNetInstanceCall(syntax, receiver, instanceMethod, syntax.Arguments);
+                }
+
+                _diagnostics.ReportUndefinedMethod(syntax.MethodName.Location, methodName, receiver.Type);
+                return new BoundErrorExpression();
+            }
+
+            // Handle Silk-style fixed array and slice `.length()`
+            if (receiver.Type is FixedArrayTypeSymbol or SliceTypeSymbol)
+            {
+                if (string.Equals(methodName, "length", StringComparison.Ordinal))
+                {
+                    if (syntax.Arguments.Count != 0)
+                    {
+                        _diagnostics.ReportWrongMethodArgumentCount(syntax.Location, methodName, 0, syntax.Arguments.Count);
+                        return new BoundErrorExpression();
+                    }
+
+                    return new BoundLengthExpression(receiver);
                 }
 
                 _diagnostics.ReportUndefinedMethod(syntax.MethodName.Location, methodName, receiver.Type);
@@ -2490,6 +2687,30 @@ namespace ProLang.Intermediate
                 return TypeSymbol.Array.WithArgs(elementType);
             }
 
+            if (syntax is FixedArrayTypeSyntax fixedArraySyntax)
+            {
+                TypeSymbol elementType = BindTypeSyntax(fixedArraySyntax.ElementType);
+                (object? lengthObj, TypeSymbol lengthType) = EvaluateAttributeConstant(fixedArraySyntax.LengthExpression);
+
+                if (lengthObj is not int length || length < 0)
+                {
+                    if (lengthType != TypeSymbol.Error)
+                    {
+                        _diagnostics.ReportFixedArrayLengthMustBeNonNegativeConstant(fixedArraySyntax.LengthExpression.Location);
+                    }
+
+                    return TypeSymbol.Error;
+                }
+
+                return new FixedArrayTypeSymbol(elementType, length);
+            }
+
+            if (syntax is SliceTypeSyntax sliceSyntax)
+            {
+                TypeSymbol elementType = BindTypeSyntax(sliceSyntax.ElementType);
+                return new SliceTypeSymbol(elementType, sliceSyntax.IsMutable);
+            }
+
             if (syntax is FunctionTypeSyntax functionSyntax)
             {
                 ImmutableArray<TypeSymbol>.Builder parameterTypes = ImmutableArray.CreateBuilder<TypeSymbol>();
@@ -2830,6 +3051,41 @@ namespace ProLang.Intermediate
         /// today; they exist because migrating the builtin array and string methods to <c>imp</c> blocks
         /// written in ProLang is the eventual plan, and this is where that lands.
         /// </remarks>
+        private static bool IsThroughReadOnlySlice(BoundExpression expression, out SliceTypeSymbol? readOnlySlice)
+        {
+            BoundExpression current = expression;
+            while (true)
+            {
+                // Reference-type (class) fields live on the heap independently of the slice view.
+                if (current.Type is StructSymbol { IsReferenceType: true })
+                {
+                    readOnlySlice = null;
+                    return false;
+                }
+
+                if (current is BoundIndexExpression indexExpr)
+                {
+                    if (indexExpr.Expression.Type is SliceTypeSymbol { IsMutable: false } slice)
+                    {
+                        readOnlySlice = slice;
+                        return true;
+                    }
+
+                    current = indexExpr.Expression;
+                    continue;
+                }
+
+                if (current is BoundFieldAccessExpression fieldExpr)
+                {
+                    current = fieldExpr.Expression;
+                    continue;
+                }
+
+                readOnlySlice = null;
+                return false;
+            }
+        }
+
         private static string? ImpKeyFor(TypeSymbol type) => type switch
         {
             StructSymbol { OriginalGeneric: { } template } => template.Name,
@@ -2976,10 +3232,15 @@ namespace ProLang.Intermediate
 
                 foreach (StructField field in symbol.Fields)
                 {
-                    // A class field is one reference of known size, exactly like an array field, so it
-                    // ends the chain rather than extending it. That is the whole point of `class Node {
-                    // next: Node }`.
-                    if (field.Type is not StructSymbol { IsReferenceType: false } fieldStruct)
+                    // Unwrap inline fixed arrays (`[A; 4]` embeds `A` by value), whereas slices (`[A]`),
+                    // classes, and legacy arrays hold references of finite size.
+                    TypeSymbol unwrappedFieldType = field.Type;
+                    while (unwrappedFieldType is FixedArrayTypeSymbol fixedField)
+                    {
+                        unwrappedFieldType = fixedField.ElementType;
+                    }
+
+                    if (unwrappedFieldType is not StructSymbol { IsReferenceType: false } fieldStruct)
                     {
                         continue;
                     }

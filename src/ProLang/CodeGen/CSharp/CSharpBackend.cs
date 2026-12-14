@@ -385,6 +385,16 @@ namespace ProLang.CodeGen.CSharp
             TypeSymbol from = node.Expression.Type;
             TypeSymbol to = node.Type;
 
+            if (to is SliceTypeSymbol sliceTo)
+            {
+                if (from is FixedArrayTypeSymbol || from.Name == "array")
+                {
+                    return $"ProLang.Runtime.Slice<{TypeName(sliceTo.ElementType)}>.FromArray({inner})";
+                }
+
+                return inner;
+            }
+
             if (to == TypeSymbol.String)
             {
                 return from == TypeSymbol.String ? inner : $"((object)({inner})).ToString()";
@@ -589,11 +599,22 @@ namespace ProLang.CodeGen.CSharp
                     $"new {TypeName(array.Type)} {{ {string.Join(", ", array.Elements.Select(Expression))} }}",
                 BoundArrayNewExpression arrayNew =>
                     $"new {TypeName(arrayNew.ElementType)}[{Expression(arrayNew.SizeExpression)}]",
+                BoundArrayRepeatExpression repeat =>
+                    $"ProLang.Runtime.Slice<{TypeName(repeat.FixedType.ElementType)}>.Repeat({Expression(repeat.Value)}, {repeat.Count})",
+                BoundLengthExpression length =>
+                    length.Target.Type is SliceTypeSymbol sliceLen
+                        ? $"ProLang.Runtime.Slice<{TypeName(sliceLen.ElementType)}>.GetLength({Expression(length.Target)})"
+                        : $"{Receiver(length.Target)}.Length",
+                BoundSliceExpression slice => SliceExpression(slice),
                 BoundMapExpression map => MapExpression(map),
                 BoundIndexExpression index =>
-                    $"{Expression(index.Expression)}[{Expression(index.Index)}]",
+                    index.Expression.Type is SliceTypeSymbol sliceIdx
+                        ? $"ProLang.Runtime.Slice<{TypeName(sliceIdx.ElementType)}>.Get({Expression(index.Expression)}, {Expression(index.Index)})"
+                        : $"{Expression(index.Expression)}[{Expression(index.Index)}]",
                 BoundIndexAssignmentExpression indexAssignment =>
-                    $"({Expression(indexAssignment.LHS)}[{Expression(indexAssignment.Index)}] = {Coerce(indexAssignment.RHS, ElementTypeOf(indexAssignment.LHS.Type))})",
+                    indexAssignment.LHS.Type is SliceTypeSymbol sliceSet
+                        ? $"ProLang.Runtime.Slice<{TypeName(sliceSet.ElementType)}>.Set({Expression(indexAssignment.LHS)}, {Expression(indexAssignment.Index)}, {Coerce(indexAssignment.RHS, sliceSet.ElementType)})"
+                        : $"({Expression(indexAssignment.LHS)}[{Expression(indexAssignment.Index)}] = {Coerce(indexAssignment.RHS, ElementTypeOf(indexAssignment.LHS.Type))})",
                 BoundFieldAccessExpression field =>
                     $"{Expression(field.Expression)}.{Identifier(field.FieldName)}",
                 BoundFieldAssignmentExpression fieldAssignment =>
@@ -797,6 +818,49 @@ namespace ProLang.CodeGen.CSharp
                 : rendered;
         }
 
+        private string SliceExpression(BoundSliceExpression node)
+        {
+            string elem = TypeName(node.SliceType.ElementType);
+            string target = Expression(node.Target);
+
+            if (node.Target.Type is SliceTypeSymbol)
+            {
+                if (node.Start is null && node.End is null)
+                {
+                    return target;
+                }
+
+                if (node.Start is not null && node.End is not null)
+                {
+                    return $"ProLang.Runtime.Slice<{elem}>.SubSlice({target}, {Expression(node.Start)}, {Expression(node.End)})";
+                }
+
+                if (node.Start is not null)
+                {
+                    return $"ProLang.Runtime.Slice<{elem}>.SubSliceFrom({target}, {Expression(node.Start)})";
+                }
+
+                return $"ProLang.Runtime.Slice<{elem}>.SubSliceTo({target}, {Expression(node.End!)})";
+            }
+
+            if (node.Start is null && node.End is null)
+            {
+                return $"ProLang.Runtime.Slice<{elem}>.FromArray({target})";
+            }
+
+            if (node.Start is not null && node.End is not null)
+            {
+                return $"ProLang.Runtime.Slice<{elem}>.FromArrayRange({target}, {Expression(node.Start)}, {Expression(node.End)})";
+            }
+
+            if (node.Start is not null)
+            {
+                return $"ProLang.Runtime.Slice<{elem}>.FromArrayFrom({target}, {Expression(node.Start)})";
+            }
+
+            return $"ProLang.Runtime.Slice<{elem}>.FromArrayTo({target}, {Expression(node.End!)})";
+        }
+
         private string StructCreation(BoundStructCreationExpression node)
         {
             IEnumerable<string> assignments = node.StructType.Fields
@@ -817,6 +881,16 @@ namespace ProLang.CodeGen.CSharp
             if (type is EnumSymbol)
             {
                 return "int";
+            }
+
+            if (type is FixedArrayTypeSymbol fixedArray)
+            {
+                return $"{TypeName(fixedArray.ElementType)}[]";
+            }
+
+            if (type is SliceTypeSymbol slice)
+            {
+                return $"ProLang.Runtime.Slice<{TypeName(slice.ElementType)}>";
             }
 
             // Function values become the same BCL delegates the .NET backend binds them to.

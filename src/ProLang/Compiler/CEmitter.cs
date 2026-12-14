@@ -209,6 +209,27 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundArrayNewExpression:
                     NoteArrayType(((BoundArrayNewExpression)expr).Type);
                     break;
+                case BoundNodeKind.BoundArrayRepeatExpression:
+                    BoundArrayRepeatExpression repeat = (BoundArrayRepeatExpression)expr;
+                    NoteArrayType(repeat.Type);
+                    CollectFromExpression(repeat.Value);
+                    break;
+                case BoundNodeKind.BoundSliceExpression:
+                    BoundSliceExpression slice = (BoundSliceExpression)expr;
+                    NoteArrayType(slice.Type);
+                    CollectFromExpression(slice.Target);
+                    if (slice.Start is not null)
+                    {
+                        CollectFromExpression(slice.Start);
+                    }
+                    if (slice.End is not null)
+                    {
+                        CollectFromExpression(slice.End);
+                    }
+                    break;
+                case BoundNodeKind.BoundLengthExpression:
+                    CollectFromExpression(((BoundLengthExpression)expr).Target);
+                    break;
                 case BoundNodeKind.BoundBinaryExpression:
                     BoundBinaryExpression b = (BoundBinaryExpression)expr;
                     CollectFromExpression(b.Left);
@@ -563,6 +584,42 @@ namespace ProLang.Compiler
             _sb.Append(")");
         }
 
+        private void EmitArrayRepeat(BoundArrayRepeatExpression expr)
+        {
+            string suffix = GetArraySuffix(expr.FixedType.ElementType);
+            int count = expr.Count;
+            _sb.Append($"({{ PrlArray_{suffix} _prl_rep = prl_array_new_{suffix}({count}); ");
+            _sb.Append($"{EmitTypeName(expr.FixedType.ElementType)} _prl_val = ");
+            EmitExpression(expr.Value);
+            _sb.Append($"; for (int32_t _prl_i = 0; _prl_i < {count}; _prl_i++) {{ _prl_rep.data[_prl_i] = _prl_val; }} _prl_rep; }})");
+        }
+
+        private void EmitSliceExpression(BoundSliceExpression expr)
+        {
+            string suffix = GetArraySuffix(expr.SliceType.ElementType);
+            _sb.Append($"({{ PrlArray_{suffix} _prl_src = ");
+            EmitExpression(expr.Target);
+            _sb.Append("; int32_t _prl_s = ");
+            if (expr.Start is not null)
+            {
+                EmitExpression(expr.Start);
+            }
+            else
+            {
+                _sb.Append("0");
+            }
+            _sb.Append("; int32_t _prl_e = ");
+            if (expr.End is not null)
+            {
+                EmitExpression(expr.End);
+            }
+            else
+            {
+                _sb.Append("_prl_src.len");
+            }
+            _sb.Append($"; (PrlArray_{suffix}){{ _prl_src.data + _prl_s, _prl_e - _prl_s }}; }})");
+        }
+
         private void EmitBinaryExpression(BoundBinaryExpression expr)
         {
             TypeSymbol leftType = expr.Left.Type;
@@ -821,6 +878,13 @@ namespace ProLang.Compiler
             TypeSymbol targetType = expr.Type;
             TypeSymbol sourceType = expr.Expression.Type;
 
+            if (targetType is SliceTypeSymbol)
+            {
+                // Fixed arrays, slices, and legacy arrays share the PrlArray_{suffix} fat-pointer layout in C99.
+                EmitExpression(expr.Expression);
+                return;
+            }
+
             if (targetType == TypeSymbol.String)
             {
                 EmitStringCoerce(expr.Expression);
@@ -915,6 +979,17 @@ namespace ProLang.Compiler
                     break;
                 case BoundNodeKind.BoundArrayExpression:
                     EmitArrayLiteral((BoundArrayExpression)expr);
+                    break;
+                case BoundNodeKind.BoundArrayRepeatExpression:
+                    EmitArrayRepeat((BoundArrayRepeatExpression)expr);
+                    break;
+                case BoundNodeKind.BoundSliceExpression:
+                    EmitSliceExpression((BoundSliceExpression)expr);
+                    break;
+                case BoundNodeKind.BoundLengthExpression:
+                    _sb.Append("(");
+                    EmitExpression(((BoundLengthExpression)expr).Target);
+                    _sb.Append(").len");
                     break;
                 case BoundNodeKind.BoundIndexExpression:
                     EmitIndexExpression((BoundIndexExpression)expr);
@@ -1398,6 +1473,16 @@ namespace ProLang.Compiler
                 return FunctionTypeName(functionType);
             }
 
+            if (type is FixedArrayTypeSymbol fixedType)
+            {
+                return $"PrlArray_{GetArraySuffix(fixedType.ElementType)}";
+            }
+
+            if (type is SliceTypeSymbol sliceType)
+            {
+                return $"PrlArray_{GetArraySuffix(sliceType.ElementType)}";
+            }
+
             if (type.Name == "array")
             {
                 TypeSymbol elem = type.TypeArguments.Length > 0 ? type.TypeArguments[0] : TypeSymbol.Int;
@@ -1615,6 +1700,22 @@ namespace ProLang.Compiler
 
         private void NoteArrayType(TypeSymbol type)
         {
+            if (type is FixedArrayTypeSymbol fixedArray)
+            {
+                string fixedSuffix = GetArraySuffix(fixedArray.ElementType);
+                _emittedArrayTypes[fixedSuffix] = fixedArray.ElementType;
+                NoteType(fixedArray.ElementType);
+                return;
+            }
+
+            if (type is SliceTypeSymbol slice)
+            {
+                string sliceSuffix = GetArraySuffix(slice.ElementType);
+                _emittedArrayTypes[sliceSuffix] = slice.ElementType;
+                NoteType(slice.ElementType);
+                return;
+            }
+
             if (type.Name != "array" || type.TypeArguments.IsEmpty)
             {
                 return;

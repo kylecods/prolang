@@ -32,12 +32,18 @@ namespace ProLang.Intermediate
                     return RewriteConversionExpression((BoundConversionExpression)node);
                 case BoundNodeKind.BoundArrayExpression:
                     return RewriteArrayExpression((BoundArrayExpression)node);
+                case BoundNodeKind.BoundArrayRepeatExpression:
+                    return RewriteArrayRepeatExpression((BoundArrayRepeatExpression)node);
                 case BoundNodeKind.BoundMapExpression:
                     return RewriteMapExpression((BoundMapExpression)node);
                 case BoundNodeKind.BoundIndexExpression:
                     return RewriteIndexExpression((BoundIndexExpression)node);
                 case BoundNodeKind.BoundIndexAssignmentExpression:
                     return RewriteIndexAssignmentExpression((BoundIndexAssignmentExpression)node);
+                case BoundNodeKind.BoundSliceExpression:
+                    return RewriteSliceExpression((BoundSliceExpression)node);
+                case BoundNodeKind.BoundLengthExpression:
+                    return RewriteLengthExpression((BoundLengthExpression)node);
                 case BoundNodeKind.BoundStructCreationExpression:
                     return RewriteStructCreationExpression((BoundStructCreationExpression)node);
                 case BoundNodeKind.BoundFieldAccessExpression:
@@ -93,6 +99,42 @@ namespace ProLang.Intermediate
         #endregion
 
         #region Protected Methods
+
+        protected virtual BoundExpression RewriteArrayRepeatExpression(BoundArrayRepeatExpression node)
+        {
+            BoundExpression value = RewriteExpression(node.Value);
+            if (value == node.Value)
+            {
+                return node;
+            }
+
+            return new BoundArrayRepeatExpression(value, node.Count, node.FixedType);
+        }
+
+        protected virtual BoundExpression RewriteLengthExpression(BoundLengthExpression node)
+        {
+            BoundExpression target = RewriteExpression(node.Target);
+            if (target == node.Target)
+            {
+                return node;
+            }
+
+            return new BoundLengthExpression(target);
+        }
+
+        protected virtual BoundExpression RewriteSliceExpression(BoundSliceExpression node)
+        {
+            BoundExpression target = RewriteExpression(node.Target);
+            BoundExpression? start = node.Start is null ? null : RewriteExpression(node.Start);
+            BoundExpression? end = node.End is null ? null : RewriteExpression(node.End);
+
+            if (target == node.Target && start == node.Start && end == node.End)
+            {
+                return node;
+            }
+
+            return new BoundSliceExpression(target, start, end, node.SliceType);
+        }
 
         protected virtual BoundExpression RewriteArrayExpression(BoundArrayExpression node)
         {

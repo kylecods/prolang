@@ -679,6 +679,25 @@ namespace ProLang.CodeGen.ZeroPsp
                     addType(arrayNew.ElementType);
                     CollectTypesFromExpression(arrayNew.SizeExpression, addType);
                     break;
+                case BoundArrayRepeatExpression repeat:
+                    addType(repeat.FixedType.ElementType);
+                    CollectTypesFromExpression(repeat.Value, addType);
+                    break;
+                case BoundSliceExpression slice:
+                    addType(slice.SliceType.ElementType);
+                    CollectTypesFromExpression(slice.Target, addType);
+                    if (slice.Start is not null)
+                    {
+                        CollectTypesFromExpression(slice.Start, addType);
+                    }
+                    if (slice.End is not null)
+                    {
+                        CollectTypesFromExpression(slice.End, addType);
+                    }
+                    break;
+                case BoundLengthExpression length:
+                    CollectTypesFromExpression(length.Target, addType);
+                    break;
                 case BoundIndexExpression index:
                     CollectTypesFromExpression(index.Expression, addType);
                     CollectTypesFromExpression(index.Index, addType);
@@ -797,6 +816,16 @@ namespace ProLang.CodeGen.ZeroPsp
         {
             TypeSymbol from = node.Expression.Type;
             TypeSymbol to = node.Type;
+
+            if (to is SliceTypeSymbol sliceTo)
+            {
+                if (from is FixedArrayTypeSymbol || from.Name == "array")
+                {
+                    return $"PrlSlice<{TypeName(sliceTo.ElementType)}>.FromArray({Expression(node.Expression)})";
+                }
+
+                return Expression(node.Expression);
+            }
 
             if (to == TypeSymbol.String)
             {
@@ -1128,10 +1157,21 @@ namespace ProLang.CodeGen.ZeroPsp
                 BoundArrayExpression array => ArrayExpression(array),
                 BoundArrayNewExpression arrayNew =>
                     $"ProLangZeroPspRuntime.ArrayNew<{TypeName(arrayNew.ElementType)}>({Coerce(arrayNew.SizeExpression, TypeSymbol.Int)})",
+                BoundArrayRepeatExpression repeat =>
+                    $"ProLangZeroPspRuntime.Repeat<{TypeName(repeat.FixedType.ElementType)}>({Coerce(repeat.Value, repeat.FixedType.ElementType)}, {repeat.Count})",
+                BoundLengthExpression length =>
+                    length.Target.Type is SliceTypeSymbol sliceLen
+                        ? $"PrlSlice<{TypeName(sliceLen.ElementType)}>.GetLength({Expression(length.Target)})"
+                        : $"ProLangZeroPspRuntime.ArrayLength({Expression(length.Target)})",
+                BoundSliceExpression slice => SliceExpression(slice),
                 BoundIndexExpression index =>
-                    $"{Receiver(index.Expression)}[{Coerce(index.Index, TypeSymbol.Int)}]",
+                    index.Expression.Type is SliceTypeSymbol sliceIdx
+                        ? $"PrlSlice<{TypeName(sliceIdx.ElementType)}>.Get({Expression(index.Expression)}, {Coerce(index.Index, TypeSymbol.Int)})"
+                        : $"{Receiver(index.Expression)}[{Coerce(index.Index, TypeSymbol.Int)}]",
                 BoundIndexAssignmentExpression indexAssignment =>
-                    $"({Receiver(indexAssignment.LHS)}[{Coerce(indexAssignment.Index, TypeSymbol.Int)}] = {Coerce(indexAssignment.RHS, ElementTypeOf(indexAssignment.LHS.Type))})",
+                    indexAssignment.LHS.Type is SliceTypeSymbol sliceSet
+                        ? $"PrlSlice<{TypeName(sliceSet.ElementType)}>.Set({Expression(indexAssignment.LHS)}, {Coerce(indexAssignment.Index, TypeSymbol.Int)}, {Coerce(indexAssignment.RHS, sliceSet.ElementType)})"
+                        : $"({Receiver(indexAssignment.LHS)}[{Coerce(indexAssignment.Index, TypeSymbol.Int)}] = {Coerce(indexAssignment.RHS, ElementTypeOf(indexAssignment.LHS.Type))})",
                 BoundFieldAccessExpression field =>
                     $"{Receiver(field.Expression)}.{Identifier(field.FieldName)}",
                 BoundFieldAssignmentExpression fieldAssignment =>
@@ -1143,6 +1183,49 @@ namespace ProLang.CodeGen.ZeroPsp
                 BoundIndirectCallExpression indirectCall => IndirectCall(indirectCall),
                 _ => Unsupported(node),
             };
+
+        private string SliceExpression(BoundSliceExpression node)
+        {
+            string elem = TypeName(node.SliceType.ElementType);
+            string target = Expression(node.Target);
+
+            if (node.Target.Type is SliceTypeSymbol)
+            {
+                if (node.Start is null && node.End is null)
+                {
+                    return target;
+                }
+
+                if (node.Start is not null && node.End is not null)
+                {
+                    return $"PrlSlice<{elem}>.SubSlice({target}, {Coerce(node.Start, TypeSymbol.Int)}, {Coerce(node.End, TypeSymbol.Int)})";
+                }
+
+                if (node.Start is not null)
+                {
+                    return $"PrlSlice<{elem}>.SubSliceFrom({target}, {Coerce(node.Start, TypeSymbol.Int)})";
+                }
+
+                return $"PrlSlice<{elem}>.SubSliceTo({target}, {Coerce(node.End!, TypeSymbol.Int)})";
+            }
+
+            if (node.Start is null && node.End is null)
+            {
+                return $"PrlSlice<{elem}>.FromArray({target})";
+            }
+
+            if (node.Start is not null && node.End is not null)
+            {
+                return $"PrlSlice<{elem}>.FromArrayRange({target}, {Coerce(node.Start, TypeSymbol.Int)}, {Coerce(node.End, TypeSymbol.Int)})";
+            }
+
+            if (node.Start is not null)
+            {
+                return $"PrlSlice<{elem}>.FromArrayFrom({target}, {Coerce(node.Start, TypeSymbol.Int)})";
+            }
+
+            return $"PrlSlice<{elem}>.FromArrayTo({target}, {Coerce(node.End!, TypeSymbol.Int)})";
+        }
 
         private FunctionSymbol? FindEntryFunction()
         {
@@ -1458,6 +1541,16 @@ namespace ProLang.CodeGen.ZeroPsp
                 return $"delegate*<{string.Join(", ", parts)}>";
             }
 
+            if (type is FixedArrayTypeSymbol fixedArray)
+            {
+                return $"{TypeName(fixedArray.ElementType)}[]";
+            }
+
+            if (type is SliceTypeSymbol slice)
+            {
+                return $"PrlSlice<{TypeName(slice.ElementType)}>";
+            }
+
             if (type.TypeArguments.Length > 0)
             {
                 return type.Name switch
@@ -1595,6 +1688,25 @@ namespace ProLang.CodeGen.ZeroPsp
                 case BoundArrayNewExpression arrayNew:
                     ValidateType(arrayNew.ElementType, reported);
                     ValidateExpression(arrayNew.SizeExpression, reported);
+                    break;
+                case BoundArrayRepeatExpression repeat:
+                    ValidateType(repeat.FixedType.ElementType, reported);
+                    ValidateExpression(repeat.Value, reported);
+                    break;
+                case BoundSliceExpression slice:
+                    ValidateType(slice.SliceType.ElementType, reported);
+                    ValidateExpression(slice.Target, reported);
+                    if (slice.Start is not null)
+                    {
+                        ValidateExpression(slice.Start, reported);
+                    }
+                    if (slice.End is not null)
+                    {
+                        ValidateExpression(slice.End, reported);
+                    }
+                    break;
+                case BoundLengthExpression length:
+                    ValidateExpression(length.Target, reported);
                     break;
                 case BoundMapExpression:
                     ReportOnce("The 'map<K, V>' type is not supported on the ZeroPsp target.", reported);

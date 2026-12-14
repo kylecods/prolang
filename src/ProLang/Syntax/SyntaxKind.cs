@@ -42,6 +42,7 @@ namespace ProLang.Syntax
         AmpersandAmpersandToken, // '&&'
         PipePipeToken, // '||'
         DotToken, // '.'
+        DotDotToken, // '..'
 
         EqualsEqualsToken,// '=='
         LessThanEqualToken,// '<='
@@ -85,6 +86,7 @@ namespace ProLang.Syntax
         AsKeyword,
         EnumKeyword,
         GlobalKeyword,
+        MutKeyword,
 
         //html keywords
         ScriptKeyword,
@@ -99,8 +101,10 @@ namespace ProLang.Syntax
         NameExpression,
         CallExpression,
         ArrayExpression,
+        ArrayRepeatExpression,
         MapExpression,
         IndexExpression,
+        SliceExpression,
         MethodCallExpression,
         ArrowCallExpression,
         ArrowAccessExpression,
@@ -137,6 +141,8 @@ namespace ProLang.Syntax
         NameType,
         GenericType,
         ArrayType,
+        FixedArrayType,
+        SliceType,
         FunctionType,
         Parameter,
         NamedArgument,

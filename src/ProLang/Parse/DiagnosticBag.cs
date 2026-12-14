@@ -186,6 +186,41 @@ namespace ProLang.Parse
             Report(location, message);
         }
 
+        public void ReportCannotInferEmptyArrayElementType(TextLocation location)
+        {
+            string message = "Cannot infer element type of empty array literal '[]'; specify an explicit type annotation.";
+
+            Report(location, message);
+        }
+
+        public void ReportCannotMutateReadOnlySlice(TextLocation location, TypeSymbol sliceType)
+        {
+            string message = $"Cannot assign to an element of read-only slice '{sliceType}'; use 'mut {sliceType}' for mutable access.";
+
+            Report(location, message);
+        }
+
+        public void ReportCannotSliceType(TextLocation location, TypeSymbol type)
+        {
+            string message = $"Cannot slice expression of type '{type}'; expected a fixed array '[T; N]', slice '[T]', or array.";
+
+            Report(location, message);
+        }
+
+        public void ReportFixedArrayLengthMismatch(TextLocation location, TypeSymbol expectedType, int expectedLength, int actualLength)
+        {
+            string message = $"Fixed array '{expectedType}' expects {expectedLength} element(s), but got {actualLength}.";
+
+            Report(location, message);
+        }
+
+        public void ReportFixedArrayLengthMustBeNonNegativeConstant(TextLocation location)
+        {
+            string message = "Fixed array length must be a non-negative compile-time integer constant.";
+
+            Report(location, message);
+        }
+
         public void ReportCannotConvert(TextLocation location, TypeSymbol fromType, TypeSymbol toType)
         {
             string message = $"Cannot convert type '{fromType}' to '{toType}'.";
