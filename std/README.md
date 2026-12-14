@@ -27,6 +27,10 @@ so an application's own modules and the library's never collide.
 | `collections/hashmap` | open-addressing `HashMap<K, V>` using `prolang_hash` / `prolang_equals` |
 | `collections/hashset` | open-addressing `HashSet<T>` using `prolang_hash` / `prolang_equals` |
 | `collections/bytebuf` | growable little-endian `ByteBuffer` for binary encoding/decoding |
+| `mips` | umbrella module for the pure-ProLang MIPS32r1 + PSP Allegrex + COP1 encoder, disassembler, and validator |
+| `mips/inst` | `MipsInst`, `MipsOpKind`, `MipsFormat`, ABI register names, and hex formatting helpers |
+| `mips/enc` | bit-exact MIPS32r1, PSP Allegrex (`ext`/`ins`/`rotr`/`seb`/`seh`/`wsbh`/`wsbw`/`bitrev`/`min`/`max`/`clz`/`clo`/`madd`/`msub`), and COP1 FPU encoder |
+| `mips/disasm` | two-layer MIPS/Allegrex disassembler (`mips_decode`, `mips_format_inst`, `mips_format_line`, `mips_disasm_bytes`, `mips_validate_stream`) |
 | `dynarray` | legacy growable array on `array<T>` (superseded by `collections/list`) |
 | `testing` | the test harness: a `TestRun` tally threaded through checks, failed by the `assert` builtin |
 | `winforms` | the Windows Forms shim, a C# assembly rather than prolang |

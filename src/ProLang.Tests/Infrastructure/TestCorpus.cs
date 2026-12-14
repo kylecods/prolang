@@ -83,6 +83,7 @@ namespace ProLang.Tests.Infrastructure
             new("examples/24-generics-and-hashing/generics_and_hashing.prl", CorpusKind.Runnable),
             new("examples/25-ffi-pointers-allegrex/ffi_pointers_allegrex.prl", CorpusKind.Runnable),
             new("examples/26-collections/collections_demo.prl", CorpusKind.Runnable),
+            new("examples/27-mips-disasm/mips_disasm_demo.prl", CorpusKind.Runnable),
             new("tests/cast-comprehensive.prl", CorpusKind.Runnable),
             new("tests/cast-expression.prl", CorpusKind.Runnable),
             new("tests/cast-simple.prl", CorpusKind.Runnable),
