@@ -1,0 +1,200 @@
+/*
+ * Self-hosted ProLang Stage-1 Compiler — ELF32-LE MIPS Object Writer (`compiler/elf_writer.prl`).
+ *
+ * Produces a standard little-endian ELF32 relocatable MIPS object (ET_REL, EM_MIPS = 8,
+ * EF_MIPS_ARCH_32R2 | EF_MIPS_ABI_O32) with `.text`, `.rel.text` (R_MIPS_26), `.shstrtab`,
+ * `.symtab`, `.strtab`, and `.sceNid.table` (PSP NID import records) using `ByteBuffer`.
+ */
+
+import "collections/bytebuf"
+import "collections/hashmap"
+import "mips_codegen.prl"
+
+func elf_add_str(tab: ByteBuffer, s: string) : uint32
+{
+    let off: uint32 = tab->len()
+    tab->push_ascii(s)
+    tab->push_u8(0)
+    return off
+}
+
+func elf_push_shdr(
+    buf: ByteBuffer,
+    sh_name: uint32,
+    sh_type: uint32,
+    sh_flags: uint32,
+    sh_addr: uint32,
+    sh_offset: uint32,
+    sh_size: uint32,
+    sh_link: uint32,
+    sh_info: uint32,
+    sh_addralign: uint32,
+    sh_entsize: uint32)
+{
+    buf->push_u32_le(sh_name)
+    buf->push_u32_le(sh_type)
+    buf->push_u32_le(sh_flags)
+    buf->push_u32_le(sh_addr)
+    buf->push_u32_le(sh_offset)
+    buf->push_u32_le(sh_size)
+    buf->push_u32_le(sh_link)
+    buf->push_u32_le(sh_info)
+    buf->push_u32_le(sh_addralign)
+    buf->push_u32_le(sh_entsize)
+}
+
+func sc_emit_elf32_mips(mips_out: ScMipsOutput) : ByteBuffer
+{
+    // 1. Build .shstrtab
+    let shstrtab: ByteBuffer = ByteBuffer->new()
+    shstrtab->push_u8(0)
+    let sh_name_text: uint32 = elf_add_str(shstrtab, ".text")
+    let sh_name_rel: uint32 = elf_add_str(shstrtab, ".rel.text")
+    let sh_name_shstr: uint32 = elf_add_str(shstrtab, ".shstrtab")
+    let sh_name_sym: uint32 = elf_add_str(shstrtab, ".symtab")
+    let sh_name_str: uint32 = elf_add_str(shstrtab, ".strtab")
+    let sh_name_nid: uint32 = elf_add_str(shstrtab, ".sceNid.table")
+
+    // 2. Build .strtab, .symtab, and .sceNid.table
+    let strtab: ByteBuffer = ByteBuffer->new()
+    strtab->push_u8(0)
+
+    let symtab: ByteBuffer = ByteBuffer->new()
+    // Symbol 0: STN_UNDEF (16 zero bytes)
+    symtab->push_zeros(16)
+
+    let nidtab: ByteBuffer = ByteBuffer->new()
+    let sym_index_map: HashMap<string, int> = HashMap<string, int>->new()
+
+    let si: int = 0
+    while (si < mips_out.symbols->len())
+    {
+        let sym: ScSymbolInfo = mips_out.symbols->get(si)
+        let sym_idx: int = si + 1
+        sym_index_map->set(sym.name, sym_idx)
+
+        let sym_name_off: uint32 = elf_add_str(strtab, sym.external_symbol)
+        let st_value: uint32 = sym.word_offset * 4
+        let st_size: uint32 = sym.byte_size
+        // STB_GLOBAL (1 << 4) | STT_FUNC (2) = 0x12
+        let st_info: uint8 = 0x12
+        let st_shndx: uint16 = 1 // .text
+        if (sym.is_extern && !sym.is_psp_import)
+        {
+            st_value = 0
+            st_size = 0
+            st_shndx = 0 // SHN_UNDEF
+        }
+
+        symtab->push_u32_le(sym_name_off)
+        symtab->push_u32_le(st_value)
+        symtab->push_u32_le(st_size)
+        symtab->push_u8(st_info)
+        symtab->push_u8(0)
+        symtab->push_u16_le(st_shndx)
+
+        if (sym.is_psp_import)
+        {
+            nidtab->push_u32_le(sym.nid)
+            nidtab->push_u32_le(st_value)
+        }
+
+        si = si + 1
+    }
+
+    // 3. Build .rel.text (Elf32_Rel = { u32 r_offset, u32 r_info })
+    let reltab: ByteBuffer = ByteBuffer->new()
+    let ri: int = 0
+    while (ri < mips_out.relocs->len())
+    {
+        let rel: ScRelocInfo = mips_out.relocs->get(ri)
+        let sym_idx: int = sym_index_map->get_or(rel.symbol_name, 0)
+        let r_info: uint32 = allegrex_ins(rel.reloc_type, sym_idx, 8, 24)
+        reltab->push_u32_le(rel.byte_offset)
+        reltab->push_u32_le(r_info)
+        ri = ri + 1
+    }
+
+    // 4. Assemble full ELF32-LE file
+    let elf: ByteBuffer = ByteBuffer->with_capacity(512)
+
+    // Elf32_Ehdr (52 bytes)
+    elf->push_u8(0x7F)
+    elf->push_ascii("ELF")
+    elf->push_u8(1)             // ELFCLASS32
+    elf->push_u8(1)             // ELFDATA2LSB
+    elf->push_u8(1)             // EV_CURRENT
+    elf->push_u8(0)             // ELFOSABI_NONE
+    elf->push_zeros(8)          // e_ident padding
+    elf->push_u16_le(1)         // e_type = ET_REL
+    elf->push_u16_le(8)         // e_machine = EM_MIPS
+    elf->push_u32_le(1)         // e_version = EV_CURRENT
+    elf->push_u32_le(0)         // e_entry (0 for ET_REL)
+    elf->push_u32_le(0)         // e_phoff
+    let shoff_patch: int = elf->len()
+    elf->push_u32_le(0)         // e_shoff (patched below)
+    // e_flags = EF_MIPS_ARCH_32R2 (0x70000000) | EF_MIPS_ABI_O32 (0x00001000) | EF_MIPS_NOREORDER (1)
+    elf->push_u32_le(0x70001001)
+    elf->push_u16_le(52)        // e_ehsize
+    elf->push_u16_le(0)         // e_phentsize
+    elf->push_u16_le(0)         // e_phnum
+    elf->push_u16_le(40)        // e_shentsize
+    elf->push_u16_le(7)         // e_shnum (NULL + 6 sections)
+    elf->push_u16_le(3)         // e_shstrndx = section 3 (.shstrtab)
+
+    // Section 1: .text
+    elf->align_to(4)
+    let off_text: uint32 = elf->len()
+    elf->push_bytes(mips_out.code->as_slice())
+    let sz_text: uint32 = mips_out.code->len()
+
+    // Section 2: .rel.text
+    elf->align_to(4)
+    let off_rel: uint32 = elf->len()
+    elf->push_bytes(reltab->as_slice())
+    let sz_rel: uint32 = reltab->len()
+
+    // Section 3: .shstrtab
+    let off_shstr: uint32 = elf->len()
+    elf->push_bytes(shstrtab->as_slice())
+    let sz_shstr: uint32 = shstrtab->len()
+
+    // Section 4: .symtab
+    elf->align_to(4)
+    let off_sym: uint32 = elf->len()
+    elf->push_bytes(symtab->as_slice())
+    let sz_sym: uint32 = symtab->len()
+
+    // Section 5: .strtab
+    let off_str: uint32 = elf->len()
+    elf->push_bytes(strtab->as_slice())
+    let sz_str: uint32 = strtab->len()
+
+    // Section 6: .sceNid.table
+    elf->align_to(4)
+    let off_nid: uint32 = elf->len()
+    elf->push_bytes(nidtab->as_slice())
+    let sz_nid: uint32 = nidtab->len()
+
+    // Section Header Table (7 entries * 40 bytes = 280 bytes)
+    elf->align_to(4)
+    let shoff: uint32 = elf->len()
+    elf->patch_u32_le(shoff_patch, shoff)
+
+    // [0] NULL
+    elf_push_shdr(elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    // [1] .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    elf_push_shdr(elf, sh_name_text, 1, 6, 0, off_text, sz_text, 0, 0, 4, 0)
+    // [2] .rel.text (SHT_REL=9, link=4 (.symtab), info=1 (.text), entsize=8)
+    elf_push_shdr(elf, sh_name_rel, 9, 0, 0, off_rel, sz_rel, 4, 1, 4, 8)
+    // [3] .shstrtab (SHT_STRTAB=3)
+    elf_push_shdr(elf, sh_name_shstr, 3, 0, 0, off_shstr, sz_shstr, 0, 0, 1, 0)
+    // [4] .symtab (SHT_SYMTAB=2, link=5 (.strtab), info=1 (first global), entsize=16)
+    elf_push_shdr(elf, sh_name_sym, 2, 0, 0, off_sym, sz_sym, 5, 1, 4, 16)
+    // [5] .strtab (SHT_STRTAB=3)
+    elf_push_shdr(elf, sh_name_str, 3, 0, 0, off_str, sz_str, 0, 0, 1, 0)
+    // [6] .sceNid.table (SHT_PROGBITS=1, SHF_ALLOC=2)
+    elf_push_shdr(elf, sh_name_nid, 1, 2, 0, off_nid, sz_nid, 0, 0, 4, 8)
+
+    return elf
+}

@@ -1,0 +1,265 @@
+/*
+ * Self-hosted ProLang Stage-1 Compiler — Arena-Backed AST (`compiler/ast.prl`).
+ *
+ * Uses flat `List<T>` arenas so nodes are referenced by integer IDs — zero recursive
+ * heap object overhead and straightforward monomorphization & MIPS code generation.
+ */
+
+import "collections/list"
+
+enum ScTypeKind
+{
+    TY_VOID = 0,
+    TY_INT = 1,
+    TY_UINT32 = 2,
+    TY_BOOL = 3,
+    TY_UINT8 = 4,
+    TY_INT16 = 5,
+    TY_UINT16 = 6,
+    TY_NAMED = 7,       // struct or generic type parameter name
+    TY_FIXED_ARRAY = 8, // [T; N]
+    TY_SLICE = 9,       // [T] or mut [T]
+    TY_POINTER = 10     // *T or *mut T
+}
+
+enum ScExprKind
+{
+    EX_INT = 1,
+    EX_BOOL = 2,
+    EX_NULL = 3,
+    EX_IDENT = 4,
+    EX_BINARY = 5,
+    EX_UNARY = 6,
+    EX_CALL = 7,
+    EX_INDEX = 8,
+    EX_SLICE = 9,
+    EX_FIELD = 10,
+    EX_LEN = 11,
+    EX_ADDR_OF = 12,
+    EX_DEREF = 13,
+    EX_STRUCT_LIT = 14,
+    EX_ARRAY_LIT = 15,
+    EX_ARRAY_REPEAT = 16,
+    EX_CAST = 17,
+    EX_ASSIGN = 18,
+    EX_INDEX_ASSIGN = 19,
+    EX_FIELD_ASSIGN = 20,
+    EX_DEREF_ASSIGN = 21
+}
+
+enum ScStmtKind
+{
+    ST_BLOCK = 1,
+    ST_LET = 2,
+    ST_EXPR = 3,
+    ST_IF = 4,
+    ST_WHILE = 5,
+    ST_FOR = 6,
+    ST_RETURN = 7,
+    ST_BREAK = 8,
+    ST_CONTINUE = 9,
+    ST_ASM = 10
+}
+
+struct ScAttr
+{
+    name: string;
+    str_arg1: string;   // lib (extern) or module (psp_import)
+    str_arg2: string;   // symbol (extern) or abi
+    u32_arg: uint32;    // nid (psp_import) or align value
+}
+
+struct ScTypeNode
+{
+    kind: int;
+    name: string;
+    elem_type: int;     // index into prog.types, or -1
+    fixed_len: int;
+    is_mut: bool;
+    type_arg: int;      // optional first generic type arg index into prog.types, or -1
+}
+
+struct ScParam
+{
+    name: string;
+    type_idx: int;
+}
+
+struct ScFieldDecl
+{
+    name: string;
+    type_idx: int;
+}
+
+struct ScStructDecl
+{
+    name: string;
+    is_packed: bool;
+    is_class: bool;
+    type_param: string; // "" if non-generic, else e.g. "T"
+    fields: List<ScFieldDecl>;
+    attrs: List<ScAttr>;
+}
+
+struct ScFuncDecl
+{
+    name: string;
+    is_extern: bool;
+    type_param: string; // "" if non-generic, else e.g. "T"
+    params: List<ScParam>;
+    ret_type: int;
+    body_stmt: int;     // index into prog.stmts, or -1 for extern
+    attrs: List<ScAttr>;
+}
+
+struct ScExprNode
+{
+    kind: int;
+    op: int;            // TokKind for unary/binary/assign
+    u32_val: uint32;
+    text: string;       // identifier, field name, struct name, callee name
+    lhs: int;           // child expr index (or -1)
+    rhs: int;           // child expr index (or -1)
+    extra: int;         // third expr index (e.g. value in index_assign, end in slice) or repeat count
+    type_idx: int;      // explicit type arg / cast target / struct type
+    is_mut: bool;       // for &mut
+    list_idx: int;      // index into prog.expr_lists for call args / array elements / struct field values
+}
+
+struct ScStmtNode
+{
+    kind: int;
+    text: string;       // variable name for let/for, or first asm line
+    type_idx: int;      // declared type for let (-1 if inferred)
+    expr1: int;         // initializer / condition / return expr / for start
+    expr2: int;         // for end
+    body1: int;         // then-branch / loop body
+    body2: int;         // else-branch (-1 if none)
+    list_idx: int;      // index into prog.stmt_lists (block) or prog.str_lists (asm lines)
+}
+
+struct ScIntList
+{
+    items: List<int>;
+}
+
+struct ScStrList
+{
+    items: List<string>;
+}
+
+class ScProgram
+{
+    types: List<ScTypeNode>;
+    exprs: List<ScExprNode>;
+    stmts: List<ScStmtNode>;
+    expr_lists: List<ScIntList>;
+    stmt_lists: List<ScIntList>;
+    str_lists: List<ScStrList>;
+    structs: List<ScStructDecl>;
+    funcs: List<ScFuncDecl>;
+    errors: List<string>;
+}
+
+imp ScProgram
+{
+    func new() : ScProgram
+    {
+        return ScProgram {
+            types: List<ScTypeNode>->new(),
+            exprs: List<ScExprNode>->new(),
+            stmts: List<ScStmtNode>->new(),
+            expr_lists: List<ScIntList>->new(),
+            stmt_lists: List<ScIntList>->new(),
+            str_lists: List<ScStrList>->new(),
+            structs: List<ScStructDecl>->new(),
+            funcs: List<ScFuncDecl>->new(),
+            errors: List<string>->new()
+        }
+    }
+
+    func add_type(self: ScProgram, node: ScTypeNode) : int
+    {
+        let id: int = self.types->len()
+        self.types->push(node)
+        return id
+    }
+
+    func add_expr(self: ScProgram, node: ScExprNode) : int
+    {
+        let id: int = self.exprs->len()
+        self.exprs->push(node)
+        return id
+    }
+
+    func add_stmt(self: ScProgram, node: ScStmtNode) : int
+    {
+        let id: int = self.stmts->len()
+        self.stmts->push(node)
+        return id
+    }
+
+    func add_expr_list(self: ScProgram, items: List<int>) : int
+    {
+        let id: int = self.expr_lists->len()
+        self.expr_lists->push(ScIntList { items: items })
+        return id
+    }
+
+    func add_stmt_list(self: ScProgram, items: List<int>) : int
+    {
+        let id: int = self.stmt_lists->len()
+        self.stmt_lists->push(ScIntList { items: items })
+        return id
+    }
+
+    func add_str_list(self: ScProgram, items: List<string>) : int
+    {
+        let id: int = self.str_lists->len()
+        self.str_lists->push(ScStrList { items: items })
+        return id
+    }
+
+    func get_expr_list(self: ScProgram, id: int) : List<int>
+    {
+        return self.expr_lists->get(id).items
+    }
+
+    func get_stmt_list(self: ScProgram, id: int) : List<int>
+    {
+        return self.stmt_lists->get(id).items
+    }
+
+    func get_str_list(self: ScProgram, id: int) : List<string>
+    {
+        return self.str_lists->get(id).items
+    }
+
+    func find_struct(self: ScProgram, name: string) : int
+    {
+        let i: int = 0
+        while (i < self.structs->len())
+        {
+            if (self.structs->get(i).name == name)
+            {
+                return i
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    func find_func(self: ScProgram, name: string) : int
+    {
+        let i: int = 0
+        while (i < self.funcs->len())
+        {
+            if (self.funcs->get(i).name == name)
+            {
+                return i
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+}

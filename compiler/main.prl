@@ -1,0 +1,87 @@
+/*
+ * Self-hosted ProLang Stage-1 Compiler Driver (`compiler/main.prl`).
+ *
+ * Pipeline:
+ *   ProLang Source
+ *     -> sc_parse (lexer + parser)
+ *     -> sc_compile_to_mips (monomorphizer + MIPS32r1 / PSP Allegrex codegen)
+ *     -> mips_disasm_bytes + mips_validate_stream (Milestone 6 disassembler validation)
+ *     -> sc_emit_elf32_mips (ELF32-LE MIPS relocatable object + PSP NID table)
+ *     -> sc_vm_run (MIPS32r1 + PSP Allegrex machine-code execution)
+ */
+
+import "io"
+import "collections/list"
+import "collections/bytebuf"
+import "mips"
+import "token.prl"
+import "ast.prl"
+import "parser.prl"
+import "mips_codegen.prl"
+import "elf_writer.prl"
+import "mips_vm.prl"
+
+struct ScPipelineReport
+{
+    parse_errors: int;
+    codegen_errors: int;
+    validate_errors: int;
+    inst_count: int;
+    allegrex_count: int;
+    elf_bytes: int;
+    sym_count: int;
+    reloc_count: int;
+    vm_v0: uint32;
+    vm_steps: int;
+    vm_error: string;
+}
+
+func sc_run_pipeline(source: string, base_pc: uint32, run_vm: bool, print_disasm: bool) : ScPipelineReport
+{
+    let prog: ScProgram = sc_parse(source)
+    let mips_out: ScMipsOutput = sc_compile_to_mips(prog, base_pc)
+    let insts: List<MipsInst> = mips_disasm_bytes(mips_out.code->as_slice(), base_pc)
+    let val_errs: List<string> = mips_validate_stream(insts->as_slice())
+    let elf: ByteBuffer = sc_emit_elf32_mips(mips_out)
+
+    let allegrex_count: int = 0
+    let i: int = 0
+    while (i < insts->len())
+    {
+        let inst: MipsInst = insts->get(i)
+        if (inst.is_allegrex)
+        {
+            allegrex_count = allegrex_count + 1
+        }
+        if (print_disasm)
+        {
+            print(mips_format_line(inst))
+        }
+        i = i + 1
+    }
+
+    let vm_v0: uint32 = 0
+    let vm_steps: int = 0
+    let vm_err: string = ""
+    if (run_vm && prog.errors->len() == 0 && mips_out.errors->len() == 0 && val_errs->len() == 0)
+    {
+        let vm_res: ScVmResult = sc_vm_run(mips_out, 100000)
+        vm_v0 = vm_res.v0
+        vm_steps = vm_res.steps
+        vm_err = vm_res.error
+    }
+
+    return ScPipelineReport {
+        parse_errors: prog.errors->len(),
+        codegen_errors: mips_out.errors->len(),
+        validate_errors: val_errs->len(),
+        inst_count: insts->len(),
+        allegrex_count: allegrex_count,
+        elf_bytes: elf->len(),
+        sym_count: mips_out.symbols->len(),
+        reloc_count: mips_out.relocs->len(),
+        vm_v0: vm_v0,
+        vm_steps: vm_steps,
+        vm_error: vm_err
+    }
+}
