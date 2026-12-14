@@ -31,6 +31,10 @@ so an application's own modules and the library's never collide.
 | `mips/inst` | `MipsInst`, `MipsOpKind`, `MipsFormat`, ABI register names, and hex formatting helpers |
 | `mips/enc` | bit-exact MIPS32r1, PSP Allegrex (`ext`/`ins`/`rotr`/`seb`/`seh`/`wsbh`/`wsbw`/`bitrev`/`min`/`max`/`clz`/`clo`/`madd`/`msub`), and COP1 FPU encoder |
 | `mips/disasm` | two-layer MIPS/Allegrex disassembler (`mips_decode`, `mips_format_inst`, `mips_format_line`, `mips_disasm_bytes`, `mips_validate_stream`) |
+| `x64` | umbrella module for the pure-ProLang x86-64 encoder, disassembler, and validator |
+| `x64/inst` | `X64Reg`, `X64Cc`, `X64OpKind`, `X64Inst`, Intel register & hex formatters |
+| `x64/enc` | byte-exact x86-64 machine-code encoder (REX, ModR/M, SIB, RIP-relative, IAT calls) |
+| `x64/disasm` | variable-length x86-64 decoder, Intel-syntax formatter, and stream validator |
 | `dynarray` | legacy growable array on `array<T>` (superseded by `collections/list`) |
 | `testing` | the test harness: a `TestRun` tally threaded through checks, failed by the `assert` builtin |
 | `winforms` | the Windows Forms shim, a C# assembly rather than prolang |

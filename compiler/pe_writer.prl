@@ -1,0 +1,371 @@
+/*
+ * Direct Windows PE32+ (x86-64) Standalone Executable Emitter (`compiler/pe_writer.prl`).
+ *
+ * Emits a valid Windows x64 Console executable (.exe) directly from `ScX64Output`
+ * with zero external linker and zero C runtime dependency:
+ *   - DOS header + PE\0\0 + COFF header + PE32+ Optional Header (240 bytes)
+ *   - `.text` section (RX) with patched RIP-relative IAT calls and `.rdata` references
+ *   - `.rdata` section (R) with string literals, IAT, ILT, Import Directory Table (IDT),
+ *     DLL names, and Hint/Name entries
+ */
+
+import "collections/list"
+import "collections/bytebuf"
+import "x64_codegen.prl"
+
+struct ScPeDllGroup
+{
+    dll_name: string;
+    import_ids: List<int>;
+    iat_off: int;
+    ilt_off: int;
+    name_off: int;
+}
+
+func sc_pe_align_up(val: int, align: int) : int
+{
+    if (val <= 0) { return align }
+    let rem: int = val % align
+    if (rem == 0) { return val }
+    return val + (align - rem)
+}
+
+func sc_pe_push_name8(buf: ByteBuffer, name: string)
+{
+    let n: int = name.length()
+    let i: int = 0
+    while (i < 8)
+    {
+        if (i < n)
+        {
+            let ch: uint32 = name.charCode(i)
+            buf->push_u8(allegrex_ext(ch, 0, 8))
+        }
+        else
+        {
+            buf->push_u8(0)
+        }
+        i = i + 1
+    }
+}
+
+func sc_pe_push_u64_pair(buf: ByteBuffer, lo: uint32, hi: uint32)
+{
+    buf->push_u32_le(lo)
+    buf->push_u32_le(hi)
+}
+
+func sc_pe_patch_u64_rva(buf: ByteBuffer, off: int, rva: uint32)
+{
+    buf->patch_u32_le(off, rva)
+    buf->patch_u32_le(off + 4, 0)
+}
+
+func sc_emit_pe64_exe(x64_out: ScX64Output) : ByteBuffer
+{
+    let section_align: int = 0x1000
+    let file_align: int = 0x0200
+    let headers_size: int = 0x0200
+    let text_rva: int = 0x1000
+
+    let code_len: int = x64_out.code->len()
+    let text_virt_size: int = code_len
+    if (text_virt_size == 0) { text_virt_size = 1 }
+    let text_raw_size: int = sc_pe_align_up(text_virt_size, file_align)
+    let rdata_rva: int = text_rva + sc_pe_align_up(text_virt_size, section_align)
+
+    // ── 1. Build `.rdata` section (literals + IAT + ILT + IDT + DLL names + Hint/Names) ─
+    let rdata: ByteBuffer = ByteBuffer->new()
+    rdata->push_bytes(x64_out.rdata->as_slice())
+
+    // Group imports by DLL name preserving discovery order
+    let groups: List<ScPeDllGroup> = List<ScPeDllGroup>->new()
+    let imp_count: int = x64_out.imports->len()
+    let i: int = 0
+    while (i < imp_count)
+    {
+        let imp_entry: ScX64Import = x64_out.imports->get(i)
+        let found: int = 0 - 1
+        let gi: int = 0
+        while (gi < groups->len())
+        {
+            if (groups->get(gi).dll_name == imp_entry.dll_name)
+            {
+                found = gi
+                break
+            }
+            gi = gi + 1
+        }
+        if (found < 0)
+        {
+            let ids: List<int> = List<int>->new()
+            ids->push(i)
+            groups->push(ScPeDllGroup { dll_name: imp_entry.dll_name, import_ids: ids, iat_off: 0, ilt_off: 0, name_off: 0 })
+        }
+        else
+        {
+            let g: ScPeDllGroup = groups->get(found)
+            g.import_ids->push(i)
+            groups->set(found, g)
+        }
+        i = i + 1
+    }
+
+    // Track each import_id's IAT and ILT byte offset inside `.rdata`
+    let iat_off_by_id: List<int> = List<int>->new()
+    let ilt_off_by_id: List<int> = List<int>->new()
+    i = 0
+    while (i < imp_count)
+    {
+        iat_off_by_id->push(0)
+        ilt_off_by_id->push(0)
+        i = i + 1
+    }
+
+    // 1a. IAT (8-byte slots per import + 8-byte null terminator per DLL)
+    rdata->align_to(8)
+    let iat_start_off: int = rdata->len()
+    let gi: int = 0
+    while (gi < groups->len())
+    {
+        let g: ScPeDllGroup = groups->get(gi)
+        g.iat_off = rdata->len()
+        let si: int = 0
+        while (si < g.import_ids->len())
+        {
+            let id: int = g.import_ids->get(si)
+            iat_off_by_id->set(id, rdata->len())
+            rdata->push_zeros(8)
+            si = si + 1
+        }
+        rdata->push_zeros(8) // NULL thunk terminator
+        groups->set(gi, g)
+        gi = gi + 1
+    }
+    let iat_total_size: int = rdata->len() - iat_start_off
+
+    // 1b. ILT (mirror of IAT)
+    rdata->align_to(8)
+    gi = 0
+    while (gi < groups->len())
+    {
+        let g: ScPeDllGroup = groups->get(gi)
+        g.ilt_off = rdata->len()
+        let si: int = 0
+        while (si < g.import_ids->len())
+        {
+            let id: int = g.import_ids->get(si)
+            ilt_off_by_id->set(id, rdata->len())
+            rdata->push_zeros(8)
+            si = si + 1
+        }
+        rdata->push_zeros(8) // NULL thunk terminator
+        groups->set(gi, g)
+        gi = gi + 1
+    }
+
+    // 1c. Import Directory Table (20 bytes per DLL + 20-byte zero terminator)
+    rdata->align_to(4)
+    let idt_start_off: int = rdata->len()
+    let idt_total_size: int = 0
+    if (groups->len() > 0)
+    {
+        idt_total_size = (groups->len() + 1) * 20
+        rdata->push_zeros(idt_total_size)
+    }
+
+    // 1d. DLL ASCII names (NUL-terminated)
+    gi = 0
+    while (gi < groups->len())
+    {
+        let g: ScPeDllGroup = groups->get(gi)
+        g.name_off = rdata->len()
+        rdata->push_ascii(g.dll_name)
+        rdata->push_u8(0)
+        groups->set(gi, g)
+        gi = gi + 1
+    }
+
+    // 1e. Patch IDT entries
+    gi = 0
+    while (gi < groups->len())
+    {
+        let g: ScPeDllGroup = groups->get(gi)
+        let ent: int = idt_start_off + (gi * 20)
+        let ilt_rva: uint32 = rdata_rva + g.ilt_off
+        let name_rva: uint32 = rdata_rva + g.name_off
+        let iat_rva: uint32 = rdata_rva + g.iat_off
+        rdata->patch_u32_le(ent + 0, ilt_rva)   // OriginalFirstThunk (ILT RVA)
+        rdata->patch_u32_le(ent + 4, 0)         // TimeDateStamp
+        rdata->patch_u32_le(ent + 8, 0)         // ForwarderChain
+        rdata->patch_u32_le(ent + 12, name_rva) // Name RVA
+        rdata->patch_u32_le(ent + 16, iat_rva)  // FirstThunk (IAT RVA)
+        gi = gi + 1
+    }
+
+    // 1f. Hint/Name entries (2-byte zero hint + ASCII name + NUL, 2-byte aligned)
+    //     and patch both ILT and IAT slots with each Hint/Name RVA
+    i = 0
+    while (i < imp_count)
+    {
+        rdata->align_to(2)
+        let hn_off: int = rdata->len()
+        let hn_rva: uint32 = rdata_rva + hn_off
+        let imp_entry: ScX64Import = x64_out.imports->get(i)
+        rdata->push_u16_le(0)
+        rdata->push_ascii(imp_entry.symbol_name)
+        rdata->push_u8(0)
+        sc_pe_patch_u64_rva(rdata, ilt_off_by_id->get(i), hn_rva)
+        sc_pe_patch_u64_rva(rdata, iat_off_by_id->get(i), hn_rva)
+        i = i + 1
+    }
+
+    let rdata_virt_size: int = rdata->len()
+    if (rdata_virt_size == 0) { rdata_virt_size = 1 }
+    let rdata_raw_size: int = sc_pe_align_up(rdata_virt_size, file_align)
+    let size_of_image: int = rdata_rva + sc_pe_align_up(rdata_virt_size, section_align)
+
+    // ── 2. Patch RIP-relative IAT & RDATA displacements inside x64_out.code ───
+    let pi: int = 0
+    while (pi < x64_out.patches->len())
+    {
+        let p: ScX64Patch = x64_out.patches->get(pi)
+        if (p.kind == ScX64PatchKind.PATCH_IAT)
+        {
+            let target_rva: int = rdata_rva + iat_off_by_id->get(p.index)
+            let rip_rva: int = text_rva + p.code_offset + 4
+            let disp32: uint32 = target_rva - rip_rva
+            x64_out.code->patch_u32_le(p.code_offset, disp32)
+        }
+        else if (p.kind == ScX64PatchKind.PATCH_RDATA)
+        {
+            let target_rva: int = rdata_rva + p.index
+            let rip_rva: int = text_rva + p.code_offset + 4
+            let disp32: uint32 = target_rva - rip_rva
+            x64_out.code->patch_u32_le(p.code_offset, disp32)
+        }
+        pi = pi + 1
+    }
+
+    // ── 3. Emit PE32+ Headers + Sections ──────────────────────────────────────
+    let pe: ByteBuffer = ByteBuffer->with_capacity(headers_size + text_raw_size + rdata_raw_size)
+
+    // 3a. DOS Header (128 bytes, e_lfanew = 0x80 at offset 0x3C)
+    pe->push_u8(0x4D) // 'M'
+    pe->push_u8(0x5A) // 'Z'
+    pe->push_zeros(0x3C - 2)
+    pe->push_u32_le(0x80)
+    pe->push_zeros(0x80 - 0x40)
+
+    // 3b. PE Signature (4 bytes)
+    pe->push_u8(0x50) // 'P'
+    pe->push_u8(0x45) // 'E'
+    pe->push_u8(0x00)
+    pe->push_u8(0x00)
+
+    // 3c. COFF File Header (20 bytes)
+    pe->push_u16_le(0x8664) // Machine: AMD64
+    pe->push_u16_le(2)      // NumberOfSections (.text, .rdata)
+    pe->push_u32_le(0)      // TimeDateStamp
+    pe->push_u32_le(0)      // PointerToSymbolTable
+    pe->push_u32_le(0)      // NumberOfSymbols
+    pe->push_u16_le(240)    // SizeOfOptionalHeader (PE32+)
+    pe->push_u16_le(0x0022) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // 3d. PE32+ Optional Header (240 bytes)
+    pe->push_u16_le(0x020B) // Magic: PE32+
+    pe->push_u8(1)          // MajorLinkerVersion
+    pe->push_u8(0)          // MinorLinkerVersion
+    pe->push_u32_le(text_raw_size)
+    pe->push_u32_le(rdata_raw_size)
+    pe->push_u32_le(0)      // SizeOfUninitializedData
+    pe->push_u32_le(text_rva + x64_out.entry_offset) // AddressOfEntryPoint
+    pe->push_u32_le(text_rva)                        // BaseOfCode
+
+    // Windows-specific fields (88 bytes)
+    sc_pe_push_u64_pair(pe, 0x40000000, 0x00000001)  // ImageBase = 0x0000000140000000
+    pe->push_u32_le(section_align)
+    pe->push_u32_le(file_align)
+    pe->push_u16_le(6)      // MajorOperatingSystemVersion
+    pe->push_u16_le(0)      // MinorOperatingSystemVersion
+    pe->push_u16_le(0)      // MajorImageVersion
+    pe->push_u16_le(0)      // MinorImageVersion
+    pe->push_u16_le(6)      // MajorSubsystemVersion
+    pe->push_u16_le(0)      // MinorSubsystemVersion
+    pe->push_u32_le(0)      // Win32VersionValue
+    pe->push_u32_le(size_of_image)
+    pe->push_u32_le(headers_size)
+    pe->push_u32_le(0)      // CheckSum
+    pe->push_u16_le(3)      // Subsystem: IMAGE_SUBSYSTEM_WINDOWS_CUI (Console)
+    pe->push_u16_le(0x0100) // DllCharacteristics: NX_COMPAT (no base relocs required)
+    sc_pe_push_u64_pair(pe, 0x00100000, 0) // SizeOfStackReserve = 1 MB
+    sc_pe_push_u64_pair(pe, 0x00001000, 0) // SizeOfStackCommit = 4 KB
+    sc_pe_push_u64_pair(pe, 0x00100000, 0) // SizeOfHeapReserve = 1 MB
+    sc_pe_push_u64_pair(pe, 0x00001000, 0) // SizeOfHeapCommit = 4 KB
+    pe->push_u32_le(0)      // LoaderFlags
+    pe->push_u32_le(16)     // NumberOfRvaAndSizes
+
+    // 16 Data Directories (128 bytes)
+    let idt_rva_u32: uint32 = 0
+    if (idt_total_size > 0) { idt_rva_u32 = rdata_rva + idt_start_off }
+    let iat_rva_u32: uint32 = 0
+    if (iat_total_size > 0) { iat_rva_u32 = rdata_rva + iat_start_off }
+
+    let d: int = 0
+    while (d < 16)
+    {
+        if (d == 1)
+        {
+            pe->push_u32_le(idt_rva_u32)
+            pe->push_u32_le(idt_total_size)
+        }
+        else if (d == 12)
+        {
+            pe->push_u32_le(iat_rva_u32)
+            pe->push_u32_le(iat_total_size)
+        }
+        else
+        {
+            pe->push_u32_le(0)
+            pe->push_u32_le(0)
+        }
+        d = d + 1
+    }
+
+    // 3e. Section Header 0: .text (40 bytes)
+    sc_pe_push_name8(pe, ".text")
+    pe->push_u32_le(text_virt_size)
+    pe->push_u32_le(text_rva)
+    pe->push_u32_le(text_raw_size)
+    pe->push_u32_le(headers_size)
+    pe->push_u32_le(0)
+    pe->push_u32_le(0)
+    pe->push_u16_le(0)
+    pe->push_u16_le(0)
+    pe->push_u32_le(0x60000020) // CNT_CODE | MEM_EXECUTE | MEM_READ
+
+    // 3f. Section Header 1: .rdata (40 bytes)
+    sc_pe_push_name8(pe, ".rdata")
+    pe->push_u32_le(rdata_virt_size)
+    pe->push_u32_le(rdata_rva)
+    pe->push_u32_le(rdata_raw_size)
+    pe->push_u32_le(headers_size + text_raw_size)
+    pe->push_u32_le(0)
+    pe->push_u32_le(0)
+    pe->push_u16_le(0)
+    pe->push_u16_le(0)
+    pe->push_u32_le(0x40000040) // CNT_INITIALIZED_DATA | MEM_READ
+
+    // Pad headers to FileAlignment (0x200)
+    pe->align_to(file_align)
+
+    // 3g. .text payload
+    pe->push_bytes(x64_out.code->as_slice())
+    pe->align_to(file_align)
+
+    // 3h. .rdata payload
+    pe->push_bytes(rdata->as_slice())
+    pe->align_to(file_align)
+
+    return pe
+}

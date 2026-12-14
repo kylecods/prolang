@@ -22,6 +22,17 @@ struct ScElfExtract
     error: string;
 }
 
+struct ScPeExtract
+{
+    is_pe: bool;
+    ok: bool;
+    text_offset: int;
+    text_size: int;
+    text_rva: uint32;
+    entry_rva: uint32;
+    error: string;
+}
+
 func sc_parse_target(name: string) : int
 {
     if (name == "mips" || name == "mips32" || name == "mipsel" || name == "allegrex" || name == "psp")
@@ -176,4 +187,88 @@ func sc_extract_elf32_text(bytes: [uint8]) : ScElfExtract
     }
 
     return ScElfExtract { is_elf: true, ok: true, text_offset: text_off, text_size: text_size, main_offset: main_off, error: "" }
+}
+
+func sc_name8_equals(bytes: [uint8], offset: int, expected: string) : bool
+{
+    let n: int = expected.length()
+    if (offset < 0 || offset + 8 > bytes.len || n > 8)
+    {
+        return false
+    }
+    let i: int = 0
+    while (i < 8)
+    {
+        let b: int = bytes[offset + i]
+        if (i < n)
+        {
+            if (b != expected.charCode(i)) { return false }
+        }
+        else
+        {
+            if (b != 0) { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Inspects `bytes`: if it begins with `MZ` and has a valid PE32+ AMD64 header, extracts `.text`.
+func sc_extract_pe64_text(bytes: [uint8]) : ScPeExtract
+{
+    if (bytes.len < 64 || bytes[0] != 0x4D || bytes[1] != 0x5A)
+    {
+        return ScPeExtract { is_pe: false, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "" }
+    }
+
+    let pe_off: int = sc_read_u32_le(bytes, 0x3C)
+    if (pe_off < 0 || pe_off + 24 > bytes.len)
+    {
+        return ScPeExtract { is_pe: false, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "" }
+    }
+    if (bytes[pe_off] != 0x50 || bytes[pe_off + 1] != 0x45 || bytes[pe_off + 2] != 0 || bytes[pe_off + 3] != 0)
+    {
+        return ScPeExtract { is_pe: false, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "" }
+    }
+
+    let machine: uint32 = sc_read_u16_le(bytes, pe_off + 4)
+    if (machine != 0x8664)
+    {
+        return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "unsupported PE machine=" + string(machine) + " (expected AMD64=0x8664)" }
+    }
+
+    let num_sections: int = sc_read_u16_le(bytes, pe_off + 6)
+    let opt_hdr_size: int = sc_read_u16_le(bytes, pe_off + 20)
+    let opt_off: int = pe_off + 24
+    if (opt_hdr_size < 24 || opt_off + opt_hdr_size > bytes.len)
+    {
+        return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: 0, error: "invalid PE optional header" }
+    }
+
+    let entry_rva: uint32 = sc_read_u32_le(bytes, opt_off + 16)
+    let sec_off: int = opt_off + opt_hdr_size
+
+    let si: int = 0
+    while (si < num_sections)
+    {
+        let sh: int = sec_off + (si * 40)
+        if (sh + 40 > bytes.len) { break }
+        if (sc_name8_equals(bytes, sh, ".text"))
+        {
+            let virt_size: int = sc_read_u32_le(bytes, sh + 8)
+            let virt_addr: uint32 = sc_read_u32_le(bytes, sh + 12)
+            let raw_size: int = sc_read_u32_le(bytes, sh + 16)
+            let raw_ptr: int = sc_read_u32_le(bytes, sh + 20)
+            let sz: int = virt_size
+            if (sz <= 0 || sz > raw_size) { sz = raw_size }
+            if (raw_ptr < 0 || raw_ptr + sz > bytes.len)
+            {
+                return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: entry_rva, error: "PE .text section out of file bounds" }
+            }
+            return ScPeExtract { is_pe: true, ok: true, text_offset: raw_ptr, text_size: sz, text_rva: virt_addr, entry_rva: entry_rva, error: "" }
+        }
+        si = si + 1
+    }
+
+    return ScPeExtract { is_pe: true, ok: false, text_offset: 0, text_size: 0, text_rva: 0, entry_rva: entry_rva, error: "PE executable contains no .text section" }
 }

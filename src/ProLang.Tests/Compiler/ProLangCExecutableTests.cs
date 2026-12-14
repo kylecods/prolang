@@ -80,7 +80,7 @@ namespace ProLang.Tests.Compiler
             // 3. Verify `prolangc version`
             RunResult versionRun = RunExecutable(prolangcExe!, ["version"]);
             Assert.True(versionRun.Succeeded, versionRun.Describe());
-            Assert.Equal("prolangc 0.1.0 (targets: mipsel-allegrex; planned: x86_64)", versionRun.StandardOutput.Trim());
+            Assert.Equal("prolangc 0.2.0 (targets: mipsel-allegrex, x86_64-windows-pe)", versionRun.StandardOutput.Trim());
 
             // 4. `prolangc build sample.prl -o sample.o --disasm --run`
             string elfPath = Path.Combine(scratch.Path, "sample.o");
@@ -129,10 +129,19 @@ namespace ProLang.Tests.Compiler
             Assert.True(toolBin.Succeeded, toolBin.Describe());
             Assert.Contains("OK: 0 validation errors", toolBin.StandardOutput, StringComparison.Ordinal);
 
-            // 8. Verify the x86_64 target seam reports an explicit diagnostic (ready for the x86_64 backend next)
-            RunResult x64Attempt = RunExecutable(prolangcExe!, ["build", guestPath, "--target", "x86_64"]);
-            Assert.False(x64Attempt.Succeeded);
-            Assert.Contains("target 'x86_64' is registered in the target seam", x64Attempt.StandardError, StringComparison.Ordinal);
+            // 8. Verify `--target x86_64` emits a standalone native Windows PE32+ .exe that exits with 276 (matching MIPS VM!)
+            string nativeExePath = Path.Combine(scratch.Path, "sample_x64.exe");
+            RunResult buildX64 = RunExecutable(prolangcExe!, ["build", guestPath, "--target", "x86_64", "-o", nativeExePath]);
+            Assert.True(buildX64.Succeeded, buildX64.Describe());
+            Assert.True(File.Exists(nativeExePath));
+            Assert.Contains("0 validation errors", buildX64.StandardOutput, StringComparison.Ordinal);
+
+            RunResult nativeRun = RunExecutable(nativeExePath, []);
+            Assert.Equal(276, nativeRun.ExitCode);
+
+            RunResult disasmPe = RunExecutable(prolangcExe!, ["disasm", nativeExePath, "--validate"]);
+            Assert.True(disasmPe.Succeeded, disasmPe.Describe());
+            Assert.Contains("OK: 0 validation errors", disasmPe.StandardOutput, StringComparison.Ordinal);
         }
 
         #endregion

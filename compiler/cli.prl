@@ -16,8 +16,11 @@ import "test"
 import "collections/list"
 import "collections/bytebuf"
 import "mips"
+import "x64"
 import "main.prl"
 import "target.prl"
+import "x64_codegen.prl"
+import "pe_writer.prl"
 
 func cli_hex_val(ch: int) : int
 {
@@ -61,12 +64,12 @@ func cli_ends_with(text: string, suffix: string) : bool
 
 func cli_print_help()
 {
-    print("prolangc 0.1.0 — Self-Hosted ProLang Compiler & MIPS/Allegrex Toolchain")
+    print("prolangc 0.2.0 — Self-Hosted ProLang Compiler (MIPS/Allegrex & x86-64 Windows PE)")
     print("")
     print("Usage:")
     print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64]")
-    print("                 [--format elf|bin] [--base <HEX>] [--disasm] [--run]")
-    print("  prolangc disasm <file.o|file.bin|HEX_WORD...> [--base <HEX>] [--validate]")
+    print("                 [--format elf|pe|bin] [--base <HEX>] [--disasm] [--run]")
+    print("  prolangc disasm <file.exe|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
     print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
     print("  prolangc version")
     print("  prolangc help")
@@ -127,11 +130,7 @@ func cli_cmd_build(args: [string])
     }
 
     let target: int = sc_parse_target(target_str)
-    if (target == ScTargetArch.TARGET_X86_64)
-    {
-        assert(false, "prolangc build: target 'x86_64' is registered in the target seam and not yet implemented (use --target mips|psp)")
-    }
-    if (target != ScTargetArch.TARGET_MIPS_ALLEGREX)
+    if (target != ScTargetArch.TARGET_MIPS_ALLEGREX && target != ScTargetArch.TARGET_X86_64)
     {
         assert(false, "prolangc build: unknown target '" + target_str + "' (expected mips, psp, allegrex, or x86_64)")
     }
@@ -152,6 +151,70 @@ func cli_cmd_build(args: [string])
             ei = ei + 1
         }
         assert(false, "prolangc build: parsing failed with " + string(prog.errors->len()) + " error(s)")
+    }
+
+    if (target == ScTargetArch.TARGET_X86_64)
+    {
+        let x64_out: ScX64Output = sc_compile_to_x64(prog)
+        if (x64_out.errors->len() > 0)
+        {
+            let ci: int = 0
+            while (ci < x64_out.errors->len())
+            {
+                print("codegen error: " + x64_out.errors->get(ci))
+                ci = ci + 1
+            }
+            assert(false, "prolangc build: x86_64 codegen failed with " + string(x64_out.errors->len()) + " error(s)")
+        }
+
+        // Build PE32+ executable (this also patches RIP-relative IAT & .rdata displacements in x64_out.code)
+        let pe: ByteBuffer = sc_emit_pe64_exe(x64_out)
+
+        // Disassemble & structurally validate every emitted x86-64 instruction before writing!
+        let x64_base: uint32 = 0x1000
+        let x64_insts: List<X64Inst> = x64_disasm_bytes(x64_out.code->as_slice(), x64_base)
+        let x64_errs: List<string> = x64_validate_stream(x64_insts->as_slice())
+        if (x64_errs->len() > 0)
+        {
+            let vi: int = 0
+            while (vi < x64_errs->len())
+            {
+                print("validate error: " + x64_errs->get(vi))
+                vi = vi + 1
+            }
+            assert(false, "prolangc build: x86_64 validation failed with " + string(x64_errs->len()) + " error(s)")
+        }
+
+        if (show_disasm)
+        {
+            let code_bytes: [uint8] = x64_out.code->as_slice()
+            let cur_off: int = 0
+            let ii: int = 0
+            while (ii < x64_insts->len())
+            {
+                let inst: X64Inst = x64_insts->get(ii)
+                print(x64_format_line(code_bytes, cur_off, inst))
+                cur_off = cur_off + inst.len
+                ii = ii + 1
+            }
+        }
+
+        if (output_path != "")
+        {
+            if (format_str == "bin")
+            {
+                writeFileBytes(output_path, x64_out.code->as_slice())
+                print("wrote " + string(x64_out.code->len()) + " bytes (flat bin, x86_64) -> " + output_path)
+            }
+            else
+            {
+                writeFileBytes(output_path, pe->as_slice())
+                print("wrote " + string(pe->len()) + " bytes (PE32+ x86_64 .exe) -> " + output_path)
+            }
+        }
+
+        print("compiled " + input_path + ": " + string(x64_insts->len()) + " x86_64 instructions (" + string(x64_out.code->len()) + " bytes), " + string(x64_out.imports->len()) + " imports, 0 validation errors")
+        return
     }
 
     let mips_out: ScMipsOutput = sc_compile_to_mips(prog, base_pc)
@@ -227,7 +290,9 @@ func cli_cmd_build(args: [string])
 func cli_cmd_disasm(args: [string])
 {
     let base_pc: uint32 = 0
+    let base_explicit: bool = false
     let validate: bool = false
+    let arch_str: string = ""
     let file_path: string = ""
     let hex_words: List<uint32> = List<uint32>->new()
 
@@ -243,6 +308,12 @@ func cli_cmd_disasm(args: [string])
         {
             i = i + 1
             base_pc = cli_parse_hex_u32(args[i])
+            base_explicit = true
+        }
+        else if ((arg == "--arch" || arg == "--target") && i + 1 < args.len)
+        {
+            i = i + 1
+            arch_str = args[i]
         }
         else if (file_path == "" && fileExists(arg))
         {
@@ -253,6 +324,59 @@ func cli_cmd_disasm(args: [string])
             hex_words->push(cli_parse_hex_u32(arg))
         }
         i = i + 1
+    }
+
+    let force_x64: bool = (arch_str != "" && sc_parse_target(arch_str) == ScTargetArch.TARGET_X86_64)
+
+    if (file_path != "")
+    {
+        let raw: [uint8] = readFileBytes(file_path)
+        let pe: ScPeExtract = sc_extract_pe64_text(raw)
+        if (pe.is_pe || force_x64)
+        {
+            let text_slice: [uint8] = raw
+            let rva: uint32 = base_pc
+            if (pe.is_pe)
+            {
+                if (!pe.ok)
+                {
+                    assert(false, "prolangc disasm: " + pe.error)
+                }
+                text_slice = raw[pe.text_offset..pe.text_offset + pe.text_size]
+                if (!base_explicit) { rva = pe.text_rva }
+            }
+
+            let x64_insts: List<X64Inst> = x64_disasm_bytes(text_slice, rva)
+            let cur_off: int = 0
+            let j: int = 0
+            while (j < x64_insts->len())
+            {
+                let inst: X64Inst = x64_insts->get(j)
+                print(x64_format_line(text_slice, cur_off, inst))
+                cur_off = cur_off + inst.len
+                j = j + 1
+            }
+
+            if (validate)
+            {
+                let errs: List<string> = x64_validate_stream(x64_insts->as_slice())
+                if (errs->len() == 0)
+                {
+                    print("OK: 0 validation errors (" + string(x64_insts->len()) + " instructions)")
+                }
+                else
+                {
+                    let k: int = 0
+                    while (k < errs->len())
+                    {
+                        print("ERROR: " + errs->get(k))
+                        k = k + 1
+                    }
+                    assert(false, "prolangc disasm: x86_64 validation failed with " + string(errs->len()) + " error(s)")
+                }
+            }
+            return
+        }
     }
 
     let insts: List<MipsInst> = List<MipsInst>->new()
@@ -389,7 +513,7 @@ func main(args: [string])
     }
     if (cmd == "version" || cmd == "--version")
     {
-        print("prolangc 0.1.0 (targets: mipsel-allegrex; planned: x86_64)")
+        print("prolangc 0.2.0 (targets: mipsel-allegrex, x86_64-windows-pe)")
         return
     }
     if (cmd == "build")
