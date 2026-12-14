@@ -1,4 +1,4 @@
-# 23 — Silk-Style Fixed Arrays (`[T; N]`) and Slices (`[T]` / `mut [T]`)
+# 23 — Fixed Arrays (`[T; N]`) and Slices (`[T]` / `mut [T]`)
 
 Demonstrates ProLang's Milestone 2 array and slice model:
 

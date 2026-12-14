@@ -3,7 +3,7 @@ using System.Collections.Immutable;
 namespace ProLang.Symbols
 {
     /// <summary>
-    /// A Silk-style fixed-size inline array type, <c>[T; N]</c>, with a compile-time constant length.
+    /// A fixed-size inline array type, <c>[T; N]</c>, with a compile-time constant length.
     /// </summary>
     /// <remarks>
     /// Carries <see cref="ElementType"/> in <see cref="TypeSymbol.TypeArguments"/> and overrides
@@ -69,7 +69,7 @@ namespace ProLang.Symbols
     }
 
     /// <summary>
-    /// A Silk-style contiguous slice view type: read-only <c>[T]</c> or mutable <c>mut [T]</c>.
+    /// A contiguous slice view type: read-only <c>[T]</c> or mutable <c>mut [T]</c>.
     /// </summary>
     /// <remarks>
     /// Carries <see cref="ElementType"/> in <see cref="TypeSymbol.TypeArguments"/> and overrides

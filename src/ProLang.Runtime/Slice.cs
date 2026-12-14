@@ -3,7 +3,7 @@ using System;
 namespace ProLang.Runtime
 {
     /// <summary>
-    /// Bounds-checked contiguous view over a backing array segment, backing ProLang's Silk-style
+    /// Bounds-checked contiguous view over a backing array segment, backing ProLang's
     /// <c>[T]</c> and <c>mut [T]</c> slices on .NET.
     /// </summary>
     /// <typeparam name="T">Element type of the slice.</typeparam>

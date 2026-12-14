@@ -19,7 +19,7 @@ so an application's own modules and the library's never collide.
 | `util` | integer helpers the ~25-function builtin library does not have: `util_abs`, `util_clamp`, `util_floor_div`, `util_pad_left`, `util_parse_int` |
 | `char` | ASCII helpers for the `char` type: `char_is_digit`, `char_digit_value`, `char_is_alpha`, `char_to_upper`, `char_is_whitespace`, and friends |
 | `intstack` | an explicit stack of ints, for algorithms that cannot recurse |
-| `collections` | umbrella module for Silk-style generic collections (`List<T>`, `Stack<T>`, `Deque<T>`, `HashMap<K, V>`, `HashSet<T>`, `ByteBuffer`, `slice_*` helpers) |
+| `collections` | umbrella module for generic collections (`List<T>`, `Stack<T>`, `Deque<T>`, `HashMap<K, V>`, `HashSet<T>`, `ByteBuffer`, `slice_*` helpers) |
 | `collections/slice` | generic slice helpers (`slice_copy`, `slice_fill`, `slice_reverse`, `slice_equal`, `slice_index_of`, `slice_contains`, `slice_clone`) |
 | `collections/list` | growable generic `List<T>` class backed by `mut [T]` |
 | `collections/stack` | growable generic LIFO `Stack<T>` class |

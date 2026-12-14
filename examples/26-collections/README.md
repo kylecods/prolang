@@ -1,6 +1,6 @@
 # Example 26: Collections Standard Library (`std/collections`)
 
-Demonstrates Milestone 5's pure-ProLang collections library built on Silk-style `[T; N]` fixed arrays, `[T]` / `mut [T]` slices, `slice_alloc<T>`, generic `class` + generic `imp`, and `prolang_hash`/`prolang_equals`:
+Demonstrates Milestone 5's pure-ProLang collections library built on `[T; N]` fixed arrays, `[T]` / `mut [T]` slices, `slice_alloc<T>`, generic `class` + generic `imp`, and `prolang_hash`/`prolang_equals`:
 
 - `List<T>` (`std/collections/list`)
 - `Stack<T>` (`std/collections/stack`)

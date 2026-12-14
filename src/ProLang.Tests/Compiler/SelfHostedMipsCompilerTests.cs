@@ -250,7 +250,7 @@ namespace ProLang.Tests.Compiler
         }
 
         [Fact]
-        public void SelfHostedCompiler_SilkArraysSlicesAndSubSlicing_ExecuteCorrectlyInMipsVm()
+        public void SelfHostedCompiler_SliceAndFixedArraysWithSubSlicing_ExecuteCorrectlyInMipsVm()
         {
             const string guestProgram = """
                 func double_all(xs: mut [int])

@@ -2476,7 +2476,7 @@ namespace ProLang.Intermediate
                 return new BoundErrorExpression();
             }
 
-            // Handle Silk-style fixed array and slice `.length()`
+            // Handle fixed array and slice `.length()`
             if (receiver.Type is FixedArrayTypeSymbol or SliceTypeSymbol)
             {
                 if (string.Equals(methodName, "length", StringComparison.Ordinal))

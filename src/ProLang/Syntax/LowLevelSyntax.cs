@@ -85,7 +85,7 @@ namespace ProLang.Syntax
     }
 
     /// <summary>
-    /// A raw pointer dereference expression, supporting both Silk-style postfix <c>p.*</c> and prefix <c>*p</c>.
+    /// A raw pointer dereference expression, supporting both postfix <c>p.*</c> and prefix <c>*p</c>.
     /// </summary>
     internal sealed class DereferenceExpressionSyntax : ExpressionSyntax
     {

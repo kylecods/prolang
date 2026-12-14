@@ -47,7 +47,7 @@ namespace ProLang.Intermediate
                 return Identity;
             }
 
-            // Silk-style fixed arrays `[T; N]` implicitly coerce to `[T]` and `mut [T]` views.
+            // Fixed arrays `[T; N]` implicitly coerce to `[T]` and `mut [T]` views.
             if (from is FixedArrayTypeSymbol fixedFrom && to is SliceTypeSymbol sliceTo
                 && fixedFrom.ElementType == sliceTo.ElementType)
             {

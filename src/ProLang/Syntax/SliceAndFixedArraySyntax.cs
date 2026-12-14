@@ -1,7 +1,7 @@
 namespace ProLang.Syntax
 {
     /// <summary>
-    /// A Silk-style fixed-size inline array type, <c>[T; N]</c>, where <c>N</c> is a compile-time constant length.
+    /// A fixed-size inline array type, <c>[T; N]</c>, where <c>N</c> is a compile-time constant length.
     /// </summary>
     /// <remarks>
     /// Properties are declared in source order so <see cref="SyntaxNode.GetChildren"/> computes the exact span.
@@ -56,7 +56,7 @@ namespace ProLang.Syntax
     }
 
     /// <summary>
-    /// A Silk-style slice view type, <c>[T]</c> (read-only) or <c>mut [T]</c> (mutable).
+    /// A slice view type, <c>[T]</c> (read-only) or <c>mut [T]</c> (mutable).
     /// </summary>
     /// <remarks>
     /// Properties are declared in source order so <see cref="SyntaxNode.GetChildren"/> computes the exact span.
