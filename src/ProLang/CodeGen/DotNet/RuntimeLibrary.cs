@@ -25,6 +25,9 @@ namespace ProLang.CodeGen.DotNet
         /// <summary>Assembly file name, used for both probing and deployment.</summary>
         public const string AssemblyFileName = "ProLang.Runtime.dll";
 
+        /// <summary>Metadata full name of the Allegrex hardware-intrinsic software fallbacks.</summary>
+        public const string AllegrexOps = "ProLang.Runtime.AllegrexOps";
+
         /// <summary>Metadata full name of the console operations type.</summary>
         public const string ConsoleOps = "ProLang.Runtime.ConsoleOps";
 

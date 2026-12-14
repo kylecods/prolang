@@ -14,6 +14,7 @@ namespace ProLang.Intermediate
         GotoStatement,
         ConditionalGotoStatement,
         ReturnStatement,
+        AsmStatement,
 
 
         //expressions
@@ -34,6 +35,11 @@ namespace ProLang.Intermediate
         BoundSliceExpression,
         BoundLengthExpression,
         BoundHashExpression,
+        BoundAddressOfExpression,
+        BoundDereferenceExpression,
+        BoundDereferenceAssignmentExpression,
+        BoundPointerArithmeticExpression,
+        BoundAllegrexIntrinsicExpression,
         BoundStructCreationExpression,
         BoundFieldAccessExpression,
         BoundFieldAssignmentExpression,

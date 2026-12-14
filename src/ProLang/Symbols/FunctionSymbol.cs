@@ -31,6 +31,8 @@ namespace ProLang.Symbols
         public string DisplayName =>
             ContainingTypeName is null ? Name : $"{ContainingTypeName}->{SimpleName}";
 
+        public bool IsExtern { get; init; }
+
         public bool IsGeneric => TypeParameters.Length > 0;
 
         /// <summary>
@@ -121,6 +123,7 @@ namespace ProLang.Symbols
                 ContainingTypeName = ContainingTypeName,
                 SimpleName = SimpleName,
                 IsInstanceMethod = IsInstanceMethod,
+                IsExtern = IsExtern,
                 ImpTypeParameterCount = ImpTypeParameterCount,
                 Attributes = Attributes,
             };

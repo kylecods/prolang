@@ -258,6 +258,48 @@ namespace ProLang.Parse
             Report(location, message);
         }
 
+        public void ReportCannotDereferenceType(TextLocation location, TypeSymbol type)
+        {
+            string message = $"Cannot dereference value of type '{type}'; expected a raw pointer '*T' or '*mut T'.";
+
+            Report(location, message);
+        }
+
+        public void ReportCannotTakeAddressOfExpression(TextLocation location)
+        {
+            string message = "Cannot take the address of this expression; expected a variable, field, or array/slice/pointer element.";
+
+            Report(location, message);
+        }
+
+        public void ReportCannotWriteThroughReadOnlyPointer(TextLocation location, TypeSymbol pointerType)
+        {
+            string message = $"Cannot write through read-only pointer '{pointerType}'; use '*mut {((PointerTypeSymbol)pointerType).ElementType}' for mutable access.";
+
+            Report(location, message);
+        }
+
+        public void ReportExternFunctionCannotBeGeneric(TextLocation location, string functionName)
+        {
+            string message = $"Extern function '{functionName}' cannot declare generic type parameters.";
+
+            Report(location, message);
+        }
+
+        public void ReportExternFunctionRequiresAttribute(TextLocation location, string functionName)
+        {
+            string message = $"Extern function '{functionName}' must carry either '@[extern(...)]' or '@[psp_import(...)]'.";
+
+            Report(location, message);
+        }
+
+        public void ReportUnsupportedAsmOnBackend(TextLocation location, string backendName)
+        {
+            string message = $"Inline 'asm' statements are not supported on the {backendName} backend.";
+
+            Report(location, message);
+        }
+
         public void ReportCannotConvert(TextLocation location, TypeSymbol fromType, TypeSymbol toType)
         {
             string message = $"Cannot convert type '{fromType}' to '{toType}'.";

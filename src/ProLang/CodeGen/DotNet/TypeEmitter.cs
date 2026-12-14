@@ -227,6 +227,11 @@ namespace ProLang.CodeGen.DotNet
                 return sliceOpenType.MakeGenericInstanceType(GetReference(slice.ElementType));
             }
 
+            if (type is PointerTypeSymbol pointer)
+            {
+                return new PointerType(GetReference(pointer.ElementType));
+            }
+
             if (type.TypeArguments.Length > 0)
             {
                 return type.Name switch

@@ -22,6 +22,25 @@ namespace ProLang.Intermediate
         /// <summary>The parameter name that makes an imp member callable on a value.</summary>
         internal const string SelfParameterName = "self";
 
+        private static readonly FrozenDictionary<string, (TypeSymbol ReturnType, TypeSymbol[] ParameterTypes)> AllegrexIntrinsics =
+            new Dictionary<string, (TypeSymbol ReturnType, TypeSymbol[] ParameterTypes)>(StringComparer.Ordinal)
+            {
+                { "allegrex_bitrev", (TypeSymbol.UInt32, [TypeSymbol.UInt32]) },
+                { "allegrex_clo", (TypeSymbol.UInt32, [TypeSymbol.UInt32]) },
+                { "allegrex_clz", (TypeSymbol.UInt32, [TypeSymbol.UInt32]) },
+                { "allegrex_ext", (TypeSymbol.UInt32, [TypeSymbol.UInt32, TypeSymbol.Int, TypeSymbol.Int]) },
+                { "allegrex_ins", (TypeSymbol.UInt32, [TypeSymbol.UInt32, TypeSymbol.UInt32, TypeSymbol.Int, TypeSymbol.Int]) },
+                { "allegrex_madd", (TypeSymbol.Int64, [TypeSymbol.Int64, TypeSymbol.Int, TypeSymbol.Int]) },
+                { "allegrex_max", (TypeSymbol.Int, [TypeSymbol.Int, TypeSymbol.Int]) },
+                { "allegrex_min", (TypeSymbol.Int, [TypeSymbol.Int, TypeSymbol.Int]) },
+                { "allegrex_msub", (TypeSymbol.Int64, [TypeSymbol.Int64, TypeSymbol.Int, TypeSymbol.Int]) },
+                { "allegrex_rotr", (TypeSymbol.UInt32, [TypeSymbol.UInt32, TypeSymbol.Int]) },
+                { "allegrex_seb", (TypeSymbol.Int, [TypeSymbol.Int]) },
+                { "allegrex_seh", (TypeSymbol.Int, [TypeSymbol.Int]) },
+                { "allegrex_wsbh", (TypeSymbol.UInt32, [TypeSymbol.UInt32]) },
+                { "allegrex_wsbw", (TypeSymbol.UInt32, [TypeSymbol.UInt32]) },
+            }.ToFrozenDictionary(StringComparer.Ordinal);
+
         private static readonly FrozenDictionary<string, FunctionSymbol> ArrayMethods =
             new Dictionary<string, FunctionSymbol>(StringComparer.Ordinal)
             {
@@ -396,6 +415,10 @@ namespace ProLang.Intermediate
                     return BindFieldAccessExpression((FieldAccessExpressionSyntax)syntax);
                 case SyntaxKind.CastExpression:
                     return BindCastExpression((CastExpressionSyntax)syntax);
+                case SyntaxKind.AddressOfExpression:
+                    return BindAddressOfExpression((AddressOfExpressionSyntax)syntax);
+                case SyntaxKind.DereferenceExpression:
+                    return BindDereferenceExpression((DereferenceExpressionSyntax)syntax);
                 default:
                     throw new Exception($"Unknown syntax kind {syntax.Kind}");
             }
@@ -419,6 +442,7 @@ namespace ProLang.Intermediate
             Dictionary<string, (FunctionSymbol Symbol, BoundBlockStatement Body)> sharedInstantiations = new Dictionary<string, (FunctionSymbol Symbol, BoundBlockStatement Body)>(StringComparer.Ordinal);
 
             ImmutableArray<Diagnostic>.Builder diagnostics = ImmutableArray.CreateBuilder<Diagnostic>();
+            ImmutableArray<FunctionSymbol>.Builder externFunctions = ImmutableArray.CreateBuilder<FunctionSymbol>();
 
             foreach (FunctionSymbol function in globalScope.Functions)
             {
@@ -428,10 +452,22 @@ namespace ProLang.Intermediate
                     continue;
                 }
 
+                // Bodyless `extern func` declarations carry FFI / PSP import metadata instead of a body.
+                if (function.IsExtern)
+                {
+                    externFunctions.Add(function);
+                    continue;
+                }
+
                 // Skip generic templates — they are instantiated on demand
                 if (function.IsGeneric)
                 {
                     BindGenericTemplateForAnalysis(isScript, parentScope, function, recorder);
+                    continue;
+                }
+
+                if (function.Declaration.Body is null)
+                {
                     continue;
                 }
 
@@ -505,7 +541,7 @@ namespace ProLang.Intermediate
             }
 
             return new BoundProgram(previous, diagnostics.ToImmutable(), globalScope.MainFunction, globalScope.ScriptFunction, functionBodies.ToImmutable(), globalScope.StructTypes, globalScope.EnumTypes, structuredBodies.ToImmutable(),
-                globalScope.GlobalVariables, globalScope.GlobalInitializers);
+                globalScope.GlobalVariables, globalScope.GlobalInitializers, externFunctions.ToImmutable());
         }
 
         #endregion
@@ -798,6 +834,113 @@ namespace ProLang.Intermediate
                 expectedType);
         }
 
+        private BoundExpression BindAddressOfExpression(AddressOfExpressionSyntax syntax)
+        {
+            BoundExpression operand = BindExpression(syntax.Operand);
+            if (operand.Type == TypeSymbol.Error)
+            {
+                return new BoundErrorExpression();
+            }
+
+            bool isAddressable = operand is BoundVariableExpression
+                || operand is BoundFieldAccessExpression
+                || operand is BoundDereferenceExpression
+                || (operand is BoundIndexExpression idx && idx.Expression.Type.Name != "map");
+
+            if (!isAddressable)
+            {
+                _diagnostics.ReportCannotTakeAddressOfExpression(syntax.Operand.Location);
+                return new BoundErrorExpression();
+            }
+
+            if (syntax.IsMutable)
+            {
+                if (operand is BoundDereferenceExpression deref && !deref.PointerType.IsMutable)
+                {
+                    _diagnostics.ReportCannotWriteThroughReadOnlyPointer(syntax.Operand.Location, deref.PointerType);
+                    return new BoundErrorExpression();
+                }
+
+                if (operand is BoundIndexExpression indexExpr)
+                {
+                    if (indexExpr.Expression.Type is SliceTypeSymbol { IsMutable: false } readOnlySlice)
+                    {
+                        _diagnostics.ReportCannotMutateReadOnlySlice(syntax.Operand.Location, readOnlySlice);
+                        return new BoundErrorExpression();
+                    }
+
+                    if (indexExpr.Expression.Type is PointerTypeSymbol { IsMutable: false } readOnlyPointer)
+                    {
+                        _diagnostics.ReportCannotWriteThroughReadOnlyPointer(syntax.Operand.Location, readOnlyPointer);
+                        return new BoundErrorExpression();
+                    }
+                }
+
+                if (operand is BoundFieldAccessExpression fieldAccess)
+                {
+                    if (IsThroughReadOnlySlice(fieldAccess.Expression, out SliceTypeSymbol? readOnlySlice))
+                    {
+                        _diagnostics.ReportCannotMutateReadOnlySlice(syntax.Operand.Location, readOnlySlice!);
+                        return new BoundErrorExpression();
+                    }
+
+                    if (IsThroughReadOnlyPointer(fieldAccess.Expression, out PointerTypeSymbol? readOnlyPointer))
+                    {
+                        _diagnostics.ReportCannotWriteThroughReadOnlyPointer(syntax.Operand.Location, readOnlyPointer!);
+                        return new BoundErrorExpression();
+                    }
+                }
+            }
+
+            PointerTypeSymbol pointerType = new PointerTypeSymbol(operand.Type, syntax.IsMutable);
+
+            return new BoundAddressOfExpression(operand, pointerType);
+        }
+
+        private BoundExpression BindAllegrexIntrinsicCall(
+            CallExpressionSyntax syntax,
+            (TypeSymbol ReturnType, TypeSymbol[] ParameterTypes) spec,
+            ExpressionSyntax[] argumentSyntaxes,
+            int namedArgumentCount)
+        {
+            if (namedArgumentCount > 0)
+            {
+                _diagnostics.ReportNamedArgumentNotSupported(syntax.Identifier.Location, syntax.Identifier.Text);
+                return new BoundErrorExpression();
+            }
+
+            if (argumentSyntaxes.Length != spec.ParameterTypes.Length)
+            {
+                _diagnostics.ReportWrongArgumentCount(
+                    syntax.Location,
+                    syntax.Identifier.Text,
+                    spec.ParameterTypes.Length,
+                    argumentSyntaxes.Length);
+                return new BoundErrorExpression();
+            }
+
+            ImmutableArray<BoundExpression>.Builder boundArguments = ImmutableArray.CreateBuilder<BoundExpression>(argumentSyntaxes.Length);
+            for (int i = 0; i < argumentSyntaxes.Length; i++)
+            {
+                BoundExpression boundArg = BindConversion(argumentSyntaxes[i], spec.ParameterTypes[i]);
+                boundArguments.Add(boundArg);
+            }
+
+            return new BoundAllegrexIntrinsicExpression(syntax.Identifier.Text, boundArguments.ToImmutable(), spec.ReturnType);
+        }
+
+        private BoundStatement BindAsmStatement(AsmStatementSyntax syntax)
+        {
+            ImmutableArray<string>.Builder instructions = ImmutableArray.CreateBuilder<string>(syntax.Instructions.Length);
+            foreach (SyntaxToken instructionToken in syntax.Instructions)
+            {
+                string text = instructionToken.Value as string ?? instructionToken.Text.Trim('"');
+                instructions.Add(text);
+            }
+
+            return new BoundAsmStatement(instructions.ToImmutable());
+        }
+
         private BoundExpression BindAssignmentExpression(AssignmentExpressionSyntax syntax)
         {
             BoundExpression boundLhs = BindExpression(syntax.Left);
@@ -815,36 +958,50 @@ namespace ProLang.Intermediate
                     _ => throw new Exception($"Unexpected compound assignment operator {syntax.OperatorToken.Kind}")
                 };
 
-                // Try exact match first, then numeric promotion (e.g. uint8 -= int → int - int)
-                BoundBinaryOperator? boundOp = BoundBinaryOperator.Bind(binaryOpKind, boundLhs.Type, boundRhs.Type);
-                BoundExpression rhsForBinary = boundRhs;
-                if (boundOp is null)
+                if (boundLhs.Type is PointerTypeSymbol ptrLhs
+                    && (binaryOpKind == SyntaxKind.PlusToken || binaryOpKind == SyntaxKind.MinusToken)
+                    && IsIntegerType(boundRhs.Type))
                 {
-                    boundOp = BoundBinaryOperator.BindWithPromotion(
-                        binaryOpKind, boundLhs.Type, boundRhs.Type,
-                        out TypeSymbol? promotedLeft, out TypeSymbol? promotedRight);
-
-                    if (boundOp is not null)
-                    {
-                        // Promote the operands so the binary expression is well-typed.
-                        BoundExpression lhsForBinary = promotedLeft is not null
-                            ? (BoundExpression)new BoundConversionExpression(promotedLeft, boundLhs)
-                            : boundLhs;
-                        rhsForBinary = promotedRight is not null
-                            ? new BoundConversionExpression(promotedRight, boundRhs)
-                            : boundRhs;
-                        boundRhs = new BoundBinaryExpression(lhsForBinary, boundOp, rhsForBinary);
-                    }
+                    BoundExpression offset = BindConversion(syntax.Right.Location, boundRhs, TypeSymbol.Int);
+                    boundRhs = new BoundPointerArithmeticExpression(
+                        boundLhs,
+                        offset,
+                        isSubtract: binaryOpKind == SyntaxKind.MinusToken,
+                        ptrLhs);
                 }
                 else
                 {
-                    boundRhs = new BoundBinaryExpression(boundLhs, boundOp, rhsForBinary);
-                }
+                    // Try exact match first, then numeric promotion (e.g. uint8 -= int → int - int)
+                    BoundBinaryOperator? boundOp = BoundBinaryOperator.Bind(binaryOpKind, boundLhs.Type, boundRhs.Type);
+                    BoundExpression rhsForBinary = boundRhs;
+                    if (boundOp is null)
+                    {
+                        boundOp = BoundBinaryOperator.BindWithPromotion(
+                            binaryOpKind, boundLhs.Type, boundRhs.Type,
+                            out TypeSymbol? promotedLeft, out TypeSymbol? promotedRight);
 
-                if (boundOp is null)
-                {
-                    _diagnostics.ReportUndefinedBinaryOperator(syntax.OperatorToken.Location, syntax.OperatorToken.Text, boundLhs.Type, boundRhs.Type);
-                    return new BoundErrorExpression();
+                        if (boundOp is not null)
+                        {
+                            // Promote the operands so the binary expression is well-typed.
+                            BoundExpression lhsForBinary = promotedLeft is not null
+                                ? (BoundExpression)new BoundConversionExpression(promotedLeft, boundLhs)
+                                : boundLhs;
+                            rhsForBinary = promotedRight is not null
+                                ? new BoundConversionExpression(promotedRight, boundRhs)
+                                : boundRhs;
+                            boundRhs = new BoundBinaryExpression(lhsForBinary, boundOp, rhsForBinary);
+                        }
+                    }
+                    else
+                    {
+                        boundRhs = new BoundBinaryExpression(boundLhs, boundOp, rhsForBinary);
+                    }
+
+                    if (boundOp is null)
+                    {
+                        _diagnostics.ReportUndefinedBinaryOperator(syntax.OperatorToken.Location, syntax.OperatorToken.Text, boundLhs.Type, boundRhs.Type);
+                        return new BoundErrorExpression();
+                    }
                 }
             }
 
@@ -854,11 +1011,28 @@ namespace ProLang.Intermediate
                 BoundExpression convertedExpression = BindConversion(syntax.Right.Location, boundRhs, variable.Type);
                 return new BoundAssignmentExpression(variable, convertedExpression);
             }
+            else if (boundLhs is BoundDereferenceExpression derefExpression)
+            {
+                if (!derefExpression.PointerType.IsMutable)
+                {
+                    _diagnostics.ReportCannotWriteThroughReadOnlyPointer(syntax.Left.Location, derefExpression.PointerType);
+                    return new BoundErrorExpression();
+                }
+
+                BoundExpression value = BindConversion(syntax.Right.Location, boundRhs, derefExpression.PointerType.ElementType);
+                return new BoundDereferenceAssignmentExpression(derefExpression.Operand, derefExpression.PointerType, value);
+            }
             else if (boundLhs is BoundIndexExpression indexExpression)
             {
                 if (indexExpression.Expression.Type is SliceTypeSymbol { IsMutable: false } readOnlySlice)
                 {
                     _diagnostics.ReportCannotMutateReadOnlySlice(syntax.Left.Location, readOnlySlice);
+                    return new BoundErrorExpression();
+                }
+
+                if (indexExpression.Expression.Type is PointerTypeSymbol { IsMutable: false } readOnlyPointer)
+                {
+                    _diagnostics.ReportCannotWriteThroughReadOnlyPointer(syntax.Left.Location, readOnlyPointer);
                     return new BoundErrorExpression();
                 }
 
@@ -874,6 +1048,12 @@ namespace ProLang.Intermediate
                 if (IsThroughReadOnlySlice(fieldAccess.Expression, out SliceTypeSymbol? readOnlySlice))
                 {
                     _diagnostics.ReportCannotMutateReadOnlySlice(syntax.Left.Location, readOnlySlice!);
+                    return new BoundErrorExpression();
+                }
+
+                if (IsThroughReadOnlyPointer(fieldAccess.Expression, out PointerTypeSymbol? readOnlyPointer))
+                {
+                    _diagnostics.ReportCannotWriteThroughReadOnlyPointer(syntax.Left.Location, readOnlyPointer!);
                     return new BoundErrorExpression();
                 }
 
@@ -901,6 +1081,28 @@ namespace ProLang.Intermediate
             if (boundLeft.Type == TypeSymbol.Null || boundRight.Type == TypeSymbol.Null)
             {
                 return BindNullComparison(syntax, boundLeft, boundRight);
+            }
+
+            // Pointer offset arithmetic: ptr + offset, ptr - offset
+            if (boundLeft.Type is PointerTypeSymbol leftPtr
+                && (syntax.OperatorToken.Kind == SyntaxKind.PlusToken || syntax.OperatorToken.Kind == SyntaxKind.MinusToken)
+                && IsIntegerType(boundRight.Type))
+            {
+                BoundExpression offset = BindConversion(syntax.Right.Location, boundRight, TypeSymbol.Int);
+                return new BoundPointerArithmeticExpression(
+                    boundLeft,
+                    offset,
+                    isSubtract: syntax.OperatorToken.Kind == SyntaxKind.MinusToken,
+                    leftPtr);
+            }
+
+            // Pointer equality: *T == *T, *mut T == *T, etc.
+            if (boundLeft.Type is PointerTypeSymbol ptrLeft && boundRight.Type is PointerTypeSymbol ptrRight
+                && (syntax.OperatorToken.Kind == SyntaxKind.EqualsEqualsToken || syntax.OperatorToken.Kind == SyntaxKind.BangEqualsToken)
+                && ptrLeft.ElementType == ptrRight.ElementType)
+            {
+                BoundBinaryOperator pointerEq = BoundBinaryOperator.ReferenceEquality(syntax.OperatorToken.Kind, boundLeft.Type, boundRight.Type);
+                return new BoundBinaryExpression(boundLeft, pointerEq, boundRight);
             }
 
             BoundBinaryOperator? boundOperator = BoundBinaryOperator.Bind(syntax.OperatorToken.Kind, boundLeft.Type, boundRight.Type);
@@ -991,6 +1193,11 @@ namespace ProLang.Intermediate
                 return BindProLangEqualsCall(syntax, argumentSyntaxes, namedArgumentCount);
             }
 
+            if (AllegrexIntrinsics.TryGetValue(syntax.Identifier.Text, out (TypeSymbol ReturnType, TypeSymbol[] ParameterTypes) allegrexSpec))
+            {
+                return BindAllegrexIntrinsicCall(syntax, allegrexSpec, argumentSyntaxes, namedArgumentCount);
+            }
+
             // Special case: array_new(size) creates a zero-initialized fixed-length array
             if (syntax.Identifier.Text == "array_new" && syntax.Arguments.Count == 1 && namedArgumentCount == 0)
             {
@@ -1079,14 +1286,36 @@ namespace ProLang.Intermediate
                 return new BoundErrorExpression();
             }
 
-            // Cast expressions only work with 'any' type as source
-            if (expression.Type != TypeSymbol.Any)
+            // Cast expressions work from `any`, between pointer types (`*T` / `*mut T`), and between pointers and integers.
+            bool isPointerCast =
+                (expression.Type is PointerTypeSymbol && targetType is PointerTypeSymbol) ||
+                (expression.Type is PointerTypeSymbol && IsIntegerType(targetType)) ||
+                (IsIntegerType(expression.Type) && targetType is PointerTypeSymbol);
+
+            if (expression.Type != TypeSymbol.Any && !isPointerCast)
             {
                 _diagnostics.ReportCanOnlyCastFromAnyType(syntax.Location, expression.Type);
                 return new BoundErrorExpression();
             }
 
             return new BoundCastExpression(expression, targetType);
+        }
+
+        private BoundExpression BindDereferenceExpression(DereferenceExpressionSyntax syntax)
+        {
+            BoundExpression operand = BindExpression(syntax.Operand);
+            if (operand.Type == TypeSymbol.Error)
+            {
+                return new BoundErrorExpression();
+            }
+
+            if (operand.Type is not PointerTypeSymbol pointerType)
+            {
+                _diagnostics.ReportCannotDereferenceType(syntax.Operand.Location, operand.Type);
+                return new BoundErrorExpression();
+            }
+
+            return new BoundDereferenceExpression(operand, pointerType);
         }
 
         /// <summary>
@@ -1170,6 +1399,11 @@ namespace ProLang.Intermediate
                 if (type == TypeSymbol.Char && v >= 0 && v <= char.MaxValue)
                 {
                     return new BoundLiteralExpression((char)v);
+                }
+
+                if (type == TypeSymbol.UInt32 && v >= 0)
+                {
+                    return new BoundLiteralExpression((uint)v);
                 }
 
                 if (type == TypeSymbol.UInt64 && (ulong)v >= ulong.MinValue && (ulong)v <= ulong.MaxValue)
@@ -1714,6 +1948,30 @@ namespace ProLang.Intermediate
 
             ImmutableArray<AttributeData> functionAttributes = BindAttributes(syntax.AttributeLists, ProLangAttributeTargets.Function);
 
+            if (syntax.IsExtern)
+            {
+                if (typeParamSymbols.Count > 0)
+                {
+                    _diagnostics.ReportExternFunctionCannotBeGeneric(syntax.Identifier.Location, simpleName);
+                }
+
+                bool hasExternOrPspImport = false;
+                foreach (AttributeData attr in functionAttributes)
+                {
+                    if (string.Equals(attr.Name, "extern", StringComparison.Ordinal)
+                        || string.Equals(attr.Name, "psp_import", StringComparison.Ordinal))
+                    {
+                        hasExternOrPspImport = true;
+                        break;
+                    }
+                }
+
+                if (!hasExternOrPspImport)
+                {
+                    _diagnostics.ReportExternFunctionRequiresAttribute(syntax.Identifier.Location, simpleName);
+                }
+            }
+
             FunctionSymbol function = new FunctionSymbol(name, boundParameters, type, syntax,
                 typeParamSymbols.ToImmutable())
             {
@@ -1721,6 +1979,7 @@ namespace ProLang.Intermediate
                 ContainingTypeName = containingType?.Name,
                 SimpleName = simpleName,
                 IsInstanceMethod = isInstanceMethod,
+                IsExtern = syntax.IsExtern,
                 ImpTypeParameterCount = impTypeParamCount,
                 Attributes = functionAttributes,
             };
@@ -1785,7 +2044,7 @@ namespace ProLang.Intermediate
         private static void BindGenericTemplateForAnalysis(bool isScript, BoundScope parentScope,
             FunctionSymbol function, BindingRecorder? recorder)
         {
-            if (recorder is null || function.Declaration is null)
+            if (recorder is null || function.Declaration?.Body is null)
             {
                 return;
             }
@@ -1942,6 +2201,11 @@ namespace ProLang.Intermediate
             {
                 index = BindConversion(syntax.Index.Location, index, TypeSymbol.Int);
                 resultType = slice.ElementType;
+            }
+            else if (expression.Type is PointerTypeSymbol pointer)
+            {
+                index = BindConversion(syntax.Index.Location, index, TypeSymbol.Int);
+                resultType = pointer.ElementType;
             }
             else if (expression.Type.Name == "array")
             {
@@ -2356,6 +2620,7 @@ namespace ProLang.Intermediate
                 otherType == TypeSymbol.Null ||
                 otherType == TypeSymbol.Any ||
                 otherType is DotNetTypeSymbol ||
+                otherType is PointerTypeSymbol ||
                 otherType is StructSymbol { IsReferenceType: true };
 
             if (!comparable)
@@ -2801,6 +3066,7 @@ namespace ProLang.Intermediate
                                                 es.Expression.Kind == BoundNodeKind.BoundCallExpression ||
                                                 es.Expression.Kind == BoundNodeKind.BoundIndirectCallExpression ||
                                                 es.Expression.Kind == BoundNodeKind.BoundAssignmentExpression ||
+                                                es.Expression.Kind == BoundNodeKind.BoundDereferenceAssignmentExpression ||
                                                 es.Expression.Kind == BoundNodeKind.BoundIndexAssignmentExpression ||
                                                 es.Expression.Kind == BoundNodeKind.BoundFieldAssignmentExpression;
 
@@ -2853,6 +3119,10 @@ namespace ProLang.Intermediate
                 case SyntaxKind.ReturnStatement:
                     {
                         return BindReturnStatement((ReturnStatementSyntax)syntax);
+                    }
+                case SyntaxKind.AsmStatement:
+                    {
+                        return BindAsmStatement((AsmStatementSyntax)syntax);
                     }
                 default:
                     throw new Exception($"Unexpected syntax {syntax.Kind}");
@@ -3042,6 +3312,12 @@ namespace ProLang.Intermediate
             {
                 TypeSymbol elementType = BindTypeSyntax(sliceSyntax.ElementType);
                 return new SliceTypeSymbol(elementType, sliceSyntax.IsMutable);
+            }
+
+            if (syntax is PointerTypeSyntax pointerSyntax)
+            {
+                TypeSymbol elementType = BindTypeSyntax(pointerSyntax.ElementType);
+                return new PointerTypeSymbol(elementType, pointerSyntax.IsMutable);
             }
 
             if (syntax is FunctionTypeSyntax functionSyntax)
@@ -3307,7 +3583,7 @@ namespace ProLang.Intermediate
             }
 
             FunctionSymbol? generic = concrete.OriginalGeneric;
-            if (generic?.Declaration is null)
+            if (generic?.Declaration?.Body is null)
             {
                 return;
             }
@@ -3440,6 +3716,13 @@ namespace ProLang.Intermediate
                 return;
             }
 
+            // Pointer parameter `*T` or `*mut T` matched against `*E` or `*mut E`.
+            if (paramType is PointerTypeSymbol paramPtr && argType is PointerTypeSymbol argPtr)
+            {
+                ExtractTypeArgs(paramPtr.ElementType, argPtr.ElementType, typeParams, result);
+                return;
+            }
+
             // Function type parameter `func(T) : U` matched against `func(int) : string`.
             if (paramType is FunctionTypeSymbol paramFunc && argType is FunctionTypeSymbol argFunc
                 && paramFunc.ParameterTypes.Length == argFunc.ParameterTypes.Length)
@@ -3498,6 +3781,65 @@ namespace ProLang.Intermediate
         /// today; they exist because migrating the builtin array and string methods to <c>imp</c> blocks
         /// written in ProLang is the eventual plan, and this is where that lands.
         /// </remarks>
+        private static bool IsIntegerType(TypeSymbol type)
+        {
+            return type == TypeSymbol.Int
+                || type == TypeSymbol.Int8
+                || type == TypeSymbol.UInt8
+                || type == TypeSymbol.Int16
+                || type == TypeSymbol.UInt16
+                || type == TypeSymbol.UInt32
+                || type == TypeSymbol.Int64
+                || type == TypeSymbol.UInt64;
+        }
+
+        private static bool IsThroughReadOnlyPointer(BoundExpression expression, out PointerTypeSymbol? readOnlyPointer)
+        {
+            BoundExpression current = expression;
+            while (true)
+            {
+                // Reference-type (class) fields live on the heap independently of the pointer to the reference.
+                if (current.Type is StructSymbol { IsReferenceType: true })
+                {
+                    readOnlyPointer = null;
+                    return false;
+                }
+
+                if (current is BoundDereferenceExpression derefExpr)
+                {
+                    if (!derefExpr.PointerType.IsMutable)
+                    {
+                        readOnlyPointer = derefExpr.PointerType;
+                        return true;
+                    }
+
+                    current = derefExpr.Operand;
+                    continue;
+                }
+
+                if (current is BoundIndexExpression indexExpr)
+                {
+                    if (indexExpr.Expression.Type is PointerTypeSymbol { IsMutable: false } pointer)
+                    {
+                        readOnlyPointer = pointer;
+                        return true;
+                    }
+
+                    current = indexExpr.Expression;
+                    continue;
+                }
+
+                if (current is BoundFieldAccessExpression fieldExpr)
+                {
+                    current = fieldExpr.Expression;
+                    continue;
+                }
+
+                readOnlyPointer = null;
+                return false;
+            }
+        }
+
         private static bool IsThroughReadOnlySlice(BoundExpression expression, out SliceTypeSymbol? readOnlySlice)
         {
             BoundExpression current = expression;

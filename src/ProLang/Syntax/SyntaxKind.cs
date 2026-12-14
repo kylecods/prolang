@@ -87,6 +87,8 @@ namespace ProLang.Syntax
         EnumKeyword,
         GlobalKeyword,
         MutKeyword,
+        ExternKeyword,
+        AsmKeyword,
 
         //html keywords
         ScriptKeyword,
@@ -111,6 +113,8 @@ namespace ProLang.Syntax
         ArrowAccessExpression,
         MapEntry,
         CastExpression,
+        AddressOfExpression,
+        DereferenceExpression,
 
         //statements
         VariableDeclaration,
@@ -126,6 +130,7 @@ namespace ProLang.Syntax
         BreakStatement,
         ContinueStatement,
         ReturnStatement,
+        AsmStatement,
 
 
         //nodes
@@ -144,6 +149,7 @@ namespace ProLang.Syntax
         ArrayType,
         FixedArrayType,
         SliceType,
+        PointerType,
         FunctionType,
         Parameter,
         NamedArgument,

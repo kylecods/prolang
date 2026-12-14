@@ -371,6 +371,118 @@ namespace ProLang.CodeGen.ZeroPsp
                         return HashLong(unchecked((long)value));
                     }
 
+                    public static uint AllegrexBitRev(uint value)
+                    {
+                        uint x = value;
+                        x = ((x & 0x55555555U) << 1) | ((x >> 1) & 0x55555555U);
+                        x = ((x & 0x33333333U) << 2) | ((x >> 2) & 0x33333333U);
+                        x = ((x & 0x0F0F0F0FU) << 4) | ((x >> 4) & 0x0F0F0F0FU);
+                        x = ((x & 0x00FF00FFU) << 8) | ((x >> 8) & 0x00FF00FFU);
+                        return (x << 16) | (x >> 16);
+                    }
+
+                    public static uint AllegrexClz(uint value)
+                    {
+                        if (value == 0U)
+                        {
+                            return 32U;
+                        }
+
+                        uint count = 0U;
+                        uint mask = 0x80000000U;
+                        while ((value & mask) == 0U)
+                        {
+                            count++;
+                            mask >>= 1;
+                        }
+
+                        return count;
+                    }
+
+                    public static uint AllegrexClo(uint value)
+                    {
+                        return AllegrexClz(~value);
+                    }
+
+                    public static uint AllegrexExt(uint value, int pos, int size)
+                    {
+                        int p = pos & 31;
+                        if (size <= 0)
+                        {
+                            return 0U;
+                        }
+
+                        if (size >= 32)
+                        {
+                            return value >> p;
+                        }
+
+                        uint mask = (1U << size) - 1U;
+                        return (value >> p) & mask;
+                    }
+
+                    public static uint AllegrexIns(uint destination, uint source, int pos, int size)
+                    {
+                        int p = pos & 31;
+                        if (size <= 0)
+                        {
+                            return destination;
+                        }
+
+                        uint mask = size >= 32 ? 0xFFFFFFFFU : ((1U << size) - 1U);
+                        uint shiftedMask = mask << p;
+                        return (destination & ~shiftedMask) | ((source & mask) << p);
+                    }
+
+                    public static long AllegrexMadd(long accumulator, int a, int b)
+                    {
+                        return unchecked(accumulator + ((long)a * b));
+                    }
+
+                    public static int AllegrexMax(int a, int b)
+                    {
+                        return a > b ? a : b;
+                    }
+
+                    public static int AllegrexMin(int a, int b)
+                    {
+                        return a < b ? a : b;
+                    }
+
+                    public static long AllegrexMsub(long accumulator, int a, int b)
+                    {
+                        return unchecked(accumulator - ((long)a * b));
+                    }
+
+                    public static uint AllegrexRotr(uint value, int amount)
+                    {
+                        int a = amount & 31;
+                        return a == 0 ? value : (value >> a) | (value << (32 - a));
+                    }
+
+                    public static int AllegrexSeb(int value)
+                    {
+                        return unchecked((sbyte)value);
+                    }
+
+                    public static int AllegrexSeh(int value)
+                    {
+                        return unchecked((short)value);
+                    }
+
+                    public static uint AllegrexWsbh(uint value)
+                    {
+                        return ((value & 0x00FF00FFU) << 8) | ((value & 0xFF00FF00U) >> 8);
+                    }
+
+                    public static uint AllegrexWsbw(uint value)
+                    {
+                        return ((value & 0x000000FFU) << 24)
+                            | ((value & 0x0000FF00U) << 8)
+                            | ((value & 0x00FF0000U) >> 8)
+                            | ((value & 0xFF000000U) >> 24);
+                    }
+
                     public static void Assert(bool condition, string? message)
                     {
                         if (condition)

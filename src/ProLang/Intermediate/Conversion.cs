@@ -62,6 +62,14 @@ namespace ProLang.Intermediate
                 return Implicit;
             }
 
+            // Mutable raw pointer `*mut T` implicitly widens to read-only `*T`; the reverse requires an explicit `as` cast.
+            if (from is PointerTypeSymbol ptrFrom && to is PointerTypeSymbol ptrTo
+                && ptrFrom.IsMutable && !ptrTo.IsMutable
+                && ptrFrom.ElementType == ptrTo.ElementType)
+            {
+                return Implicit;
+            }
+
             // Staged migration: legacy `array<T>` implicitly views as `[T]` or `mut [T]`.
             if (from.Name == "array" && from.TypeArguments.Length == 1 && to is SliceTypeSymbol legacySliceTo
                 && from.TypeArguments[0] == legacySliceTo.ElementType)
@@ -78,7 +86,7 @@ namespace ProLang.Intermediate
             // classifying.
             if (from == TypeSymbol.Null)
             {
-                return to is StructSymbol { IsReferenceType: true } ? Implicit : None;
+                return to is StructSymbol { IsReferenceType: true } or PointerTypeSymbol ? Implicit : None;
             }
 
             // A .NET value is System.Object at the IL level, so it converts wherever `any` does.

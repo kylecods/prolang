@@ -101,6 +101,11 @@ namespace ProLang.Symbols
 
         private static void WriteFunctionTo(FunctionSymbol symbol, TextWriter writer)
         {
+            if (symbol.IsExtern)
+            {
+                writer.WriteKeyword("extern ");
+            }
+
             writer.WriteKeyword("func ");
             writer.WriteIdentifier(symbol.Name);
 
@@ -241,6 +246,18 @@ namespace ProLang.Symbols
                 writer.WritePunctuation("[");
                 WriteTypeTo(slice.ElementType, writer);
                 writer.WritePunctuation("]");
+                return;
+            }
+
+            if (symbol is PointerTypeSymbol pointer)
+            {
+                writer.WritePunctuation("*");
+                if (pointer.IsMutable)
+                {
+                    writer.WriteKeyword("mut ");
+                }
+
+                WriteTypeTo(pointer.ElementType, writer);
                 return;
             }
 

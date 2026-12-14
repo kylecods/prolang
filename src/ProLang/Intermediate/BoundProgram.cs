@@ -15,6 +15,11 @@ namespace ProLang.Intermediate
         public ImmutableArray<EnumSymbol> EnumTypes { get; }
 
         /// <summary>
+        /// Bodyless <c>extern func</c> declarations bound for native FFI or PSP NID imports.
+        /// </summary>
+        public ImmutableArray<FunctionSymbol> ExternFunctions { get; }
+
+        /// <summary>
         /// Function bodies after lowering: <c>if</c>, <c>while</c>, and <c>for</c> have been rewritten
         /// into labels and conditional gotos, and nested blocks flattened.
         /// </summary>
@@ -74,7 +79,8 @@ namespace ProLang.Intermediate
             ImmutableArray<EnumSymbol> enumTypes = default,
             ImmutableDictionary<FunctionSymbol, BoundStatement>? structuredFunctions = null,
             ImmutableArray<VariableSymbol>? globalVariables = null,
-            ImmutableArray<BoundStatement>? globalInitializers = null)
+            ImmutableArray<BoundStatement>? globalInitializers = null,
+            ImmutableArray<FunctionSymbol> externFunctions = default)
         {
             Previous = previous;
             Diagnostics = diagnostics;
@@ -83,6 +89,7 @@ namespace ProLang.Intermediate
             Functions = functions;
             StructTypes = structTypes;
             EnumTypes = enumTypes.IsDefault ? ImmutableArray<EnumSymbol>.Empty : enumTypes;
+            ExternFunctions = externFunctions.IsDefault ? ImmutableArray<FunctionSymbol>.Empty : externFunctions;
             StructuredFunctions = structuredFunctions
                 ?? ImmutableDictionary<FunctionSymbol, BoundStatement>.Empty;
             GlobalVariables = globalVariables ?? ImmutableArray<VariableSymbol>.Empty;

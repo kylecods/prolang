@@ -46,6 +46,16 @@ namespace ProLang.Intermediate
                     return RewriteLengthExpression((BoundLengthExpression)node);
                 case BoundNodeKind.BoundHashExpression:
                     return RewriteHashExpression((BoundHashExpression)node);
+                case BoundNodeKind.BoundAddressOfExpression:
+                    return RewriteAddressOfExpression((BoundAddressOfExpression)node);
+                case BoundNodeKind.BoundDereferenceExpression:
+                    return RewriteDereferenceExpression((BoundDereferenceExpression)node);
+                case BoundNodeKind.BoundDereferenceAssignmentExpression:
+                    return RewriteDereferenceAssignmentExpression((BoundDereferenceAssignmentExpression)node);
+                case BoundNodeKind.BoundPointerArithmeticExpression:
+                    return RewritePointerArithmeticExpression((BoundPointerArithmeticExpression)node);
+                case BoundNodeKind.BoundAllegrexIntrinsicExpression:
+                    return RewriteAllegrexIntrinsicExpression((BoundAllegrexIntrinsicExpression)node);
                 case BoundNodeKind.BoundStructCreationExpression:
                     return RewriteStructCreationExpression((BoundStructCreationExpression)node);
                 case BoundNodeKind.BoundFieldAccessExpression:
@@ -93,6 +103,8 @@ namespace ProLang.Intermediate
                     return RewriteConditionalGotoStatement((BoundConditionalGotoStatement)node);
                 case BoundNodeKind.ExpressionStatement:
                     return RewriteExpressionStatement((BoundExpressionStatement)node);
+                case BoundNodeKind.AsmStatement:
+                    return node;
                 default:
                     throw new Exception($"Unexpected node: {node.Kind}");
             }
@@ -111,6 +123,79 @@ namespace ProLang.Intermediate
             }
 
             return new BoundArrayRepeatExpression(value, node.Count, node.FixedType);
+        }
+
+        protected virtual BoundExpression RewriteAddressOfExpression(BoundAddressOfExpression node)
+        {
+            BoundExpression operand = RewriteExpression(node.Operand);
+            if (operand == node.Operand)
+            {
+                return node;
+            }
+
+            return new BoundAddressOfExpression(operand, node.PointerType);
+        }
+
+        protected virtual BoundExpression RewriteAllegrexIntrinsicExpression(BoundAllegrexIntrinsicExpression node)
+        {
+            ImmutableArray<BoundExpression>.Builder? builder = null;
+            for (int i = 0; i < node.Arguments.Length; i++)
+            {
+                BoundExpression oldArg = node.Arguments[i];
+                BoundExpression newArg = RewriteExpression(oldArg);
+                if (newArg != oldArg && builder is null)
+                {
+                    builder = ImmutableArray.CreateBuilder<BoundExpression>(node.Arguments.Length);
+                    for (int j = 0; j < i; j++)
+                    {
+                        builder.Add(node.Arguments[j]);
+                    }
+                }
+
+                builder?.Add(newArg);
+            }
+
+            if (builder is null)
+            {
+                return node;
+            }
+
+            return new BoundAllegrexIntrinsicExpression(node.IntrinsicName, builder.MoveToImmutable(), node.Type);
+        }
+
+        protected virtual BoundExpression RewriteDereferenceAssignmentExpression(BoundDereferenceAssignmentExpression node)
+        {
+            BoundExpression pointer = RewriteExpression(node.Pointer);
+            BoundExpression value = RewriteExpression(node.Value);
+            if (pointer == node.Pointer && value == node.Value)
+            {
+                return node;
+            }
+
+            return new BoundDereferenceAssignmentExpression(pointer, node.PointerType, value);
+        }
+
+        protected virtual BoundExpression RewriteDereferenceExpression(BoundDereferenceExpression node)
+        {
+            BoundExpression operand = RewriteExpression(node.Operand);
+            if (operand == node.Operand)
+            {
+                return node;
+            }
+
+            return new BoundDereferenceExpression(operand, node.PointerType);
+        }
+
+        protected virtual BoundExpression RewritePointerArithmeticExpression(BoundPointerArithmeticExpression node)
+        {
+            BoundExpression pointer = RewriteExpression(node.Pointer);
+            BoundExpression offset = RewriteExpression(node.Offset);
+            if (pointer == node.Pointer && offset == node.Offset)
+            {
+                return node;
+            }
+
+            return new BoundPointerArithmeticExpression(pointer, offset, node.IsSubtract, node.PointerType);
         }
 
         protected virtual BoundExpression RewriteHashExpression(BoundHashExpression node)

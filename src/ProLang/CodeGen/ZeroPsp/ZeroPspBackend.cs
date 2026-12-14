@@ -191,6 +191,20 @@ namespace ProLang.CodeGen.ZeroPsp
                 used.Add(globalName);
             }
 
+            foreach (FunctionSymbol fn in _program.ExternFunctions.OrderBy(f => f.Name, StringComparer.Ordinal))
+            {
+                string baseName = Identifier(fn.Name);
+                string candidate = baseName;
+                int suffix = 2;
+
+                while (!used.Add(candidate))
+                {
+                    candidate = $"{baseName}__{suffix++}";
+                }
+
+                _functionNames[fn] = candidate;
+            }
+
             foreach (FunctionSymbol fn in _program.Functions.Keys.OrderBy(f => f.Name, StringComparer.Ordinal))
             {
                 if (fn.Name == SyntheticNames.GlobalsInit || fn.Name == SyntheticNames.Main)
@@ -701,6 +715,26 @@ namespace ProLang.CodeGen.ZeroPsp
                 case BoundHashExpression hash:
                     CollectTypesFromExpression(hash.Operand, addType);
                     break;
+                case BoundAddressOfExpression addrOf:
+                    CollectTypesFromExpression(addrOf.Operand, addType);
+                    break;
+                case BoundDereferenceExpression deref:
+                    CollectTypesFromExpression(deref.Operand, addType);
+                    break;
+                case BoundDereferenceAssignmentExpression derefAssign:
+                    CollectTypesFromExpression(derefAssign.Pointer, addType);
+                    CollectTypesFromExpression(derefAssign.Value, addType);
+                    break;
+                case BoundPointerArithmeticExpression ptrArith:
+                    CollectTypesFromExpression(ptrArith.Pointer, addType);
+                    CollectTypesFromExpression(ptrArith.Offset, addType);
+                    break;
+                case BoundAllegrexIntrinsicExpression allegrex:
+                    foreach (BoundExpression arg in allegrex.Arguments)
+                    {
+                        CollectTypesFromExpression(arg, addType);
+                    }
+                    break;
                 case BoundIndexExpression index:
                     CollectTypesFromExpression(index.Expression, addType);
                     CollectTypesFromExpression(index.Index, addType);
@@ -1012,6 +1046,38 @@ namespace ProLang.CodeGen.ZeroPsp
                 Line();
             }
 
+            foreach (FunctionSymbol externFn in _program.ExternFunctions.OrderBy(f => f.Name, StringComparer.Ordinal))
+            {
+                _localNames.Clear();
+                List<string> parameters = new List<string>(externFn.Parameters.Length);
+                foreach (ParameterSymbol param in externFn.Parameters)
+                {
+                    parameters.Add($"{TypeName(param.Type)} {LocalName(param)}");
+                }
+
+                string methodName = FunctionName(externFn);
+                AttributeData? pspImport = externFn.GetAttribute("psp_import");
+                AttributeData? externAttr = externFn.GetAttribute("extern");
+
+                if (pspImport is not null)
+                {
+                    string module = pspImport.GetStringArgument("module") ?? "unknown";
+                    int nid = pspImport.GetIntArgument("nid") ?? 0;
+                    Line($"// @[psp_import(module = \"{module}\", nid = 0x{nid:X8})]");
+                    Line($"[System.Runtime.InteropServices.DllImport(\"{module}\", EntryPoint = \"{externFn.Name}\")]");
+                    Line($"private static extern {TypeName(externFn.Type)} {methodName}({string.Join(", ", parameters)});");
+                }
+                else
+                {
+                    string lib = externAttr?.GetStringArgument("lib", 0) ?? "";
+                    string symbol = externAttr?.GetStringArgument("symbol") ?? externFn.Name;
+                    Line($"[System.Runtime.InteropServices.DllImport(\"{lib}\", EntryPoint = \"{symbol}\")]");
+                    Line($"private static extern {TypeName(externFn.Type)} {methodName}({string.Join(", ", parameters)});");
+                }
+
+                Line();
+            }
+
             foreach (var (function, body) in _program.Functions.OrderBy(p => p.Key.Name, StringComparer.Ordinal))
             {
                 if (function.Name == SyntheticNames.GlobalsInit || function.Name == SyntheticNames.Main)
@@ -1113,6 +1179,10 @@ namespace ProLang.CodeGen.ZeroPsp
                         : $"if (!({condition})) goto {LabelName(conditionalGoto.BoundLabel)};");
                     break;
 
+                case BoundAsmStatement:
+                    _diagnostics.ReportUnsupportedAsmOnBackend(default, "ZeroPsp");
+                    break;
+
                 default:
                     _diagnostics.ReportUnsupportedZeroPspFeature($"Statement kind '{node.Kind}' is not supported on the ZeroPsp target.");
                     break;
@@ -1185,8 +1255,41 @@ namespace ProLang.CodeGen.ZeroPsp
                     $"{enumMember.Member.Value} /* {enumMember.EnumType.Name}.{enumMember.Member.Name} */",
                 BoundFunctionReference functionReference => $"&{FunctionName(functionReference.Function)}",
                 BoundIndirectCallExpression indirectCall => IndirectCall(indirectCall),
+                BoundAddressOfExpression addrOf => $"(&({Expression(addrOf.Operand)}))",
+                BoundDereferenceExpression deref => $"(*({Expression(deref.Operand)}))",
+                BoundDereferenceAssignmentExpression derefAssign =>
+                    $"((*({Expression(derefAssign.Pointer)})) = {Coerce(derefAssign.Value, derefAssign.PointerType.ElementType)})",
+                BoundPointerArithmeticExpression ptrArith =>
+                    $"({Expression(ptrArith.Pointer)} {(ptrArith.IsSubtract ? "-" : "+")} {Coerce(ptrArith.Offset, TypeSymbol.Int)})",
+                BoundAllegrexIntrinsicExpression allegrex => AllegrexExpression(allegrex),
                 _ => Unsupported(node),
             };
+
+        private string AllegrexExpression(BoundAllegrexIntrinsicExpression node)
+        {
+            string method = node.IntrinsicName switch
+            {
+                "allegrex_bitrev" => "AllegrexBitRev",
+                "allegrex_clo" => "AllegrexClo",
+                "allegrex_clz" => "AllegrexClz",
+                "allegrex_ext" => "AllegrexExt",
+                "allegrex_ins" => "AllegrexIns",
+                "allegrex_madd" => "AllegrexMadd",
+                "allegrex_max" => "AllegrexMax",
+                "allegrex_min" => "AllegrexMin",
+                "allegrex_msub" => "AllegrexMsub",
+                "allegrex_rotr" => "AllegrexRotr",
+                "allegrex_seb" => "AllegrexSeb",
+                "allegrex_seh" => "AllegrexSeh",
+                "allegrex_wsbh" => "AllegrexWsbh",
+                "allegrex_wsbw" => "AllegrexWsbw",
+                _ => "AllegrexExt",
+            };
+
+            string args = string.Join(", ", node.Arguments.Select(Expression));
+
+            return $"ProLangZeroPspRuntime.{method}({args})";
+        }
 
         private string HashExpression(BoundHashExpression node)
         {
@@ -1573,6 +1676,11 @@ namespace ProLang.CodeGen.ZeroPsp
                 return $"PrlSlice<{TypeName(slice.ElementType)}>";
             }
 
+            if (type is PointerTypeSymbol pointer)
+            {
+                return $"{TypeName(pointer.ElementType)}*";
+            }
+
             if (type.TypeArguments.Length > 0)
             {
                 return type.Name switch
@@ -1732,6 +1840,30 @@ namespace ProLang.CodeGen.ZeroPsp
                     break;
                 case BoundHashExpression hash:
                     ValidateExpression(hash.Operand, reported);
+                    break;
+                case BoundAddressOfExpression addrOf:
+                    ValidateType(addrOf.PointerType.ElementType, reported);
+                    ValidateExpression(addrOf.Operand, reported);
+                    break;
+                case BoundDereferenceExpression deref:
+                    ValidateType(deref.PointerType.ElementType, reported);
+                    ValidateExpression(deref.Operand, reported);
+                    break;
+                case BoundDereferenceAssignmentExpression derefAssign:
+                    ValidateType(derefAssign.PointerType.ElementType, reported);
+                    ValidateExpression(derefAssign.Pointer, reported);
+                    ValidateExpression(derefAssign.Value, reported);
+                    break;
+                case BoundPointerArithmeticExpression ptrArith:
+                    ValidateType(ptrArith.PointerType.ElementType, reported);
+                    ValidateExpression(ptrArith.Pointer, reported);
+                    ValidateExpression(ptrArith.Offset, reported);
+                    break;
+                case BoundAllegrexIntrinsicExpression allegrex:
+                    foreach (BoundExpression arg in allegrex.Arguments)
+                    {
+                        ValidateExpression(arg, reported);
+                    }
                     break;
                 case BoundMapExpression:
                     ReportOnce("The 'map<K, V>' type is not supported on the ZeroPsp target.", reported);

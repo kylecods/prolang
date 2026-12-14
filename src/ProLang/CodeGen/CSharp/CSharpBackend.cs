@@ -487,6 +487,20 @@ namespace ProLang.CodeGen.CSharp
 
         private void EmitFunctions()
         {
+            foreach (FunctionSymbol externFn in _program.ExternFunctions)
+            {
+                _localNames.Clear();
+                string parameters = string.Join(
+                    ", ",
+                    externFn.Parameters.Select(p => $"{TypeName(p.Type)} {LocalName(p)}"));
+                AttributeData? externAttr = externFn.GetAttribute("extern");
+                string lib = externAttr?.GetStringArgument("lib", 0) ?? "";
+                string symbol = externAttr?.GetStringArgument("symbol") ?? externFn.Name;
+                Line($"[System.Runtime.InteropServices.DllImport(\"{lib}\", EntryPoint = \"{symbol}\")]");
+                Line($"public static extern {TypeName(externFn.Type)} {Identifier(externFn.Name)}({parameters});");
+                Line();
+            }
+
             foreach (var (function, body) in _program.Functions)
             {
                 if (function.Declaration is null)
@@ -626,8 +640,41 @@ namespace ProLang.CodeGen.CSharp
                 BoundFunctionReference functionReference => Identifier(functionReference.Function.Name),
                 BoundIndirectCallExpression indirectCall =>
                     $"{Expression(indirectCall.Target)}({string.Join(", ", indirectCall.Arguments.Select(Expression))})",
+                BoundAddressOfExpression addrOf => $"(&({Expression(addrOf.Operand)}))",
+                BoundDereferenceExpression deref => $"(*({Expression(deref.Operand)}))",
+                BoundDereferenceAssignmentExpression derefAssign =>
+                    $"((*({Expression(derefAssign.Pointer)})) = {Coerce(derefAssign.Value, derefAssign.PointerType.ElementType)})",
+                BoundPointerArithmeticExpression ptrArith =>
+                    $"({Expression(ptrArith.Pointer)} {(ptrArith.IsSubtract ? "-" : "+")} {Expression(ptrArith.Offset)})",
+                BoundAllegrexIntrinsicExpression allegrex => AllegrexExpression(allegrex),
                 _ => Unsupported(node),
             };
+
+        private string AllegrexExpression(BoundAllegrexIntrinsicExpression node)
+        {
+            string method = node.IntrinsicName switch
+            {
+                "allegrex_bitrev" => "BitRev",
+                "allegrex_clo" => "Clo",
+                "allegrex_clz" => "Clz",
+                "allegrex_ext" => "Ext",
+                "allegrex_ins" => "Ins",
+                "allegrex_madd" => "Madd",
+                "allegrex_max" => "Max",
+                "allegrex_min" => "Min",
+                "allegrex_msub" => "Msub",
+                "allegrex_rotr" => "Rotr",
+                "allegrex_seb" => "Seb",
+                "allegrex_seh" => "Seh",
+                "allegrex_wsbh" => "Wsbh",
+                "allegrex_wsbw" => "Wsbw",
+                _ => "Ext",
+            };
+
+            string args = string.Join(", ", node.Arguments.Select(Expression));
+
+            return $"ProLang.Runtime.AllegrexOps.{method}({args})";
+        }
 
         /// <summary>
         /// Makes a ProLang name safe to use as a C# identifier.
@@ -910,6 +957,11 @@ namespace ProLang.CodeGen.CSharp
             if (type is SliceTypeSymbol slice)
             {
                 return $"ProLang.Runtime.Slice<{TypeName(slice.ElementType)}>";
+            }
+
+            if (type is PointerTypeSymbol pointer)
+            {
+                return $"{TypeName(pointer.ElementType)}*";
             }
 
             // Function values become the same BCL delegates the .NET backend binds them to.

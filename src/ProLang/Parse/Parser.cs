@@ -194,6 +194,47 @@ namespace ProLang.Parse
             return current;
         }
 
+        private StatementSyntax ParseAsmStatement()
+        {
+            SyntaxToken asmKeyword = Match(SyntaxKind.AsmKeyword);
+            SyntaxToken openDelimiter;
+            SyntaxKind closeKind;
+
+            if (Current.Kind == SyntaxKind.LeftParenthesisToken)
+            {
+                openDelimiter = Match(SyntaxKind.LeftParenthesisToken);
+                closeKind = SyntaxKind.RightParenthesisToken;
+            }
+            else
+            {
+                openDelimiter = Match(SyntaxKind.LeftCurlyToken);
+                closeKind = SyntaxKind.RightCurlyToken;
+            }
+
+            ImmutableArray<SyntaxToken>.Builder instructions = ImmutableArray.CreateBuilder<SyntaxToken>();
+
+            while (Current.Kind != closeKind && Current.Kind != SyntaxKind.EofToken)
+            {
+                SyntaxToken startToken = Current;
+                SyntaxToken line = Match(SyntaxKind.StringToken);
+                instructions.Add(line);
+
+                if (Current.Kind == SyntaxKind.CommaToken || Current.Kind == SyntaxKind.SemiColonToken)
+                {
+                    NextToken();
+                }
+
+                if (Current == startToken)
+                {
+                    NextToken();
+                }
+            }
+
+            SyntaxToken closeDelimiter = Match(closeKind);
+
+            return new AsmStatementSyntax(_syntaxTree, asmKeyword, openDelimiter, instructions.ToImmutable(), closeDelimiter);
+        }
+
         private AttributeSyntax ParseAttribute()
         {
             SyntaxToken name = ParseAttributeNameToken();
@@ -342,6 +383,7 @@ namespace ProLang.Parse
                 SyntaxKind.WhileKeyword => ParseWhileStatement(),
                 SyntaxKind.ForKeyword => ParseForStatement(),
                 SyntaxKind.ReturnKeyword => ParseReturnStatement(),
+                SyntaxKind.AsmKeyword => ParseAsmStatement(),
                 _ => ParseExpressionStatement()
             };
 
@@ -506,19 +548,35 @@ namespace ProLang.Parse
         {
             ExpressionSyntax left;
 
-            int unaryOperator = Current.Kind.GetUnaryOperatorPrecedence();
-
-            if (unaryOperator != 0 && unaryOperator >= parentPrecedence)
+            if (Current.Kind == SyntaxKind.AmpersandToken && 10 >= parentPrecedence)
             {
-                SyntaxToken operatorToken = NextToken();
-
-                ExpressionSyntax operand = ParseBinaryExpression(unaryOperator);
-
-                left = new UnaryExpressionSyntax(_syntaxTree, operatorToken, operand);
+                SyntaxToken ampersand = Match(SyntaxKind.AmpersandToken);
+                SyntaxToken? mutKeyword = Current.Kind == SyntaxKind.MutKeyword ? Match(SyntaxKind.MutKeyword) : null;
+                ExpressionSyntax operand = ParseBinaryExpression(10);
+                left = new AddressOfExpressionSyntax(_syntaxTree, ampersand, mutKeyword, operand);
+            }
+            else if (Current.Kind == SyntaxKind.StarToken && 10 >= parentPrecedence)
+            {
+                SyntaxToken starToken = Match(SyntaxKind.StarToken);
+                ExpressionSyntax operand = ParseBinaryExpression(10);
+                left = new DereferenceExpressionSyntax(_syntaxTree, operand, null, starToken);
             }
             else
             {
-                left = ParsePrimaryExpression();
+                int unaryOperator = Current.Kind.GetUnaryOperatorPrecedence();
+
+                if (unaryOperator != 0 && unaryOperator >= parentPrecedence)
+                {
+                    SyntaxToken operatorToken = NextToken();
+
+                    ExpressionSyntax operand = ParseBinaryExpression(unaryOperator);
+
+                    left = new UnaryExpressionSyntax(_syntaxTree, operatorToken, operand);
+                }
+                else
+                {
+                    left = ParsePrimaryExpression();
+                }
             }
 
             while (true)
@@ -628,7 +686,7 @@ namespace ProLang.Parse
         {
             ImmutableArray<AttributeListSyntax> attributes = ParseAttributeLists();
 
-            if (Current.Kind == SyntaxKind.FunctionKeyword)
+            if (Current.Kind == SyntaxKind.ExternKeyword || Current.Kind == SyntaxKind.FunctionKeyword)
             {
                 return ParseFunctionDeclaration(attributes);
             }
@@ -832,6 +890,9 @@ namespace ProLang.Parse
 
         private DeclarationSyntax ParseFunctionDeclaration(ImmutableArray<AttributeListSyntax> attributes = default)
         {
+            SyntaxToken? externKeyword = Current.Kind == SyntaxKind.ExternKeyword
+                ? Match(SyntaxKind.ExternKeyword)
+                : null;
             SyntaxToken functionKeyword = Match(SyntaxKind.FunctionKeyword);
             SyntaxToken identifier = Match(SyntaxKind.IdentifierToken);
 
@@ -850,11 +911,23 @@ namespace ProLang.Parse
             SeparatedSyntaxList<ParameterSyntax> parameters = ParseParameterList();
             SyntaxToken closeParenthesisToken = Match(SyntaxKind.RightParenthesisToken);
             TypeClauseSyntax? type = ParseOptionalTypeClause();
-            StatementSyntax body = ParseBlockStatement();
+
+            BlockStatementSyntax? body = null;
+            if (externKeyword is not null)
+            {
+                if (Current.Kind == SyntaxKind.SemiColonToken)
+                {
+                    NextToken();
+                }
+            }
+            else
+            {
+                body = (BlockStatementSyntax)ParseBlockStatement();
+            }
 
             return new FunctionDeclarationSyntax(_syntaxTree, functionKeyword, identifier,
                 lessThanToken, typeParameters, greaterThanToken,
-                openParenthesisToken, parameters, closeParenthesisToken, type, (BlockStatementSyntax)body, attributes);
+                openParenthesisToken, parameters, closeParenthesisToken, type, body, attributes, externKeyword);
         }
 
         /// <summary>
@@ -1345,6 +1418,12 @@ namespace ProLang.Parse
                         expression = new ArrowAccessExpressionSyntax(_syntaxTree, expression, arrowToken, name);
                     }
                 }
+                else if (Current.Kind == SyntaxKind.DotToken && Peek(1).Kind == SyntaxKind.StarToken)
+                {
+                    SyntaxToken dotToken = Match(SyntaxKind.DotToken);
+                    SyntaxToken starToken = Match(SyntaxKind.StarToken);
+                    expression = new DereferenceExpressionSyntax(_syntaxTree, expression, dotToken, starToken);
+                }
                 else if (Current.Kind == SyntaxKind.DotToken && Peek(1).Kind == SyntaxKind.IdentifierToken)
                 {
                     if (Peek(2).Kind == SyntaxKind.LeftParenthesisToken)
@@ -1465,6 +1544,7 @@ namespace ProLang.Parse
                 SyntaxKind.ContinueKeyword => ParseContinueStatement(),
                 SyntaxKind.BreakKeyword => ParseBreakStatement(),
                 SyntaxKind.ReturnKeyword => ParseReturnStatement(),
+                SyntaxKind.AsmKeyword => ParseAsmStatement(),
                 _ => ParseExpressionStatement()
             };
 
@@ -1608,6 +1688,15 @@ namespace ProLang.Parse
             if (Current.Kind == SyntaxKind.FunctionKeyword)
             {
                 return ParseFunctionType();
+            }
+
+            if (Current.Kind == SyntaxKind.StarToken)
+            {
+                SyntaxToken starToken = Match(SyntaxKind.StarToken);
+                SyntaxToken? mutKeyword = Current.Kind == SyntaxKind.MutKeyword ? Match(SyntaxKind.MutKeyword) : null;
+                TypeSyntax elementType = ParseTypeSyntax();
+
+                return new PointerTypeSyntax(_syntaxTree, starToken, mutKeyword, elementType);
             }
 
             if (Current.Kind == SyntaxKind.MutKeyword)

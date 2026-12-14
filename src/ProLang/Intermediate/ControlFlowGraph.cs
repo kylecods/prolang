@@ -227,6 +227,7 @@ namespace ProLang.Intermediate
                             break;
                         case BoundNodeKind.VariableDeclaration:
                         case BoundNodeKind.ExpressionStatement:
+                        case BoundNodeKind.AsmStatement:
                             _statements.Add(statement);
                             break;
                         default:
@@ -339,6 +340,7 @@ namespace ProLang.Intermediate
                             case BoundNodeKind.VariableDeclaration:
                             case BoundNodeKind.LabelStatement:
                             case BoundNodeKind.ExpressionStatement:
+                            case BoundNodeKind.AsmStatement:
                                 if (isLastStatementInBlock)
                                 {
                                     Connect(current, next);
