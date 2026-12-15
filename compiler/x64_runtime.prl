@@ -2,10 +2,12 @@
  * Native Windows x86-64 Runtime & Shared Output Types (`compiler/x64_runtime.prl`).
  *
  * Emits a self-contained, zero-CRT, zero-.NET Windows x64 runtime directly against
- * `kernel32.dll` (HeapAlloc, CreateFileA, ReadFile, WriteFile, GetFileSizeEx, CloseHandle,
- * GetFileAttributesA, GetCommandLineA, GetStdHandle, ExitProcess):
- *   - _start (parses Win32 command line into `[string]` and calls `main`)
- *   - __prl_alloc, __prl_str_alloc, __prl_memcpy
+ * `kernel32.dll` (VirtualAlloc, VirtualFree, CreateFileA, ReadFile, WriteFile,
+ * GetFileSizeEx, CloseHandle, GetFileAttributesA, GetCommandLineA, GetStdHandle, ExitProcess):
+ *   - _start (records stack/globals root bounds, parses Win32 command line, calls `main`)
+ *   - __prl_alloc, __prl_alloc_atomic, __prl_alloc_ex (chunked VirtualAlloc bump allocator with
+ *     16-byte GC-ready object headers and per-chunk 32 KB granule start-bit bitmaps)
+ *   - __prl_slice_alloc, __prl_slice_alloc_atomic, __prl_str_alloc, __prl_memcpy
  *   - __prl_strlen (O(1) header load), __prl_cstr_len, __prl_str_from_cstr
  *   - __prl_str_eq, __prl_str_concat, __prl_str_charcode, __prl_str_substring, __prl_str_hash
  *   - __prl_int_to_str, __prl_u32_to_str, __prl_u64_to_str, __prl_bool_to_str, __prl_char_to_str
@@ -39,6 +41,54 @@ enum ScX64PatchKind
     PATCH_RDATA = 4,
     PATCH_EXT_CALL = 5,
     PATCH_DATA = 6
+}
+
+// Reserved runtime state block at the start of `.data` (offsets 0..255; user globals start at 256).
+enum ScX64RtDataOff
+{
+    RT_HEAP_BUMP_CUR = 0,
+    RT_HEAP_BUMP_END = 8,
+    RT_HEAP_ACTIVE_CHUNK = 16,
+    RT_HEAP_CHUNKS_HEAD = 24,
+    RT_HEAP_MIN_ADDR = 32,
+    RT_HEAP_MAX_ADDR = 40,
+    RT_GC_STACK_TOP = 48,
+    RT_GC_GLOBALS_START = 56,
+    RT_GC_GLOBALS_END = 64,
+    RT_GC_BYTES_ALLOC = 72,
+    RT_GC_THRESHOLD = 80,
+    RT_GC_LIVE_BYTES = 88,
+    RT_GC_COUNT = 96,
+    RT_GC_MARK_BUF = 104,
+    RT_GC_MARK_CAP = 112,
+    RT_REGION_HEAD = 120,
+    RT_GC_FREELISTS = 128,
+    RT_DATA_RESERVED = 256
+}
+
+// Heap chunk and 16-byte GC object header layout constants.
+// Normal chunk (4 MB):
+//   [chunk + 0]       : next_chunk (uint64)
+//   [chunk + 8]       : chunk_size (uint64)
+//   [chunk + 16]      : bump_end (uint64, high-water mark of bumped objects)
+//   [chunk + 24]      : flags (0 = normal chunk, 1 = dedicated large single-object chunk)
+//   [chunk + 64..]    : 32 KB granule start bitmap (1 bit per 16-byte granule)
+//   [chunk + 32832..] : 16-byte aligned objects (each preceded by a 16-byte header)
+// Object header (16 bytes before returned payload pointer):
+//   [hdr + 0]         : total_block_size (multiple of 16, >= 32) | flags (bits 0..3)
+//   [hdr + 8]         : 0 when live, next_free pointer when on a free list
+enum ScX64HeapConst
+{
+    CHUNK_SIZE = 4194304,
+    CHUNK_HDR_SIZE = 64,
+    CHUNK_BITMAP_BYTES = 32768,
+    CHUNK_OBJ_OFF = 32832,
+    OBJ_HDR_SIZE = 16,
+    LARGE_THRESHOLD = 524288,
+    OBJ_FLAG_MARK = 1,
+    OBJ_FLAG_FREE = 2,
+    OBJ_FLAG_LARGE = 4,
+    OBJ_FLAG_ATOMIC = 8
 }
 
 // Single source of truth for managed x86-64 string memory layout:
@@ -135,8 +185,8 @@ struct ScX64RtIds
     imp_exit_process: int;
     imp_get_std_handle: int;
     imp_write_file: int;
-    imp_get_process_heap: int;
-    imp_heap_alloc: int;
+    imp_virtual_alloc: int;
+    imp_virtual_free: int;
     imp_create_file_a: int;
     imp_read_file: int;
     imp_get_file_size_ex: int;
@@ -149,6 +199,7 @@ struct ScX64RtIds
     imp_set_text_attr: int;
     imp_peek_console_input: int;
     imp_read_console_input: int;
+    globals_end_off: int;
     rdata_true_off: int;
     rdata_false_off: int;
     rdata_nl_off: int;
@@ -219,6 +270,12 @@ func sc_rt_lea_rdata(out: ScX64Output, dst: int, rdata_off: int)
     out.patches->push(ScX64Patch { code_offset: off, kind: ScX64PatchKind.PATCH_RDATA, label_id: 0 - 1, target_name: "", index: rdata_off })
 }
 
+func sc_rt_lea_data(out: ScX64Output, dst: int, data_off: int)
+{
+    let off: int = x64_lea_rip(out.code, dst, 0)
+    out.patches->push(ScX64Patch { code_offset: off, kind: ScX64PatchKind.PATCH_DATA, label_id: 0 - 1, target_name: "", index: data_off })
+}
+
 func sc_rt_begin_fn(out: ScX64Output, name: string) : int
 {
     let start: int = out.code->len()
@@ -241,6 +298,13 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
         out.entry_offset = code->len()
         let s0: int = sc_rt_begin_fn(out, "_start")
         x64_sub_ri32(code, X64Reg.RSP, 40) // 8 align + 32 shadow
+        // Record stack top and user-globals range in `.data` for GC root scanning
+        sc_rt_lea_data(out, X64Reg.R8, 0)
+        x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_STACK_TOP, X64Reg.RSP)
+        sc_rt_lea_data(out, X64Reg.RAX, ScX64RtDataOff.RT_DATA_RESERVED)
+        x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_GLOBALS_START, X64Reg.RAX)
+        sc_rt_lea_data(out, X64Reg.RAX, rt.globals_end_off)
+        x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_GLOBALS_END, X64Reg.RAX)
         if (has_globals)
         {
             sc_rt_call(out, "__prl_init_globals")
@@ -258,40 +322,224 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
         sc_rt_end_fn(out, "_start", s0, true)
     }
 
-    // 2. __prl_alloc(rcx = byte_size) : rax = zeroed heap pointer (aborts on < 0 or HeapAlloc failure)
+    // 2. __prl_alloc(rcx = byte_size) : rax = zeroed 16B-aligned pointer (scannable)
     let f_alloc: int = sc_rt_begin_fn(out, "__prl_alloc")
-    x64_push(code, X64Reg.RBP)
-    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 48) // [rbp-8] + 32 shadow -> 16B aligned
+    x64_xor_rr(code, X64Reg.RDX, X64Reg.RDX)
+    sc_rt_jmp_func(out, "__prl_alloc_ex")
+    sc_rt_end_fn(out, "__prl_alloc", f_alloc, false)
+
+    // 2a. __prl_alloc_atomic(rcx = byte_size) : rax = zeroed 16B-aligned pointer (pointer-free payload)
+    let f_alloc_at: int = sc_rt_begin_fn(out, "__prl_alloc_atomic")
+    x64_mov_ri32(code, X64Reg.RDX, ScX64HeapConst.OBJ_FLAG_ATOMIC)
+    sc_rt_jmp_func(out, "__prl_alloc_ex")
+    sc_rt_end_fn(out, "__prl_alloc_atomic", f_alloc_at, false)
+
+    // 2a2. __prl_alloc_ex(rcx = byte_size, rdx = flags) : rax = zeroed 16B-aligned pointer
+    //      Fast path: leaf bump allocation inside 4 MB VirtualAlloc chunk (OS-zeroed pages),
+    //      writing 16-byte GC header and setting granule start bit in chunk's 32 KB bitmap.
+    let f_alloc_ex: int = sc_rt_begin_fn(out, "__prl_alloc_ex")
     let lbl_alloc_fail: int = sc_rt_new_lbl(labels)
-    let lbl_sz_ok: int = sc_rt_new_lbl(labels)
+    let lbl_min_ok: int = sc_rt_new_lbl(labels)
+    let lbl_bump_retry: int = sc_rt_new_lbl(labels)
+    let lbl_new_chunk: int = sc_rt_new_lbl(labels)
+    let lbl_large_alloc: int = sc_rt_new_lbl(labels)
+    let lbl_nc_min_ok: int = sc_rt_new_lbl(labels)
+    let lbl_nc_max_ok: int = sc_rt_new_lbl(labels)
+    let lbl_lg_min_ok: int = sc_rt_new_lbl(labels)
+    let lbl_lg_max_ok: int = sc_rt_new_lbl(labels)
+
+    // Validate size and compute 16-byte aligned total block size (header + payload >= 32)
     x64_cmp_ri32(code, X64Reg.RCX, 0)
     sc_rt_jcc(out, X64Cc.L, lbl_alloc_fail)
-    x64_cmp_ri32(code, X64Reg.RCX, 1)
-    sc_rt_jcc(out, X64Cc.GE, lbl_sz_ok)
-    x64_mov_ri32(code, X64Reg.RCX, 1)
-    sc_rt_bind_lbl(out, labels, lbl_sz_ok)
-    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
-    sc_rt_call_iat(out, rt.imp_get_process_heap)
+    x64_cmp_ri32(code, X64Reg.RCX, 0x7FFF0000)
+    sc_rt_jcc(out, X64Cc.G, lbl_alloc_fail)
+    x64_add_ri32(code, X64Reg.RCX, ScX64HeapConst.OBJ_HDR_SIZE + 15)
+    x64_and_ri32(code, X64Reg.RCX, -16)
+    x64_cmp_ri32(code, X64Reg.RCX, 32)
+    sc_rt_jcc(out, X64Cc.GE, lbl_min_ok)
+    x64_mov_ri32(code, X64Reg.RCX, 32)
+    sc_rt_bind_lbl(out, labels, lbl_min_ok)
+    x64_cmp_ri32(code, X64Reg.RCX, ScX64HeapConst.LARGE_THRESHOLD)
+    sc_rt_jcc(out, X64Cc.G, lbl_large_alloc)
+
+    // Leaf bump fast path
+    sc_rt_bind_lbl(out, labels, lbl_bump_retry)
+    sc_rt_lea_data(out, X64Reg.R8, 0)
+    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_CUR)
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.E, lbl_new_chunk)
+    x64_mov_rr(code, X64Reg.R10, X64Reg.RAX)
+    x64_add_rr(code, X64Reg.R10, X64Reg.RCX)
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_END)
+    x64_cmp_rr(code, X64Reg.R10, X64Reg.R9)
+    sc_rt_jcc(out, X64Cc.A, lbl_new_chunk)
+
+    // Commit bump pointer, chunk.bump_end, object header, bytes_alloc, and granule start bit
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_CUR, X64Reg.R10)
+    x64_mov_rm64(code, X64Reg.R11, X64Reg.R8, ScX64RtDataOff.RT_HEAP_ACTIVE_CHUNK)
+    x64_mov_mr64(code, X64Reg.R11, 16, X64Reg.R10) // chunk.bump_end
+    x64_mov_rr(code, X64Reg.R9, X64Reg.RCX)
+    x64_or_rr(code, X64Reg.R9, X64Reg.RDX)
+    x64_mov_mr64(code, X64Reg.RAX, 0, X64Reg.R9)   // hdr.size_and_flags
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC)
+    x64_add_rr(code, X64Reg.R9, X64Reg.RCX)
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC, X64Reg.R9)
+
+    // Set start bit in chunk's 32 KB granule bitmap: g = (hdr - (chunk + CHUNK_OBJ_OFF)) >> 4
+    x64_mov_rr(code, X64Reg.R9, X64Reg.RAX)
+    x64_sub_rr(code, X64Reg.R9, X64Reg.R11)
+    x64_sub_ri32(code, X64Reg.R9, ScX64HeapConst.CHUNK_OBJ_OFF)
+    x64_shr_imm(code, X64Reg.R9, 4)
+    x64_mov_rr(code, X64Reg.RCX, X64Reg.R9)
+    x64_and_ri32(code, X64Reg.RCX, 7)
+    x64_shr_imm(code, X64Reg.R9, 3)
+    x64_add_ri32(code, X64Reg.R9, ScX64HeapConst.CHUNK_HDR_SIZE)
+    x64_add_rr(code, X64Reg.R9, X64Reg.R11)
+    x64_mov_ri32(code, X64Reg.R10, 1)
+    x64_shl_cl(code, X64Reg.R10)
+    x64_movzx_rm8(code, X64Reg.R11, X64Reg.R9, 0)
+    x64_or_rr(code, X64Reg.R11, X64Reg.R10)
+    x64_mov_mr8(code, X64Reg.R9, 0, X64Reg.R11)
+
+    x64_add_ri32(code, X64Reg.RAX, ScX64HeapConst.OBJ_HDR_SIZE)
+    x64_ret(code)
+
+    // Slow path: allocate a fresh 4 MB chunk via VirtualAlloc
+    sc_rt_bind_lbl(out, labels, lbl_new_chunk)
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 64)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)  // save total
+    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX) // save flags
+    x64_xor_rr(code, X64Reg.RCX, X64Reg.RCX)        // lpAddress = NULL
+    x64_mov_ri32(code, X64Reg.RDX, ScX64HeapConst.CHUNK_SIZE)
+    x64_mov_ri32(code, X64Reg.R8, 0x3000)           // MEM_COMMIT | MEM_RESERVE
+    x64_mov_ri32(code, X64Reg.R9, 4)                // PAGE_READWRITE
+    sc_rt_call_iat(out, rt.imp_virtual_alloc)
     x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
     sc_rt_jcc(out, X64Cc.E, lbl_alloc_fail)
-    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
-    x64_mov_ri32(code, X64Reg.RDX, 8) // HEAP_ZERO_MEMORY
-    x64_mov_rm64(code, X64Reg.R8, X64Reg.RBP, -8)
-    sc_rt_call_iat(out, rt.imp_heap_alloc)
+    // Link chunk and initialize chunk header & bump state
+    sc_rt_lea_data(out, X64Reg.R8, 0)
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD)
+    x64_mov_mr64(code, X64Reg.RAX, 0, X64Reg.R9)    // chunk.next
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD, X64Reg.RAX)
+    x64_mov_ri32(code, X64Reg.R9, ScX64HeapConst.CHUNK_SIZE)
+    x64_mov_mr64(code, X64Reg.RAX, 8, X64Reg.R9)    // chunk.chunk_size
+    x64_mov_rr(code, X64Reg.R10, X64Reg.RAX)
+    x64_add_ri32(code, X64Reg.R10, ScX64HeapConst.CHUNK_OBJ_OFF)
+    x64_mov_mr64(code, X64Reg.RAX, 16, X64Reg.R10)  // chunk.bump_end = obj_start
+    x64_xor_rr(code, X64Reg.R11, X64Reg.R11)
+    x64_mov_mr64(code, X64Reg.RAX, 24, X64Reg.R11)  // chunk.flags = 0 (normal)
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_ACTIVE_CHUNK, X64Reg.RAX)
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_CUR, X64Reg.R10)
+    x64_mov_rr(code, X64Reg.R11, X64Reg.RAX)
+    x64_add_rr(code, X64Reg.R11, X64Reg.R9)         // chunk_end = chunk + CHUNK_SIZE
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_END, X64Reg.R11)
+    // Update RT_HEAP_MIN_ADDR and RT_HEAP_MAX_ADDR
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MIN_ADDR)
+    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
+    sc_rt_jcc(out, X64Cc.E, lbl_nc_min_ok)
+    x64_cmp_rr(code, X64Reg.RAX, X64Reg.RCX)
+    sc_rt_jcc(out, X64Cc.AE, lbl_nc_max_ok)
+    sc_rt_bind_lbl(out, labels, lbl_nc_min_ok)
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MIN_ADDR, X64Reg.RAX)
+    sc_rt_bind_lbl(out, labels, lbl_nc_max_ok)
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MAX_ADDR)
+    x64_cmp_rr(code, X64Reg.R11, X64Reg.RCX)
+    let lbl_nc_done: int = sc_rt_new_lbl(labels)
+    sc_rt_jcc(out, X64Cc.BE, lbl_nc_done)
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MAX_ADDR, X64Reg.R11)
+    sc_rt_bind_lbl(out, labels, lbl_nc_done)
+    // Restore total & flags, unwind frame, and satisfy allocation on fast path
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    sc_rt_jmp(out, lbl_bump_retry)
+
+    // Dedicated large allocation (> 512 KB): own 64 KB-aligned VirtualAlloc chunk
+    sc_rt_bind_lbl(out, labels, lbl_large_alloc)
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 64)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)  // total
+    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX) // flags
+    x64_mov_rr(code, X64Reg.RDX, X64Reg.RCX)
+    x64_add_ri32(code, X64Reg.RDX, ScX64HeapConst.CHUNK_HDR_SIZE + 65535)
+    x64_and_ri32(code, X64Reg.RDX, -65536)          // chunk_sz (64 KB aligned)
+    x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.RDX)
+    x64_xor_rr(code, X64Reg.RCX, X64Reg.RCX)
+    x64_mov_ri32(code, X64Reg.R8, 0x3000)           // MEM_COMMIT | MEM_RESERVE
+    x64_mov_ri32(code, X64Reg.R9, 4)                // PAGE_READWRITE
+    sc_rt_call_iat(out, rt.imp_virtual_alloc)
     x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
     sc_rt_jcc(out, X64Cc.E, lbl_alloc_fail)
+    sc_rt_lea_data(out, X64Reg.R8, 0)
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD)
+    x64_mov_mr64(code, X64Reg.RAX, 0, X64Reg.R9)    // chunk.next
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD, X64Reg.RAX)
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.RBP, -24)  // chunk_sz
+    x64_mov_mr64(code, X64Reg.RAX, 8, X64Reg.R9)
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)  // total
+    x64_mov_rr(code, X64Reg.R10, X64Reg.RAX)
+    x64_add_ri32(code, X64Reg.R10, ScX64HeapConst.CHUNK_HDR_SIZE)
+    x64_add_rr(code, X64Reg.R10, X64Reg.RCX)
+    x64_mov_mr64(code, X64Reg.RAX, 16, X64Reg.R10)  // chunk.bump_end = chunk + 64 + total
+    x64_mov_ri32(code, X64Reg.R11, 1)
+    x64_mov_mr64(code, X64Reg.RAX, 24, X64Reg.R11)  // chunk.flags = 1 (LARGE)
+    x64_mov_rr(code, X64Reg.R11, X64Reg.RAX)
+    x64_add_rr(code, X64Reg.R11, X64Reg.R9)         // chunk_end
+    // Update RT_HEAP_MIN_ADDR / RT_HEAP_MAX_ADDR
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MIN_ADDR)
+    x64_test_rr(code, X64Reg.RDX, X64Reg.RDX)
+    sc_rt_jcc(out, X64Cc.E, lbl_lg_min_ok)
+    x64_cmp_rr(code, X64Reg.RAX, X64Reg.RDX)
+    sc_rt_jcc(out, X64Cc.AE, lbl_lg_max_ok)
+    sc_rt_bind_lbl(out, labels, lbl_lg_min_ok)
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MIN_ADDR, X64Reg.RAX)
+    sc_rt_bind_lbl(out, labels, lbl_lg_max_ok)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MAX_ADDR)
+    x64_cmp_rr(code, X64Reg.R11, X64Reg.RDX)
+    let lbl_lg_done: int = sc_rt_new_lbl(labels)
+    sc_rt_jcc(out, X64Cc.BE, lbl_lg_done)
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MAX_ADDR, X64Reg.R11)
+    sc_rt_bind_lbl(out, labels, lbl_lg_done)
+    // Write object header at [chunk + CHUNK_HDR_SIZE]
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16) // flags
+    x64_mov_rr(code, X64Reg.R9, X64Reg.RCX)         // total
+    x64_or_rr(code, X64Reg.R9, X64Reg.RDX)
+    x64_mov_ri32(code, X64Reg.R10, ScX64HeapConst.OBJ_FLAG_LARGE)
+    x64_or_rr(code, X64Reg.R9, X64Reg.R10)
+    x64_mov_mr64(code, X64Reg.RAX, ScX64HeapConst.CHUNK_HDR_SIZE, X64Reg.R9)
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC)
+    x64_add_rr(code, X64Reg.R9, X64Reg.RCX)
+    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC, X64Reg.R9)
+    x64_add_ri32(code, X64Reg.RAX, ScX64HeapConst.CHUNK_HDR_SIZE + ScX64HeapConst.OBJ_HDR_SIZE)
     x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
     x64_pop(code, X64Reg.RBP)
     x64_ret(code)
+
     sc_rt_bind_lbl(out, labels, lbl_alloc_fail)
+    x64_and_ri32(code, X64Reg.RSP, -16)
     sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_alloc_fail_off)
     sc_rt_call(out, "__prl_fail")
     x64_int3(code)
-    sc_rt_end_fn(out, "__prl_alloc", f_alloc, false)
+    sc_rt_end_fn(out, "__prl_alloc_ex", f_alloc_ex, false)
 
     // 2b. __prl_slice_alloc(rcx = count, rdx = elem_size) : (rax = ptr, rdx = count)
     let f_salloc: int = sc_rt_begin_fn(out, "__prl_slice_alloc")
+    x64_xor_rr(code, X64Reg.R8, X64Reg.R8)
+    sc_rt_jmp_func(out, "__prl_slice_alloc_ex")
+    sc_rt_end_fn(out, "__prl_slice_alloc", f_salloc, false)
+
+    // 2b1. __prl_slice_alloc_atomic(rcx = count, rdx = elem_size) : (rax = ptr, rdx = count)
+    let f_salloc_at: int = sc_rt_begin_fn(out, "__prl_slice_alloc_atomic")
+    x64_mov_ri32(code, X64Reg.R8, ScX64HeapConst.OBJ_FLAG_ATOMIC)
+    sc_rt_jmp_func(out, "__prl_slice_alloc_ex")
+    sc_rt_end_fn(out, "__prl_slice_alloc_atomic", f_salloc_at, false)
+
+    // 2b2. __prl_slice_alloc_ex(rcx = count, rdx = elem_size, r8 = flags) : (rax = ptr, rdx = count)
+    let f_salloc_ex: int = sc_rt_begin_fn(out, "__prl_slice_alloc_ex")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
     x64_sub_ri32(code, X64Reg.RSP, 48)
@@ -307,7 +555,8 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_cmp_ri32(code, X64Reg.RAX, 0)
     sc_rt_jcc(out, X64Cc.L, lbl_sa_fail)
     x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
-    sc_rt_call(out, "__prl_alloc")
+    x64_mov_rr(code, X64Reg.RDX, X64Reg.R8)
+    sc_rt_call(out, "__prl_alloc_ex")
     x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
     x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
     x64_pop(code, X64Reg.RBP)
@@ -316,7 +565,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_alloc_fail_off)
     sc_rt_call(out, "__prl_fail")
     x64_int3(code)
-    sc_rt_end_fn(out, "__prl_slice_alloc", f_salloc, false)
+    sc_rt_end_fn(out, "__prl_slice_alloc_ex", f_salloc_ex, false)
 
     // 2c. __prl_chkstk(rax = frame_size) — probes stack guard pages in 4096-byte steps (frames >= 4096)
     //     Preserves RAX, RCX, RDX, R8, R9, RBP, RSP; clobbers R10, R11.
@@ -456,7 +705,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_jcc(out, X64Cc.O, lbl_stra_fail)
     x64_cmp_ri32(code, X64Reg.RCX, 0)
     sc_rt_jcc(out, X64Cc.L, lbl_stra_fail)
-    sc_rt_call(out, "__prl_alloc")
+    sc_rt_call(out, "__prl_alloc_atomic")
     x64_add_ri32(code, X64Reg.RAX, sc_str_header_bytes())
     x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
     sc_emit_str_store_len(code, X64Reg.RAX, X64Reg.RDX)
@@ -1400,7 +1649,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.RAX) // argv_arr
     x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -56) // str_bytes
     x64_add_ri32(code, X64Reg.RCX, 1)
-    sc_rt_call(out, "__prl_alloc")
+    sc_rt_call(out, "__prl_alloc_atomic")
     x64_mov_mr64(code, X64Reg.RBP, -32, X64Reg.RAX) // str_buf
     x64_mov_ri32(code, X64Reg.RAX, 1)
     x64_mov_mr64(code, X64Reg.RBP, -40, X64Reg.RAX) // pass = 1
