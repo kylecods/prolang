@@ -57,6 +57,10 @@ namespace ProLang.Intermediate
                 { "indexOf", BuiltInFunctions.StringIndexOf },
             }.ToFrozenDictionary(StringComparer.Ordinal);
 
+        private bool _canHoistCompoundTemps;
+
+        private int _compoundTempCounter;
+
         private readonly DiagnosticBag _diagnostics = new();
 
         private static readonly FrozenSet<string> _dynamicArrayMethods =
@@ -65,6 +69,8 @@ namespace ProLang.Intermediate
         private ImmutableArray<EnumSymbol>.Builder? _enumTypes;
 
         private readonly FunctionSymbol? _function;
+
+        private List<BoundStatement>? _hoistedStatements;
 
         private readonly bool _isScript;
 
@@ -944,12 +950,49 @@ namespace ProLang.Intermediate
 
         private BoundExpression BindAssignmentExpression(AssignmentExpressionSyntax syntax)
         {
-            BoundExpression boundLhs = BindExpression(syntax.Left);
-            BoundExpression boundRhs = BindExpression(syntax.Right);
+            BoundExpression boundLhs;
+            BoundExpression boundRhs;
 
-            // Desugar compound operators: x += y  →  x = x + y
-            if (syntax.OperatorToken.Kind != SyntaxKind.EqualsToken)
+            if (syntax.OperatorToken.Kind == SyntaxKind.EqualsToken)
             {
+                boundLhs = BindExpression(syntax.Left);
+                boundRhs = BindExpression(syntax.Right);
+            }
+            else
+            {
+                // Desugar compound operators: x += y  →  x = x + y, freezing any sub-expressions
+                // in the target lvalue so they are evaluated once, left to right.
+                List<BoundStatement>? outerHoisted = _hoistedStatements;
+                _hoistedStatements = null;
+                boundLhs = BindExpression(syntax.Left);
+                List<BoundStatement>? lhsInnerHoisted = _hoistedStatements;
+
+                _hoistedStatements = null;
+                boundRhs = BindExpression(syntax.Right);
+                List<BoundStatement>? rhsInnerHoisted = _hoistedStatements;
+
+                _hoistedStatements = outerHoisted;
+
+                if (boundLhs.Type == TypeSymbol.Error || boundRhs.Type == TypeSymbol.Error)
+                {
+                    return new BoundErrorExpression();
+                }
+
+                if (!ValidateAssignableTarget(syntax.Left, boundLhs))
+                {
+                    return new BoundErrorExpression();
+                }
+
+                if (_canHoistCompoundTemps)
+                {
+                    List<BoundStatement>? freezeHoisted = null;
+                    boundLhs = FreezeCompoundTarget(boundLhs, MayHaveSideEffects(boundRhs), ref freezeHoisted);
+
+                    AppendHoistedStatements(lhsInnerHoisted);
+                    AppendHoistedStatements(freezeHoisted);
+                    AppendHoistedStatements(rhsInnerHoisted);
+                }
+
                 SyntaxKind binaryOpKind = syntax.OperatorToken.Kind switch
                 {
                     SyntaxKind.PlusEqualsToken => SyntaxKind.PlusToken,
@@ -1069,9 +1112,34 @@ namespace ProLang.Intermediate
 
         private BoundExpression BindBinaryExpression(BinaryExpressionSyntax syntax)
         {
-            BoundExpression boundLeft = BindExpression(syntax.Left);
-            BoundExpression boundRight = BindExpression(syntax.Right);
+            if (syntax.Left is not BinaryExpressionSyntax)
+            {
+                BoundExpression left = BindExpression(syntax.Left);
+                BoundExpression right = BindExpression(syntax.Right);
+                return BindBinaryOperation(syntax, left, right);
+            }
 
+            Stack<BinaryExpressionSyntax> frames = new Stack<BinaryExpressionSyntax>();
+            ExpressionSyntax current = syntax;
+            while (current is BinaryExpressionSyntax binary)
+            {
+                frames.Push(binary);
+                current = binary.Left;
+            }
+
+            BoundExpression boundLeft = BindExpression(current);
+            while (frames.Count > 0)
+            {
+                BinaryExpressionSyntax frame = frames.Pop();
+                BoundExpression boundRight = BindExpression(frame.Right);
+                boundLeft = BindBinaryOperation(frame, boundLeft, boundRight);
+            }
+
+            return boundLeft;
+        }
+
+        private BoundExpression BindBinaryOperation(BinaryExpressionSyntax syntax, BoundExpression boundLeft, BoundExpression boundRight)
+        {
             if (boundLeft.Type == TypeSymbol.Error || boundRight.Type == TypeSymbol.Error)
             {
                 return new BoundErrorExpression();
@@ -2138,12 +2206,47 @@ namespace ProLang.Intermediate
 
         private BoundStatement BindIfStatementSyntax(IfStatementSyntax syntax)
         {
-            BoundExpression condition = BindExpression(syntax.Condition, TypeSymbol.Bool);
-            BoundStatement body = BindProLangBlockStatement((BlockStatementSyntax)syntax.Statement);
-            BoundStatement? elseIfStatement = syntax.ElseIf is null ? null : BindElIfStatement(syntax.ElseIf);
-            BoundStatement? elseStatement = syntax.Else is null ? null : BindStatement(syntax.Else.Body);
+            List<(BoundExpression Condition, BoundStatement Body, BoundStatement? ElseIf)> chain =
+                new List<(BoundExpression, BoundStatement, BoundStatement?)>();
+            IfStatementSyntax? current = syntax;
+            BoundStatement? finalElse = null;
 
-            return new BoundIfStatement(condition, body, elseIfStatement, elseStatement);
+            while (current is not null)
+            {
+                BoundExpression condition = BindExpression(current.Condition, TypeSymbol.Bool);
+                BoundStatement body = current.Statement is BlockStatementSyntax blockStmt
+                    ? BindProLangBlockStatement(blockStmt)
+                    : BindStatement(current.Statement);
+                BoundStatement? elseIfStatement = current.ElseIf is null ? null : BindElIfStatement(current.ElseIf);
+                chain.Add((condition, body, elseIfStatement));
+
+                if (current.Else is null)
+                {
+                    current = null;
+                }
+                else if (current.Else.Body is BlockStatementSyntax { Statements.Length: 1 } elseBlock
+                    && elseBlock.Statements[0] is IfStatementSyntax nestedIf)
+                {
+                    current = nestedIf;
+                }
+                else
+                {
+                    finalElse = BindStatement(current.Else.Body);
+                    current = null;
+                }
+            }
+
+            BoundStatement? tail = finalElse;
+            for (int i = chain.Count - 1; i >= 0; i--)
+            {
+                (BoundExpression cond, BoundStatement body, BoundStatement? elseIf) = chain[i];
+                BoundStatement? elseBranch = i == chain.Count - 1
+                    ? tail
+                    : new BoundBlockStatement(ImmutableArray.Create(tail!));
+                tail = new BoundIfStatement(cond, body, elseIf, elseBranch);
+            }
+
+            return tail!;
         }
 
         /// <summary>
@@ -3049,10 +3152,12 @@ namespace ProLang.Intermediate
 
         private BoundStatement BindReturnStatement(ReturnStatementSyntax syntax)
         {
-            BoundExpression? expression = syntax.Expression is null ? null : BindExpression(syntax.Expression);
+            BoundExpression? expression = null;
 
             if (_function is null)
             {
+                expression = syntax.Expression is null ? null : BindExpression(syntax.Expression);
+
                 if (_isScript)
                 {
                     if (expression is null)
@@ -3065,16 +3170,26 @@ namespace ProLang.Intermediate
                     _diagnostics.ReportInvalidReturnExpression(syntax.Expression!.Location, "<global>");
                 }
             }
+            else if (_function.Type == TypeSymbol.Void)
+            {
+                expression = syntax.Expression is null ? null : BindExpression(syntax.Expression);
+
+                // Bare "return;" is valid in a void function — nothing to do.
+                // "return <expr>;" in a void function is an error.
+                if (expression is not null)
+                {
+                    _diagnostics.ReportInvalidReturnExpression(syntax.Expression!.Location, _function.Name);
+                }
+            }
             else
             {
-                if (_function.Type == TypeSymbol.Void)
+                if (syntax.Expression is null)
                 {
-                    // Bare "return;" is valid in a void function — nothing to do.
-                    // "return <expr>;" in a void function is an error.
-                    if (expression is not null)
-                    {
-                        _diagnostics.ReportInvalidReturnExpression(syntax.Expression!.Location, _function.Name);
-                    }
+                    _diagnostics.ReportMissingReturnExpression(syntax.ReturnKeyword.Location, _function.Type);
+                }
+                else
+                {
+                    expression = BindConversion(syntax.Expression, _function.Type);
                 }
             }
 
@@ -3083,7 +3198,27 @@ namespace ProLang.Intermediate
 
         private BoundStatement BindStatement(StatementSyntax syntax, bool isGlobal = false)
         {
-            BoundStatement result = BindStatementInternal(syntax);
+            bool canHoist = syntax.Kind is SyntaxKind.ExpressionStatement
+                or SyntaxKind.VariableDeclaration
+                or SyntaxKind.ReturnStatement;
+            bool previousCanHoist = _canHoistCompoundTemps;
+            List<BoundStatement>? previousHoisted = _hoistedStatements;
+
+            _canHoistCompoundTemps = canHoist;
+            _hoistedStatements = null;
+
+            BoundStatement result;
+            List<BoundStatement>? hoisted;
+            try
+            {
+                result = BindStatementInternal(syntax);
+                hoisted = _hoistedStatements;
+            }
+            finally
+            {
+                _canHoistCompoundTemps = previousCanHoist;
+                _hoistedStatements = previousHoisted;
+            }
 
             if (!_isScript || !isGlobal)
             {
@@ -3102,6 +3237,12 @@ namespace ProLang.Intermediate
                         _diagnostics.ReportInvalidExpressionStatement(syntax.Location);
                     }
                 }
+            }
+
+            if (hoisted is { Count: > 0 })
+            {
+                hoisted.Add(result);
+                return new BoundBlockStatement(hoisted.ToImmutableArray());
             }
 
             return result;
@@ -3797,6 +3938,216 @@ namespace ProLang.Intermediate
             }
 
             return null;
+        }
+
+        private void AppendHoistedStatements(List<BoundStatement>? statements)
+        {
+            if (statements is null || statements.Count == 0)
+            {
+                return;
+            }
+
+            _hoistedStatements ??= new List<BoundStatement>();
+            _hoistedStatements.AddRange(statements);
+        }
+
+        private BoundExpression FreezeCompoundTarget(
+            BoundExpression target,
+            bool rhsMayHaveSideEffects,
+            ref List<BoundStatement>? prelude)
+        {
+            if (target is BoundDereferenceExpression deref)
+            {
+                BoundExpression frozenPtr = HoistValueIfNeeded(deref.Operand, rhsMayHaveSideEffects, ref prelude);
+                return ReferenceEquals(frozenPtr, deref.Operand)
+                    ? deref
+                    : new BoundDereferenceExpression(frozenPtr, deref.PointerType);
+            }
+
+            if (target is BoundIndexExpression index)
+            {
+                bool indexHasEffects = MayHaveSideEffects(index.Index);
+                BoundExpression frozenContainer = index.Expression.Type is FixedArrayTypeSymbol
+                    ? FreezeCompoundTarget(index.Expression, indexHasEffects || rhsMayHaveSideEffects, ref prelude)
+                    : HoistValueIfNeeded(
+                        index.Expression,
+                        indexHasEffects || rhsMayHaveSideEffects,
+                        ref prelude);
+                BoundExpression frozenIndex = HoistValueIfNeeded(
+                    index.Index,
+                    rhsMayHaveSideEffects,
+                    ref prelude);
+
+                return ReferenceEquals(frozenContainer, index.Expression) && ReferenceEquals(frozenIndex, index.Index)
+                    ? index
+                    : new BoundIndexExpression(frozenContainer, frozenIndex, index.Type);
+            }
+
+            if (target is BoundFieldAccessExpression field)
+            {
+                if (field.Expression.Type is StructSymbol { IsReferenceType: false })
+                {
+                    BoundExpression frozenStructTarget = FreezeCompoundTarget(field.Expression, rhsMayHaveSideEffects, ref prelude);
+                    return ReferenceEquals(frozenStructTarget, field.Expression)
+                        ? field
+                        : new BoundFieldAccessExpression(frozenStructTarget, field.FieldName, field.Field);
+                }
+
+                BoundExpression frozenReceiver = HoistValueIfNeeded(field.Expression, rhsMayHaveSideEffects, ref prelude);
+                return ReferenceEquals(frozenReceiver, field.Expression)
+                    ? field
+                    : new BoundFieldAccessExpression(frozenReceiver, field.FieldName, field.Field);
+            }
+
+            return target;
+        }
+
+        private BoundExpression HoistValueIfNeeded(
+            BoundExpression expression,
+            bool laterMayHaveSideEffects,
+            ref List<BoundStatement>? prelude)
+        {
+            if (!NeedsHoisting(expression, laterMayHaveSideEffects))
+            {
+                return expression;
+            }
+
+            LocalVariableSymbol temp = new LocalVariableSymbol(
+                $"__prl_ca_{_compoundTempCounter++}",
+                isReadOnly: true,
+                expression.Type);
+            prelude ??= new List<BoundStatement>();
+            prelude.Add(new BoundVariableDeclaration(temp, expression));
+
+            return new BoundVariableExpression(temp);
+        }
+
+        private static bool MayHaveSideEffects(BoundExpression root)
+        {
+            Stack<BoundExpression> worklist = new Stack<BoundExpression>();
+            worklist.Push(root);
+
+            while (worklist.Count > 0)
+            {
+                BoundExpression current = worklist.Pop();
+                switch (current)
+                {
+                    case BoundLiteralExpression:
+                    case BoundVariableExpression:
+                    case BoundNullExpression:
+                    case BoundEnumMemberExpression:
+                    case BoundFunctionReference:
+                    case BoundErrorExpression:
+                        break;
+                    case BoundUnaryExpression unary:
+                        worklist.Push(unary.Operand);
+                        break;
+                    case BoundBinaryExpression binary:
+                        worklist.Push(binary.Left);
+                        worklist.Push(binary.Right);
+                        break;
+                    case BoundConversionExpression conversion:
+                        worklist.Push(conversion.Expression);
+                        break;
+                    case BoundCastExpression cast:
+                        worklist.Push(cast.Expression);
+                        break;
+                    case BoundFieldAccessExpression field:
+                        worklist.Push(field.Expression);
+                        break;
+                    case BoundIndexExpression index:
+                        worklist.Push(index.Expression);
+                        worklist.Push(index.Index);
+                        break;
+                    case BoundDereferenceExpression deref:
+                        worklist.Push(deref.Operand);
+                        break;
+                    case BoundAddressOfExpression addr:
+                        worklist.Push(addr.Operand);
+                        break;
+                    case BoundLengthExpression length:
+                        worklist.Push(length.Target);
+                        break;
+                    case BoundHashExpression hash:
+                        worklist.Push(hash.Operand);
+                        break;
+                    default:
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool NeedsHoisting(BoundExpression expression, bool laterMayHaveSideEffects)
+        {
+            if (expression is BoundLiteralExpression)
+            {
+                return false;
+            }
+
+            if (expression is BoundVariableExpression && !laterMayHaveSideEffects)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private bool ValidateAssignableTarget(ExpressionSyntax leftSyntax, BoundExpression boundLhs)
+        {
+            if (boundLhs is BoundVariableExpression)
+            {
+                return true;
+            }
+
+            if (boundLhs is BoundDereferenceExpression derefExpression)
+            {
+                if (!derefExpression.PointerType.IsMutable)
+                {
+                    _diagnostics.ReportCannotWriteThroughReadOnlyPointer(leftSyntax.Location, derefExpression.PointerType);
+                    return false;
+                }
+
+                return true;
+            }
+
+            if (boundLhs is BoundIndexExpression indexExpression)
+            {
+                if (indexExpression.Expression.Type is SliceTypeSymbol { IsMutable: false } readOnlySlice)
+                {
+                    _diagnostics.ReportCannotMutateReadOnlySlice(leftSyntax.Location, readOnlySlice);
+                    return false;
+                }
+
+                if (indexExpression.Expression.Type is PointerTypeSymbol { IsMutable: false } readOnlyPointer)
+                {
+                    _diagnostics.ReportCannotWriteThroughReadOnlyPointer(leftSyntax.Location, readOnlyPointer);
+                    return false;
+                }
+
+                return true;
+            }
+
+            if (boundLhs is BoundFieldAccessExpression fieldAccess)
+            {
+                if (IsThroughReadOnlySlice(fieldAccess.Expression, out SliceTypeSymbol? readOnlySlice))
+                {
+                    _diagnostics.ReportCannotMutateReadOnlySlice(leftSyntax.Location, readOnlySlice!);
+                    return false;
+                }
+
+                if (IsThroughReadOnlyPointer(fieldAccess.Expression, out PointerTypeSymbol? readOnlyPointer))
+                {
+                    _diagnostics.ReportCannotWriteThroughReadOnlyPointer(leftSyntax.Location, readOnlyPointer!);
+                    return false;
+                }
+
+                return true;
+            }
+
+            _diagnostics.ReportInvalidAssignmentTarget(leftSyntax.Location);
+            return false;
         }
 
         /// <summary>

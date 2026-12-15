@@ -5,9 +5,10 @@
  * `kernel32.dll` (HeapAlloc, CreateFileA, ReadFile, WriteFile, GetFileSizeEx, CloseHandle,
  * GetFileAttributesA, GetCommandLineA, GetStdHandle, ExitProcess):
  *   - _start (parses Win32 command line into `[string]` and calls `main`)
- *   - __prl_alloc, __prl_memcpy
- *   - __prl_strlen, __prl_str_eq, __prl_str_concat, __prl_str_charcode, __prl_str_substring, __prl_str_hash
- *   - __prl_int_to_str, __prl_u32_to_str, __prl_bool_to_str
+ *   - __prl_alloc, __prl_str_alloc, __prl_memcpy
+ *   - __prl_strlen (O(1) header load), __prl_cstr_len, __prl_str_from_cstr
+ *   - __prl_str_eq, __prl_str_concat, __prl_str_charcode, __prl_str_substring, __prl_str_hash
+ *   - __prl_int_to_str, __prl_u32_to_str, __prl_u64_to_str, __prl_bool_to_str, __prl_char_to_str
  *   - __prl_write_stdout, __prl_write_stderr, __prl_print_str, __prl_print_int, __prl_assert
  *   - __prl_file_exists, __prl_read_file_bytes, __prl_write_file_bytes, __prl_parse_argv
  */
@@ -38,6 +39,36 @@ enum ScX64PatchKind
     PATCH_RDATA = 4,
     PATCH_EXT_CALL = 5,
     PATCH_DATA = 6
+}
+
+// Single source of truth for managed x86-64 string memory layout:
+//   [ptr - HEADER_BYTES] : int64 byte length (excluding trailing NUL)
+//   [ptr + 0 .. ptr + len - 1] : string bytes
+//   [ptr + len] : NUL byte (0x00) so `ptr` is directly valid for Win32/extern C calls.
+enum ScX64StrLayout
+{
+    HEADER_BYTES = 8,
+    LEN_BACK_OFFSET = 8
+}
+
+func sc_str_header_bytes() : int
+{
+    return ScX64StrLayout.HEADER_BYTES
+}
+
+func sc_str_len_disp() : int
+{
+    return 0 - ScX64StrLayout.LEN_BACK_OFFSET
+}
+
+func sc_emit_str_load_len(code: ByteBuffer, dst: int, str_reg: int)
+{
+    x64_mov_rm64(code, dst, str_reg, sc_str_len_disp())
+}
+
+func sc_emit_str_store_len(code: ByteBuffer, str_reg: int, len_reg: int)
+{
+    x64_mov_mr64(code, str_reg, sc_str_len_disp(), len_reg)
 }
 
 struct ScX64FuncSym
@@ -287,13 +318,13 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_int3(code)
     sc_rt_end_fn(out, "__prl_slice_alloc", f_salloc, false)
 
-    // 2c. __prl_chkstk(rax = frame_size) — probes stack guard pages in 4096-byte steps
+    // 2c. __prl_chkstk(rax = frame_size) — probes stack guard pages in 4096-byte steps (frames >= 4096)
     //     Preserves RAX, RCX, RDX, R8, R9, RBP, RSP; clobbers R10, R11.
     let f_chkstk: int = sc_rt_begin_fn(out, "__prl_chkstk")
     let lbl_cs_done: int = sc_rt_new_lbl(labels)
     let lbl_cs_loop: int = sc_rt_new_lbl(labels)
     x64_cmp_ri32(code, X64Reg.RAX, 4096)
-    sc_rt_jcc(out, X64Cc.LE, lbl_cs_done)
+    sc_rt_jcc(out, X64Cc.L, lbl_cs_done)
     x64_push(code, X64Reg.RAX)
     x64_lea_disp(code, X64Reg.R10, X64Reg.RSP, 16) // caller's RSP
     x64_mov_rr(code, X64Reg.R11, X64Reg.RAX)       // remaining bytes
@@ -332,33 +363,47 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_int3(code)
     sc_rt_end_fn(out, "__prl_fail", f_fail, false)
 
-    // 2e. __prl_bounds_check(rcx = index, rdx = len)
-    let f_bc: int = sc_rt_begin_fn(out, "__prl_bounds_check")
-    let lbl_bc_fail: int = sc_rt_new_lbl(labels)
-    x64_cmp_ri32(code, X64Reg.RCX, 0)
-    sc_rt_jcc(out, X64Cc.L, lbl_bc_fail)
-    x64_cmp_rr(code, X64Reg.RCX, X64Reg.RDX)
-    sc_rt_jcc(out, X64Cc.GE, lbl_bc_fail)
-    x64_ret(code)
-    sc_rt_bind_lbl(out, labels, lbl_bc_fail)
+    // 2d2. __prl_fail2(rcx = prefix, rdx = detail) — prints prefix + detail + newline to stderr and exits 1
+    let f_fail2: int = sc_rt_begin_fn(out, "__prl_fail2")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 48)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
+    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX)
+    sc_rt_call(out, "__prl_strlen")
+    x64_mov_rr(code, X64Reg.R8, X64Reg.RAX)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
+    x64_mov_ri32(code, X64Reg.RCX, -12) // STD_ERROR_HANDLE
+    sc_rt_call(out, "__prl_write_handle")
+    let lbl_f2_nl: int = sc_rt_new_lbl(labels)
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -16)
+    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
+    sc_rt_jcc(out, X64Cc.E, lbl_f2_nl)
+    sc_rt_call(out, "__prl_strlen")
+    x64_mov_rr(code, X64Reg.R8, X64Reg.RAX)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16)
+    x64_mov_ri32(code, X64Reg.RCX, -12)
+    sc_rt_call(out, "__prl_write_handle")
+    sc_rt_bind_lbl(out, labels, lbl_f2_nl)
+    x64_mov_ri32(code, X64Reg.RCX, -12)
+    sc_rt_lea_rdata(out, X64Reg.RDX, rt.rdata_nl_off)
+    x64_mov_ri32(code, X64Reg.R8, 1)
+    sc_rt_call(out, "__prl_write_handle")
+    x64_mov_ri32(code, X64Reg.RCX, 1)
+    sc_rt_call_iat(out, rt.imp_exit_process)
+    x64_int3(code)
+    sc_rt_end_fn(out, "__prl_fail2", f_fail2, false)
+
+    // 2e. __prl_bounds_fail() & __prl_slice_fail() — cold trap helpers reached only on failed inline checks
+    let f_bf: int = sc_rt_begin_fn(out, "__prl_bounds_fail")
     sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_oob_off)
     sc_rt_jmp_func(out, "__prl_fail")
-    sc_rt_end_fn(out, "__prl_bounds_check", f_bc, false)
+    sc_rt_end_fn(out, "__prl_bounds_fail", f_bf, false)
 
-    // 2f. __prl_slice_check(rcx = start, rdx = end, r8 = len)
-    let f_sc: int = sc_rt_begin_fn(out, "__prl_slice_check")
-    let lbl_sc_fail: int = sc_rt_new_lbl(labels)
-    x64_cmp_ri32(code, X64Reg.RCX, 0)
-    sc_rt_jcc(out, X64Cc.L, lbl_sc_fail)
-    x64_cmp_rr(code, X64Reg.RDX, X64Reg.RCX)
-    sc_rt_jcc(out, X64Cc.L, lbl_sc_fail)
-    x64_cmp_rr(code, X64Reg.RDX, X64Reg.R8)
-    sc_rt_jcc(out, X64Cc.G, lbl_sc_fail)
-    x64_ret(code)
-    sc_rt_bind_lbl(out, labels, lbl_sc_fail)
+    let f_sf: int = sc_rt_begin_fn(out, "__prl_slice_fail")
     sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_slice_oob_off)
     sc_rt_jmp_func(out, "__prl_fail")
-    sc_rt_end_fn(out, "__prl_slice_check", f_sc, false)
+    sc_rt_end_fn(out, "__prl_slice_fail", f_sf, false)
 
     // 2g. __prl_div_zero() & __prl_div_overflow()
     let f_dz: int = sc_rt_begin_fn(out, "__prl_div_zero")
@@ -371,11 +416,21 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_jmp_func(out, "__prl_fail")
     sc_rt_end_fn(out, "__prl_div_overflow", f_do, false)
 
-    // 3. __prl_memcpy(rcx = dst, rdx = src, r8 = len)
+    // 3. __prl_memcpy(rcx = dst, rdx = src, r8 = len) — 8-byte fast loop + 1-byte tail
     let f_mc: int = sc_rt_begin_fn(out, "__prl_memcpy")
-    let lbl_mc_loop: int = sc_rt_new_lbl(labels)
+    let lbl_mc_loop8: int = sc_rt_new_lbl(labels)
+    let lbl_mc_loop1: int = sc_rt_new_lbl(labels)
     let lbl_mc_done: int = sc_rt_new_lbl(labels)
-    sc_rt_bind_lbl(out, labels, lbl_mc_loop)
+    sc_rt_bind_lbl(out, labels, lbl_mc_loop8)
+    x64_cmp_ri32(code, X64Reg.R8, 8)
+    sc_rt_jcc(out, X64Cc.L, lbl_mc_loop1)
+    x64_mov_rm64(code, X64Reg.RAX, X64Reg.RDX, 0)
+    x64_mov_mr64(code, X64Reg.RCX, 0, X64Reg.RAX)
+    x64_add_ri32(code, X64Reg.RCX, 8)
+    x64_add_ri32(code, X64Reg.RDX, 8)
+    x64_sub_ri32(code, X64Reg.R8, 8)
+    sc_rt_jmp(out, lbl_mc_loop8)
+    sc_rt_bind_lbl(out, labels, lbl_mc_loop1)
     x64_cmp_ri32(code, X64Reg.R8, 0)
     sc_rt_jcc(out, X64Cc.LE, lbl_mc_done)
     x64_movzx_rm8(code, X64Reg.RAX, X64Reg.RDX, 0)
@@ -383,50 +438,133 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_add_ri32(code, X64Reg.RCX, 1)
     x64_add_ri32(code, X64Reg.RDX, 1)
     x64_sub_ri32(code, X64Reg.R8, 1)
-    sc_rt_jmp(out, lbl_mc_loop)
+    sc_rt_jmp(out, lbl_mc_loop1)
     sc_rt_bind_lbl(out, labels, lbl_mc_done)
     x64_ret(code)
     sc_rt_end_fn(out, "__prl_memcpy", f_mc, false)
 
-    // 4. __prl_strlen(rcx = s) : rax = byte length
+    // 3b. __prl_str_alloc(rcx = byte_len) : rax = char_ptr (with length header at [rax - HEADER_BYTES] and trailing NUL)
+    let f_str_alloc: int = sc_rt_begin_fn(out, "__prl_str_alloc")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 48)
+    let lbl_stra_fail: int = sc_rt_new_lbl(labels)
+    x64_cmp_ri32(code, X64Reg.RCX, 0)
+    sc_rt_jcc(out, X64Cc.L, lbl_stra_fail)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX) // save byte_len
+    x64_add_ri32(code, X64Reg.RCX, sc_str_header_bytes() + 1)
+    sc_rt_jcc(out, X64Cc.O, lbl_stra_fail)
+    x64_cmp_ri32(code, X64Reg.RCX, 0)
+    sc_rt_jcc(out, X64Cc.L, lbl_stra_fail)
+    sc_rt_call(out, "__prl_alloc")
+    x64_add_ri32(code, X64Reg.RAX, sc_str_header_bytes())
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
+    sc_emit_str_store_len(code, X64Reg.RAX, X64Reg.RDX)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_bind_lbl(out, labels, lbl_stra_fail)
+    sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_alloc_fail_off)
+    sc_rt_call(out, "__prl_fail")
+    x64_int3(code)
+    sc_rt_end_fn(out, "__prl_str_alloc", f_str_alloc, false)
+
+    // 3c. __prl_cstr_len(rcx = raw NUL-terminated C string) : rax = byte length
+    let f_csl: int = sc_rt_begin_fn(out, "__prl_cstr_len")
+    x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
+    let lbl_csl_done: int = sc_rt_new_lbl(labels)
+    let lbl_csl_loop: int = sc_rt_new_lbl(labels)
+    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
+    sc_rt_jcc(out, X64Cc.E, lbl_csl_done)
+    sc_rt_bind_lbl(out, labels, lbl_csl_loop)
+    x64_movzx_rm8(code, X64Reg.RDX, X64Reg.RCX, 0)
+    x64_test_rr(code, X64Reg.RDX, X64Reg.RDX)
+    sc_rt_jcc(out, X64Cc.E, lbl_csl_done)
+    x64_add_ri32(code, X64Reg.RCX, 1)
+    x64_add_ri32(code, X64Reg.RAX, 1)
+    sc_rt_jmp(out, lbl_csl_loop)
+    sc_rt_bind_lbl(out, labels, lbl_csl_done)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_cstr_len", f_csl, false)
+
+    // 3d. __prl_str_from_cstr(rcx = raw C string) : rax = headered managed string (or NULL if rcx == NULL)
+    let f_sfc: int = sc_rt_begin_fn(out, "__prl_str_from_cstr")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 64)
+    let lbl_sfc_null: int = sc_rt_new_lbl(labels)
+    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
+    sc_rt_jcc(out, X64Cc.E, lbl_sfc_null)
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX) // cstr
+    sc_rt_call(out, "__prl_cstr_len")
+    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RAX) // len
+    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
+    sc_rt_call(out, "__prl_str_alloc")
+    x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.RAX) // dst
+    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
+    x64_mov_rm64(code, X64Reg.R8, X64Reg.RBP, -16)
+    sc_rt_call(out, "__prl_memcpy")
+    x64_mov_rm64(code, X64Reg.RAX, X64Reg.RBP, -24)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_bind_lbl(out, labels, lbl_sfc_null)
+    x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_str_from_cstr", f_sfc, false)
+
+    // 4. __prl_strlen(rcx = managed s) : rax = O(1) byte length from header (0 if NULL)
     let f_sl: int = sc_rt_begin_fn(out, "__prl_strlen")
     x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
     let lbl_sl_done: int = sc_rt_new_lbl(labels)
-    let lbl_sl_loop: int = sc_rt_new_lbl(labels)
     x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
     sc_rt_jcc(out, X64Cc.E, lbl_sl_done)
-    sc_rt_bind_lbl(out, labels, lbl_sl_loop)
-    x64_movzx_rm8(code, X64Reg.RDX, X64Reg.RCX, 0)
-    x64_test_rr(code, X64Reg.RDX, X64Reg.RDX)
-    sc_rt_jcc(out, X64Cc.E, lbl_sl_done)
-    x64_add_ri32(code, X64Reg.RCX, 1)
-    x64_add_ri32(code, X64Reg.RAX, 1)
-    sc_rt_jmp(out, lbl_sl_loop)
+    sc_emit_str_load_len(code, X64Reg.RAX, X64Reg.RCX)
     sc_rt_bind_lbl(out, labels, lbl_sl_done)
     x64_ret(code)
     sc_rt_end_fn(out, "__prl_strlen", f_sl, false)
 
-    // 5. __prl_str_eq(rcx = a, rdx = b) : rax = 1 if equal else 0
+    // 5. __prl_str_eq(rcx = a, rdx = b) : rax = 1 if equal else 0 (O(1) length check + 8B compare loop)
     let f_eq: int = sc_rt_begin_fn(out, "__prl_str_eq")
     let lbl_eq_true: int = sc_rt_new_lbl(labels)
     let lbl_eq_false: int = sc_rt_new_lbl(labels)
-    let lbl_eq_loop: int = sc_rt_new_lbl(labels)
+    let lbl_eq_loop8: int = sc_rt_new_lbl(labels)
+    let lbl_eq_loop1: int = sc_rt_new_lbl(labels)
     x64_cmp_rr(code, X64Reg.RCX, X64Reg.RDX)
     sc_rt_jcc(out, X64Cc.E, lbl_eq_true)
     x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
     sc_rt_jcc(out, X64Cc.E, lbl_eq_false)
     x64_test_rr(code, X64Reg.RDX, X64Reg.RDX)
     sc_rt_jcc(out, X64Cc.E, lbl_eq_false)
-    sc_rt_bind_lbl(out, labels, lbl_eq_loop)
-    x64_movzx_rm8(code, X64Reg.R8, X64Reg.RCX, 0)
-    x64_movzx_rm8(code, X64Reg.R9, X64Reg.RDX, 0)
+    sc_emit_str_load_len(code, X64Reg.R8, X64Reg.RCX)
+    sc_emit_str_load_len(code, X64Reg.R9, X64Reg.RDX)
     x64_cmp_rr(code, X64Reg.R8, X64Reg.R9)
     sc_rt_jcc(out, X64Cc.NE, lbl_eq_false)
-    x64_test_rr(code, X64Reg.R8, X64Reg.R8)
-    sc_rt_jcc(out, X64Cc.E, lbl_eq_true)
+    sc_rt_bind_lbl(out, labels, lbl_eq_loop8)
+    x64_cmp_ri32(code, X64Reg.R8, 8)
+    sc_rt_jcc(out, X64Cc.L, lbl_eq_loop1)
+    x64_mov_rm64(code, X64Reg.R10, X64Reg.RCX, 0)
+    x64_mov_rm64(code, X64Reg.R11, X64Reg.RDX, 0)
+    x64_cmp_rr(code, X64Reg.R10, X64Reg.R11)
+    sc_rt_jcc(out, X64Cc.NE, lbl_eq_false)
+    x64_add_ri32(code, X64Reg.RCX, 8)
+    x64_add_ri32(code, X64Reg.RDX, 8)
+    x64_sub_ri32(code, X64Reg.R8, 8)
+    sc_rt_jmp(out, lbl_eq_loop8)
+    sc_rt_bind_lbl(out, labels, lbl_eq_loop1)
+    x64_cmp_ri32(code, X64Reg.R8, 0)
+    sc_rt_jcc(out, X64Cc.LE, lbl_eq_true)
+    x64_movzx_rm8(code, X64Reg.R10, X64Reg.RCX, 0)
+    x64_movzx_rm8(code, X64Reg.R11, X64Reg.RDX, 0)
+    x64_cmp_rr(code, X64Reg.R10, X64Reg.R11)
+    sc_rt_jcc(out, X64Cc.NE, lbl_eq_false)
     x64_add_ri32(code, X64Reg.RCX, 1)
     x64_add_ri32(code, X64Reg.RDX, 1)
-    sc_rt_jmp(out, lbl_eq_loop)
+    x64_sub_ri32(code, X64Reg.R8, 1)
+    sc_rt_jmp(out, lbl_eq_loop1)
     sc_rt_bind_lbl(out, labels, lbl_eq_true)
     x64_mov_ri32(code, X64Reg.RAX, 1)
     x64_ret(code)
@@ -435,7 +573,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_ret(code)
     sc_rt_end_fn(out, "__prl_str_eq", f_eq, false)
 
-    // 6. __prl_str_concat(rcx = a, rdx = b) : rax = new heap string
+    // 6. __prl_str_concat(rcx = a, rdx = b) : rax = new managed heap string (O(len_a + len_b))
     let f_cat: int = sc_rt_begin_fn(out, "__prl_str_concat")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -449,8 +587,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_mov_mr64(code, X64Reg.RBP, -32, X64Reg.RAX) // len_b
     x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -24)
     x64_add_rr(code, X64Reg.RCX, X64Reg.RAX)
-    x64_add_ri32(code, X64Reg.RCX, 1)
-    sc_rt_call(out, "__prl_alloc")
+    sc_rt_call(out, "__prl_str_alloc")
     x64_mov_mr64(code, X64Reg.RBP, -40, X64Reg.RAX) // buf
     x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
     x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
@@ -468,33 +605,23 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_ret(code)
     sc_rt_end_fn(out, "__prl_str_concat", f_cat, false)
 
-    // 7. __prl_str_charcode(rcx = s, rdx = index) : rax = byte value (bounds-checked)
+    // 7. __prl_str_charcode(rcx = s, rdx = index) : rax = byte value (O(1) bounds-checked, leaf fast path)
     let f_cc: int = sc_rt_begin_fn(out, "__prl_str_charcode")
-    x64_push(code, X64Reg.RBP)
-    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 48)
-    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
-    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX)
-    sc_rt_call(out, "__prl_strlen")
     let lbl_cc_fail: int = sc_rt_new_lbl(labels)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16)
-    x64_cmp_ri32(code, X64Reg.RDX, 0)
-    sc_rt_jcc(out, X64Cc.L, lbl_cc_fail)
+    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
+    sc_rt_jcc(out, X64Cc.E, lbl_cc_fail)
+    sc_emit_str_load_len(code, X64Reg.RAX, X64Reg.RCX)
     x64_cmp_rr(code, X64Reg.RDX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.GE, lbl_cc_fail)
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
+    sc_rt_jcc(out, X64Cc.AE, lbl_cc_fail)
     x64_add_rr(code, X64Reg.RCX, X64Reg.RDX)
     x64_movzx_rm8(code, X64Reg.RAX, X64Reg.RCX, 0)
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
     x64_ret(code)
     sc_rt_bind_lbl(out, labels, lbl_cc_fail)
     sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_str_oob_off)
-    sc_rt_call(out, "__prl_fail")
-    x64_int3(code)
+    sc_rt_jmp_func(out, "__prl_fail")
     sc_rt_end_fn(out, "__prl_str_charcode", f_cc, false)
 
-    // 8. __prl_str_substring(rcx = s, rdx = start, r8 = end) : rax = new string (bounds-checked)
+    // 8. __prl_str_substring(rcx = s, rdx = start, r8 = end) : rax = new managed string (O(1) bounds check)
     let f_sub: int = sc_rt_begin_fn(out, "__prl_str_substring")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -502,24 +629,23 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)  // s
     x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX) // start
     x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.R8)  // end
-    sc_rt_call(out, "__prl_strlen")
+    x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
+    let lbl_sub_gotlen: int = sc_rt_new_lbl(labels)
+    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
+    sc_rt_jcc(out, X64Cc.E, lbl_sub_gotlen)
+    sc_emit_str_load_len(code, X64Reg.RAX, X64Reg.RCX)
+    sc_rt_bind_lbl(out, labels, lbl_sub_gotlen)
     let lbl_sub_fail: int = sc_rt_new_lbl(labels)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16) // start
-    x64_mov_rm64(code, X64Reg.R8, X64Reg.RBP, -24)  // end
-    x64_cmp_ri32(code, X64Reg.RDX, 0)
-    sc_rt_jcc(out, X64Cc.L, lbl_sub_fail)
-    x64_cmp_rr(code, X64Reg.R8, X64Reg.RDX)
-    sc_rt_jcc(out, X64Cc.L, lbl_sub_fail)
     x64_cmp_rr(code, X64Reg.R8, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.G, lbl_sub_fail)
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
+    sc_rt_jcc(out, X64Cc.A, lbl_sub_fail)
+    x64_cmp_rr(code, X64Reg.RDX, X64Reg.R8)
+    sc_rt_jcc(out, X64Cc.A, lbl_sub_fail)
     x64_add_rr(code, X64Reg.RCX, X64Reg.RDX)        // src = s + start
     x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
     x64_sub_rr(code, X64Reg.R8, X64Reg.RDX)         // len = end - start
     x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.R8)
     x64_mov_rr(code, X64Reg.RCX, X64Reg.R8)
-    x64_add_ri32(code, X64Reg.RCX, 1)
-    sc_rt_call(out, "__prl_alloc")
+    sc_rt_call(out, "__prl_str_alloc")
     x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.RAX)
     x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
     x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
@@ -535,9 +661,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_int3(code)
     sc_rt_end_fn(out, "__prl_str_substring", f_sub, false)
 
-    // 9. __prl_str_hash(rcx = s) : rax = 31-bit non-negative FNV-1a hash
+    // 9. __prl_str_hash(rcx = s) : rax = 31-bit non-negative FNV-1a hash (length-driven)
     let f_sh: int = sc_rt_begin_fn(out, "__prl_str_hash")
-    let fnv_init: uint64 = 0x811C9DC5
+    let fnv_init: uint64 = sc_u32_to_u64(0x811C9DC5)
     let fnv_prime: uint64 = 0x01000193
     x64_mov_ri64(code, X64Reg.RAX, fnv_init)
     x64_mov_ri64(code, X64Reg.R8, fnv_prime)
@@ -545,13 +671,15 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     let lbl_sh_loop: int = sc_rt_new_lbl(labels)
     x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
     sc_rt_jcc(out, X64Cc.E, lbl_sh_done)
+    sc_emit_str_load_len(code, X64Reg.R9, X64Reg.RCX)
     sc_rt_bind_lbl(out, labels, lbl_sh_loop)
+    x64_cmp_ri32(code, X64Reg.R9, 0)
+    sc_rt_jcc(out, X64Cc.LE, lbl_sh_done)
     x64_movzx_rm8(code, X64Reg.RDX, X64Reg.RCX, 0)
-    x64_test_rr(code, X64Reg.RDX, X64Reg.RDX)
-    sc_rt_jcc(out, X64Cc.E, lbl_sh_done)
     x64_xor_rr(code, X64Reg.RAX, X64Reg.RDX)
     x64_imul_rr(code, X64Reg.RAX, X64Reg.R8)
     x64_add_ri32(code, X64Reg.RCX, 1)
+    x64_sub_ri32(code, X64Reg.R9, 1)
     sc_rt_jmp(out, lbl_sh_loop)
     sc_rt_bind_lbl(out, labels, lbl_sh_done)
     x64_and_ri32(code, X64Reg.RAX, 0x7FFFFFFF)
@@ -595,8 +723,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_sub_rr(code, X64Reg.RDX, X64Reg.R8)
     x64_mov_mr64(code, X64Reg.RBP, -48, X64Reg.RDX)
     x64_mov_rr(code, X64Reg.RCX, X64Reg.RDX)
-    x64_add_ri32(code, X64Reg.RCX, 1)
-    sc_rt_call(out, "__prl_alloc")
+    sc_rt_call(out, "__prl_str_alloc")
     x64_mov_mr64(code, X64Reg.RBP, -56, X64Reg.RAX)
     x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
     x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -40)
@@ -610,7 +737,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
 
     // 11. __prl_u32_to_str(rcx = uint32) : rax = heap string
     let f_u2s: int = sc_rt_begin_fn(out, "__prl_u32_to_str")
-    let u32_m: uint64 = 0xFFFFFFFF
+    let u32_m: uint64 = sc_u32_to_u64(0xFFFFFFFF)
     x64_mov_ri64(code, X64Reg.RAX, u32_m)
     x64_and_rr(code, X64Reg.RCX, X64Reg.RAX)
     x64_push(code, X64Reg.RBP)
@@ -644,8 +771,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_sub_rr(code, X64Reg.RDX, X64Reg.R8)
     x64_mov_mr64(code, X64Reg.RBP, -48, X64Reg.RDX)
     x64_mov_rr(code, X64Reg.RCX, X64Reg.RDX)
-    x64_add_ri32(code, X64Reg.RCX, 1)
-    sc_rt_call(out, "__prl_alloc")
+    sc_rt_call(out, "__prl_str_alloc")
     x64_mov_mr64(code, X64Reg.RBP, -56, X64Reg.RAX)
     x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
     x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -40)
@@ -751,7 +877,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
     x64_sub_ri32(code, X64Reg.RSP, 32)
     sc_rt_call_iat(out, rt.imp_get_file_attrs_a)
-    let inv_attr: uint64 = 0xFFFFFFFF
+    let inv_attr: uint64 = sc_u32_to_u64(0xFFFFFFFF)
     x64_mov_ri64(code, X64Reg.RCX, inv_attr)
     x64_and_rr(code, X64Reg.RAX, X64Reg.RCX)
     x64_cmp_rr(code, X64Reg.RAX, X64Reg.RCX)
@@ -768,8 +894,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     let f_rf: int = sc_rt_begin_fn(out, "__prl_read_file_bytes")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 112) // locals [-8..-40] + 7 args [rsp+0..55]
-    let gen_read: uint64 = 0x80000000
+    x64_sub_ri32(code, X64Reg.RSP, 112) // locals [-8..-48] + 7 args [rsp+0..55]
+    x64_mov_mr64(code, X64Reg.RBP, -48, X64Reg.RCX) // save path for error reporting
+    let gen_read: uint64 = sc_u32_to_u64(0x80000000)
     x64_mov_ri64(code, X64Reg.RDX, gen_read) // GENERIC_READ
     x64_mov_ri32(code, X64Reg.R8, 1)         // FILE_SHARE_READ
     x64_xor_rr(code, X64Reg.R9, X64Reg.R9)   // lpSecurityAttributes = NULL
@@ -798,10 +925,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_cmp_ri32(code, X64Reg.RAX, 0x7FFFFFFE)
     sc_rt_jcc(out, X64Cc.G, lbl_rf_close_fail)
 
-    // buf = __prl_alloc(size + 1)
+    // buf = __prl_str_alloc(size) — allocates header + size + 1 NUL so it works as both [uint8] and managed string!
     x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
-    x64_add_ri32(code, X64Reg.RCX, 1)
-    sc_rt_call(out, "__prl_alloc")
+    sc_rt_call(out, "__prl_str_alloc")
     x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.RAX) // buf
 
     // Loop ReadFile until total_read == file_size (handles short reads)
@@ -837,9 +963,16 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
     sc_rt_call_iat(out, rt.imp_close_handle)
 
+    // Store actual total_read in the string header and NUL-terminate at buf[total_read]
+    x64_mov_rm64(code, X64Reg.RAX, X64Reg.RBP, -24) // buf
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -40) // total_read
+    sc_emit_str_store_len(code, X64Reg.RAX, X64Reg.RDX)
+    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
+    x64_add_rr(code, X64Reg.RCX, X64Reg.RDX)
+    x64_xor_rr(code, X64Reg.R8, X64Reg.R8)
+    x64_mov_mr8(code, X64Reg.RCX, 0, X64Reg.R8)
+
     // Return (rax = buf, rdx = total_read)
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.RBP, -24)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -40)
     x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
     x64_pop(code, X64Reg.RBP)
     x64_ret(code)
@@ -849,7 +982,8 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_call_iat(out, rt.imp_close_handle)
     sc_rt_bind_lbl(out, labels, lbl_rf_fail)
     sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_io_read_off)
-    sc_rt_call(out, "__prl_fail")
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -48)
+    sc_rt_call(out, "__prl_fail2")
     x64_int3(code)
     sc_rt_end_fn(out, "__prl_read_file_bytes", f_rf, false)
 
@@ -859,6 +993,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
     x64_sub_ri32(code, X64Reg.RSP, 112)
+    x64_mov_mr64(code, X64Reg.RBP, -48, X64Reg.RCX) // save path for error reporting
     let lbl_wf_fail: int = sc_rt_new_lbl(labels)
     let lbl_wf_close_fail: int = sc_rt_new_lbl(labels)
     x64_cmp_ri32(code, X64Reg.R8, 0)
@@ -922,7 +1057,8 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_call_iat(out, rt.imp_close_handle)
     sc_rt_bind_lbl(out, labels, lbl_wf_fail)
     sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_io_write_off)
-    sc_rt_call(out, "__prl_fail")
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -48)
+    sc_rt_call(out, "__prl_fail2")
     x64_int3(code)
     sc_rt_end_fn(out, "__prl_write_file_bytes", f_wf, false)
 
@@ -940,10 +1076,11 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     //   [rbp-64] = p (current input byte pointer)
     //   [rbp-72] = in_quotes (0 or 1)
     //   [rbp-80] = bs_count
+    //   [rbp-88] = arg_start (str_pos right after current arg's string header)
     let f_av: int = sc_rt_begin_fn(out, "__prl_parse_argv")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 128)
+    x64_sub_ri32(code, X64Reg.RSP, 144)
     sc_rt_call_iat(out, rt.imp_get_cmd_line_a)
     x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RAX)
 
@@ -1053,6 +1190,13 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
 
     sc_rt_bind_lbl(out, labels, lbl_av_arg_begin)
     x64_mov_mr64(code, X64Reg.RBP, -64, X64Reg.RCX) // p
+    // Align str_pos to 8 bytes and reserve HEADER_BYTES in front of this argument's chars
+    x64_mov_rm64(code, X64Reg.R10, X64Reg.RBP, -56)
+    x64_add_ri32(code, X64Reg.R10, 7)
+    x64_and_ri32(code, X64Reg.R10, -8)
+    x64_add_ri32(code, X64Reg.R10, sc_str_header_bytes())
+    x64_mov_mr64(code, X64Reg.RBP, -56, X64Reg.R10)
+    x64_mov_mr64(code, X64Reg.RBP, -88, X64Reg.R10) // arg_start
     x64_mov_rm64(code, X64Reg.RAX, X64Reg.RBP, -40) // pass
     x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
     sc_rt_jcc(out, X64Cc.E, lbl_av_arg_initq)
@@ -1220,7 +1364,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_mov_mr64(code, X64Reg.RBP, -64, X64Reg.RCX)
     sc_rt_jmp(out, lbl_av_char_loop)
 
-    // End of argument: write NUL terminator, increment str_pos and argc
+    // End of argument: write NUL terminator and length header, increment str_pos and argc
     sc_rt_bind_lbl(out, labels, lbl_av_arg_end)
     x64_mov_rm64(code, X64Reg.R10, X64Reg.RBP, -40)
     x64_test_rr(code, X64Reg.R10, X64Reg.R10)
@@ -1228,8 +1372,14 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_mov_rm64(code, X64Reg.R10, X64Reg.RBP, -32)
     x64_mov_rm64(code, X64Reg.R11, X64Reg.RBP, -56)
     x64_add_rr(code, X64Reg.R10, X64Reg.R11)
-    x64_xor_rr(code, X64Reg.R11, X64Reg.R11)
-    x64_mov_mr8(code, X64Reg.R10, 0, X64Reg.R11)
+    x64_xor_rr(code, X64Reg.R9, X64Reg.R9)
+    x64_mov_mr8(code, X64Reg.R10, 0, X64Reg.R9)
+    // Store arg_len = str_pos - arg_start into [str_buf + arg_start - HEADER_BYTES]
+    x64_mov_rm64(code, X64Reg.R8, X64Reg.RBP, -88)  // arg_start
+    x64_sub_rr(code, X64Reg.R11, X64Reg.R8)         // R11 = arg_len
+    x64_mov_rm64(code, X64Reg.R10, X64Reg.RBP, -32) // str_buf
+    x64_add_rr(code, X64Reg.R10, X64Reg.R8)         // R10 = str_buf + arg_start
+    sc_emit_str_store_len(code, X64Reg.R10, X64Reg.R11)
     sc_rt_bind_lbl(out, labels, lbl_av_arg_end_inc)
     x64_mov_rm64(code, X64Reg.R10, X64Reg.RBP, -56)
     x64_add_ri32(code, X64Reg.R10, 1)
@@ -1264,14 +1414,14 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_ret(code)
     sc_rt_end_fn(out, "__prl_parse_argv", f_av, false)
 
-    // 22. __prl_char_to_str(rcx = char byte) : rax = 2-byte NUL-terminated heap string
+    // 22. __prl_char_to_str(rcx = char byte) : rax = 1-char managed heap string
     let f_c2s: int = sc_rt_begin_fn(out, "__prl_char_to_str")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
     x64_sub_ri32(code, X64Reg.RSP, 48)
     x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
-    x64_mov_ri32(code, X64Reg.RCX, 2)
-    sc_rt_call(out, "__prl_alloc")
+    x64_mov_ri32(code, X64Reg.RCX, 1)
+    sc_rt_call(out, "__prl_str_alloc")
     x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
     x64_mov_mr8(code, X64Reg.RAX, 0, X64Reg.RCX)
     x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
+using System.Text.RegularExpressions;
 
 using ProLang.Compiler;
 using ProLang.Tests.Infrastructure;
@@ -210,8 +211,8 @@ namespace ProLang.Tests.Compiler
             Assert.Equal(0, nativeRun.ExitCode);
             Assert.Equal(expectedOutput, nativeRun.StandardOutput.Trim());
 
-            // Verify target index expression is evaluated exactly once in native code
-            string onceExe = CompileNative(scratch.Path, "compound_once", """
+            // Verify target index expression is evaluated exactly once in both reference and native code
+            const string onceSource = """
                 import "io"
 
                 class Counter
@@ -232,7 +233,11 @@ namespace ProLang.Tests.Compiler
                     a[pick(c)] += 7
                     print("v=" + string(a[1]) + " calls=" + string(c.calls))
                 }
-                """);
+                """;
+            string onceRefOut = CompileAndRunReference(scratch.Path, "compound_once_ref", onceSource, []);
+            Assert.Equal("v=27 calls=1", onceRefOut);
+
+            string onceExe = CompileNative(scratch.Path, "compound_once", onceSource);
             RunResult onceRun = RunExecutable(onceExe, []);
             Assert.Equal(0, onceRun.ExitCode);
             Assert.Equal("v=27 calls=1", onceRun.StandardOutput.Trim());
@@ -261,8 +266,13 @@ namespace ProLang.Tests.Compiler
                 """);
             RunResult mipsRun = RunExecutable(_fixture.Stage2Exe, ["build", mipsSrcPath, "--target", "mips", "--run"]);
             Assert.True(mipsRun.Succeeded, mipsRun.Describe());
-            // 21 + 17 + 42 + 40 = 120
-            Assert.Contains("vm result: $v0=120", mipsRun.StandardOutput, StringComparison.Ordinal);
+            string expectedMipsOut = string.Join(
+                Environment.NewLine,
+                [
+                    $"compiled {mipsSrcPath}: 100 instructions (0 allegrex), 1 symbols, 0 relocs, 0 validation errors",
+                    "vm result: $v0=120 (100 steps)",
+                ]);
+            Assert.Equal(expectedMipsOut, mipsRun.StandardOutput.Trim());
         }
 
         [Fact]
@@ -593,10 +603,9 @@ namespace ProLang.Tests.Compiler
             string missingOut = Path.Combine(scratch.Path, "missing_dir_xyz", "out.exe");
             RunResult buildMissing = RunExecutable(_fixture.Stage2Exe, ["build", okSrc, "--target", "x86_64", "-o", missingOut]);
             Assert.Equal(1, buildMissing.ExitCode);
-            Assert.Equal("failed to write file", buildMissing.StandardError.Trim());
+            Assert.Equal($"failed to write file: {missingOut}", buildMissing.StandardError.Trim());
             Assert.False(File.Exists(missingOut));
 
-            // 2. Native program calling readFile on missing file must fail non-zero
             string readFailExe = CompileNative(scratch.Path, "read_fail", """
                 import "fs"
                 func main() : int
@@ -607,7 +616,7 @@ namespace ProLang.Tests.Compiler
                 """);
             RunResult rRead = RunExecutable(readFailExe, []);
             Assert.Equal(1, rRead.ExitCode);
-            Assert.Equal("failed to read file", rRead.StandardError.Trim());
+            Assert.Equal("failed to read file: does_not_exist_999.txt", rRead.StandardError.Trim());
         }
 
         [Fact]
@@ -624,7 +633,7 @@ namespace ProLang.Tests.Compiler
             string expectedDiag = $"parse error: source file contains NUL byte: {normPath}";
 
             RunResult r1 = RunExecutable(_fixture.Stage1Exe, ["build", nulSrc, "--target", "x86_64", "-o", out1]);
-            Assert.NotEqual(0, r1.ExitCode);
+            Assert.Equal(unchecked((int)0xE0434352), r1.ExitCode);
             Assert.Equal(expectedDiag, r1.StandardOutput.Trim());
             Assert.False(File.Exists(out1));
 
@@ -734,7 +743,7 @@ namespace ProLang.Tests.Compiler
                     print(string(u32a / u32b) + "," + string(u32a > u32b) + "," + string(u64max) + "," + string(u64m2 / u64two) + "," + string(u64max > u64o))
                 }
                 """;
-            const string expected = "4294967295,False,18446744073709551615,18446744073709551615,False";
+            const string expected = "2147483647,True,18446744073709551615,9223372036854775807,True";
             string refOut = CompileAndRunReference(scratch.Path, "div_diff_ref", diffSource, []);
             Assert.Equal(expected, refOut);
 
@@ -861,6 +870,975 @@ namespace ProLang.Tests.Compiler
             Assert.Equal(expectedMissing, buildBad.StandardOutput.Trim());
         }
 
+        [Fact]
+        public void PartA_StringLengthHeader_AllProducersReportExactLengthIndexLastCharAndFailOnePast()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("part_a_strings");
+
+            string sampleFile = Path.Combine(scratch.Path, "sample.txt");
+            File.WriteAllText(sampleFile, "Hello\nWorld!");
+            string emptyFile = Path.Combine(scratch.Path, "empty.txt");
+            File.WriteAllText(emptyFile, string.Empty);
+
+            string producersSource = """
+                import "io"
+                import "fs"
+
+                func main(args: [string])
+                {
+                    let lit: string = "hello"
+                    let lit_empty: string = ""
+                    let lit_esc: string = "a\nb\tc"
+                    let cat: string = "foo" + "bar!"
+                    let base_s: string = "abcdef"
+                    let sub: string = base_s.substring(1, 5)
+                    let base_s2: string = "abc"
+                    let sub_empty: string = base_s2.substring(2, 2)
+                    let si: string = string(-12345)
+                    let u32z: uint32 = 0
+                    let u32o: uint32 = 1
+                    let u32v: uint32 = u32z - u32o
+                    let su32: string = string(u32v)
+                    let u64z: uint64 = 0
+                    let u64o: uint64 = 1
+                    let u64v: uint64 = u64z - u64o
+                    let su64: string = string(u64v)
+                    let sb1: string = string(true)
+                    let sb2: string = string(false)
+                    let sc: string = string('Z')
+                    let rf: string = readFile(args[0])
+                    let rfb: [uint8] = readFileBytes(args[0])
+                    let rf_empty: string = readFile(args[1])
+                    let av0: string = args[2]
+                    let av_empty: string = args[3]
+
+                    print("lit=" + string(lit.length()) + ":" + string(lit.charCode(lit.length() - 1)))
+                    print("lit_empty=" + string(lit_empty.length()))
+                    print("lit_esc=" + string(lit_esc.length()) + ":" + string(lit_esc.charCode(lit_esc.length() - 1)))
+                    print("cat=" + string(cat.length()) + ":" + string(cat.charCode(cat.length() - 1)) + ":" + cat)
+                    print("sub=" + string(sub.length()) + ":" + string(sub.charCode(sub.length() - 1)) + ":" + sub)
+                    print("sub_empty=" + string(sub_empty.length()))
+                    print("si=" + string(si.length()) + ":" + string(si.charCode(si.length() - 1)) + ":" + si)
+                    print("su32=" + string(su32.length()) + ":" + string(su32.charCode(su32.length() - 1)) + ":" + su32)
+                    print("su64=" + string(su64.length()) + ":" + string(su64.charCode(su64.length() - 1)) + ":" + su64)
+                    print("sb=" + string(sb1.length()) + ":" + string(sb1.charCode(3)) + "," + string(sb2.length()) + ":" + string(sb2.charCode(4)))
+                    print("sc=" + string(sc.length()) + ":" + string(sc.charCode(0)))
+                    print("rf=" + string(rf.length()) + ":" + string(rfb.len) + ":" + string(rf.charCode(rf.length() - 1)))
+                    print("rf_empty=" + string(rf_empty.length()))
+                    print("av0=" + string(av0.length()) + ":" + string(av0.charCode(av0.length() - 1)) + ":" + av0)
+                    print("av_empty=" + string(av_empty.length()))
+                }
+                """;
+
+            string[] runArgs = [sampleFile, emptyFile, "hello world", ""];
+            string expectedOut = string.Join(
+                Environment.NewLine,
+                [
+                    "lit=5:111",
+                    "lit_empty=0",
+                    "lit_esc=5:99",
+                    "cat=7:33:foobar!",
+                    "sub=4:101:bcde",
+                    "sub_empty=0",
+                    "si=6:53:-12345",
+                    "su32=10:53:4294967295",
+                    "su64=20:53:18446744073709551615",
+                    "sb=4:101,5:101",
+                    "sc=1:90",
+                    "rf=12:12:33",
+                    "rf_empty=0",
+                    "av0=11:100:hello world",
+                    "av_empty=0",
+                ]);
+
+            string refOut = CompileAndRunReference(scratch.Path, "str_prod_ref", producersSource, runArgs);
+            Assert.Equal(expectedOut, refOut);
+
+            string natExe = CompileNative(scratch.Path, "str_prod_nat", producersSource);
+            RunResult natRun = RunExecutable(natExe, runArgs);
+            Assert.Equal(0, natRun.ExitCode);
+            Assert.Equal(expectedOut, natRun.StandardOutput.Trim());
+            Assert.Equal(string.Empty, natRun.StandardError);
+
+            string oobSource = """
+                import "fs"
+
+                func main(args: [string]) : int
+                {
+                    let which: string = args[0]
+                    if (which == "lit") { let s: string = "abc"; return s.charCode(3) }
+                    if (which == "cat") { let s: string = "ab" + "cd"; return s.charCode(4) }
+                    if (which == "sub") { let s: string = "abcdef".substring(1, 4); return s.charCode(3) }
+                    if (which == "int") { let s: string = string(99); return s.charCode(2) }
+                    if (which == "char") { let s: string = string('A'); return s.charCode(1) }
+                    if (which == "bool") { let s: string = string(true); return s.charCode(4) }
+                    if (which == "rf") { let s: string = readFile(args[1]); return s.charCode(12) }
+                    if (which == "argv") { let s: string = args[2]; return s.charCode(5) }
+                    if (which == "substr_oob") { let s: string = "ab" + "cd"; let t: string = s.substring(0, 5); return t.length() }
+                    return 0
+                }
+                """;
+            string oobExe = CompileNative(scratch.Path, "str_oob_nat", oobSource);
+            foreach (string kind in new string[] { "lit", "cat", "sub", "int", "char", "bool", "rf", "argv" })
+            {
+                RunResult oobRun = RunExecutable(oobExe, [kind, sampleFile, "12345"]);
+                Assert.Equal(1, oobRun.ExitCode);
+                Assert.Equal("string index out of bounds", oobRun.StandardError.Trim());
+            }
+
+            RunResult subOobRun = RunExecutable(oobExe, ["substr_oob", sampleFile, "12345"]);
+            Assert.Equal(1, subOobRun.ExitCode);
+            Assert.Equal("substring bounds out of range", subOobRun.StandardError.Trim());
+
+            string externStrExe = CompileNative(scratch.Path, "str_extern_nat", """
+                import "io"
+
+                @[extern(lib = "kernel32.dll", symbol = "GetCommandLineA")]
+                extern func win_get_cmdline() : string
+
+                func main(args: [string]) : int
+                {
+                    let cmd: string = win_get_cmdline()
+                    let n: int = cmd.length()
+                    let tag: string = args[0]
+                    if (tag == "oob")
+                    {
+                        return cmd.charCode(n)
+                    }
+                    let tail: string = cmd.substring(n - tag.length(), n)
+                    print(string(tail == tag) + ":" + string(cmd.charCode(n - 1)))
+                    return 0
+                }
+                """);
+            RunResult extOk = RunExecutable(externStrExe, ["MARKER_XYZ"]);
+            Assert.Equal(0, extOk.ExitCode);
+            Assert.Equal("True:90", extOk.StandardOutput.Trim());
+            Assert.Equal(string.Empty, extOk.StandardError);
+
+            RunResult extOob = RunExecutable(externStrExe, ["oob"]);
+            Assert.Equal(1, extOob.ExitCode);
+            Assert.Equal("string index out of bounds", extOob.StandardError.Trim());
+        }
+
+        [Fact]
+        public void PartB_FlatOperatorChains_3000And100000TermsCompileAndRunInBothStages()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("part_b_flat_ops");
+
+            foreach (int terms in new int[] { 3_000, 100_000 })
+            {
+                StringBuilder expr = new StringBuilder(terms * 4);
+                for (int i = 0; i < terms; i++)
+                {
+                    if (i > 0)
+                    {
+                        expr.Append(" + ");
+                    }
+
+                    expr.Append('1');
+                }
+
+                string src = $$"""
+                    import "io"
+
+                    func main()
+                    {
+                        let x: int = {{expr}}
+                        print(string(x))
+                    }
+                    """;
+                string srcPath = Path.Combine(scratch.Path, $"flat_{terms}.prl");
+                File.WriteAllText(srcPath, src);
+
+                string exe1 = Path.Combine(scratch.Path, $"flat_{terms}_s1.exe");
+                RunResult b1 = RunExecutable(_fixture.Stage1Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exe1]);
+                Assert.True(b1.Succeeded, b1.Describe());
+                RunResult r1 = RunExecutable(exe1, []);
+                Assert.Equal(0, r1.ExitCode);
+                Assert.Equal(terms.ToString(), r1.StandardOutput.Trim());
+
+                string exe2 = Path.Combine(scratch.Path, $"flat_{terms}_s2.exe");
+                RunResult b2 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exe2]);
+                Assert.True(b2.Succeeded, b2.Describe());
+                RunResult r2 = RunExecutable(exe2, []);
+                Assert.Equal(0, r2.ExitCode);
+                Assert.Equal(terms.ToString(), r2.StandardOutput.Trim());
+            }
+        }
+
+        [Fact]
+        public void PartB_HostileNesting_EmitsExactlyOneDiagnosticInBothStages()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("part_b_hostile");
+
+            StringBuilder parens = new StringBuilder();
+            parens.AppendLine("func main() : int");
+            parens.AppendLine("{");
+            parens.Append("    return ");
+            parens.Append('(', 20_000);
+            parens.Append('1');
+            parens.Append(')', 20_000);
+            parens.AppendLine();
+            parens.AppendLine("}");
+
+            AssertBuildRejectedBothStagesExactSingleLine(
+                scratch.Path,
+                "hostile_parens",
+                parens.ToString(),
+                "parse error: line 3: maximum nesting depth exceeded");
+
+            StringBuilder braces = new StringBuilder();
+            braces.AppendLine("func main() : int");
+            braces.AppendLine("{");
+            braces.Append('{', 20_000);
+            braces.Append("return 1");
+            braces.Append('}', 20_000);
+            braces.AppendLine();
+            braces.AppendLine("}");
+
+            AssertBuildRejectedBothStagesExactSingleLine(
+                scratch.Path,
+                "hostile_braces",
+                braces.ToString(),
+                "parse error: line 3: maximum nesting depth exceeded");
+
+            StringBuilder elif100k = new StringBuilder();
+            elif100k.AppendLine("func main() : int");
+            elif100k.AppendLine("{");
+            elif100k.AppendLine("    let x: int = 0");
+            elif100k.AppendLine("    if (x == 0) { return 0 }");
+            for (int i = 1; i < 100_000; i++)
+            {
+                elif100k.Append("    else if (x == ");
+                elif100k.Append(i);
+                elif100k.Append(") { return ");
+                elif100k.Append(i);
+                elif100k.AppendLine(" }");
+            }
+
+            elif100k.AppendLine("    return 1");
+            elif100k.AppendLine("}");
+
+            AssertBuildRejectedBothStagesExactSingleLine(
+                scratch.Path,
+                "hostile_elif_100k",
+                elif100k.ToString(),
+                "parse error: line 4100: too many 'else if' arms (limit 4096)");
+        }
+
+        [Fact]
+        public void PartB_ValidDeepPrograms_ElseIf500AndNestedIf40Parens60CompileAndRunInBothStages()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("part_b_valid");
+
+            StringBuilder elif500 = new StringBuilder();
+            elif500.AppendLine("import \"io\"");
+            elif500.AppendLine("func pick(n: int) : int");
+            elif500.AppendLine("{");
+            elif500.AppendLine("    if (n == 0) { return 0 }");
+            for (int i = 1; i < 500; i++)
+            {
+                elif500.Append("    else if (n == ");
+                elif500.Append(i);
+                elif500.Append(") { return ");
+                elif500.Append(i);
+                elif500.AppendLine(" }");
+            }
+
+            elif500.AppendLine("    return -1");
+            elif500.AppendLine("}");
+            elif500.AppendLine("func main()");
+            elif500.AppendLine("{");
+            elif500.AppendLine("    print(string(pick(0)) + \",\" + string(pick(124)) + \",\" + string(pick(499)))");
+            elif500.AppendLine("}");
+
+            const string expectedElif = "0,124,499";
+            string elifSrc = elif500.ToString();
+            Assert.Equal(expectedElif, CompileAndRunReference(scratch.Path, "elif500_ref", elifSrc, []));
+
+            string elifPath = Path.Combine(scratch.Path, "elif500.prl");
+            File.WriteAllText(elifPath, elifSrc);
+
+            string elifS1 = Path.Combine(scratch.Path, "elif500_s1.exe");
+            RunResult b1 = RunExecutable(_fixture.Stage1Exe, ["build", elifPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", elifS1]);
+            Assert.True(b1.Succeeded, b1.Describe());
+            RunResult r1 = RunExecutable(elifS1, []);
+            Assert.Equal(0, r1.ExitCode);
+            Assert.Equal(expectedElif, r1.StandardOutput.Trim());
+
+            string elifS2 = Path.Combine(scratch.Path, "elif500_s2.exe");
+            RunResult b2 = RunExecutable(_fixture.Stage2Exe, ["build", elifPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", elifS2]);
+            Assert.True(b2.Succeeded, b2.Describe());
+            RunResult r2 = RunExecutable(elifS2, []);
+            Assert.Equal(0, r2.ExitCode);
+            Assert.Equal(expectedElif, r2.StandardOutput.Trim());
+
+            StringBuilder nested = new StringBuilder();
+            nested.AppendLine("import \"io\"");
+            nested.AppendLine("func main()");
+            nested.AppendLine("{");
+            nested.AppendLine("    let x: int = 1");
+            for (int i = 0; i < 40; i++)
+            {
+                nested.AppendLine("    if (x > 0) {");
+            }
+
+            nested.Append("    x = ");
+            nested.Append('(', 60);
+            nested.Append("x + 41");
+            nested.Append(')', 60);
+            nested.AppendLine();
+            for (int i = 0; i < 40; i++)
+            {
+                nested.AppendLine("    }");
+            }
+
+            nested.AppendLine("    print(string(x))");
+            nested.AppendLine("}");
+
+            string nestedSrc = nested.ToString();
+            Assert.Equal("42", CompileAndRunReference(scratch.Path, "nested_ref", nestedSrc, []));
+
+            string nestedPath = Path.Combine(scratch.Path, "nested_40_60.prl");
+            File.WriteAllText(nestedPath, nestedSrc);
+
+            string nestedS1 = Path.Combine(scratch.Path, "nested_s1.exe");
+            RunResult nb1 = RunExecutable(_fixture.Stage1Exe, ["build", nestedPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", nestedS1]);
+            Assert.True(nb1.Succeeded, nb1.Describe());
+            RunResult nr1 = RunExecutable(nestedS1, []);
+            Assert.Equal(0, nr1.ExitCode);
+            Assert.Equal("42", nr1.StandardOutput.Trim());
+
+            string nestedS2 = Path.Combine(scratch.Path, "nested_s2.exe");
+            RunResult nb2 = RunExecutable(_fixture.Stage2Exe, ["build", nestedPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", nestedS2]);
+            Assert.True(nb2.Succeeded, nb2.Describe());
+            RunResult nr2 = RunExecutable(nestedS2, []);
+            Assert.Equal(0, nr2.ExitCode);
+            Assert.Equal("42", nr2.StandardOutput.Trim());
+        }
+
+        [Fact]
+        public void PartC_Exact4096ByteFrame_ProbesStackWhileSmallFrameElidesChkstk()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("part_c_chkstk");
+
+            string srcPath = Path.Combine(scratch.Path, "chkstk_4096.prl");
+            string exePath = Path.Combine(scratch.Path, "chkstk_4096.exe");
+            File.WriteAllText(srcPath, """
+                func probe4096() : int
+                {
+                    let buf: [uint8; 4024] = [0; 4024]
+                    buf[0] = 17
+                    return buf[0]
+                }
+
+                func small_fn() : int
+                {
+                    let x: int = 25
+                    return x
+                }
+
+                func main() : int
+                {
+                    return probe4096() + small_fn()
+                }
+                """);
+
+            RunResult build = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exePath, "--disasm"]);
+            Assert.True(build.Succeeded, build.Describe());
+
+            string[] lines = build.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            int exact4096Prologues = 0;
+            int smallNoProbePrologues = 0;
+            for (int i = 0; i < lines.Length - 3; i++)
+            {
+                if (lines[i].EndsWith("  push rbp", StringComparison.Ordinal)
+                    && lines[i + 1].EndsWith("  mov rbp, rsp", StringComparison.Ordinal))
+                {
+                    if (lines[i + 2].EndsWith("  mov rax, 4096", StringComparison.Ordinal)
+                        && lines[i + 3].Contains("  call 0x", StringComparison.Ordinal))
+                    {
+                        exact4096Prologues++;
+                    }
+                    else if (lines[i + 2].EndsWith("  sub rsp, 48", StringComparison.Ordinal)
+                        && lines[i + 3].EndsWith("  nop", StringComparison.Ordinal))
+                    {
+                        smallNoProbePrologues++;
+                    }
+                }
+            }
+
+            Assert.Equal(1, exact4096Prologues);
+            Assert.Equal(2, smallNoProbePrologues);
+
+            RunResult run = RunExecutable(exePath, []);
+            Assert.Equal(42, run.ExitCode);
+            Assert.Equal(string.Empty, run.StandardError);
+        }
+
+        [Fact]
+        public void PartD_ClassEquality_RejectedForEqAndNeqWhileNullComparisonMatchesReference()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("part_d_class_eq");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "class_eq", """
+                class Node
+                {
+                    v: int;
+                }
+                func main() : int
+                {
+                    let a: Node = Node { v: 1 }
+                    let b: Node = Node { v: 1 }
+                    if (a == b) { return 1 }
+                    return 0
+                }
+                """, "codegen error: Binary operator '==' is not defined for types Node and Node");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "class_neq", """
+                class Node
+                {
+                    v: int;
+                }
+                func main() : int
+                {
+                    let a: Node = Node { v: 1 }
+                    let b: Node = Node { v: 1 }
+                    if (a != b) { return 1 }
+                    return 0
+                }
+                """, "codegen error: Binary operator '!=' is not defined for types Node and Node");
+
+            const string nullCmpSource = """
+                import "io"
+
+                class Node
+                {
+                    v: int;
+                }
+
+                func main()
+                {
+                    let a: Node = Node { v: 7 }
+                    let b: Node = null
+                    print(string(a != null) + "," + string(b == null))
+                }
+                """;
+            Assert.Equal("True,True", CompileAndRunReference(scratch.Path, "class_null_ref", nullCmpSource, []));
+            string natExe = CompileNative(scratch.Path, "class_null_nat", nullCmpSource);
+            RunResult run = RunExecutable(natExe, []);
+            Assert.Equal(0, run.ExitCode);
+            Assert.Equal("True,True", run.StandardOutput.Trim());
+        }
+
+        [Fact]
+        public void PartD_KindMismatches_RejectedInInitialisersAssignmentsCallsAndReturns()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("part_d_kinds");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "init_int_str", """
+                func main() : int
+                {
+                    let a: int = "text"
+                    return a
+                }
+                """, "codegen error: type mismatch in initializer: expected 'int', got 'string'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "init_str_int", """
+                func main() : int
+                {
+                    let s: string = 42
+                    return s.length()
+                }
+                """, "codegen error: type mismatch in initializer: expected 'string', got 'int'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "init_bool_str", """
+                func main() : int
+                {
+                    let b: bool = "yes"
+                    if (b) { return 1 }
+                    return 0
+                }
+                """, "codegen error: type mismatch in initializer: expected 'bool', got 'string'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "init_char_str", """
+                func main() : int
+                {
+                    let c: char = "a"
+                    return c
+                }
+                """, "codegen error: type mismatch in initializer: expected 'char', got 'string'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "init_int_struct", """
+                struct Pt { x: int; }
+                func main() : int
+                {
+                    let p: Pt = Pt { x: 1 }
+                    let a: int = p
+                    return a
+                }
+                """, "codegen error: type mismatch in initializer: expected 'int', got 'Pt'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "init_struct_int", """
+                struct Pt { x: int; }
+                func main() : int
+                {
+                    let p: Pt = 5
+                    return p.x
+                }
+                """, "codegen error: type mismatch in initializer: expected 'Pt', got 'int'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "init_diff_struct", """
+                struct A { x: int; }
+                struct B { x: int; }
+                func main() : int
+                {
+                    let a: A = A { x: 1 }
+                    let b: B = a
+                    return b.x
+                }
+                """, "codegen error: type mismatch in initializer: expected 'B', got 'A'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "assign_str_to_int", """
+                func main() : int
+                {
+                    let a: int = 1
+                    a = "nope"
+                    return a
+                }
+                """, "codegen error: type mismatch in assignment: expected 'int', got 'string'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "call_arg_str_for_int", """
+                func take(x: int) : int { return x }
+                func main() : int
+                {
+                    return take("hi")
+                }
+                """, "codegen error: type mismatch in call to 'take': expected 'int', got 'string'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "call_arg_diff_class", """
+                class A { x: int; }
+                class B { x: int; }
+                func take_b(b: B) : int { return b.x }
+                func main() : int
+                {
+                    let a: A = A { x: 1 }
+                    return take_b(a)
+                }
+                """, "codegen error: type mismatch in call to 'take_b': expected 'B', got 'A'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "ret_str_for_int", """
+                func f() : int
+                {
+                    return "hi"
+                }
+                func main() : int { return f() }
+                """, "codegen error: type mismatch in return statement: expected 'int', got 'string'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "ret_int_for_str", """
+                func f() : string
+                {
+                    return 42
+                }
+                func main() : int { return f().length() }
+                """, "codegen error: type mismatch in return statement: expected 'string', got 'int'");
+
+            AssertBuildRejectedExactSingleLine(scratch.Path, "ret_val_in_void", """
+                func f()
+                {
+                    return 1
+                }
+                func main() : int { f(); return 0 }
+                """, "codegen error: cannot return a value from void function");
+        }
+
+        [Fact]
+        public void PartD_MipsUnknownStructField_RejectedForReadAndWrite()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("part_d_mips_field");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_field_write", """
+                struct Pair
+                {
+                    x: int;
+                    y: int;
+                }
+                func main() : int
+                {
+                    let a: Pair = Pair { x: 1, y: 2 }
+                    a.z = 7
+                    return a.x
+                }
+                """, "codegen error: unknown field 'z' on struct/class 'Pair'");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_field_read", """
+                struct Pair
+                {
+                    x: int;
+                    y: int;
+                }
+                func main() : int
+                {
+                    let a: Pair = Pair { x: 1, y: 2 }
+                    return a.z
+                }
+                """, "codegen error: unknown field 'z' on struct/class 'Pair'");
+        }
+
+        [Fact]
+        public void PartD_UnknownTypeName_RejectedOnBothX64AndMips()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("part_d_unknown_type");
+
+            const string letUnknown = """
+                func main() : int
+                {
+                    let a: Widget = 1
+                    return 0
+                }
+                """;
+            AssertBuildRejectedExactSingleLine(scratch.Path, "unk_x64_let", letUnknown, "codegen error: unknown type 'Widget'");
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "unk_mips_let", letUnknown, "codegen error: unknown type 'Widget'");
+
+            const string paramUnknown = """
+                func f(w: Widget) : int { return 0 }
+                func main() : int { return 0 }
+                """;
+            AssertBuildRejectedExactSingleLine(scratch.Path, "unk_x64_param", paramUnknown, "codegen error: unknown type 'Widget'");
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "unk_mips_param", paramUnknown, "codegen error: unknown type 'Widget'");
+
+            const string retUnknown = """
+                func f() : Widget { return 0 }
+                func main() : int { return 0 }
+                """;
+            AssertBuildRejectedExactSingleLine(scratch.Path, "unk_x64_ret", retUnknown, "codegen error: unknown type 'Widget'");
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "unk_mips_ret", retUnknown, "codegen error: unknown type 'Widget'");
+
+            const string fieldUnknown = """
+                struct Holder { w: Widget; }
+                func main() : int { return 0 }
+                """;
+            AssertBuildRejectedExactSingleLine(scratch.Path, "unk_x64_field", fieldUnknown, "codegen error: unknown type 'Widget'");
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "unk_mips_field", fieldUnknown, "codegen error: unknown type 'Widget'");
+        }
+
+        [Fact]
+        public void Round3_B1_UnsignedArithmeticAndComparisons_MatchReferenceOnX64AndWorkOnMips()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("round3_b1_unsigned");
+
+            const string source = """
+                import "io"
+
+                func main()
+                {
+                    let a: uint32 = 0xF0000000
+                    let b: uint32 = 16
+                    let e: uint8 = 200
+                    let f: uint8 = 100
+                    let u16a: uint16 = 50000
+                    let u16b: uint16 = 10000
+                    let hi: uint64 = 1000000000
+                    let u64a: uint64 = hi * hi * 10
+                    let u64b: uint64 = 16
+
+                    print(string(a / b) + " " + string(a % 7) + " " + string(a > b) + " " + string(a < b) + " " + string(a >= b) + " " + string(a <= b) + " " + string(e > f))
+                    print(string(u16a / u16b) + " " + string(u16a % 7) + " " + string(u16a > u16b) + " " + string(u16a < u16b) + " " + string(u16a >= u16b) + " " + string(u16a <= u16b))
+                    print(string(u64a / u64b) + " " + string(u64a % 7) + " " + string(u64a > u64b) + " " + string(u64a < u64b) + " " + string(u64a >= u64b) + " " + string(u64a <= u64b))
+                }
+                """;
+
+            string expected = string.Join("\n",
+            [
+                "251658240 2 True False True False True",
+                "5 6 True False True False",
+                "625000000000000000 3 True False True False",
+            ]);
+
+            string refOut = CompileAndRunReference(scratch.Path, "b1_ref", source, []).Replace("\r\n", "\n", StringComparison.Ordinal);
+            Assert.Equal(expected, refOut);
+
+            string nativeExe = CompileNative(scratch.Path, "b1_nat", source);
+            RunResult nativeRun = RunExecutable(nativeExe, []);
+            Assert.Equal(0, nativeRun.ExitCode);
+            Assert.Equal(expected, nativeRun.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+
+            // Unsigned division by zero must still fail with exact stderr and exit 1
+            string divZeroExe = CompileNative(scratch.Path, "b1_u32_div0", """
+                func main() : int
+                {
+                    let a: uint32 = 0xF0000000
+                    let z: uint32 = 0
+                    let r: uint32 = a / z
+                    return r
+                }
+                """);
+            RunResult divZeroRun = RunExecutable(divZeroExe, []);
+            Assert.Equal(1, divZeroRun.ExitCode);
+            Assert.Equal("division by zero", divZeroRun.StandardError.Trim());
+
+            // MIPS unsigned divu / sltu
+            string mipsSrcPath = Path.Combine(scratch.Path, "b1_mips.prl");
+            File.WriteAllText(mipsSrcPath, """
+                func main() : int
+                {
+                    let a: uint32 = 0xF0000000
+                    let b: uint32 = 16
+                    let q: uint32 = a / b
+                    let r: uint32 = a % 7
+                    let gt: int = 0
+                    if (a > b) { gt = 1 }
+                    let lt: int = 0
+                    if (a < b) { lt = 1 }
+                    let ge: int = 0
+                    if (a >= b) { ge = 1 }
+                    let le: int = 0
+                    if (a <= b) { le = 1 }
+                    return q + r + gt * 10 + lt * 100 + ge * 1000 + le * 10000
+                }
+                """);
+            RunResult mipsRun = RunExecutable(_fixture.Stage2Exe, ["build", mipsSrcPath, "--target", "mips", "--run"]);
+            Assert.True(mipsRun.Succeeded, mipsRun.Describe());
+            string[] mipsLines = mipsRun.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim().Split('\n');
+            Assert.Equal(2, mipsLines.Length);
+            Assert.Matches(new Regex(@"^vm result: \$v0=251659252 \(\d+ steps\)$"), mipsLines[1]);
+
+            RunResult mipsDisasm = RunExecutable(_fixture.Stage2Exe, ["build", mipsSrcPath, "--target", "mips", "--disasm"]);
+            Assert.True(mipsDisasm.Succeeded, mipsDisasm.Describe());
+            Assert.Contains("divu ", mipsDisasm.StandardOutput, StringComparison.Ordinal);
+            Assert.Contains("sltu ", mipsDisasm.StandardOutput, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void Round3_B2_StringConcatAndPlusEquals_MatchReferenceAndRejectUnsupportedScalars()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("round3_b2_strcat");
+
+            const string validSource = """
+                import "io"
+
+                class Holder
+                {
+                    s: string;
+                }
+
+                func main()
+                {
+                    let n: int = 5
+                    let neg: int = -12
+                    let b: bool = true
+                    let bf: bool = false
+                    let c: char = 'z'
+                    let s: string = "n"
+                    s += 7
+                    s += b
+                    s += c
+                    let h: Holder = Holder { s: "f:" }
+                    h.s += 99
+                    let arr: [string; 1] = ["i:"]
+                    arr[0] += 'A'
+
+                    print(("n=" + n) + "|" + (n + "=n") + "|" + ("neg=" + neg) + "|" + ("b=" + b) + "|" + (bf + "=bf") + "|" + ("c=" + c) + "|" + (c + "=c") + "|" + s + "|" + h.s + "|" + arr[0])
+                }
+                """;
+
+            const string expected = "n=5|5=n|neg=-12|b=True|False=bf|c=z|z=c|n7Truez|f:99|i:A";
+            string refOut = CompileAndRunReference(scratch.Path, "b2_ref", validSource, []);
+            Assert.Equal(expected, refOut);
+
+            string nativeExe = CompileNative(scratch.Path, "b2_nat", validSource);
+            RunResult nativeRun = RunExecutable(nativeExe, []);
+            Assert.Equal(0, nativeRun.ExitCode);
+            Assert.Equal(expected, nativeRun.StandardOutput.Trim());
+
+            string[] rejectedTypes = ["int8", "uint8", "int16", "uint16", "uint32", "int64", "uint64"];
+            foreach (string ty in rejectedTypes)
+            {
+                AssertBuildRejectedExactSingleLine(scratch.Path, "b2_rej_r_" + ty, $$"""
+                    func main() : int
+                    {
+                        let v: {{ty}} = 5
+                        let s: string = "x=" + v
+                        return s.length()
+                    }
+                    """, $"codegen error: binary operator '+' is not defined for types 'string' and '{ty}'");
+
+                AssertBuildRejectedExactSingleLine(scratch.Path, "b2_rej_l_" + ty, $$"""
+                    func main() : int
+                    {
+                        let v: {{ty}} = 5
+                        let s: string = v + "=x"
+                        return s.length()
+                    }
+                    """, $"codegen error: binary operator '+' is not defined for types '{ty}' and 'string'");
+
+                AssertBuildRejectedExactSingleLine(scratch.Path, "b2_rej_pe_" + ty, $$"""
+                    func main() : int
+                    {
+                        let v: {{ty}} = 5
+                        let s: string = "x="
+                        s += v
+                        return s.length()
+                    }
+                    """, $"codegen error: binary operator '+=' is not defined for types 'string' and '{ty}'");
+            }
+        }
+
+        [Fact]
+        public void Round3_B3_MipsKindChecks_RejectMismatchesWithSameDiagnosticsAsX64()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("round3_b3_mips_kinds");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_let_str_for_int", """
+                func main() : int
+                {
+                    let a: int = "text"
+                    return a
+                }
+                """, "codegen error: type mismatch in initializer: expected 'int', got 'string'");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_assign_str_for_int", """
+                func main() : int
+                {
+                    let a: int = 1
+                    a = "nope"
+                    return a
+                }
+                """, "codegen error: type mismatch in assignment: expected 'int', got 'string'");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_call_str_for_int", """
+                func take(x: int) : int { return x }
+                func main() : int
+                {
+                    return take("hi")
+                }
+                """, "codegen error: type mismatch in call to 'take': expected 'int', got 'string'");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_call_diff_struct", """
+                struct A { x: int; }
+                struct B { x: int; }
+                func take_b(b: B) : int { return b.x }
+                func main() : int
+                {
+                    let a: A = A { x: 1 }
+                    return take_b(a)
+                }
+                """, "codegen error: type mismatch in call to 'take_b': expected 'B', got 'A'");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_ret_str_for_int", """
+                func f() : int
+                {
+                    return "hi"
+                }
+                func main() : int { return f() }
+                """, "codegen error: type mismatch in return statement: expected 'int', got 'string'");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_ret_int_for_str", """
+                func f() : string
+                {
+                    return 42
+                }
+                func main() : int { return 0 }
+                """, "codegen error: type mismatch in return statement: expected 'string', got 'int'");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_ret_val_in_void", """
+                func f()
+                {
+                    return 1
+                }
+                func main() : int { f(); return 0 }
+                """, "codegen error: cannot return a value from void function");
+        }
+
+        [Fact]
+        public void Round3_B4_Int8ImplementedOnX64AndMips_AndUnsupportedReferenceTypesReportClearMessage()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("round3_b4_int8");
+
+            const string int8Source = """
+                import "io"
+
+                struct Box8
+                {
+                    v: int8;
+                }
+
+                func wrap8(x: int8) : int8
+                {
+                    return x
+                }
+
+                func main()
+                {
+                    let a: int8 = 100
+                    let b: int8 = 100
+                    let c: int8 = a + b
+                    let arr: [int8; 3] = [100, -56, -128]
+                    let bx: Box8 = Box8 { v: -120 }
+                    let p: *mut int8 = &mut arr[0]
+                    p.* = 200
+                    let w: int8 = wrap8(200)
+                    print(string(c) + " " + string(arr[0]) + " " + string(arr[1]) + " " + string(arr[2]) + " " + string(bx.v) + " " + string(w))
+                }
+                """;
+
+            const string expected = "-56 -56 -56 -128 -120 -56";
+            string refOut = CompileAndRunReference(scratch.Path, "b4_ref", int8Source, []);
+            Assert.Equal(expected, refOut);
+
+            string nativeExe = CompileNative(scratch.Path, "b4_nat", int8Source);
+            RunResult nativeRun = RunExecutable(nativeExe, []);
+            Assert.Equal(0, nativeRun.ExitCode);
+            Assert.Equal(expected, nativeRun.StandardOutput.Trim());
+
+            string mipsSrcPath = Path.Combine(scratch.Path, "b4_mips.prl");
+            File.WriteAllText(mipsSrcPath, """
+                struct Box8
+                {
+                    v: int8;
+                }
+
+                func wrap8(x: int8) : int8
+                {
+                    return x
+                }
+
+                func main() : int
+                {
+                    let a: int8 = 100
+                    let b: int8 = 100
+                    let c: int8 = a + b
+                    let arr: [int8; 2] = [100, -10]
+                    let p: *mut int8 = &mut arr[0]
+                    p.* = 200
+                    let bx: Box8 = Box8 { v: -20 }
+                    let w: int8 = wrap8(200)
+                    return c + arr[0] + arr[1] + bx.v + w
+                }
+                """);
+            RunResult mipsRun = RunExecutable(_fixture.Stage2Exe, ["build", mipsSrcPath, "--target", "mips", "--run"]);
+            Assert.True(mipsRun.Succeeded, mipsRun.Describe());
+            // -56 + -56 + -10 + -20 + -56 = -198 = 4294967098u (uint32 $v0)
+            string[] mipsLines = mipsRun.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim().Split('\n');
+            Assert.Equal(2, mipsLines.Length);
+            Assert.Matches(new Regex(@"^vm result: \$v0=4294967098 \(\d+ steps\)$"), mipsLines[1]);
+
+            string[] unsupportedTypes = ["float", "float32", "float64", "any", "array", "map"];
+            foreach (string ty in unsupportedTypes)
+            {
+                string src = $$"""
+                    func main() : int
+                    {
+                        let x: {{ty}} = 0
+                        return 0
+                    }
+                    """;
+                string expectedMsg = $"codegen error: type '{ty}' is not supported by prolangc";
+                AssertBuildRejectedExactSingleLine(scratch.Path, "b4_unsup_x64_" + ty, src, expectedMsg);
+                AssertMipsBuildRejectedExactSingleLine(scratch.Path, "b4_unsup_mips_" + ty, src, expectedMsg);
+            }
+        }
+
         #endregion
 
         #region Private Methods
@@ -877,6 +1855,59 @@ namespace ProLang.Tests.Compiler
 
             string[] lines = build.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim().Split('\n');
             Assert.Contains(expectedDiagnosticLine, lines);
+        }
+
+        private void AssertBuildRejectedBothStagesExactSingleLine(string scratchDir, string name, string source, string expectedDiagnosticLine)
+        {
+            string srcPath = Path.Combine(scratchDir, name + ".prl");
+            string exe1 = Path.Combine(scratchDir, name + "_s1.exe");
+            string exe2 = Path.Combine(scratchDir, name + "_s2.exe");
+            File.WriteAllText(srcPath, source);
+
+            RunResult b1 = RunExecutable(_fixture.Stage1Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exe1]);
+            Assert.Equal(unchecked((int)0xE0434352), b1.ExitCode);
+            Assert.False(File.Exists(exe1));
+            Assert.Equal(expectedDiagnosticLine, b1.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+
+            RunResult b2 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exe2]);
+            Assert.Equal(1, b2.ExitCode);
+            Assert.False(File.Exists(exe2));
+            Assert.Equal(expectedDiagnosticLine, b2.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+        }
+
+        private void AssertBuildRejectedExactSingleLine(string scratchDir, string name, string source, string expectedDiagnosticLine)
+        {
+            string srcPath = Path.Combine(scratchDir, name + ".prl");
+            string exePath = Path.Combine(scratchDir, name + ".exe");
+            File.WriteAllText(srcPath, source);
+
+            RunResult build = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exePath]);
+            Assert.Equal(1, build.ExitCode);
+            Assert.False(File.Exists(exePath));
+            Assert.Equal(expectedDiagnosticLine, build.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+        }
+
+        private void AssertMipsBuildRejectedExactSingleLine(string scratchDir, string name, string source, string expectedDiagnosticLine)
+        {
+            string srcPath = Path.Combine(scratchDir, name + ".prl");
+            string outPath = Path.Combine(scratchDir, name + ".o");
+            File.WriteAllText(srcPath, source);
+
+            RunResult build = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "mips", "--std", _fixture.StdDir, "-o", outPath]);
+            Assert.Equal(1, build.ExitCode);
+            Assert.False(File.Exists(outPath));
+            Assert.Equal(expectedDiagnosticLine, build.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+        }
+
+        private static void AssertExactX64PeBuildOutput(string stdout, string srcPath, string exePath)
+        {
+            string[] lines = stdout.Replace("\r\n", "\n", StringComparison.Ordinal).Trim().Split('\n');
+            Assert.Equal(2, lines.Length);
+            long exeBytes = new FileInfo(exePath).Length;
+            Assert.Equal($"wrote {exeBytes} bytes (PE32+ x86_64 .exe) -> {exePath}", lines[0]);
+            Assert.Matches(
+                new Regex($"^compiled {Regex.Escape(srcPath)}: \\d+ x86_64 instructions \\(\\d+ bytes\\), \\d+ symbols, \\d+ imports, 0 validation errors$"),
+                lines[1]);
         }
 
         private static byte[] BuildCraftedCoff64(uint rawPtr, uint rawSize)
@@ -994,7 +2025,7 @@ namespace ProLang.Tests.Compiler
             RunResult build = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exePath]);
             Assert.True(build.Succeeded, build.Describe());
             Assert.True(File.Exists(exePath));
-            Assert.Contains("0 validation errors", build.StandardOutput, StringComparison.Ordinal);
+            AssertExactX64PeBuildOutput(build.StandardOutput, srcPath, exePath);
 
             return exePath;
         }
@@ -1120,7 +2151,7 @@ namespace ProLang.Tests.Compiler
                 RunResult build2 = RunExecutable(Stage1Exe, ["build", cliSource, "--target", "x86_64", "--std", StdDir, "-o", Stage2Exe]);
                 Assert.True(build2.Succeeded, build2.Describe());
                 Assert.True(File.Exists(Stage2Exe));
-                Assert.Contains("0 validation errors", build2.StandardOutput, StringComparison.Ordinal);
+                AssertExactX64PeBuildOutput(build2.StandardOutput, cliSource, Stage2Exe);
             }
 
             #endregion

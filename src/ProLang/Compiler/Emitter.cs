@@ -423,26 +423,73 @@ namespace ProLang.Compiler
 
         private void EmitBinaryExpression(MethodBodyScope scope, BoundBinaryExpression node)
         {
-            bool isStringConcatenation =
-                node.Op.Kind == BoundBinaryOperatorKind.Addition && node.Op.Type == TypeSymbol.String;
+            if (node.Left is not BoundBinaryExpression)
+            {
+                bool isStringConcatenation =
+                    node.Op.Kind == BoundBinaryOperatorKind.Addition && node.Op.Type == TypeSymbol.String;
+                bool concatAsStrings = isStringConcatenation && CanConcatAsStrings(node);
+                bool isPointerNullCompare =
+                    (node.Left.Type is PointerTypeSymbol && node.Right.Type == TypeSymbol.Null)
+                    || (node.Left.Type == TypeSymbol.Null && node.Right.Type is PointerTypeSymbol);
 
-            // When both sides can become strings without boxing, each is converted in place and
-            // the concatenation takes Concat(string, string) — no allocation beyond the result.
-            bool concatAsStrings = isStringConcatenation && CanConcatAsStrings(node);
-            bool isPointerNullCompare =
-                (node.Left.Type is PointerTypeSymbol && node.Right.Type == TypeSymbol.Null)
-                || (node.Left.Type == TypeSymbol.Null && node.Right.Type is PointerTypeSymbol);
+                if (isPointerNullCompare && node.Left.Type == TypeSymbol.Null)
+                {
+                    scope.IL.Emit(OpCodes.Ldc_I4_0);
+                    scope.IL.Emit(OpCodes.Conv_U);
+                }
+                else
+                {
+                    EmitExpression(scope, node.Left);
+                }
 
-            if (isPointerNullCompare && node.Left.Type == TypeSymbol.Null)
+                EmitBinaryTail(scope, node, isStringConcatenation, concatAsStrings, isPointerNullCompare);
+                return;
+            }
+
+            Stack<BoundBinaryExpression> frames = new Stack<BoundBinaryExpression>();
+            BoundExpression current = node;
+            while (current is BoundBinaryExpression binary)
+            {
+                frames.Push(binary);
+                current = binary.Left;
+            }
+
+            BoundBinaryExpression innermost = frames.Peek();
+            bool innermostPtrNull =
+                (innermost.Left.Type is PointerTypeSymbol && innermost.Right.Type == TypeSymbol.Null)
+                || (innermost.Left.Type == TypeSymbol.Null && innermost.Right.Type is PointerTypeSymbol);
+
+            if (innermostPtrNull && current.Type == TypeSymbol.Null)
             {
                 scope.IL.Emit(OpCodes.Ldc_I4_0);
                 scope.IL.Emit(OpCodes.Conv_U);
             }
             else
             {
-                EmitExpression(scope, node.Left);
+                EmitExpression(scope, current);
             }
 
+            while (frames.Count > 0)
+            {
+                BoundBinaryExpression frame = frames.Pop();
+                bool isStringConcatenation =
+                    frame.Op.Kind == BoundBinaryOperatorKind.Addition && frame.Op.Type == TypeSymbol.String;
+                bool concatAsStrings = isStringConcatenation && CanConcatAsStrings(frame);
+                bool isPointerNullCompare =
+                    (frame.Left.Type is PointerTypeSymbol && frame.Right.Type == TypeSymbol.Null)
+                    || (frame.Left.Type == TypeSymbol.Null && frame.Right.Type is PointerTypeSymbol);
+
+                EmitBinaryTail(scope, frame, isStringConcatenation, concatAsStrings, isPointerNullCompare);
+            }
+        }
+
+        private void EmitBinaryTail(
+            MethodBodyScope scope,
+            BoundBinaryExpression node,
+            bool isStringConcatenation,
+            bool concatAsStrings,
+            bool isPointerNullCompare)
+        {
             if (isStringConcatenation)
             {
                 CoerceForStringConcat(scope, node.Left.Type);
@@ -462,6 +509,8 @@ namespace ProLang.Compiler
             {
                 CoerceForStringConcat(scope, node.Right.Type);
             }
+
+            bool isUnsigned = IsUnsignedIntegerType(node.Op.LeftType) && IsUnsignedIntegerType(node.Op.RightType);
 
             if (node.Op.Kind == BoundBinaryOperatorKind.Addition)
             {
@@ -484,7 +533,7 @@ namespace ProLang.Compiler
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.Division)
             {
-                scope.IL.Emit(OpCodes.Div);
+                scope.IL.Emit(isUnsigned ? OpCodes.Div_Un : OpCodes.Div);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.LogicalAnd)
             {
@@ -538,27 +587,27 @@ namespace ProLang.Compiler
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.LessThan)
             {
-                scope.IL.Emit(OpCodes.Clt);
+                scope.IL.Emit(isUnsigned ? OpCodes.Clt_Un : OpCodes.Clt);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.LessEqual)
             {
-                scope.IL.Emit(OpCodes.Cgt);
+                scope.IL.Emit(isUnsigned ? OpCodes.Cgt_Un : OpCodes.Cgt);
                 scope.IL.Emit(OpCodes.Ldc_I4_0);
                 scope.IL.Emit(OpCodes.Ceq);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.GreaterThan)
             {
-                scope.IL.Emit(OpCodes.Cgt);
+                scope.IL.Emit(isUnsigned ? OpCodes.Cgt_Un : OpCodes.Cgt);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.GreaterEqual)
             {
-                scope.IL.Emit(OpCodes.Clt);
+                scope.IL.Emit(isUnsigned ? OpCodes.Clt_Un : OpCodes.Clt);
                 scope.IL.Emit(OpCodes.Ldc_I4_0);
                 scope.IL.Emit(OpCodes.Ceq);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.Modulo)
             {
-                scope.IL.Emit(OpCodes.Rem);
+                scope.IL.Emit(isUnsigned ? OpCodes.Rem_Un : OpCodes.Rem);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseAnd)
             {
@@ -2231,6 +2280,9 @@ namespace ProLang.Compiler
             type == TypeSymbol.UInt8 || type == TypeSymbol.UInt16 || type == TypeSymbol.UInt32 || type == TypeSymbol.UInt64 ||
             type == TypeSymbol.Float32 || type == TypeSymbol.Float64 || type == TypeSymbol.Float ||
             type == TypeSymbol.Char;
+
+        private static bool IsUnsignedIntegerType(TypeSymbol type) =>
+            type == TypeSymbol.UInt8 || type == TypeSymbol.UInt16 || type == TypeSymbol.UInt32 || type == TypeSymbol.UInt64;
 
         /// <summary>
         /// Whether an array element needs the typed <c>ldelem</c>/<c>stelem</c> form.

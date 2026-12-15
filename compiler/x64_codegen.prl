@@ -67,6 +67,8 @@ class ScX64Codegen
     ret_label: int;
     break_label: int;
     continue_label: int;
+    bounds_fail_label: int;
+    slice_fail_label: int;
     imp_puts: int;
     ty_void: int;
     ty_int: int;
@@ -115,6 +117,8 @@ imp ScX64Codegen
             ret_label: 0 - 1,
             break_label: 0 - 1,
             continue_label: 0 - 1,
+            bounds_fail_label: 0 - 1,
+            slice_fail_label: 0 - 1,
             imp_puts: 0 - 1,
             ty_void: tv,
             ty_int: ti,
@@ -154,6 +158,9 @@ imp ScX64Codegen
 
     func add_rdata_string(self: ScX64Codegen, text: string, append_newline: bool) : int
     {
+        self.out.rdata->align_to(sc_str_header_bytes())
+        let hdr_off: int = self.out.rdata->len()
+        self.out.rdata->push_zeros(sc_str_header_bytes())
         let off: int = self.out.rdata->len()
         let n: int = text.length()
         let i: int = 0
@@ -177,7 +184,10 @@ imp ScX64Codegen
             }
         }
         if (append_newline) { self.out.rdata->push_u8(10) }
+        let byte_len: int = self.out.rdata->len() - off
         self.out.rdata->push_u8(0)
+        let ulen: uint32 = byte_len
+        self.out.rdata->patch_u32_le(hdr_off, ulen)
         return off
     }
 
@@ -335,6 +345,76 @@ imp ScX64Codegen
         return self.prog.types->get(r).kind == ScTypeKind.TY_SLICE
     }
 
+    func type_display_name(self: ScX64Codegen, tid: int) : string
+    {
+        return sc_type_display_name(self.prog, self->resolve_type(tid))
+    }
+
+    func type_kind_group(self: ScX64Codegen, tid: int) : int
+    {
+        return sc_type_kind_group(self.prog, self->resolve_type(tid))
+    }
+
+    func type_kinds_compatible(self: ScX64Codegen, target_tid: int, value_tid: int) : bool
+    {
+        return sc_type_kinds_compatible(self.prog, self->resolve_type(target_tid), self->resolve_type(value_tid))
+    }
+
+    func check_kind_compatible(self: ScX64Codegen, target_tid: int, expr_idx: int, context: string)
+    {
+        if (target_tid < 0 || expr_idx < 0)
+        {
+            return
+        }
+        let t: int = self->resolve_type(target_tid)
+        let en: ScExprNode = self.prog.exprs->get(expr_idx)
+        let ident_defined: bool = true
+        if (en.kind == ScExprKind.EX_IDENT)
+        {
+            ident_defined = (self->find_local(en.text) >= 0 || self->find_global_slot(en.text) >= 0)
+        }
+        let v: int = self->resolve_type(self->infer_expr_type(expr_idx))
+        sc_check_kind_compatible(self.prog, self.out.errors, t, expr_idx, v, ident_defined, context)
+    }
+
+    func can_concat_with_string(self: ScX64Codegen, tid: int) : bool
+    {
+        let r: int = self->resolve_type(tid)
+        if (r < 0) { return false }
+        let k: int = self.prog.types->get(r).kind
+        return k == ScTypeKind.TY_STRING || k == ScTypeKind.TY_INT
+            || k == ScTypeKind.TY_BOOL || k == ScTypeKind.TY_CHAR
+    }
+
+    func emit_coerce_to_string(self: ScX64Codegen, tid: int)
+    {
+        let r: int = self->resolve_type(tid)
+        if (r < 0)
+        {
+            return
+        }
+        let k: int = self.prog.types->get(r).kind
+        if (k == ScTypeKind.TY_STRING)
+        {
+            return
+        }
+        if (k == ScTypeKind.TY_BOOL)
+        {
+            x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+            self->emit_call_func("__prl_bool_to_str")
+            return
+        }
+        if (k == ScTypeKind.TY_CHAR)
+        {
+            x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+            self->emit_call_func("__prl_char_to_str")
+            return
+        }
+        x64_movsxd_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
+        x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+        self->emit_call_func("__prl_int_to_str")
+    }
+
     func is_string_type(self: ScX64Codegen, tid: int) : bool
     {
         let r: int = self->resolve_type(tid)
@@ -352,6 +432,7 @@ imp ScX64Codegen
         if (tn.kind == ScTypeKind.TY_INT64) { return "i64" }
         if (tn.kind == ScTypeKind.TY_UINT64) { return "u64" }
         if (tn.kind == ScTypeKind.TY_BOOL) { return "bool" }
+        if (tn.kind == ScTypeKind.TY_INT8) { return "i8" }
         if (tn.kind == ScTypeKind.TY_UINT8) { return "u8" }
         if (tn.kind == ScTypeKind.TY_CHAR) { return "char" }
         if (tn.kind == ScTypeKind.TY_INT16) { return "i16" }
@@ -375,7 +456,7 @@ imp ScX64Codegen
         let r: int = self->resolve_type(tid)
         if (r < 0) { return 4 }
         let tn: ScTypeNode = self.prog.types->get(r)
-        if (tn.kind == ScTypeKind.TY_UINT8 || tn.kind == ScTypeKind.TY_BOOL || tn.kind == ScTypeKind.TY_CHAR) { return 1 }
+        if (tn.kind == ScTypeKind.TY_INT8 || tn.kind == ScTypeKind.TY_UINT8 || tn.kind == ScTypeKind.TY_BOOL || tn.kind == ScTypeKind.TY_CHAR) { return 1 }
         if (tn.kind == ScTypeKind.TY_INT16 || tn.kind == ScTypeKind.TY_UINT16) { return 2 }
         if (tn.kind == ScTypeKind.TY_INT || tn.kind == ScTypeKind.TY_UINT32) { return 4 }
         if (tn.kind == ScTypeKind.TY_POINTER || tn.kind == ScTypeKind.TY_INT64 || tn.kind == ScTypeKind.TY_UINT64 || tn.kind == ScTypeKind.TY_STRING) { return 8 }
@@ -616,20 +697,75 @@ imp ScX64Codegen
             {
                 return self.ty_bool
             }
-            let lt: int = self->infer_expr_type(e.lhs)
-            if (self->is_string_type(lt)) { return self.ty_str }
-            let rt: int = self->infer_expr_type(e.rhs)
-            if (self->is_string_type(rt)) { return self.ty_str }
-            if (e.op == TokKind.SHL || e.op == TokKind.SHR)
+            if (self.prog.exprs->get(e.lhs).kind != ScExprKind.EX_BINARY)
             {
-                let lk: int = self.prog.types->get(self->resolve_type(lt)).kind
-                if (lk == ScTypeKind.TY_INT64 || lk == ScTypeKind.TY_UINT64 || lk == ScTypeKind.TY_UINT32)
+                let lt: int = self->infer_expr_type(e.lhs)
+                if (self->is_string_type(lt)) { return self.ty_str }
+                let rt: int = self->infer_expr_type(e.rhs)
+                if (self->is_string_type(rt)) { return self.ty_str }
+                if (e.op == TokKind.SHL || e.op == TokKind.SHR)
                 {
-                    return self->resolve_type(lt)
+                    let lk: int = self.prog.types->get(self->resolve_type(lt)).kind
+                    if (lk == ScTypeKind.TY_INT64 || lk == ScTypeKind.TY_UINT64 || lk == ScTypeKind.TY_UINT32)
+                    {
+                        return self->resolve_type(lt)
+                    }
+                    return self.ty_int
                 }
-                return self.ty_int
+                return self->wider_numeric_type(lt, rt)
             }
-            return self->wider_numeric_type(lt, rt)
+            // Iterative left-spine traversal avoids stack overflow on long flat operator chains
+            let spine: List<int> = List<int>->new()
+            let cur: int = expr_idx
+            while (cur >= 0)
+            {
+                let cn: ScExprNode = self.prog.exprs->get(cur)
+                if (cn.kind != ScExprKind.EX_BINARY) { break }
+                if (cn.op == TokKind.EQEQ || cn.op == TokKind.NEQ || cn.op == TokKind.LT
+                    || cn.op == TokKind.LE || cn.op == TokKind.GT || cn.op == TokKind.GE
+                    || cn.op == TokKind.ANDAND || cn.op == TokKind.OROR)
+                {
+                    break
+                }
+                spine->push(cur)
+                cur = cn.lhs
+            }
+            let cur_ty: int = self->infer_expr_type(cur)
+            let si: int = spine->len() - 1
+            while (si >= 0)
+            {
+                let sn: ScExprNode = self.prog.exprs->get(spine->get(si))
+                if (self->is_string_type(cur_ty))
+                {
+                    cur_ty = self.ty_str
+                }
+                else
+                {
+                    let rt: int = self->infer_expr_type(sn.rhs)
+                    if (self->is_string_type(rt))
+                    {
+                        cur_ty = self.ty_str
+                    }
+                    else if (sn.op == TokKind.SHL || sn.op == TokKind.SHR)
+                    {
+                        let lk: int = self.prog.types->get(self->resolve_type(cur_ty)).kind
+                        if (lk == ScTypeKind.TY_INT64 || lk == ScTypeKind.TY_UINT64 || lk == ScTypeKind.TY_UINT32)
+                        {
+                            cur_ty = self->resolve_type(cur_ty)
+                        }
+                        else
+                        {
+                            cur_ty = self.ty_int
+                        }
+                    }
+                    else
+                    {
+                        cur_ty = self->wider_numeric_type(cur_ty, rt)
+                    }
+                }
+                si = si - 1
+            }
+            return cur_ty
         }
 
         if (e.kind == ScExprKind.EX_STATIC_CALL)
@@ -674,16 +810,17 @@ imp ScX64Codegen
         if (e.kind == ScExprKind.EX_CALL)
         {
             let nm: string = e.text
-            if (nm == "string" || nm == "readFile") { return self.ty_str }
-            if (nm == "fileExists" || nm == "prolang_equals" || nm == "console_key_available") { return self.ty_bool }
-            if (nm == "prolang_hash" || nm == "console_read_key") { return self.ty_int }
-            if (nm == "readFileBytes")
+            let bi: int = sc_lookup_builtin(nm)
+            if (bi == ScBuiltinKind.BI_STRING || bi == ScBuiltinKind.BI_READ_FILE) { return self.ty_str }
+            if (bi == ScBuiltinKind.BI_FILE_EXISTS || bi == ScBuiltinKind.BI_PROLANG_EQUALS || bi == ScBuiltinKind.BI_CONSOLE_KEY_AVAILABLE) { return self.ty_bool }
+            if (bi == ScBuiltinKind.BI_PROLANG_HASH || bi == ScBuiltinKind.BI_CONSOLE_READ_KEY) { return self.ty_int }
+            if (bi == ScBuiltinKind.BI_READ_FILE_BYTES)
             {
                 return self.prog->add_type(ScTypeNode {
                     kind: ScTypeKind.TY_SLICE, name: "", elem_type: self.ty_u8, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
                 })
             }
-            if (nm == "slice_alloc")
+            if (bi == ScBuiltinKind.BI_SLICE_ALLOC)
             {
                 let et: int = self->resolve_type(e.type_idx)
                 if (et < 0) { et = self.ty_int }
@@ -691,8 +828,8 @@ imp ScX64Codegen
                     kind: ScTypeKind.TY_SLICE, name: "", elem_type: et, fixed_len: 0, is_mut: true, type_arg: 0 - 1, type_arg2: 0 - 1
                 })
             }
-            if (nm == "allegrex_ext" || nm == "allegrex_ins" || nm == "allegrex_rotr"
-                || nm == "allegrex_wsbw" || nm == "allegrex_wsbh" || nm == "allegrex_bitrev")
+            if (bi == ScBuiltinKind.BI_ALLEGREX_EXT || bi == ScBuiltinKind.BI_ALLEGREX_INS || bi == ScBuiltinKind.BI_ALLEGREX_ROTR
+                || bi == ScBuiltinKind.BI_ALLEGREX_WSBW || bi == ScBuiltinKind.BI_ALLEGREX_WSBH || bi == ScBuiltinKind.BI_ALLEGREX_BITREV)
             {
                 return self.ty_u32
             }
@@ -720,7 +857,11 @@ imp ScX64Codegen
     {
         let r: int = self->resolve_type(tid)
         let tn: ScTypeNode = self.prog.types->get(r)
-        if (tn.kind == ScTypeKind.TY_UINT8 || tn.kind == ScTypeKind.TY_BOOL || tn.kind == ScTypeKind.TY_CHAR)
+        if (tn.kind == ScTypeKind.TY_INT8)
+        {
+            x64_movsx_rm8(self.out.code, dst, base, disp)
+        }
+        else if (tn.kind == ScTypeKind.TY_UINT8 || tn.kind == ScTypeKind.TY_BOOL || tn.kind == ScTypeKind.TY_CHAR)
         {
             x64_movzx_rm8(self.out.code, dst, base, disp)
         }
@@ -769,9 +910,13 @@ imp ScX64Codegen
         }
         else if (k == ScTypeKind.TY_UINT32)
         {
-            let m32: uint64 = 0xFFFFFFFF
+            let m32: uint64 = sc_u32_to_u64(0xFFFFFFFF)
             x64_mov_ri64(self.out.code, X64Reg.R11, m32)
             x64_and_rr(self.out.code, X64Reg.RAX, X64Reg.R11)
+        }
+        else if (k == ScTypeKind.TY_INT8)
+        {
+            x64_movsx_rr8(self.out.code, X64Reg.RAX, X64Reg.RAX)
         }
         else if (k == ScTypeKind.TY_UINT8 || k == ScTypeKind.TY_BOOL || k == ScTypeKind.TY_CHAR)
         {
@@ -816,6 +961,8 @@ imp ScX64Codegen
 
     func compile(self: ScX64Codegen) : ScX64Output
     {
+        sc_validate_program_types(self.prog, self.out.errors)
+
         let rt: ScX64RtIds = ScX64RtIds {
             imp_exit_process: 0 - 1, imp_get_std_handle: 0 - 1, imp_write_file: 0 - 1,
             imp_get_process_heap: 0 - 1, imp_heap_alloc: 0 - 1, imp_create_file_a: 0 - 1,
@@ -859,8 +1006,8 @@ imp ScX64Codegen
             rt.rdata_alloc_fail_off = self->add_rdata_string("memory allocation failed", false)
             rt.rdata_div_zero_off = self->add_rdata_string("division by zero", false)
             rt.rdata_div_ovf_off = self->add_rdata_string("arithmetic overflow", false)
-            rt.rdata_io_read_off = self->add_rdata_string("failed to read file", false)
-            rt.rdata_io_write_off = self->add_rdata_string("failed to write file", false)
+            rt.rdata_io_read_off = self->add_rdata_string("failed to read file: ", false)
+            rt.rdata_io_write_off = self->add_rdata_string("failed to write file: ", false)
         }
 
         // Lay out mutable globals in `.data`
@@ -1005,6 +1152,83 @@ imp ScX64Codegen
         return self.out
     }
 
+    func emit_pe_prologue_placeholder(self: ScX64Codegen) : int
+    {
+        let pro_start: int = self.out.code->len()
+        // 15-byte slot: mov rax, imm32 (7B) + call __prl_chkstk (5B) + sub rsp, rax (3B)
+        // Patched at function end: keeps __prl_chkstk iff frame_size >= 4096, else sub rsp, imm32 (7B) + 8x nop
+        x64_emit_rex_if_needed(self.out.code, 1, 0, X64Reg.RAX)
+        self.out.code->push_u8(0xC7)
+        self.out.code->push_u8(x64_modrm(3, 0, X64Reg.RAX))
+        self.out.code->push_i32_le(48)
+        x64_call_rel32(self.out.code, 0)
+        x64_sub_rr(self.out.code, X64Reg.RSP, X64Reg.RAX)
+        return pro_start
+    }
+
+    func patch_pe_prologue(self: ScX64Codegen, pro_start: int, frame_size: int)
+    {
+        let fu: uint32 = frame_size
+        if (frame_size >= 4096)
+        {
+            self.out.code->patch_u32_le(pro_start + 3, fu)
+            self.out.patches->push(ScX64Patch {
+                code_offset: pro_start + 8, kind: ScX64PatchKind.PATCH_CALL,
+                label_id: 0 - 1, target_name: "__prl_chkstk", index: 0
+            })
+        }
+        else
+        {
+            // Overwrite 15-byte slot with `sub rsp, imm32` (48 81 EC imm32 = 7B) + single 8-byte NOP (0F 1F 84 00 00 00 00 00)
+            self.out.code.data[pro_start + 0] = 0x48
+            self.out.code.data[pro_start + 1] = 0x81
+            self.out.code.data[pro_start + 2] = 0xEC
+            self.out.code->patch_u32_le(pro_start + 3, fu)
+            self.out.code.data[pro_start + 7] = 0x0F
+            self.out.code.data[pro_start + 8] = 0x1F
+            self.out.code.data[pro_start + 9] = 0x84
+            self.out.code.data[pro_start + 10] = 0x00
+            self.out.code.data[pro_start + 11] = 0x00
+            self.out.code.data[pro_start + 12] = 0x00
+            self.out.code.data[pro_start + 13] = 0x00
+            self.out.code.data[pro_start + 14] = 0x00
+        }
+    }
+
+    func get_bounds_fail_label(self: ScX64Codegen) : int
+    {
+        if (self.bounds_fail_label < 0)
+        {
+            self.bounds_fail_label = self->new_label()
+        }
+        return self.bounds_fail_label
+    }
+
+    func get_slice_fail_label(self: ScX64Codegen) : int
+    {
+        if (self.slice_fail_label < 0)
+        {
+            self.slice_fail_label = self->new_label()
+        }
+        return self.slice_fail_label
+    }
+
+    func emit_cold_fail_thunks(self: ScX64Codegen)
+    {
+        if (self.bounds_fail_label >= 0)
+        {
+            self->bind_label(self.bounds_fail_label)
+            if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE) { self->emit_call_func("__prl_bounds_fail") }
+            else { x64_int3(self.out.code) }
+        }
+        if (self.slice_fail_label >= 0)
+        {
+            self->bind_label(self.slice_fail_label)
+            if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE) { self->emit_call_func("__prl_slice_fail") }
+            else { x64_int3(self.out.code) }
+        }
+    }
+
     func emit_init_globals(self: ScX64Codegen)
     {
         self.locals->clear()
@@ -1015,22 +1239,19 @@ imp ScX64Codegen
         self.cur_tp2 = ""
         self.cur_c2 = 0 - 1
         self.cur_ret_type = self.ty_void
+        self.bounds_fail_label = 0 - 1
+        self.slice_fail_label = 0 - 1
 
         let func_start: int = self.out.code->len()
         self.out.func_offsets->set("__prl_init_globals", func_start)
 
         x64_push(self.out.code, X64Reg.RBP)
         x64_mov_rr(self.out.code, X64Reg.RBP, X64Reg.RSP)
+        let pro_start: int = 0
         let frame_patch_off: int = 0
         if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
         {
-            x64_emit_rex_if_needed(self.out.code, 1, 0, X64Reg.RAX)
-            self.out.code->push_u8(0xC7)
-            self.out.code->push_u8(x64_modrm(3, 0, X64Reg.RAX))
-            frame_patch_off = self.out.code->len()
-            self.out.code->push_i32_le(48)
-            self->emit_call_func("__prl_chkstk")
-            x64_sub_rr(self.out.code, X64Reg.RSP, X64Reg.RAX)
+            pro_start = self->emit_pe_prologue_placeholder()
         }
         else
         {
@@ -1046,6 +1267,10 @@ imp ScX64Codegen
         {
             let gd: ScGlobalDecl = self.prog.globals->get(gi)
             let gv: ScX64Global = self.globals->get(gi)
+            if (gd.type_idx >= 0)
+            {
+                self->check_kind_compatible(gv.type_idx, gd.init_expr, "global initializer")
+            }
             if (self->is_slice_type(gv.type_idx))
             {
                 self->emit_slice_pair(gd.init_expr)
@@ -1075,14 +1300,22 @@ imp ScX64Codegen
         x64_mov_rr(self.out.code, X64Reg.RSP, X64Reg.RBP)
         x64_pop(self.out.code, X64Reg.RBP)
         x64_ret(self.out.code)
+        self->emit_cold_fail_thunks()
 
         let raw_frame: int = self.next_local_bytes + self.max_out_bytes
         let rem16: int = raw_frame & 15
         let frame_size: int = raw_frame
         if (rem16 != 0) { frame_size = raw_frame + (16 - rem16) }
         if (frame_size < 48) { frame_size = 48 }
-        let fu: uint32 = frame_size
-        self.out.code->patch_u32_le(frame_patch_off, fu)
+        if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
+        {
+            self->patch_pe_prologue(pro_start, frame_size)
+        }
+        else
+        {
+            let fu: uint32 = frame_size
+            self.out.code->patch_u32_le(frame_patch_off, fu)
+        }
 
         self.out.defined_funcs->push(ScX64FuncSym {
             name: "__prl_init_globals", offset: func_start, size: self.out.code->len() - func_start, is_global: false
@@ -1141,6 +1374,8 @@ imp ScX64Codegen
         self.ret_label = self->new_label()
         self.break_label = 0 - 1
         self.continue_label = 0 - 1
+        self.bounds_fail_label = 0 - 1
+        self.slice_fail_label = 0 - 1
 
         if (self.out.func_offsets->contains(emit_name))
         {
@@ -1150,19 +1385,14 @@ imp ScX64Codegen
         let func_start: int = self.out.code->len()
         self.out.func_offsets->set(emit_name, func_start)
 
-        // Prologue (with Win64 page-by-page stack probing in PE mode)
+        // Prologue (only calls __prl_chkstk when final frame_size >= 4096)
         x64_push(self.out.code, X64Reg.RBP)
         x64_mov_rr(self.out.code, X64Reg.RBP, X64Reg.RSP)
+        let pro_start: int = 0
         let frame_patch_off: int = 0
         if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
         {
-            x64_emit_rex_if_needed(self.out.code, 1, 0, X64Reg.RAX)
-            self.out.code->push_u8(0xC7)
-            self.out.code->push_u8(x64_modrm(3, 0, X64Reg.RAX))
-            frame_patch_off = self.out.code->len()
-            self.out.code->push_i32_le(48)
-            self->emit_call_func("__prl_chkstk")
-            x64_sub_rr(self.out.code, X64Reg.RSP, X64Reg.RAX)
+            pro_start = self->emit_pe_prologue_placeholder()
         }
         else
         {
@@ -1241,21 +1471,29 @@ imp ScX64Codegen
             x64_xor_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
         }
 
-        // Epilogue
+        // Epilogue + cold out-of-bounds thunks
         self->bind_label(self.ret_label)
         x64_mov_rr(self.out.code, X64Reg.RSP, X64Reg.RBP)
         x64_pop(self.out.code, X64Reg.RBP)
         x64_ret(self.out.code)
+        self->emit_cold_fail_thunks()
 
-        // Patch 16-byte aligned frame size
+        // Patch 16-byte aligned frame size (and elide __prl_chkstk for frames < 4096 bytes)
         let raw_frame: int = self.next_local_bytes + self.max_out_bytes
         let rem16: int = raw_frame & 15
         let frame_size: int = raw_frame
         if (rem16 != 0) { frame_size = raw_frame + (16 - rem16) }
         if (self.abi == ScX64Abi.ABI_WIN64 && frame_size < 48) { frame_size = 48 }
         if (frame_size < 16) { frame_size = 16 }
-        let fu: uint32 = frame_size
-        self.out.code->patch_u32_le(frame_patch_off, fu)
+        if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
+        {
+            self->patch_pe_prologue(pro_start, frame_size)
+        }
+        else
+        {
+            let fu: uint32 = frame_size
+            self.out.code->patch_u32_le(frame_patch_off, fu)
+        }
 
         self.out.defined_funcs->push(ScX64FuncSym {
             name: emit_name, offset: func_start, size: self.out.code->len() - func_start, is_global: true
@@ -1298,6 +1536,14 @@ imp ScX64Codegen
         {
             if (st.expr1 >= 0)
             {
+                if (self.prog.types->get(self.cur_ret_type).kind == ScTypeKind.TY_VOID)
+                {
+                    self.out.errors->push("cannot return a value from void function")
+                }
+                else
+                {
+                    self->check_kind_compatible(self.cur_ret_type, st.expr1, "return statement")
+                }
                 if (self->is_slice_type(self.cur_ret_type))
                 {
                     self->emit_slice_pair(st.expr1)
@@ -1335,18 +1581,32 @@ imp ScX64Codegen
 
         if (st.kind == ScStmtKind.ST_IF)
         {
-            let else_lbl: int = self->new_label()
+            // Iterative emission over `if / else if / else` chains avoids deep recursion
             let end_lbl: int = self->new_label()
-            self->emit_expr(st.expr1)
-            x64_test_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
-            if (st.body2 >= 0) { self->emit_jcc(X64Cc.E, else_lbl) }
-            else { self->emit_jcc(X64Cc.E, end_lbl) }
-            self->emit_stmt(st.body1)
-            if (st.body2 >= 0)
+            let cur_idx: int = stmt_idx
+            while (cur_idx >= 0)
             {
-                self->emit_jmp(end_lbl)
-                self->bind_label(else_lbl)
-                self->emit_stmt(st.body2)
+                let cur_st: ScStmtNode = self.prog.stmts->get(cur_idx)
+                if (cur_st.kind != ScStmtKind.ST_IF)
+                {
+                    self->emit_stmt(cur_idx)
+                    break
+                }
+                let next_lbl: int = end_lbl
+                if (cur_st.body2 >= 0)
+                {
+                    next_lbl = self->new_label()
+                }
+                self->emit_expr(cur_st.expr1)
+                x64_test_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
+                self->emit_jcc(X64Cc.E, next_lbl)
+                self->emit_stmt(cur_st.body1)
+                if (cur_st.body2 >= 0)
+                {
+                    self->emit_jmp(end_lbl)
+                    self->bind_label(next_lbl)
+                }
+                cur_idx = cur_st.body2
             }
             self->bind_label(end_lbl)
             return
@@ -1473,6 +1733,7 @@ imp ScX64Codegen
             }
             let foff: int = self->struct_field_offset(sidx, fname, targ1, targ2)
             let ftype: int = self->struct_field_type(sidx, fname, targ1, targ2)
+            self->check_kind_compatible(ftype, vals->get(i), "field initializer")
 
             if (self->is_slice_type(ftype))
             {
@@ -1505,6 +1766,7 @@ imp ScX64Codegen
     {
         let tid: int = self->resolve_type(st.type_idx)
         if (tid < 0) { tid = self->infer_expr_type(st.expr1) }
+        else { self->check_kind_compatible(tid, st.expr1, "initializer") }
         let tn: ScTypeNode = self.prog.types->get(tid)
         let init_node: ScExprNode = self.prog.exprs->get(st.expr1)
 
@@ -1675,31 +1937,15 @@ imp ScX64Codegen
 
             if (ctn.kind != ScTypeKind.TY_POINTER)
             {
-                if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
-                {
-                    x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, st_disp)
-                    x64_mov_rm64(self.out.code, X64Reg.RDX, X64Reg.RBP, en_disp)
-                    x64_mov_rm64(self.out.code, X64Reg.R8, X64Reg.RBP, bl_disp)
-                    self->emit_call_func("__prl_slice_check")
-                }
-                else
-                {
-                    let lbl_sc_ok: int = self->new_label()
-                    let lbl_sc_trap: int = self->new_label()
-                    x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, st_disp)
-                    x64_mov_rm64(self.out.code, X64Reg.RDX, X64Reg.RBP, en_disp)
-                    x64_mov_rm64(self.out.code, X64Reg.R8, X64Reg.RBP, bl_disp)
-                    x64_cmp_ri32(self.out.code, X64Reg.RCX, 0)
-                    self->emit_jcc(X64Cc.L, lbl_sc_trap)
-                    x64_cmp_rr(self.out.code, X64Reg.RDX, X64Reg.RCX)
-                    self->emit_jcc(X64Cc.L, lbl_sc_trap)
-                    x64_cmp_rr(self.out.code, X64Reg.RDX, X64Reg.R8)
-                    self->emit_jcc(X64Cc.G, lbl_sc_trap)
-                    self->emit_jmp(lbl_sc_ok)
-                    self->bind_label(lbl_sc_trap)
-                    x64_int3(self.out.code)
-                    self->bind_label(lbl_sc_ok)
-                }
+                // Inline unsigned range check: `end > len || start > end` (since len >= 0, covers < 0 too!)
+                let fail_lbl: int = self->get_slice_fail_label()
+                x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, st_disp)
+                x64_mov_rm64(self.out.code, X64Reg.RDX, X64Reg.RBP, en_disp)
+                x64_mov_rm64(self.out.code, X64Reg.R8, X64Reg.RBP, bl_disp)
+                x64_cmp_rr(self.out.code, X64Reg.RDX, X64Reg.R8)
+                self->emit_jcc(X64Cc.A, fail_lbl)
+                x64_cmp_rr(self.out.code, X64Reg.RCX, X64Reg.RDX)
+                self->emit_jcc(X64Cc.A, fail_lbl)
             }
 
             // RAX = base_ptr + start * esz; RDX = end - start
@@ -1778,29 +2024,21 @@ imp ScX64Codegen
 
     // ── Bounds-Checked Indexing & Address-of ──────────────────────────────────
 
-    func emit_index_bounds_check(self: ScX64Codegen, idx_disp: int, len_disp: int, fixed_len: int)
+    // Inline unsigned bounds check on index in RAX against [rbp + len_disp] (or fixed_len >= 0).
+    // Preserves RAX on the success path; jumps to cold per-function fail thunk only on out-of-bounds.
+    func emit_inline_bounds_check_rax(self: ScX64Codegen, len_disp: int, fixed_len: int)
     {
-        if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
+        let fail_lbl: int = self->get_bounds_fail_label()
+        if (fixed_len >= 0)
         {
-            x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, idx_disp)
-            if (fixed_len >= 0) { x64_mov_ri32(self.out.code, X64Reg.RDX, fixed_len) }
-            else { x64_mov_rm64(self.out.code, X64Reg.RDX, X64Reg.RBP, len_disp) }
-            self->emit_call_func("__prl_bounds_check")
-            return
+            x64_cmp_ri32(self.out.code, X64Reg.RAX, fixed_len)
         }
-        let lbl_ok: int = self->new_label()
-        let lbl_trap: int = self->new_label()
-        x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, idx_disp)
-        if (fixed_len >= 0) { x64_mov_ri32(self.out.code, X64Reg.RDX, fixed_len) }
-        else { x64_mov_rm64(self.out.code, X64Reg.RDX, X64Reg.RBP, len_disp) }
-        x64_cmp_ri32(self.out.code, X64Reg.RCX, 0)
-        self->emit_jcc(X64Cc.L, lbl_trap)
-        x64_cmp_rr(self.out.code, X64Reg.RCX, X64Reg.RDX)
-        self->emit_jcc(X64Cc.GE, lbl_trap)
-        self->emit_jmp(lbl_ok)
-        self->bind_label(lbl_trap)
-        x64_int3(self.out.code)
-        self->bind_label(lbl_ok)
+        else
+        {
+            x64_mov_rm64(self.out.code, X64Reg.RDX, X64Reg.RBP, len_disp)
+            x64_cmp_rr(self.out.code, X64Reg.RAX, X64Reg.RDX)
+        }
+        self->emit_jcc(X64Cc.AE, fail_lbl)
     }
 
     // Computes address of `container_expr[index_expr]` in RAX, bounds-checking slices & fixed arrays.
@@ -1824,17 +2062,11 @@ imp ScX64Codegen
         self->emit_expr(index_expr)
         if (ctn.kind == ScTypeKind.TY_SLICE)
         {
-            let i_disp: int = self->alloc_slot(8)
-            x64_mov_mr64(self.out.code, X64Reg.RBP, i_disp, X64Reg.RAX)
-            self->emit_index_bounds_check(i_disp, l_disp, 0 - 1)
-            x64_mov_rm64(self.out.code, X64Reg.RAX, X64Reg.RBP, i_disp)
+            self->emit_inline_bounds_check_rax(l_disp, 0 - 1)
         }
         else if (ctn.kind == ScTypeKind.TY_FIXED_ARRAY)
         {
-            let i_disp: int = self->alloc_slot(8)
-            x64_mov_mr64(self.out.code, X64Reg.RBP, i_disp, X64Reg.RAX)
-            self->emit_index_bounds_check(i_disp, 0, ctn.fixed_len)
-            x64_mov_rm64(self.out.code, X64Reg.RAX, X64Reg.RBP, i_disp)
+            self->emit_inline_bounds_check_rax(0, ctn.fixed_len)
         }
         self->emit_scale_index(X64Reg.RAX, esz)
         x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, p_disp)
@@ -1989,8 +2221,18 @@ imp ScX64Codegen
 
         if (e.kind == ScExprKind.EX_CAST)
         {
+            let src_tid: int = self->infer_expr_type(e.lhs)
+            let dst_tid: int = self->resolve_type(e.type_idx)
             self->emit_expr(e.lhs)
-            self->emit_coerce_scalar(e.type_idx)
+            if (self->is_string_type(dst_tid) && !self->is_string_type(src_tid) && self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
+            {
+                x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+                self->emit_call_func("__prl_str_from_cstr")
+            }
+            else
+            {
+                self->emit_coerce_scalar(dst_tid)
+            }
             return
         }
 
@@ -2078,6 +2320,11 @@ imp ScX64Codegen
             let ctn: ScTypeNode = self.prog.types->get(ct)
             let etid: int = self->resolve_type(ctn.elem_type)
             let esz: int = self->type_byte_size(etid)
+            let el_is_ptr: bool = (self.prog.types->get(etid).kind == ScTypeKind.TY_POINTER)
+            if (e.op == TokKind.EQ || !el_is_ptr)
+            {
+                self->check_kind_compatible(etid, e.extra, "index assignment")
+            }
             self->emit_checked_index_addr(e.lhs, e.rhs, ctn, esz)
             if (!self->is_value_struct_type(etid))
             {
@@ -2147,6 +2394,22 @@ imp ScX64Codegen
                     return
                 }
                 let gv: ScX64Global = self.globals->get(gi)
+                let gv_is_ptr: bool = (self.prog.types->get(self->resolve_type(gv.type_idx)).kind == ScTypeKind.TY_POINTER)
+                let gv_is_str_pluseq: bool = (e.op == TokKind.PLUSEQ && self->is_string_type(gv.type_idx))
+                let gv_rhs_ty: int = 0 - 1
+                if (gv_is_str_pluseq)
+                {
+                    gv_rhs_ty = self->resolve_type(self->infer_expr_type(e.rhs))
+                    if (!self->can_concat_with_string(gv_rhs_ty))
+                    {
+                        self.out.errors->push("binary operator '+=' is not defined for types 'string' and '" + self->type_display_name(gv_rhs_ty) + "'")
+                        return
+                    }
+                }
+                else if (e.op == TokKind.EQ || !gv_is_ptr)
+                {
+                    self->check_kind_compatible(gv.type_idx, e.rhs, "assignment")
+                }
                 if (self->is_slice_type(gv.type_idx))
                 {
                     self->emit_slice_pair(e.rhs)
@@ -2156,8 +2419,9 @@ imp ScX64Codegen
                     return
                 }
                 self->emit_expr(e.rhs)
-                if (e.op == TokKind.PLUSEQ && self->is_string_type(gv.type_idx))
+                if (gv_is_str_pluseq)
                 {
+                    self->emit_coerce_to_string(gv_rhs_ty)
                     x64_mov_rr(self.out.code, X64Reg.RDX, X64Reg.RAX)
                     self->emit_lea_data(X64Reg.RCX, gv.data_off)
                     x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RCX, 0)
@@ -2182,6 +2446,22 @@ imp ScX64Codegen
                 return
             }
             let lv: ScX64Local = self.locals->get(li)
+            let lv_is_ptr: bool = (self.prog.types->get(self->resolve_type(lv.type_idx)).kind == ScTypeKind.TY_POINTER)
+            let lv_is_str_pluseq: bool = (e.op == TokKind.PLUSEQ && self->is_string_type(lv.type_idx))
+            let lv_rhs_ty: int = 0 - 1
+            if (lv_is_str_pluseq)
+            {
+                lv_rhs_ty = self->resolve_type(self->infer_expr_type(e.rhs))
+                if (!self->can_concat_with_string(lv_rhs_ty))
+                {
+                    self.out.errors->push("binary operator '+=' is not defined for types 'string' and '" + self->type_display_name(lv_rhs_ty) + "'")
+                    return
+                }
+            }
+            else if (e.op == TokKind.EQ || !lv_is_ptr)
+            {
+                self->check_kind_compatible(lv.type_idx, e.rhs, "assignment")
+            }
             if (self->is_slice_type(lv.type_idx))
             {
                 self->emit_slice_pair(e.rhs)
@@ -2200,8 +2480,9 @@ imp ScX64Codegen
                 return
             }
             self->emit_expr(e.rhs)
-            if (e.op == TokKind.PLUSEQ && self->is_string_type(lv.type_idx))
+            if (lv_is_str_pluseq)
             {
+                self->emit_coerce_to_string(lv_rhs_ty)
                 x64_mov_rr(self.out.code, X64Reg.RDX, X64Reg.RAX)
                 x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, lv.rbp_disp)
                 self->emit_call_func("__prl_str_concat")
@@ -2229,6 +2510,22 @@ imp ScX64Codegen
             let ctn: ScTypeNode = self.prog.types->get(ct)
             let etid: int = self->resolve_type(ctn.elem_type)
             let esz: int = self->type_byte_size(etid)
+            let el_is_ptr: bool = (self.prog.types->get(etid).kind == ScTypeKind.TY_POINTER)
+            let idx_is_str_pluseq: bool = (e.op == TokKind.PLUSEQ && self->is_string_type(etid))
+            let idx_rhs_ty: int = 0 - 1
+            if (idx_is_str_pluseq)
+            {
+                idx_rhs_ty = self->resolve_type(self->infer_expr_type(e.extra))
+                if (!self->can_concat_with_string(idx_rhs_ty))
+                {
+                    self.out.errors->push("binary operator '+=' is not defined for types 'string' and '" + self->type_display_name(idx_rhs_ty) + "'")
+                    return
+                }
+            }
+            else if (e.op == TokKind.EQ || !el_is_ptr)
+            {
+                self->check_kind_compatible(etid, e.extra, "index assignment")
+            }
             self->emit_checked_index_addr(e.lhs, e.rhs, ctn, esz)
             let a_disp: int = self->alloc_slot(8)
             x64_mov_mr64(self.out.code, X64Reg.RBP, a_disp, X64Reg.RAX)
@@ -2242,8 +2539,9 @@ imp ScX64Codegen
                 return
             }
             self->emit_expr(e.extra)
-            if (e.op == TokKind.PLUSEQ && self->is_string_type(etid))
+            if (idx_is_str_pluseq)
             {
+                self->emit_coerce_to_string(idx_rhs_ty)
                 x64_mov_rr(self.out.code, X64Reg.RDX, X64Reg.RAX)
                 x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, a_disp)
                 x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RCX, 0)
@@ -2289,6 +2587,22 @@ imp ScX64Codegen
             }
             let foff: int = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
             let fty: int = self->struct_field_type(sidx, e.text, ltn.type_arg, ltn.type_arg2)
+            let fld_is_ptr: bool = (self.prog.types->get(self->resolve_type(fty)).kind == ScTypeKind.TY_POINTER)
+            let fld_is_str_pluseq: bool = (e.op == TokKind.PLUSEQ && self->is_string_type(fty))
+            let fld_rhs_ty: int = 0 - 1
+            if (fld_is_str_pluseq)
+            {
+                fld_rhs_ty = self->resolve_type(self->infer_expr_type(e.rhs))
+                if (!self->can_concat_with_string(fld_rhs_ty))
+                {
+                    self.out.errors->push("binary operator '+=' is not defined for types 'string' and '" + self->type_display_name(fld_rhs_ty) + "'")
+                    return
+                }
+            }
+            else if (e.op == TokKind.EQ || !fld_is_ptr)
+            {
+                self->check_kind_compatible(fty, e.rhs, "field assignment")
+            }
             self->emit_expr(e.lhs)
             let b_disp: int = self->alloc_slot(8)
             x64_mov_mr64(self.out.code, X64Reg.RBP, b_disp, X64Reg.RAX)
@@ -2313,8 +2627,9 @@ imp ScX64Codegen
                 return
             }
             self->emit_expr(e.rhs)
-            if (e.op == TokKind.PLUSEQ && self->is_string_type(fty))
+            if (fld_is_str_pluseq)
             {
+                self->emit_coerce_to_string(fld_rhs_ty)
                 x64_mov_rr(self.out.code, X64Reg.RDX, X64Reg.RAX)
                 x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, b_disp)
                 x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RCX, foff)
@@ -2344,12 +2659,29 @@ imp ScX64Codegen
             let pt: int = self->infer_expr_type(e.lhs)
             let ptn: ScTypeNode = self.prog.types->get(pt)
             let etid: int = self->resolve_type(ptn.elem_type)
+            let dr_is_ptr: bool = (self.prog.types->get(etid).kind == ScTypeKind.TY_POINTER)
+            let dr_is_str_pluseq: bool = (e.op == TokKind.PLUSEQ && self->is_string_type(etid))
+            let dr_rhs_ty: int = 0 - 1
+            if (dr_is_str_pluseq)
+            {
+                dr_rhs_ty = self->resolve_type(self->infer_expr_type(e.rhs))
+                if (!self->can_concat_with_string(dr_rhs_ty))
+                {
+                    self.out.errors->push("binary operator '+=' is not defined for types 'string' and '" + self->type_display_name(dr_rhs_ty) + "'")
+                    return
+                }
+            }
+            else if (e.op == TokKind.EQ || !dr_is_ptr)
+            {
+                self->check_kind_compatible(etid, e.rhs, "dereference assignment")
+            }
             self->emit_expr(e.lhs)
             let p_disp: int = self->alloc_slot(8)
             x64_mov_mr64(self.out.code, X64Reg.RBP, p_disp, X64Reg.RAX)
             self->emit_expr(e.rhs)
-            if (e.op == TokKind.PLUSEQ && self->is_string_type(etid))
+            if (dr_is_str_pluseq)
             {
+                self->emit_coerce_to_string(dr_rhs_ty)
                 x64_mov_rr(self.out.code, X64Reg.RDX, X64Reg.RAX)
                 x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, p_disp)
                 x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RCX, 0)
@@ -2376,7 +2708,7 @@ imp ScX64Codegen
 
         if (e.kind == ScExprKind.EX_BINARY)
         {
-            self->emit_binary(e)
+            self->emit_binary(expr_idx)
             return
         }
         if (e.kind == ScExprKind.EX_DOT_CALL)
@@ -2401,16 +2733,55 @@ imp ScX64Codegen
         }
     }
 
-    // ── Binary Operations (With True Short-Circuit &&/|| and String Ops) ──────
+    // ── Binary Operations (Iterative Left-Spine + Short-Circuit &&/|| + Strings) ─
 
-    func emit_binary(self: ScX64Codegen, e: ScExprNode)
+    func emit_binary(self: ScX64Codegen, expr_idx: int)
+    {
+        let root: ScExprNode = self.prog.exprs->get(expr_idx)
+        if (self.prog.exprs->get(root.lhs).kind != ScExprKind.EX_BINARY)
+        {
+            let lt: int = self->infer_expr_type(root.lhs)
+            self->emit_expr(root.lhs)
+            let acc_disp: int = 0
+            if (root.op != TokKind.ANDAND && root.op != TokKind.OROR)
+            {
+                acc_disp = self->alloc_slot(8)
+            }
+            self->emit_binary_rhs_step(root, lt, acc_disp)
+            return
+        }
+
+        // Flatten left-leaning binary chain iteratively so 3,000..100,000+ term chains use O(1) stack
+        let spine: List<int> = List<int>->new()
+        let cur: int = expr_idx
+        while (cur >= 0)
+        {
+            let cn: ScExprNode = self.prog.exprs->get(cur)
+            if (cn.kind != ScExprKind.EX_BINARY) { break }
+            spine->push(cur)
+            cur = cn.lhs
+        }
+
+        let cur_ty: int = self->infer_expr_type(cur)
+        self->emit_expr(cur)
+        let acc_disp: int = self->alloc_slot(8)
+        let si: int = spine->len() - 1
+        while (si >= 0)
+        {
+            let node: ScExprNode = self.prog.exprs->get(spine->get(si))
+            cur_ty = self->emit_binary_rhs_step(node, cur_ty, acc_disp)
+            si = si - 1
+        }
+    }
+
+    // Evaluates `lhs (in RAX, type lt) <op> e.rhs`, leaving result in RAX and returning result type.
+    func emit_binary_rhs_step(self: ScX64Codegen, e: ScExprNode, lt: int, acc_disp: int) : int
     {
         // 1. True short-circuit && and || (CRITICAL for bounds checks like `i < n && a[i] == 0`!)
         if (e.op == TokKind.ANDAND)
         {
             let lbl_false: int = self->new_label()
             let lbl_end: int = self->new_label()
-            self->emit_expr(e.lhs)
             x64_test_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
             self->emit_jcc(X64Cc.E, lbl_false)
             self->emit_expr(e.rhs)
@@ -2421,13 +2792,12 @@ imp ScX64Codegen
             self->bind_label(lbl_false)
             x64_xor_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
             self->bind_label(lbl_end)
-            return
+            return self.ty_bool
         }
         if (e.op == TokKind.OROR)
         {
             let lbl_true: int = self->new_label()
             let lbl_end: int = self->new_label()
-            self->emit_expr(e.lhs)
             x64_test_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
             self->emit_jcc(X64Cc.NE, lbl_true)
             self->emit_expr(e.rhs)
@@ -2438,27 +2808,42 @@ imp ScX64Codegen
             self->bind_label(lbl_true)
             x64_mov_ri32(self.out.code, X64Reg.RAX, 1)
             self->bind_label(lbl_end)
-            return
+            return self.ty_bool
         }
 
         // 2. String +, ==, !=
-        let lt: int = self->infer_expr_type(e.lhs)
         let rt: int = self->infer_expr_type(e.rhs)
         if (self->is_string_type(lt) || self->is_string_type(rt))
         {
-            self->emit_expr(e.lhs)
-            let l_disp: int = self->alloc_slot(8)
-            x64_mov_mr64(self.out.code, X64Reg.RBP, l_disp, X64Reg.RAX)
-            self->emit_expr(e.rhs)
-            x64_mov_rr(self.out.code, X64Reg.RDX, X64Reg.RAX)
-            x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, l_disp)
             if (e.op == TokKind.PLUS)
             {
+                if (!self->can_concat_with_string(lt) || !self->can_concat_with_string(rt))
+                {
+                    self.out.errors->push("binary operator '+' is not defined for types '" + self->type_display_name(lt) + "' and '" + self->type_display_name(rt) + "'")
+                    return self.ty_str
+                }
+                self->emit_coerce_to_string(lt)
+                x64_mov_mr64(self.out.code, X64Reg.RBP, acc_disp, X64Reg.RAX)
+                self->emit_expr(e.rhs)
+                self->emit_coerce_to_string(rt)
+                x64_mov_rr(self.out.code, X64Reg.RDX, X64Reg.RAX)
+                x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, acc_disp)
                 self->emit_call_func("__prl_str_concat")
-                return
+                return self.ty_str
+            }
+            if ((e.op == TokKind.EQEQ || e.op == TokKind.NEQ) && (!self->is_string_type(lt) || !self->is_string_type(rt)))
+            {
+                let op_s: string = "=="
+                if (e.op == TokKind.NEQ) { op_s = "!=" }
+                self.out.errors->push("Binary operator '" + op_s + "' is not defined for types " + self->type_display_name(lt) + " and " + self->type_display_name(rt))
+                return self.ty_bool
             }
             if (e.op == TokKind.EQEQ || e.op == TokKind.NEQ)
             {
+                x64_mov_mr64(self.out.code, X64Reg.RBP, acc_disp, X64Reg.RAX)
+                self->emit_expr(e.rhs)
+                x64_mov_rr(self.out.code, X64Reg.RDX, X64Reg.RAX)
+                x64_mov_rm64(self.out.code, X64Reg.RCX, X64Reg.RBP, acc_disp)
                 self->emit_call_func("__prl_str_eq")
                 if (e.op == TokKind.NEQ)
                 {
@@ -2466,13 +2851,29 @@ imp ScX64Codegen
                     x64_mov_ri32(self.out.code, X64Reg.RAX, 0)
                     x64_setcc(self.out.code, X64Cc.E, X64Reg.RAX)
                 }
-                return
+                return self.ty_bool
             }
+            self.out.errors->push("binary operator is not defined for types '" + self->type_display_name(lt) + "' and '" + self->type_display_name(rt) + "'")
+            return self.ty_bool
+        }
+
+        // 2b. Disallow == / != between two class references or two structs (matches reference compiler)
+        if ((e.op == TokKind.EQEQ || e.op == TokKind.NEQ)
+            && ((self->is_class_type(lt) && self->is_class_type(rt))
+                || (self->is_value_struct_type(lt) && self->is_value_struct_type(rt))))
+        {
+            let ltn_eq: ScTypeNode = self.prog.types->get(self->resolve_type(lt))
+            let rtn_eq: ScTypeNode = self.prog.types->get(self->resolve_type(rt))
+            let op_s: string = "=="
+            if (e.op == TokKind.NEQ) { op_s = "!=" }
+            self.out.errors->push("Binary operator '" + op_s + "' is not defined for types " + ltn_eq.name + " and " + rtn_eq.name)
+            return self.ty_bool
         }
 
         // 3. Pointer arithmetic scaling and numeric width determination
         let ptr_scale: int = 0
         let ltn: ScTypeNode = self.prog.types->get(self->resolve_type(lt))
+        let rtn: ScTypeNode = self.prog.types->get(self->resolve_type(rt))
         if ((e.op == TokKind.PLUS || e.op == TokKind.MINUS) && ltn.kind == ScTypeKind.TY_POINTER)
         {
             ptr_scale = self->type_byte_size(ltn.elem_type)
@@ -2480,13 +2881,14 @@ imp ScX64Codegen
         let op_tid: int = self->wider_numeric_type(lt, rt)
         let op_kind: int = self.prog.types->get(op_tid).kind
         let is_64: bool = (op_kind == ScTypeKind.TY_INT64 || op_kind == ScTypeKind.TY_UINT64 || op_kind == ScTypeKind.TY_POINTER)
+        let is_u8_pair: bool = (ltn.kind == ScTypeKind.TY_UINT8 && rtn.kind == ScTypeKind.TY_UINT8)
+        let is_u16_pair: bool = (ltn.kind == ScTypeKind.TY_UINT16 && rtn.kind == ScTypeKind.TY_UINT16)
+        let is_unsigned_op: bool = (op_kind == ScTypeKind.TY_UINT32 || op_kind == ScTypeKind.TY_UINT64 || is_u8_pair || is_u16_pair)
 
-        self->emit_expr(e.lhs)
-        let l_disp: int = self->alloc_slot(8)
-        x64_mov_mr64(self.out.code, X64Reg.RBP, l_disp, X64Reg.RAX)
+        x64_mov_mr64(self.out.code, X64Reg.RBP, acc_disp, X64Reg.RAX)
         self->emit_expr(e.rhs)
         x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
-        x64_mov_rm64(self.out.code, X64Reg.RAX, X64Reg.RBP, l_disp)
+        x64_mov_rm64(self.out.code, X64Reg.RAX, X64Reg.RBP, acc_disp)
 
         if (ptr_scale > 1) { self->emit_scale_index(X64Reg.RCX, ptr_scale) }
 
@@ -2504,10 +2906,43 @@ imp ScX64Codegen
                 if (op_kind == ScTypeKind.TY_UINT32) { self->emit_coerce_scalar(self.ty_u32) }
                 else { self->emit_coerce_scalar(self.ty_int) }
             }
+            return op_tid
         }
-        else if (e.op == TokKind.SLASH || e.op == TokKind.PERCENT)
+        if (e.op == TokKind.SLASH || e.op == TokKind.PERCENT)
         {
-            if (is_64)
+            if (is_unsigned_op)
+            {
+                if (op_kind == ScTypeKind.TY_UINT32)
+                {
+                    let m32: uint64 = sc_u32_to_u64(0xFFFFFFFF)
+                    x64_mov_ri64(self.out.code, X64Reg.R11, m32)
+                    x64_and_rr(self.out.code, X64Reg.RAX, X64Reg.R11)
+                    x64_and_rr(self.out.code, X64Reg.RCX, X64Reg.R11)
+                }
+                else if (is_u8_pair)
+                {
+                    x64_and_ri32(self.out.code, X64Reg.RAX, 0xFF)
+                    x64_and_ri32(self.out.code, X64Reg.RCX, 0xFF)
+                }
+                else if (is_u16_pair)
+                {
+                    x64_and_ri32(self.out.code, X64Reg.RAX, 0xFFFF)
+                    x64_and_ri32(self.out.code, X64Reg.RCX, 0xFFFF)
+                }
+
+                let lbl_nz: int = self->new_label()
+                x64_test_rr(self.out.code, X64Reg.RCX, X64Reg.RCX)
+                self->emit_jcc(X64Cc.NE, lbl_nz)
+                if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE) { self->emit_call_func("__prl_div_zero") }
+                else { x64_int3(self.out.code) }
+                self->bind_label(lbl_nz)
+
+                x64_xor_rr(self.out.code, X64Reg.RDX, X64Reg.RDX)
+                x64_div64(self.out.code, X64Reg.RCX)
+                if (e.op == TokKind.PERCENT) { x64_mov_rr(self.out.code, X64Reg.RAX, X64Reg.RDX) }
+                if (op_kind == ScTypeKind.TY_UINT32) { self->emit_coerce_scalar(self.ty_u32) }
+            }
+            else if (is_64)
             {
                 let lbl_nz: int = self->new_label()
                 x64_test_rr(self.out.code, X64Reg.RCX, X64Reg.RCX)
@@ -2557,38 +2992,58 @@ imp ScX64Codegen
                 x64_cdq(self.out.code)
                 x64_idiv32(self.out.code, X64Reg.RCX)
                 if (e.op == TokKind.PERCENT) { x64_mov_rr(self.out.code, X64Reg.RAX, X64Reg.RDX) }
-                if (op_kind == ScTypeKind.TY_UINT32) { self->emit_coerce_scalar(self.ty_u32) }
-                else { self->emit_coerce_scalar(self.ty_int) }
+                self->emit_coerce_scalar(self.ty_int)
             }
+            return op_tid
         }
-        else if (e.op == TokKind.SHL)
+        if (e.op == TokKind.SHL)
         {
             if (ltn.kind == ScTypeKind.TY_INT64 || ltn.kind == ScTypeKind.TY_UINT64)
             {
                 x64_shl_cl(self.out.code, X64Reg.RAX)
+                return self->resolve_type(lt)
             }
-            else
-            {
-                x64_shl32_cl(self.out.code, X64Reg.RAX)
-                if (ltn.kind != ScTypeKind.TY_UINT32) { self->emit_coerce_scalar(self.ty_int) }
-            }
+            x64_shl32_cl(self.out.code, X64Reg.RAX)
+            if (ltn.kind == ScTypeKind.TY_UINT32) { return self.ty_u32 }
+            self->emit_coerce_scalar(self.ty_int)
+            return self.ty_int
         }
-        else if (e.op == TokKind.SHR)
+        if (e.op == TokKind.SHR)
         {
             if (ltn.kind == ScTypeKind.TY_INT64 || ltn.kind == ScTypeKind.TY_UINT64)
             {
                 x64_shr_cl(self.out.code, X64Reg.RAX)
+                return self->resolve_type(lt)
             }
-            else
-            {
-                x64_shr32_cl(self.out.code, X64Reg.RAX)
-                if (ltn.kind != ScTypeKind.TY_UINT32) { self->emit_coerce_scalar(self.ty_int) }
-            }
+            x64_shr32_cl(self.out.code, X64Reg.RAX)
+            if (ltn.kind == ScTypeKind.TY_UINT32) { return self.ty_u32 }
+            self->emit_coerce_scalar(self.ty_int)
+            return self.ty_int
         }
-        else if (e.op == TokKind.EQEQ || e.op == TokKind.NEQ || e.op == TokKind.LT
+        if (e.op == TokKind.EQEQ || e.op == TokKind.NEQ || e.op == TokKind.LT
             || e.op == TokKind.LE || e.op == TokKind.GT || e.op == TokKind.GE)
         {
-            if (!is_64)
+            if (is_unsigned_op)
+            {
+                if (op_kind == ScTypeKind.TY_UINT32)
+                {
+                    let m32: uint64 = sc_u32_to_u64(0xFFFFFFFF)
+                    x64_mov_ri64(self.out.code, X64Reg.R11, m32)
+                    x64_and_rr(self.out.code, X64Reg.RAX, X64Reg.R11)
+                    x64_and_rr(self.out.code, X64Reg.RCX, X64Reg.R11)
+                }
+                else if (is_u8_pair)
+                {
+                    x64_and_ri32(self.out.code, X64Reg.RAX, 0xFF)
+                    x64_and_ri32(self.out.code, X64Reg.RCX, 0xFF)
+                }
+                else if (is_u16_pair)
+                {
+                    x64_and_ri32(self.out.code, X64Reg.RAX, 0xFFFF)
+                    x64_and_ri32(self.out.code, X64Reg.RCX, 0xFFFF)
+                }
+            }
+            else if (!is_64)
             {
                 x64_movsxd_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
                 x64_movsxd_rr(self.out.code, X64Reg.RCX, X64Reg.RCX)
@@ -2597,12 +3052,24 @@ imp ScX64Codegen
             x64_mov_ri32(self.out.code, X64Reg.RAX, 0)
             let cc: int = X64Cc.E
             if (e.op == TokKind.NEQ) { cc = X64Cc.NE }
-            else if (e.op == TokKind.LT) { cc = X64Cc.L }
-            else if (e.op == TokKind.LE) { cc = X64Cc.LE }
-            else if (e.op == TokKind.GT) { cc = X64Cc.G }
-            else if (e.op == TokKind.GE) { cc = X64Cc.GE }
+            else if (is_unsigned_op)
+            {
+                if (e.op == TokKind.LT) { cc = X64Cc.B }
+                else if (e.op == TokKind.LE) { cc = X64Cc.BE }
+                else if (e.op == TokKind.GT) { cc = X64Cc.A }
+                else if (e.op == TokKind.GE) { cc = X64Cc.AE }
+            }
+            else
+            {
+                if (e.op == TokKind.LT) { cc = X64Cc.L }
+                else if (e.op == TokKind.LE) { cc = X64Cc.LE }
+                else if (e.op == TokKind.GT) { cc = X64Cc.G }
+                else if (e.op == TokKind.GE) { cc = X64Cc.GE }
+            }
             x64_setcc(self.out.code, cc, X64Reg.RAX)
+            return self.ty_bool
         }
+        return op_tid
     }
 
     // ── String Dot Calls (.length(), .charCode(i), .substring(a, b)) ──────────
@@ -2719,6 +3186,7 @@ imp ScX64Codegen
         while (ai < args->len())
         {
             let is_slice_param: bool = false
+            let param_tid: int = 0 - 1
             let pidx: int = ai + param_offset
             if (fidx >= 0)
             {
@@ -2726,6 +3194,8 @@ imp ScX64Codegen
                 {
                     let callee: ScFuncDecl = self.prog.funcs->get(fidx)
                     let ptid: int = self->subst_type(callee.params->get(pidx).type_idx, callee.type_param, c1, callee.type_param2, c2)
+                    self->check_kind_compatible(ptid, args->get(ai), "call to '" + callee.name + "'")
+                    param_tid = ptid
                     if (self->is_slice_type(ptid)) { is_slice_param = true }
                 }
             }
@@ -2742,6 +3212,10 @@ imp ScX64Codegen
             else
             {
                 self->emit_expr(args->get(ai))
+                if (param_tid >= 0 && !self->is_value_struct_type(param_tid))
+                {
+                    self->emit_coerce_scalar(param_tid)
+                }
                 let dv: int = self->alloc_slot(8)
                 x64_mov_mr64(self.out.code, X64Reg.RBP, dv, X64Reg.RAX)
                 arg_disps->push(dv)
@@ -2805,7 +3279,13 @@ imp ScX64Codegen
             if (fidx >= 0)
             {
                 let rtid: int = self->resolve_type(self.prog.funcs->get(fidx).ret_type)
-                if (self.prog.types->get(rtid).kind == ScTypeKind.TY_INT) { x64_movsxd_rr(self.out.code, X64Reg.RAX, X64Reg.RAX) }
+                let rk: int = self.prog.types->get(rtid).kind
+                if (rk == ScTypeKind.TY_INT) { x64_movsxd_rr(self.out.code, X64Reg.RAX, X64Reg.RAX) }
+                else if (rk == ScTypeKind.TY_STRING && self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
+                {
+                    x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+                    self->emit_call_func("__prl_str_from_cstr")
+                }
             }
         }
         else
@@ -2873,9 +3353,10 @@ imp ScX64Codegen
     {
         let args: List<int> = self.prog->get_expr_list(e.list_idx)
         let name: string = e.text
+        let bi: int = sc_lookup_builtin(name)
 
         // 1. Native print(x)
-        if (name == "print" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_PRINT && args->len() == 1)
         {
             let aty: int = self->infer_expr_type(args->get(0))
             let ak: int = self.prog.types->get(aty).kind
@@ -2911,7 +3392,7 @@ imp ScX64Codegen
         }
 
         // 2. Native string(x)
-        if (name == "string" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_STRING && args->len() == 1)
         {
             let aty: int = self->infer_expr_type(args->get(0))
             let ak: int = self.prog.types->get(aty).kind
@@ -2930,19 +3411,19 @@ imp ScX64Codegen
         }
 
         // 2b. Native Console & Threading builtins (console_*, thread_sleep)
-        if (name == "console_write" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_CONSOLE_WRITE && args->len() == 1)
         {
             self->emit_expr(args->get(0))
             x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
             self->emit_call_func("__prl_console_write")
             return
         }
-        if (name == "console_hide_cursor" && args->len() == 0)
+        if (bi == ScBuiltinKind.BI_CONSOLE_HIDE_CURSOR && args->len() == 0)
         {
             self->emit_call_func("__prl_console_hide_cursor")
             return
         }
-        if (name == "console_set_cursor" && args->len() == 2)
+        if (bi == ScBuiltinKind.BI_CONSOLE_SET_CURSOR && args->len() == 2)
         {
             self->emit_expr(args->get(0))
             let x_disp: int = self->alloc_slot(8)
@@ -2953,29 +3434,29 @@ imp ScX64Codegen
             self->emit_call_func("__prl_console_set_cursor")
             return
         }
-        if (name == "console_set_color" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_CONSOLE_SET_COLOR && args->len() == 1)
         {
             self->emit_expr(args->get(0))
             x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
             self->emit_call_func("__prl_console_set_color")
             return
         }
-        if (name == "console_reset_color" && args->len() == 0)
+        if (bi == ScBuiltinKind.BI_CONSOLE_RESET_COLOR && args->len() == 0)
         {
             self->emit_call_func("__prl_console_reset_color")
             return
         }
-        if (name == "console_key_available" && args->len() == 0)
+        if (bi == ScBuiltinKind.BI_CONSOLE_KEY_AVAILABLE && args->len() == 0)
         {
             self->emit_call_func("__prl_console_key_available")
             return
         }
-        if (name == "console_read_key" && args->len() == 0)
+        if (bi == ScBuiltinKind.BI_CONSOLE_READ_KEY && args->len() == 0)
         {
             self->emit_call_func("__prl_console_read_key")
             return
         }
-        if (name == "thread_sleep" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_THREAD_SLEEP && args->len() == 1)
         {
             self->emit_expr(args->get(0))
             x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
@@ -2984,7 +3465,7 @@ imp ScX64Codegen
         }
 
         // 3. Native assert(cond, msg)
-        if (name == "assert" && (args->len() == 1 || args->len() == 2))
+        if (bi == ScBuiltinKind.BI_ASSERT && (args->len() == 1 || args->len() == 2))
         {
             self->emit_expr(args->get(0))
             let c_disp: int = self->alloc_slot(8)
@@ -3005,7 +3486,7 @@ imp ScX64Codegen
         }
 
         // 4. Native slice_alloc<T>(count) -> returns (RAX = ptr, RDX = count)
-        if (name == "slice_alloc" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_SLICE_ALLOC && args->len() == 1)
         {
             let etid: int = self->resolve_type(e.type_idx)
             if (etid < 0) { etid = self.ty_int }
@@ -3018,7 +3499,7 @@ imp ScX64Codegen
         }
 
         // 5. Native prolang_hash(x) & prolang_equals(a, b)
-        if (name == "prolang_hash" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_PROLANG_HASH && args->len() == 1)
         {
             let aty: int = self->infer_expr_type(args->get(0))
             self->emit_expr(args->get(0))
@@ -3037,7 +3518,7 @@ imp ScX64Codegen
             x64_and_ri32(self.out.code, X64Reg.RAX, 0x7FFFFFFF)
             return
         }
-        if (name == "prolang_equals" && args->len() == 2)
+        if (bi == ScBuiltinKind.BI_PROLANG_EQUALS && args->len() == 2)
         {
             let aty: int = self->infer_expr_type(args->get(0))
             self->emit_expr(args->get(0))
@@ -3059,21 +3540,21 @@ imp ScX64Codegen
         }
 
         // 6. Native FS builtins (fileExists, readFile, readFileBytes, writeFileBytes)
-        if (name == "fileExists" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_FILE_EXISTS && args->len() == 1)
         {
             self->emit_expr(args->get(0))
             x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
             self->emit_call_func("__prl_file_exists")
             return
         }
-        if ((name == "readFile" || name == "readFileBytes") && args->len() == 1)
+        if ((bi == ScBuiltinKind.BI_READ_FILE || bi == ScBuiltinKind.BI_READ_FILE_BYTES) && args->len() == 1)
         {
             self->emit_expr(args->get(0))
             x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
             self->emit_call_func("__prl_read_file_bytes")
             return
         }
-        if (name == "writeFileBytes" && args->len() == 2)
+        if (bi == ScBuiltinKind.BI_WRITE_FILE_BYTES && args->len() == 2)
         {
             self->emit_expr(args->get(0))
             let p_disp: int = self->alloc_slot(8)
@@ -3087,10 +3568,10 @@ imp ScX64Codegen
         }
 
         // 7. All 14 Allegrex intrinsics lowered natively to x86-64 (supports both constant and dynamic pos/size!)
-        if (name == "allegrex_ext" && args->len() == 3)
+        if (bi == ScBuiltinKind.BI_ALLEGREX_EXT && args->len() == 3)
         {
             self->emit_expr(args->get(0))
-            let u32_mask: uint64 = 0xFFFFFFFF
+            let u32_mask: uint64 = sc_u32_to_u64(0xFFFFFFFF)
             x64_mov_ri64(self.out.code, X64Reg.RCX, u32_mask)
             x64_and_rr(self.out.code, X64Reg.RAX, X64Reg.RCX)
             let v_disp: int = self->alloc_slot(8)
@@ -3127,10 +3608,10 @@ imp ScX64Codegen
             self->bind_label(lbl_ext_done)
             return
         }
-        if (name == "allegrex_ins" && args->len() == 4)
+        if (bi == ScBuiltinKind.BI_ALLEGREX_INS && args->len() == 4)
         {
             self->emit_expr(args->get(0))
-            let u32_mask: uint64 = 0xFFFFFFFF
+            let u32_mask: uint64 = sc_u32_to_u64(0xFFFFFFFF)
             x64_mov_ri64(self.out.code, X64Reg.RCX, u32_mask)
             x64_and_rr(self.out.code, X64Reg.RAX, X64Reg.RCX)
             let d_disp: int = self->alloc_slot(8)
@@ -3179,7 +3660,7 @@ imp ScX64Codegen
             self->bind_label(lbl_ins_done)
             return
         }
-        if (name == "allegrex_rotr" && args->len() == 2)
+        if (bi == ScBuiltinKind.BI_ALLEGREX_ROTR && args->len() == 2)
         {
             let amt_node: ScExprNode = self.prog.exprs->get(args->get(1))
             if (amt_node.kind == ScExprKind.EX_INT)
@@ -3198,26 +3679,26 @@ imp ScX64Codegen
                 x64_mov_rm64(self.out.code, X64Reg.RAX, X64Reg.RBP, v_disp)
                 x64_ror32_cl(self.out.code, X64Reg.RAX)
             }
-            let u32_mask: uint64 = 0xFFFFFFFF
+            let u32_mask: uint64 = sc_u32_to_u64(0xFFFFFFFF)
             x64_mov_ri64(self.out.code, X64Reg.RCX, u32_mask)
             x64_and_rr(self.out.code, X64Reg.RAX, X64Reg.RCX)
             return
         }
-        if (name == "allegrex_wsbw" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_ALLEGREX_WSBW && args->len() == 1)
         {
             self->emit_expr(args->get(0))
             x64_bswap32(self.out.code, X64Reg.RAX)
-            let u32_mask: uint64 = 0xFFFFFFFF
+            let u32_mask: uint64 = sc_u32_to_u64(0xFFFFFFFF)
             x64_mov_ri64(self.out.code, X64Reg.RCX, u32_mask)
             x64_and_rr(self.out.code, X64Reg.RAX, X64Reg.RCX)
             return
         }
-        if (name == "allegrex_wsbh" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_ALLEGREX_WSBH && args->len() == 1)
         {
             self->emit_expr(args->get(0))
             x64_mov_rr(self.out.code, X64Reg.RDX, X64Reg.RAX)
             let m_lo: uint64 = 0x00FF00FF
-            let m_hi: uint64 = 0xFF00FF00
+            let m_hi: uint64 = sc_u32_to_u64(0xFF00FF00)
             x64_mov_ri64(self.out.code, X64Reg.RCX, m_lo)
             x64_and_rr(self.out.code, X64Reg.RAX, X64Reg.RCX)
             x64_shl_imm(self.out.code, X64Reg.RAX, 8)
@@ -3227,19 +3708,19 @@ imp ScX64Codegen
             x64_or_rr(self.out.code, X64Reg.RAX, X64Reg.RDX)
             return
         }
-        if (name == "allegrex_seb" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_ALLEGREX_SEB && args->len() == 1)
         {
             self->emit_expr(args->get(0))
             x64_movsx_rr8(self.out.code, X64Reg.RAX, X64Reg.RAX)
             return
         }
-        if (name == "allegrex_seh" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_ALLEGREX_SEH && args->len() == 1)
         {
             self->emit_expr(args->get(0))
             x64_movsx_rr16(self.out.code, X64Reg.RAX, X64Reg.RAX)
             return
         }
-        if ((name == "allegrex_min" || name == "allegrex_max") && args->len() == 2)
+        if ((bi == ScBuiltinKind.BI_ALLEGREX_MIN || bi == ScBuiltinKind.BI_ALLEGREX_MAX) && args->len() == 2)
         {
             self->emit_expr(args->get(0))
             let a_disp: int = self->alloc_slot(8)
@@ -3248,15 +3729,15 @@ imp ScX64Codegen
             x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
             x64_mov_rm64(self.out.code, X64Reg.RAX, X64Reg.RBP, a_disp)
             x64_cmp_rr(self.out.code, X64Reg.RAX, X64Reg.RCX)
-            if (name == "allegrex_min") { x64_cmovcc(self.out.code, X64Cc.G, X64Reg.RAX, X64Reg.RCX) }
+            if (bi == ScBuiltinKind.BI_ALLEGREX_MIN) { x64_cmovcc(self.out.code, X64Cc.G, X64Reg.RAX, X64Reg.RCX) }
             else { x64_cmovcc(self.out.code, X64Cc.L, X64Reg.RAX, X64Reg.RCX) }
             return
         }
-        if ((name == "allegrex_clz" || name == "allegrex_clo") && args->len() == 1)
+        if ((bi == ScBuiltinKind.BI_ALLEGREX_CLZ || bi == ScBuiltinKind.BI_ALLEGREX_CLO) && args->len() == 1)
         {
             self->emit_expr(args->get(0))
-            if (name == "allegrex_clo") { x64_not64(self.out.code, X64Reg.RAX) }
-            let u32_mask: uint64 = 0xFFFFFFFF
+            if (bi == ScBuiltinKind.BI_ALLEGREX_CLO) { x64_not64(self.out.code, X64Reg.RAX) }
+            let u32_mask: uint64 = sc_u32_to_u64(0xFFFFFFFF)
             x64_mov_ri64(self.out.code, X64Reg.RCX, u32_mask)
             x64_and_rr(self.out.code, X64Reg.RAX, X64Reg.RCX)
             let lbl_zero: int = self->new_label()
@@ -3272,7 +3753,7 @@ imp ScX64Codegen
             self->bind_label(lbl_done)
             return
         }
-        if (name == "allegrex_bitrev" && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_ALLEGREX_BITREV && args->len() == 1)
         {
             self->emit_expr(args->get(0))
             x64_mov_rr(self.out.code, X64Reg.RDX, X64Reg.RAX)
@@ -3289,7 +3770,7 @@ imp ScX64Codegen
             self->emit_jcc(X64Cc.NE, lbl_rev)
             return
         }
-        if ((name == "allegrex_madd" || name == "allegrex_msub") && args->len() == 3)
+        if ((bi == ScBuiltinKind.BI_ALLEGREX_MADD || bi == ScBuiltinKind.BI_ALLEGREX_MSUB) && args->len() == 3)
         {
             self->emit_expr(args->get(0))
             let acc_disp: int = self->alloc_slot(8)
@@ -3303,7 +3784,7 @@ imp ScX64Codegen
             x64_movsxd_rr(self.out.code, X64Reg.RAX, X64Reg.RAX)
             x64_imul_rr(self.out.code, X64Reg.RAX, X64Reg.RCX)
             x64_mov_rm64(self.out.code, X64Reg.RDX, X64Reg.RBP, acc_disp)
-            if (name == "allegrex_madd") { x64_add_rr(self.out.code, X64Reg.RDX, X64Reg.RAX) }
+            if (bi == ScBuiltinKind.BI_ALLEGREX_MADD) { x64_add_rr(self.out.code, X64Reg.RDX, X64Reg.RAX) }
             else { x64_sub_rr(self.out.code, X64Reg.RDX, X64Reg.RAX) }
             x64_mov_rr(self.out.code, X64Reg.RAX, X64Reg.RDX)
             return

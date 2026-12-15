@@ -545,6 +545,13 @@ namespace ProLang.Parse
             Report(location, message);
         }
 
+        public void ReportMaximumNestingDepthExceeded(TextLocation location, int limit)
+        {
+            string message = $"Maximum nesting depth exceeded (limit {limit}).";
+
+            Report(location, message);
+        }
+
         public void ReportMethodNotAvailableOnFixedArray(TextLocation location, string methodName)
         {
             string message = $"'{methodName}' is not available on fixed-length array<T>. Use DynArray<T> from the std library for dynamic arrays.";

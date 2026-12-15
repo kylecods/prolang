@@ -35,6 +35,7 @@ struct ScLocalVar
 {
     name: string;
     offset: int;        // byte offset from $fp
+    type_idx: int;      // resolved ScTypeNode index in prog.types
     type_kind: int;     // ScTypeKind
     elem_kind: int;     // element ScTypeKind for array/slice/pointer
     elem_size: int;     // 1, 2, or 4 (or struct size)
@@ -100,6 +101,13 @@ class ScCodegen
     mono_seen: HashMap<string, int>;
     cur_type_param: string;
     cur_concrete_type: int;
+    cur_ret_type: int;
+    ty_void: int;
+    ty_int: int;
+    ty_u32: int;
+    ty_bool: int;
+    ty_str: int;
+    ty_char: int;
     ret_label: int;
     break_label: int;
     continue_label: int;
@@ -109,6 +117,12 @@ imp ScCodegen
 {
     func new(prog: ScProgram, base_pc: uint32) : ScCodegen
     {
+        let tv: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_VOID, name: "void", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+        let ti: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_INT, name: "int", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+        let tu: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_UINT32, name: "uint32", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+        let tb: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_BOOL, name: "bool", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+        let ts: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_STRING, name: "string", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+        let tc: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_CHAR, name: "char", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
         return ScCodegen {
             prog: prog,
             out: ScMipsOutput->new(base_pc),
@@ -122,6 +136,13 @@ imp ScCodegen
             mono_seen: HashMap<string, int>->new(),
             cur_type_param: "",
             cur_concrete_type: 0 - 1,
+            cur_ret_type: tv,
+            ty_void: tv,
+            ty_int: ti,
+            ty_u32: tu,
+            ty_bool: tb,
+            ty_str: ts,
+            ty_char: tc,
             ret_label: 0 - 1,
             break_label: 0 - 1,
             continue_label: 0 - 1
@@ -209,6 +230,7 @@ imp ScCodegen
         if (tn.kind == ScTypeKind.TY_INT) { return "int" }
         if (tn.kind == ScTypeKind.TY_UINT32) { return "u32" }
         if (tn.kind == ScTypeKind.TY_BOOL) { return "bool" }
+        if (tn.kind == ScTypeKind.TY_INT8) { return "i8" }
         if (tn.kind == ScTypeKind.TY_UINT8) { return "u8" }
         if (tn.kind == ScTypeKind.TY_INT16) { return "i16" }
         if (tn.kind == ScTypeKind.TY_UINT16) { return "u16" }
@@ -223,7 +245,7 @@ imp ScCodegen
         let tid: int = self->resolve_type_idx(type_idx)
         if (tid < 0) { return 4 }
         let tn: ScTypeNode = self.prog.types->get(tid)
-        if (tn.kind == ScTypeKind.TY_UINT8 || tn.kind == ScTypeKind.TY_BOOL) { return 1 }
+        if (tn.kind == ScTypeKind.TY_INT8 || tn.kind == ScTypeKind.TY_UINT8 || tn.kind == ScTypeKind.TY_BOOL || tn.kind == ScTypeKind.TY_CHAR) { return 1 }
         if (tn.kind == ScTypeKind.TY_INT16 || tn.kind == ScTypeKind.TY_UINT16) { return 2 }
         if (tn.kind == ScTypeKind.TY_SLICE) { return 8 }
         if (tn.kind == ScTypeKind.TY_FIXED_ARRAY)
@@ -240,6 +262,18 @@ imp ScCodegen
             }
         }
         return 4
+    }
+
+    func has_struct_field(self: ScCodegen, struct_idx: int, field_name: string) : bool
+    {
+        let st: ScStructDecl = self.prog.structs->get(struct_idx)
+        let i: int = 0
+        while (i < st.fields->len())
+        {
+            if (st.fields->get(i).name == field_name) { return true }
+            i = i + 1
+        }
+        return false
     }
 
     func struct_field_offset(self: ScCodegen, struct_idx: int, field_name: string, type_arg: int) : int
@@ -331,6 +365,232 @@ imp ScCodegen
         return off
     }
 
+    func struct_field_type(self: ScCodegen, struct_idx: int, field_name: string, type_arg: int) : int
+    {
+        let st: ScStructDecl = self.prog.structs->get(struct_idx)
+        let i: int = 0
+        while (i < st.fields->len())
+        {
+            let f: ScFieldDecl = st.fields->get(i)
+            if (f.name == field_name)
+            {
+                let ftype: int = self->resolve_type_idx(f.type_idx)
+                let ftn: ScTypeNode = self.prog.types->get(ftype)
+                if (ftn.kind == ScTypeKind.TY_NAMED && st.type_param != "" && ftn.name == st.type_param && type_arg >= 0)
+                {
+                    return self->resolve_type_idx(type_arg)
+                }
+                return ftype
+            }
+            i = i + 1
+        }
+        return self.ty_int
+    }
+
+    func infer_expr_type(self: ScCodegen, expr_idx: int) : int
+    {
+        if (expr_idx < 0 || expr_idx >= self.prog.exprs->len()) { return self.ty_int }
+        let e: ScExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind == ScExprKind.EX_INT || e.kind == ScExprKind.EX_NULL) { return self.ty_int }
+        if (e.kind == ScExprKind.EX_BOOL) { return self.ty_bool }
+        if (e.kind == ScExprKind.EX_STR) { return self.ty_str }
+        if (e.kind == ScExprKind.EX_CHAR) { return self.ty_char }
+        if (e.kind == ScExprKind.EX_IDENT)
+        {
+            let li: int = self->find_local(e.text)
+            if (li >= 0)
+            {
+                let ltid: int = self.locals->get(li).type_idx
+                if (ltid >= 0) { return self->resolve_type_idx(ltid) }
+            }
+            return self.ty_int
+        }
+        if (e.kind == ScExprKind.EX_CAST) { return self->resolve_type_idx(e.type_idx) }
+        if (e.kind == ScExprKind.EX_STRUCT_LIT)
+        {
+            if (e.type_idx >= 0) { return self->resolve_type_idx(e.type_idx) }
+            return self.prog->add_type(ScTypeNode {
+                kind: ScTypeKind.TY_NAMED, name: e.text, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
+            })
+        }
+        if (e.kind == ScExprKind.EX_ADDR_OF)
+        {
+            let et: int = self->infer_expr_type(e.lhs)
+            return self.prog->add_type(ScTypeNode {
+                kind: ScTypeKind.TY_POINTER, name: "", elem_type: et, fixed_len: 0, is_mut: e.is_mut, type_arg: 0 - 1, type_arg2: 0 - 1
+            })
+        }
+        if (e.kind == ScExprKind.EX_DEREF)
+        {
+            let pt: int = self->infer_expr_type(e.lhs)
+            let ptn: ScTypeNode = self.prog.types->get(pt)
+            if (ptn.kind == ScTypeKind.TY_POINTER && ptn.elem_type >= 0)
+            {
+                return self->resolve_type_idx(ptn.elem_type)
+            }
+            return self.ty_int
+        }
+        if (e.kind == ScExprKind.EX_INDEX)
+        {
+            let ct: int = self->infer_expr_type(e.lhs)
+            let ctn: ScTypeNode = self.prog.types->get(ct)
+            if ((ctn.kind == ScTypeKind.TY_SLICE || ctn.kind == ScTypeKind.TY_FIXED_ARRAY || ctn.kind == ScTypeKind.TY_POINTER)
+                && ctn.elem_type >= 0)
+            {
+                return self->resolve_type_idx(ctn.elem_type)
+            }
+            return self.ty_int
+        }
+        if (e.kind == ScExprKind.EX_SLICE)
+        {
+            let ct: int = self->infer_expr_type(e.lhs)
+            let ctn: ScTypeNode = self.prog.types->get(ct)
+            let et: int = self.ty_int
+            if ((ctn.kind == ScTypeKind.TY_SLICE || ctn.kind == ScTypeKind.TY_FIXED_ARRAY || ctn.kind == ScTypeKind.TY_POINTER)
+                && ctn.elem_type >= 0)
+            {
+                et = self->resolve_type_idx(ctn.elem_type)
+            }
+            return self.prog->add_type(ScTypeNode {
+                kind: ScTypeKind.TY_SLICE, name: "", elem_type: et, fixed_len: 0, is_mut: ctn.is_mut, type_arg: 0 - 1, type_arg2: 0 - 1
+            })
+        }
+        if (e.kind == ScExprKind.EX_FIELD || e.kind == ScExprKind.EX_LEN)
+        {
+            let lhs_node: ScExprNode = self.prog.exprs->get(e.lhs)
+            if (lhs_node.kind == ScExprKind.EX_IDENT && self->find_local(lhs_node.text) < 0 && self.prog->find_enum(lhs_node.text) >= 0)
+            {
+                return self.ty_int
+            }
+            let lt: int = self->infer_expr_type(e.lhs)
+            let ltn: ScTypeNode = self.prog.types->get(lt)
+            if (e.kind == ScExprKind.EX_LEN && (ltn.kind == ScTypeKind.TY_SLICE || ltn.kind == ScTypeKind.TY_FIXED_ARRAY))
+            {
+                return self.ty_int
+            }
+            if (ltn.kind == ScTypeKind.TY_NAMED)
+            {
+                let sidx: int = self.prog->find_struct(ltn.name)
+                if (sidx >= 0)
+                {
+                    let fname: string = e.text
+                    if (e.kind == ScExprKind.EX_LEN) { fname = "len" }
+                    return self->struct_field_type(sidx, fname, ltn.type_arg)
+                }
+            }
+            return self.ty_int
+        }
+        if (e.kind == ScExprKind.EX_UNARY)
+        {
+            if (e.op == TokKind.BANG) { return self.ty_bool }
+            return self->infer_expr_type(e.lhs)
+        }
+        if (e.kind == ScExprKind.EX_BINARY)
+        {
+            if (e.op == TokKind.EQEQ || e.op == TokKind.NEQ || e.op == TokKind.LT
+                || e.op == TokKind.LE || e.op == TokKind.GT || e.op == TokKind.GE
+                || e.op == TokKind.ANDAND || e.op == TokKind.OROR)
+            {
+                return self.ty_bool
+            }
+            let spine: List<int> = List<int>->new()
+            let cur: int = expr_idx
+            while (cur >= 0)
+            {
+                let cn: ScExprNode = self.prog.exprs->get(cur)
+                if (cn.kind != ScExprKind.EX_BINARY) { break }
+                if (cn.op == TokKind.EQEQ || cn.op == TokKind.NEQ || cn.op == TokKind.LT
+                    || cn.op == TokKind.LE || cn.op == TokKind.GT || cn.op == TokKind.GE
+                    || cn.op == TokKind.ANDAND || cn.op == TokKind.OROR)
+                {
+                    break
+                }
+                spine->push(cur)
+                cur = cn.lhs
+            }
+            let cur_ty: int = self->infer_expr_type(cur)
+            let si: int = spine->len() - 1
+            while (si >= 0)
+            {
+                let sn: ScExprNode = self.prog.exprs->get(spine->get(si))
+                let rt: int = self->infer_expr_type(sn.rhs)
+                let lk: int = self.prog.types->get(cur_ty).kind
+                let rk: int = self.prog.types->get(rt).kind
+                if (lk == ScTypeKind.TY_STRING || rk == ScTypeKind.TY_STRING) { cur_ty = self.ty_str }
+                else if (lk == ScTypeKind.TY_POINTER) { cur_ty = cur_ty }
+                else if (lk == ScTypeKind.TY_UINT32 || rk == ScTypeKind.TY_UINT32) { cur_ty = self.ty_u32 }
+                else { cur_ty = self.ty_int }
+                si = si - 1
+            }
+            return cur_ty
+        }
+        if (e.kind == ScExprKind.EX_CALL)
+        {
+            let bi: int = sc_lookup_builtin(e.text)
+            if (bi == ScBuiltinKind.BI_STRING || bi == ScBuiltinKind.BI_READ_FILE) { return self.ty_str }
+            if (bi == ScBuiltinKind.BI_FILE_EXISTS || bi == ScBuiltinKind.BI_PROLANG_EQUALS || bi == ScBuiltinKind.BI_CONSOLE_KEY_AVAILABLE) { return self.ty_bool }
+            if (bi == ScBuiltinKind.BI_ALLEGREX_EXT || bi == ScBuiltinKind.BI_ALLEGREX_INS || bi == ScBuiltinKind.BI_ALLEGREX_ROTR
+                || bi == ScBuiltinKind.BI_ALLEGREX_WSBW || bi == ScBuiltinKind.BI_ALLEGREX_WSBH || bi == ScBuiltinKind.BI_ALLEGREX_BITREV)
+            {
+                return self.ty_u32
+            }
+            let fidx: int = self.prog->find_func(e.text)
+            if (fidx >= 0)
+            {
+                let fn: ScFuncDecl = self.prog.funcs->get(fidx)
+                return self->resolve_type_idx(fn.ret_type)
+            }
+            return self.ty_int
+        }
+        return self.ty_int
+    }
+
+    func check_kind_compatible(self: ScCodegen, target_tid: int, expr_idx: int, context: string)
+    {
+        if (target_tid < 0 || expr_idx < 0)
+        {
+            return
+        }
+        let t: int = self->resolve_type_idx(target_tid)
+        let en: ScExprNode = self.prog.exprs->get(expr_idx)
+        let ident_defined: bool = true
+        if (en.kind == ScExprKind.EX_IDENT)
+        {
+            ident_defined = (self->find_local(en.text) >= 0)
+        }
+        let v: int = self->resolve_type_idx(self->infer_expr_type(expr_idx))
+        sc_check_kind_compatible(self.prog, self.out.errors, t, expr_idx, v, ident_defined, context)
+    }
+
+    func emit_load_typed(self: ScCodegen, dst_reg: int, addr_reg: int, offset: int, type_kind: int, byte_size: int)
+    {
+        if (type_kind == ScTypeKind.TY_INT8) { self->emit_word(mips_lb(dst_reg, offset, addr_reg)) }
+        else if (type_kind == ScTypeKind.TY_INT16) { self->emit_word(mips_lh(dst_reg, offset, addr_reg)) }
+        else { self->emit_load_sized(dst_reg, addr_reg, offset, byte_size) }
+    }
+
+    func emit_coerce_scalar(self: ScCodegen, reg: int, type_kind: int)
+    {
+        if (type_kind == ScTypeKind.TY_INT8)
+        {
+            self->emit_word(mips_sll(reg, reg, 24))
+            self->emit_word(mips_sra(reg, reg, 24))
+        }
+        else if (type_kind == ScTypeKind.TY_UINT8 || type_kind == ScTypeKind.TY_BOOL || type_kind == ScTypeKind.TY_CHAR)
+        {
+            self->emit_word(mips_andi(reg, reg, 0xFF))
+        }
+        else if (type_kind == ScTypeKind.TY_INT16)
+        {
+            self->emit_word(mips_sll(reg, reg, 16))
+            self->emit_word(mips_sra(reg, reg, 16))
+        }
+        else if (type_kind == ScTypeKind.TY_UINT16)
+        {
+            self->emit_word(mips_andi(reg, reg, 0xFFFF))
+        }
+    }
+
     func emit_load_sized(self: ScCodegen, dst_reg: int, addr_reg: int, offset: int, byte_size: int)
     {
         if (byte_size == 1) { self->emit_word(mips_lbu(dst_reg, offset, addr_reg)) }
@@ -349,6 +609,8 @@ imp ScCodegen
 
     func compile(self: ScCodegen) : ScMipsOutput
     {
+        sc_validate_program_types(self.prog, self.out.errors)
+
         // Pass 1: register extern functions & emit PSP import stubs
         let fi: int = 0
         while (fi < self.prog.funcs->len())
@@ -493,6 +755,7 @@ imp ScCodegen
         self.next_local_off = 0
         self.cur_type_param = tparam
         self.cur_concrete_type = concrete_ty
+        self.cur_ret_type = self->resolve_type_idx(fn.ret_type)
         self.ret_label = self->new_label()
         self.break_label = 0 - 1
         self.continue_label = 0 - 1
@@ -529,7 +792,7 @@ imp ScCodegen
                 self->emit_word(mips_sw(arg_reg + 1, slot + 4, 30))
                 arg_reg = arg_reg + 2
                 self.locals->push(ScLocalVar {
-                    name: p.name, offset: slot, type_kind: ScTypeKind.TY_SLICE,
+                    name: p.name, offset: slot, type_idx: tid, type_kind: ScTypeKind.TY_SLICE,
                     elem_kind: elem_tn.kind, elem_size: esz, fixed_len: 0,
                     struct_name: elem_tn.name, type_arg_name: ""
                 })
@@ -537,7 +800,17 @@ imp ScCodegen
             else
             {
                 let slot: int = self->alloc_slot(4)
-                self->emit_word(mips_sw(arg_reg, slot, 30))
+                if (tn.kind == ScTypeKind.TY_INT8 || tn.kind == ScTypeKind.TY_UINT8 || tn.kind == ScTypeKind.TY_BOOL
+                    || tn.kind == ScTypeKind.TY_CHAR || tn.kind == ScTypeKind.TY_INT16 || tn.kind == ScTypeKind.TY_UINT16)
+                {
+                    self->emit_word(mips_addu(2, arg_reg, 0))
+                    self->emit_coerce_scalar(2, tn.kind)
+                    self->emit_word(mips_sw(2, slot, 30))
+                }
+                else
+                {
+                    self->emit_word(mips_sw(arg_reg, slot, 30))
+                }
                 arg_reg = arg_reg + 1
 
                 let ekind: int = ScTypeKind.TY_INT
@@ -552,7 +825,7 @@ imp ScCodegen
                     sname = etn.name
                 }
                 self.locals->push(ScLocalVar {
-                    name: p.name, offset: slot, type_kind: tn.kind,
+                    name: p.name, offset: slot, type_idx: tid, type_kind: tn.kind,
                     elem_kind: ekind, elem_size: esz, fixed_len: tn.fixed_len,
                     struct_name: sname, type_arg_name: ""
                 })
@@ -639,7 +912,19 @@ imp ScCodegen
         {
             if (st.expr1 >= 0)
             {
+                if (self.cur_ret_type >= 0 && self.prog.types->get(self.cur_ret_type).kind == ScTypeKind.TY_VOID)
+                {
+                    self.out.errors->push("cannot return a value from void function")
+                }
+                else
+                {
+                    self->check_kind_compatible(self.cur_ret_type, st.expr1, "return statement")
+                }
                 self->emit_expr(st.expr1)
+                if (self.cur_ret_type >= 0)
+                {
+                    self->emit_coerce_scalar(2, self.prog.types->get(self.cur_ret_type).kind)
+                }
             }
             let j_idx: int = self->emit_word(mips_j(0))
             self->emit_word(mips_nop())
@@ -649,27 +934,37 @@ imp ScCodegen
 
         if (st.kind == ScStmtKind.ST_IF)
         {
-            let else_lbl: int = self->new_label()
             let end_lbl: int = self->new_label()
-            self->emit_expr(st.expr1)
-            let br_idx: int = self->emit_word(mips_beq(2, 0, 0))
-            self->emit_word(mips_nop())
-            self.patches->push(ScPatch { word_index: br_idx, label_id: else_lbl, is_jump: false, call_symbol: "" })
-
-            self->emit_stmt(st.body1)
-            if (st.body2 >= 0)
+            let cur_idx: int = stmt_idx
+            while (cur_idx >= 0)
             {
-                let j_end: int = self->emit_word(mips_j(0))
+                let cur_st: ScStmtNode = self.prog.stmts->get(cur_idx)
+                if (cur_st.kind != ScStmtKind.ST_IF)
+                {
+                    self->emit_stmt(cur_idx)
+                    break
+                }
+                let next_lbl: int = end_lbl
+                if (cur_st.body2 >= 0)
+                {
+                    next_lbl = self->new_label()
+                }
+                self->emit_expr(cur_st.expr1)
+                let br_idx: int = self->emit_word(mips_beq(2, 0, 0))
                 self->emit_word(mips_nop())
-                self.patches->push(ScPatch { word_index: j_end, label_id: end_lbl, is_jump: true, call_symbol: "" })
-                self->bind_label(else_lbl)
-                self->emit_stmt(st.body2)
-                self->bind_label(end_lbl)
+                self.patches->push(ScPatch { word_index: br_idx, label_id: next_lbl, is_jump: false, call_symbol: "" })
+
+                self->emit_stmt(cur_st.body1)
+                if (cur_st.body2 >= 0)
+                {
+                    let j_end: int = self->emit_word(mips_j(0))
+                    self->emit_word(mips_nop())
+                    self.patches->push(ScPatch { word_index: j_end, label_id: end_lbl, is_jump: true, call_symbol: "" })
+                    self->bind_label(next_lbl)
+                }
+                cur_idx = cur_st.body2
             }
-            else
-            {
-                self->bind_label(else_lbl)
-            }
+            self->bind_label(end_lbl)
             return
         }
 
@@ -711,7 +1006,7 @@ imp ScCodegen
 
             let saved_locals: int = self.locals->len()
             self.locals->push(ScLocalVar {
-                name: st.text, offset: var_slot, type_kind: ScTypeKind.TY_INT,
+                name: st.text, offset: var_slot, type_idx: self.ty_int, type_kind: ScTypeKind.TY_INT,
                 elem_kind: ScTypeKind.TY_INT, elem_size: 4, fixed_len: 0,
                 struct_name: "", type_arg_name: ""
             })
@@ -800,6 +1095,10 @@ imp ScCodegen
     {
         let init: ScExprNode = self.prog.exprs->get(st.expr1)
         let tid: int = self->resolve_type_idx(st.type_idx)
+        if (tid >= 0)
+        {
+            self->check_kind_compatible(tid, st.expr1, "initializer")
+        }
 
         // Fixed array declaration: `let arr: [int; 4] = [1, 2, 3, 4]` or `[0; 4]`
         if (init.kind == ScExprKind.EX_ARRAY_LIT || init.kind == ScExprKind.EX_ARRAY_REPEAT)
@@ -865,8 +1164,16 @@ imp ScCodegen
                 self.patches->push(ScPatch { word_index: br_rep, label_id: rep_lbl, is_jump: false, call_symbol: "" })
             }
 
+            let arr_tid: int = tid
+            if (arr_tid < 0)
+            {
+                let et_def: int = self.ty_int
+                arr_tid = self.prog->add_type(ScTypeNode {
+                    kind: ScTypeKind.TY_FIXED_ARRAY, name: "", elem_type: et_def, fixed_len: count, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
+                })
+            }
             self.locals->push(ScLocalVar {
-                name: st.text, offset: base_off, type_kind: ScTypeKind.TY_FIXED_ARRAY,
+                name: st.text, offset: base_off, type_idx: arr_tid, type_kind: ScTypeKind.TY_FIXED_ARRAY,
                 elem_kind: ekind, elem_size: esz, fixed_len: count,
                 struct_name: "", type_arg_name: ""
             })
@@ -877,24 +1184,66 @@ imp ScCodegen
         if (init.kind == ScExprKind.EX_STRUCT_LIT)
         {
             let sidx: int = self.prog->find_struct(init.text)
-            let targ: int = self->resolve_type_idx(init.type_idx)
+            if (sidx < 0)
+            {
+                self.out.errors->push("unknown struct/class '" + init.text + "'")
+                return
+            }
+            let lit_tid: int = self->resolve_type_idx(init.type_idx)
+            let targ: int = 0 - 1
+            if (lit_tid >= 0)
+            {
+                let lit_tn: ScTypeNode = self.prog.types->get(lit_tid)
+                if (lit_tn.kind == ScTypeKind.TY_NAMED)
+                {
+                    targ = self->resolve_type_idx(lit_tn.type_arg)
+                }
+                else
+                {
+                    targ = lit_tid
+                }
+            }
             let total_sz: int = self->struct_total_size(sidx, targ)
             let base_off: int = self->alloc_slot(total_sz)
             let st_decl: ScStructDecl = self.prog.structs->get(sidx)
             let vals: List<int> = self.prog->get_expr_list(init.list_idx)
+            let has_names: bool = (init.extra >= 0)
             let i: int = 0
-            while (i < vals->len() && i < st_decl.fields->len())
+            while (i < vals->len())
             {
-                let f: ScFieldDecl = st_decl.fields->get(i)
-                let foff: int = self->struct_field_offset(sidx, f.name, targ)
-                let fsz: int = self->struct_field_size(sidx, f.name, targ)
+                let fname: string = ""
+                if (has_names)
+                {
+                    fname = self.prog->get_str_list(init.extra)->get(i)
+                }
+                else if (i < st_decl.fields->len())
+                {
+                    fname = st_decl.fields->get(i).name
+                }
+                if (!self->has_struct_field(sidx, fname))
+                {
+                    self.out.errors->push("unknown field '" + fname + "' on struct/class '" + st_decl.name + "'")
+                    i = i + 1
+                    continue
+                }
+                let foff: int = self->struct_field_offset(sidx, fname, targ)
+                let fsz: int = self->struct_field_size(sidx, fname, targ)
+                let fty: int = self->struct_field_type(sidx, fname, targ)
+                self->check_kind_compatible(fty, vals->get(i), "field initializer")
                 self->emit_expr(vals->get(i))
                 self->emit_store_sized(2, 30, base_off + foff, fsz)
                 i = i + 1
             }
 
+            let st_tid: int = tid
+            if (st_tid < 0)
+            {
+                st_tid = self.prog->add_type(ScTypeNode {
+                    kind: ScTypeKind.TY_NAMED, name: init.text, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: targ, type_arg2: 0 - 1
+                })
+            }
             self.locals->push(ScLocalVar {
-                name: st.text, offset: base_off, type_kind: ScTypeKind.TY_NAMED,
+                name: st.text, offset: base_off, type_idx: st_tid, type_kind: ScTypeKind.TY_NAMED,
                 elem_kind: ScTypeKind.TY_INT, elem_size: total_sz, fixed_len: 0,
                 struct_name: init.text, type_arg_name: self->type_name_for_mangle(targ)
             })
@@ -912,7 +1261,7 @@ imp ScCodegen
             self->emit_word(mips_sw(2, slot, 30))
             self->emit_word(mips_sw(3, slot + 4, 30))
             self.locals->push(ScLocalVar {
-                name: st.text, offset: slot, type_kind: ScTypeKind.TY_SLICE,
+                name: st.text, offset: slot, type_idx: tid, type_kind: ScTypeKind.TY_SLICE,
                 elem_kind: self.prog.types->get(etid).kind, elem_size: esz, fixed_len: 0,
                 struct_name: self.prog.types->get(etid).name, type_arg_name: ""
             })
@@ -920,14 +1269,11 @@ imp ScCodegen
         }
 
         // Scalar or raw pointer local
-        let slot: int = self->alloc_slot(4)
-        self->emit_expr(st.expr1)
-        self->emit_word(mips_sw(2, slot, 30))
-
         let vkind: int = ScTypeKind.TY_INT
         let ekind: int = ScTypeKind.TY_INT
         let esz: int = 4
         let sname: string = ""
+        let ltid: int = tid
         if (tid >= 0)
         {
             let tn: ScTypeNode = self.prog.types->get(tid)
@@ -947,10 +1293,21 @@ imp ScCodegen
             vkind = ScTypeKind.TY_POINTER
             esz = self->infer_expr_pointee_size(init.lhs)
             sname = self->infer_expr_struct_name(init.lhs)
+            ltid = self->infer_expr_type(st.expr1)
+        }
+        else
+        {
+            ltid = self->infer_expr_type(st.expr1)
+            vkind = self.prog.types->get(ltid).kind
         }
 
+        let slot: int = self->alloc_slot(4)
+        self->emit_expr(st.expr1)
+        self->emit_coerce_scalar(2, vkind)
+        self->emit_word(mips_sw(2, slot, 30))
+
         self.locals->push(ScLocalVar {
-            name: st.text, offset: slot, type_kind: vkind,
+            name: st.text, offset: slot, type_idx: ltid, type_kind: vkind,
             elem_kind: ekind, elem_size: esz, fixed_len: 0,
             struct_name: sname, type_arg_name: ""
         })
@@ -1052,7 +1409,7 @@ imp ScCodegen
             if (li >= 0)
             {
                 let lv: ScLocalVar = self.locals->get(li)
-                if (lv.type_kind == ScTypeKind.TY_UINT8 || lv.type_kind == ScTypeKind.TY_BOOL) { return 1 }
+                if (lv.type_kind == ScTypeKind.TY_INT8 || lv.type_kind == ScTypeKind.TY_UINT8 || lv.type_kind == ScTypeKind.TY_BOOL || lv.type_kind == ScTypeKind.TY_CHAR) { return 1 }
                 if (lv.type_kind == ScTypeKind.TY_INT16 || lv.type_kind == ScTypeKind.TY_UINT16) { return 2 }
                 return 4
             }
@@ -1114,8 +1471,19 @@ imp ScCodegen
         {
             let sname: string = self->infer_expr_struct_name(e.lhs)
             let sidx: int = self.prog->find_struct(sname)
-            let foff: int = 0
-            if (sidx >= 0) { foff = self->struct_field_offset(sidx, e.text, 0 - 1) }
+            if (sidx < 0)
+            {
+                self.out.errors->push("cannot access field '" + e.text + "' on non-struct/class value")
+                self->emit_word(mips_addu(2, 0, 0))
+                return
+            }
+            if (!self->has_struct_field(sidx, e.text))
+            {
+                self.out.errors->push("unknown field '" + e.text + "' on struct/class '" + sname + "'")
+                self->emit_word(mips_addu(2, 0, 0))
+                return
+            }
+            let foff: int = self->struct_field_offset(sidx, e.text, 0 - 1)
             self->emit_address_of(e.lhs)
             if (foff != 0) { self->emit_word(mips_addiu(2, 2, foff)) }
             return
@@ -1181,6 +1549,11 @@ imp ScCodegen
         if (e.kind == ScExprKind.EX_CAST)
         {
             self->emit_expr(e.lhs)
+            let dst_tid: int = self->resolve_type_idx(e.type_idx)
+            if (dst_tid >= 0)
+            {
+                self->emit_coerce_scalar(2, self.prog.types->get(dst_tid).kind)
+            }
             return
         }
 
@@ -1201,8 +1574,10 @@ imp ScCodegen
         if (e.kind == ScExprKind.EX_DEREF)
         {
             let esz: int = self->infer_elem_size(e.lhs)
+            let etid: int = self->infer_expr_type(expr_idx)
+            let ekind: int = self.prog.types->get(etid).kind
             self->emit_expr(e.lhs)
-            self->emit_load_sized(2, 2, 0, esz)
+            self->emit_load_typed(2, 2, 0, ekind, esz)
             return
         }
 
@@ -1230,6 +1605,12 @@ imp ScCodegen
                         let sidx: int = self.prog->find_struct(lv.struct_name)
                         if (sidx >= 0)
                         {
+                            if (!self->has_struct_field(sidx, "len"))
+                            {
+                                self.out.errors->push("unknown field 'len' on struct/class '" + lv.struct_name + "'")
+                                self->emit_word(mips_addu(2, 0, 0))
+                                return
+                            }
                             let foff: int = self->struct_field_offset(sidx, "len", 0 - 1)
                             let fsz: int = self->struct_field_size(sidx, "len", 0 - 1)
                             self->emit_address_of(e.lhs)
@@ -1247,6 +1628,8 @@ imp ScCodegen
         if (e.kind == ScExprKind.EX_INDEX)
         {
             let esz: int = self->infer_elem_size(e.lhs)
+            let etid: int = self->infer_expr_type(expr_idx)
+            let ekind: int = self.prog.types->get(etid).kind
             self->emit_base_ptr(e.lhs)
             let p_slot: int = self->alloc_slot(4)
             self->emit_word(mips_sw(2, p_slot, 30))
@@ -1256,23 +1639,45 @@ imp ScCodegen
             else { self->emit_word(mips_addu(8, 2, 0)) }
             self->emit_word(mips_lw(9, p_slot, 30))
             self->emit_word(mips_addu(9, 9, 8))
-            self->emit_load_sized(2, 9, 0, esz)
+            self->emit_load_typed(2, 9, 0, ekind, esz)
             return
         }
 
         if (e.kind == ScExprKind.EX_FIELD)
         {
+            let lhs_node: ScExprNode = self.prog.exprs->get(e.lhs)
+            if (lhs_node.kind == ScExprKind.EX_IDENT && self->find_local(lhs_node.text) < 0 && self.prog->find_enum(lhs_node.text) >= 0)
+            {
+                if (!self.prog->has_enum_item(lhs_node.text, e.text))
+                {
+                    self.out.errors->push("unknown enum variant '" + lhs_node.text + "." + e.text + "'")
+                    self->emit_word(mips_addu(2, 0, 0))
+                    return
+                }
+                let eval: int = self.prog->find_enum_value(lhs_node.text, e.text)
+                let uval: uint32 = eval
+                self->emit_load_imm(2, uval)
+                return
+            }
             let sname: string = self->infer_expr_struct_name(e.lhs)
             let sidx: int = self.prog->find_struct(sname)
-            let foff: int = 0
-            let fsz: int = 4
-            if (sidx >= 0)
+            if (sidx < 0)
             {
-                foff = self->struct_field_offset(sidx, e.text, 0 - 1)
-                fsz = self->struct_field_size(sidx, e.text, 0 - 1)
+                self.out.errors->push("cannot access field '" + e.text + "' on non-struct/class value")
+                self->emit_word(mips_addu(2, 0, 0))
+                return
             }
+            if (!self->has_struct_field(sidx, e.text))
+            {
+                self.out.errors->push("unknown field '" + e.text + "' on struct/class '" + sname + "'")
+                self->emit_word(mips_addu(2, 0, 0))
+                return
+            }
+            let foff: int = self->struct_field_offset(sidx, e.text, 0 - 1)
+            let fsz: int = self->struct_field_size(sidx, e.text, 0 - 1)
+            let fty: int = self->struct_field_type(sidx, e.text, 0 - 1)
             self->emit_address_of(e.lhs)
-            self->emit_load_sized(2, 2, foff, fsz)
+            self->emit_load_typed(2, 2, foff, self.prog.types->get(fty).kind, fsz)
             return
         }
 
@@ -1285,6 +1690,10 @@ imp ScCodegen
                 return
             }
             let lv: ScLocalVar = self.locals->get(li)
+            if (e.op == TokKind.EQ || lv.type_kind != ScTypeKind.TY_POINTER)
+            {
+                self->check_kind_compatible(lv.type_idx, e.rhs, "assignment")
+            }
             self->emit_expr(e.rhs)
             if (e.op == TokKind.PLUSEQ || e.op == TokKind.MINUSEQ)
             {
@@ -1297,6 +1706,7 @@ imp ScCodegen
                 if (e.op == TokKind.PLUSEQ) { self->emit_word(mips_addu(2, 8, 2)) }
                 else { self->emit_word(mips_subu(2, 8, 2)) }
             }
+            self->emit_coerce_scalar(2, lv.type_kind)
             self->emit_word(mips_sw(2, lv.offset, 30))
             return
         }
@@ -1304,6 +1714,15 @@ imp ScCodegen
         if (e.kind == ScExprKind.EX_INDEX_ASSIGN)
         {
             let esz: int = self->infer_elem_size(e.lhs)
+            let ctid: int = self->infer_expr_type(e.lhs)
+            let ctn: ScTypeNode = self.prog.types->get(ctid)
+            let etid: int = self.ty_int
+            if (ctn.elem_type >= 0) { etid = self->resolve_type_idx(ctn.elem_type) }
+            let ekind: int = self.prog.types->get(etid).kind
+            if (e.op == TokKind.EQ || ekind != ScTypeKind.TY_POINTER)
+            {
+                self->check_kind_compatible(etid, e.extra, "index assignment")
+            }
             self->emit_base_ptr(e.lhs)
             let p_slot: int = self->alloc_slot(4)
             self->emit_word(mips_sw(2, p_slot, 30))
@@ -1319,10 +1738,11 @@ imp ScCodegen
             self->emit_word(mips_lw(9, addr_slot, 30))
             if (e.op == TokKind.PLUSEQ || e.op == TokKind.MINUSEQ)
             {
-                self->emit_load_sized(8, 9, 0, esz)
+                self->emit_load_typed(8, 9, 0, ekind, esz)
                 if (e.op == TokKind.PLUSEQ) { self->emit_word(mips_addu(2, 8, 2)) }
                 else { self->emit_word(mips_subu(2, 8, 2)) }
             }
+            self->emit_coerce_scalar(2, ekind)
             self->emit_store_sized(2, 9, 0, esz)
             return
         }
@@ -1331,12 +1751,23 @@ imp ScCodegen
         {
             let sname: string = self->infer_expr_struct_name(e.lhs)
             let sidx: int = self.prog->find_struct(sname)
-            let foff: int = 0
-            let fsz: int = 4
-            if (sidx >= 0)
+            if (sidx < 0)
             {
-                foff = self->struct_field_offset(sidx, e.text, 0 - 1)
-                fsz = self->struct_field_size(sidx, e.text, 0 - 1)
+                self.out.errors->push("cannot assign field '" + e.text + "' on non-struct/class value")
+                return
+            }
+            if (!self->has_struct_field(sidx, e.text))
+            {
+                self.out.errors->push("unknown field '" + e.text + "' on struct/class '" + sname + "'")
+                return
+            }
+            let foff: int = self->struct_field_offset(sidx, e.text, 0 - 1)
+            let fsz: int = self->struct_field_size(sidx, e.text, 0 - 1)
+            let fty: int = self->struct_field_type(sidx, e.text, 0 - 1)
+            let fkind: int = self.prog.types->get(fty).kind
+            if (e.op == TokKind.EQ || fkind != ScTypeKind.TY_POINTER)
+            {
+                self->check_kind_compatible(fty, e.rhs, "field assignment")
             }
             self->emit_address_of(e.lhs)
             let addr_slot: int = self->alloc_slot(4)
@@ -1345,10 +1776,11 @@ imp ScCodegen
             self->emit_word(mips_lw(8, addr_slot, 30))
             if (e.op == TokKind.PLUSEQ || e.op == TokKind.MINUSEQ)
             {
-                self->emit_load_sized(9, 8, foff, fsz)
+                self->emit_load_typed(9, 8, foff, fkind, fsz)
                 if (e.op == TokKind.PLUSEQ) { self->emit_word(mips_addu(2, 9, 2)) }
                 else { self->emit_word(mips_subu(2, 9, 2)) }
             }
+            self->emit_coerce_scalar(2, fkind)
             self->emit_store_sized(2, 8, foff, fsz)
             return
         }
@@ -1356,6 +1788,15 @@ imp ScCodegen
         if (e.kind == ScExprKind.EX_DEREF_ASSIGN)
         {
             let esz: int = self->infer_elem_size(e.lhs)
+            let ptid: int = self->infer_expr_type(e.lhs)
+            let ptn: ScTypeNode = self.prog.types->get(ptid)
+            let etid: int = self.ty_int
+            if (ptn.elem_type >= 0) { etid = self->resolve_type_idx(ptn.elem_type) }
+            let ekind: int = self.prog.types->get(etid).kind
+            if (e.op == TokKind.EQ || ekind != ScTypeKind.TY_POINTER)
+            {
+                self->check_kind_compatible(etid, e.rhs, "dereference assignment")
+            }
             self->emit_expr(e.lhs)
             let addr_slot: int = self->alloc_slot(4)
             self->emit_word(mips_sw(2, addr_slot, 30))
@@ -1363,17 +1804,18 @@ imp ScCodegen
             self->emit_word(mips_lw(8, addr_slot, 30))
             if (e.op == TokKind.PLUSEQ || e.op == TokKind.MINUSEQ)
             {
-                self->emit_load_sized(9, 8, 0, esz)
+                self->emit_load_typed(9, 8, 0, ekind, esz)
                 if (e.op == TokKind.PLUSEQ) { self->emit_word(mips_addu(2, 9, 2)) }
                 else { self->emit_word(mips_subu(2, 9, 2)) }
             }
+            self->emit_coerce_scalar(2, ekind)
             self->emit_store_sized(2, 8, 0, esz)
             return
         }
 
         if (e.kind == ScExprKind.EX_BINARY)
         {
-            self->emit_binary(e)
+            self->emit_binary(expr_idx)
             return
         }
 
@@ -1384,84 +1826,137 @@ imp ScCodegen
         }
     }
 
-    func emit_binary(self: ScCodegen, e: ScExprNode)
+    func emit_binary(self: ScCodegen, expr_idx: int)
     {
-        // Pointer arithmetic scaling if LHS is a pointer local
-        let ptr_scale: int = 0
-        let lhs_node: ScExprNode = self.prog.exprs->get(e.lhs)
-        if ((e.op == TokKind.PLUS || e.op == TokKind.MINUS) && lhs_node.kind == ScExprKind.EX_IDENT)
+        let spine: List<int> = List<int>->new()
+        let cur: int = expr_idx
+        while (cur >= 0)
         {
-            let li: int = self->find_local(lhs_node.text)
-            if (li >= 0 && self.locals->get(li).type_kind == ScTypeKind.TY_POINTER)
-            {
-                ptr_scale = self.locals->get(li).elem_size
-            }
+            let cn: ScExprNode = self.prog.exprs->get(cur)
+            if (cn.kind != ScExprKind.EX_BINARY) { break }
+            spine->push(cur)
+            cur = cn.lhs
         }
 
-        self->emit_expr(e.lhs)
+        self->emit_expr(cur)
+        let cur_ty: int = self->infer_expr_type(cur)
         let lhs_slot: int = self->alloc_slot(4)
-        self->emit_word(mips_sw(2, lhs_slot, 30))
-        self->emit_expr(e.rhs)
-        self->emit_word(mips_addu(9, 2, 0))         // $t1 = rhs
-        self->emit_word(mips_lw(8, lhs_slot, 30))   // $t0 = lhs
+        let si: int = spine->len() - 1
+        while (si >= 0)
+        {
+            let e: ScExprNode = self.prog.exprs->get(spine->get(si))
+            let ptr_scale: int = 0
+            if (si == spine->len() - 1 && (e.op == TokKind.PLUS || e.op == TokKind.MINUS))
+            {
+                let lhs_node: ScExprNode = self.prog.exprs->get(e.lhs)
+                if (lhs_node.kind == ScExprKind.EX_IDENT)
+                {
+                    let li: int = self->find_local(lhs_node.text)
+                    if (li >= 0 && self.locals->get(li).type_kind == ScTypeKind.TY_POINTER)
+                    {
+                        ptr_scale = self.locals->get(li).elem_size
+                    }
+                }
+            }
 
-        if (ptr_scale == 4) { self->emit_word(mips_sll(9, 9, 2)) }
-        else if (ptr_scale == 2) { self->emit_word(mips_sll(9, 9, 1)) }
+            let rt: int = self->infer_expr_type(e.rhs)
+            let lk: int = self.prog.types->get(cur_ty).kind
+            let rk: int = self.prog.types->get(rt).kind
+            let is_unsigned_op: bool = (lk == ScTypeKind.TY_UINT32 || rk == ScTypeKind.TY_UINT32
+                || (lk == ScTypeKind.TY_UINT8 && rk == ScTypeKind.TY_UINT8)
+                || (lk == ScTypeKind.TY_UINT16 && rk == ScTypeKind.TY_UINT16))
 
-        if (e.op == TokKind.PLUS) { self->emit_word(mips_addu(2, 8, 9)) }
-        else if (e.op == TokKind.MINUS) { self->emit_word(mips_subu(2, 8, 9)) }
-        else if (e.op == TokKind.STAR)
-        {
-            self->emit_word(mips_mult(8, 9))
-            self->emit_word(mips_mflo(2))
-        }
-        else if (e.op == TokKind.SLASH)
-        {
-            self->emit_word(mips_div(8, 9))
-            self->emit_word(mips_mflo(2))
-        }
-        else if (e.op == TokKind.PERCENT)
-        {
-            self->emit_word(mips_div(8, 9))
-            self->emit_word(mips_mfhi(2))
-        }
-        else if (e.op == TokKind.AMP) { self->emit_word(mips_and(2, 8, 9)) }
-        else if (e.op == TokKind.PIPE) { self->emit_word(mips_or(2, 8, 9)) }
-        else if (e.op == TokKind.CARET) { self->emit_word(mips_xor(2, 8, 9)) }
-        else if (e.op == TokKind.SHL) { self->emit_word(mips_sllv(2, 8, 9)) }
-        else if (e.op == TokKind.SHR) { self->emit_word(mips_srlv(2, 8, 9)) }
-        else if (e.op == TokKind.EQEQ)
-        {
-            self->emit_word(mips_xor(2, 8, 9))
-            self->emit_word(mips_sltiu(2, 2, 1))
-        }
-        else if (e.op == TokKind.NEQ)
-        {
-            self->emit_word(mips_xor(2, 8, 9))
-            self->emit_word(mips_sltu(2, 0, 2))
-        }
-        else if (e.op == TokKind.LT) { self->emit_word(mips_slt(2, 8, 9)) }
-        else if (e.op == TokKind.GT) { self->emit_word(mips_slt(2, 9, 8)) }
-        else if (e.op == TokKind.LE)
-        {
-            self->emit_word(mips_slt(2, 9, 8))
-            self->emit_word(mips_xori(2, 2, 1))
-        }
-        else if (e.op == TokKind.GE)
-        {
-            self->emit_word(mips_slt(2, 8, 9))
-            self->emit_word(mips_xori(2, 2, 1))
-        }
-        else if (e.op == TokKind.ANDAND)
-        {
-            self->emit_word(mips_sltu(8, 0, 8))
-            self->emit_word(mips_sltu(9, 0, 9))
-            self->emit_word(mips_and(2, 8, 9))
-        }
-        else if (e.op == TokKind.OROR)
-        {
-            self->emit_word(mips_or(2, 8, 9))
-            self->emit_word(mips_sltu(2, 0, 2))
+            self->emit_word(mips_sw(2, lhs_slot, 30))
+            self->emit_expr(e.rhs)
+            self->emit_word(mips_addu(9, 2, 0))         // $t1 = rhs
+            self->emit_word(mips_lw(8, lhs_slot, 30))   // $t0 = lhs
+
+            if (ptr_scale == 4) { self->emit_word(mips_sll(9, 9, 2)) }
+            else if (ptr_scale == 2) { self->emit_word(mips_sll(9, 9, 1)) }
+
+            if (e.op == TokKind.PLUS) { self->emit_word(mips_addu(2, 8, 9)) }
+            else if (e.op == TokKind.MINUS) { self->emit_word(mips_subu(2, 8, 9)) }
+            else if (e.op == TokKind.STAR)
+            {
+                self->emit_word(mips_mult(8, 9))
+                self->emit_word(mips_mflo(2))
+            }
+            else if (e.op == TokKind.SLASH)
+            {
+                if (is_unsigned_op) { self->emit_word(mips_divu(8, 9)) }
+                else { self->emit_word(mips_div(8, 9)) }
+                self->emit_word(mips_mflo(2))
+            }
+            else if (e.op == TokKind.PERCENT)
+            {
+                if (is_unsigned_op) { self->emit_word(mips_divu(8, 9)) }
+                else { self->emit_word(mips_div(8, 9)) }
+                self->emit_word(mips_mfhi(2))
+            }
+            else if (e.op == TokKind.AMP) { self->emit_word(mips_and(2, 8, 9)) }
+            else if (e.op == TokKind.PIPE) { self->emit_word(mips_or(2, 8, 9)) }
+            else if (e.op == TokKind.CARET) { self->emit_word(mips_xor(2, 8, 9)) }
+            else if (e.op == TokKind.SHL) { self->emit_word(mips_sllv(2, 8, 9)) }
+            else if (e.op == TokKind.SHR) { self->emit_word(mips_srlv(2, 8, 9)) }
+            else if (e.op == TokKind.EQEQ)
+            {
+                self->emit_word(mips_xor(2, 8, 9))
+                self->emit_word(mips_sltiu(2, 2, 1))
+            }
+            else if (e.op == TokKind.NEQ)
+            {
+                self->emit_word(mips_xor(2, 8, 9))
+                self->emit_word(mips_sltu(2, 0, 2))
+            }
+            else if (e.op == TokKind.LT)
+            {
+                if (is_unsigned_op) { self->emit_word(mips_sltu(2, 8, 9)) }
+                else { self->emit_word(mips_slt(2, 8, 9)) }
+            }
+            else if (e.op == TokKind.GT)
+            {
+                if (is_unsigned_op) { self->emit_word(mips_sltu(2, 9, 8)) }
+                else { self->emit_word(mips_slt(2, 9, 8)) }
+            }
+            else if (e.op == TokKind.LE)
+            {
+                if (is_unsigned_op) { self->emit_word(mips_sltu(2, 9, 8)) }
+                else { self->emit_word(mips_slt(2, 9, 8)) }
+                self->emit_word(mips_xori(2, 2, 1))
+            }
+            else if (e.op == TokKind.GE)
+            {
+                if (is_unsigned_op) { self->emit_word(mips_sltu(2, 8, 9)) }
+                else { self->emit_word(mips_slt(2, 8, 9)) }
+                self->emit_word(mips_xori(2, 2, 1))
+            }
+            else if (e.op == TokKind.ANDAND)
+            {
+                self->emit_word(mips_sltu(8, 0, 8))
+                self->emit_word(mips_sltu(9, 0, 9))
+                self->emit_word(mips_and(2, 8, 9))
+            }
+            else if (e.op == TokKind.OROR)
+            {
+                self->emit_word(mips_or(2, 8, 9))
+                self->emit_word(mips_sltu(2, 0, 2))
+            }
+
+            if (e.op == TokKind.EQEQ || e.op == TokKind.NEQ || e.op == TokKind.LT
+                || e.op == TokKind.LE || e.op == TokKind.GT || e.op == TokKind.GE
+                || e.op == TokKind.ANDAND || e.op == TokKind.OROR)
+            {
+                cur_ty = self.ty_bool
+            }
+            else if (lk == ScTypeKind.TY_UINT32 || rk == ScTypeKind.TY_UINT32)
+            {
+                cur_ty = self.ty_u32
+            }
+            else
+            {
+                cur_ty = self.ty_int
+            }
+            si = si - 1
         }
     }
 
@@ -1471,9 +1966,10 @@ imp ScCodegen
     {
         let args: List<int> = self.prog->get_expr_list(e.list_idx)
         let name: string = e.text
+        let bi: int = sc_lookup_builtin(name)
 
         // Direct 1-instruction PSP Allegrex hardware intrinsics!
-        if (name == "allegrex_ext")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_EXT)
         {
             self->emit_expr(args->get(0))
             let pos: int = self.prog.exprs->get(args->get(1)).u32_val
@@ -1481,7 +1977,7 @@ imp ScCodegen
             self->emit_word(mips_ext(2, 2, pos, size))
             return
         }
-        if (name == "allegrex_ins")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_INS)
         {
             self->emit_expr(args->get(0))
             let dslot: int = self->alloc_slot(4)
@@ -1494,7 +1990,7 @@ imp ScCodegen
             self->emit_word(mips_ins(2, 9, pos, size))
             return
         }
-        if (name == "allegrex_rotr")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_ROTR)
         {
             let amt_node: ScExprNode = self.prog.exprs->get(args->get(1))
             if (amt_node.kind == ScExprKind.EX_INT)
@@ -1514,60 +2010,60 @@ imp ScCodegen
             }
             return
         }
-        if (name == "allegrex_bitrev")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_BITREV)
         {
             self->emit_expr(args->get(0))
             self->emit_word(mips_bitrev(2, 2))
             return
         }
-        if (name == "allegrex_seb")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_SEB)
         {
             self->emit_expr(args->get(0))
             self->emit_word(mips_seb(2, 2))
             return
         }
-        if (name == "allegrex_seh")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_SEH)
         {
             self->emit_expr(args->get(0))
             self->emit_word(mips_seh(2, 2))
             return
         }
-        if (name == "allegrex_wsbh")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_WSBH)
         {
             self->emit_expr(args->get(0))
             self->emit_word(mips_wsbh(2, 2))
             return
         }
-        if (name == "allegrex_wsbw")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_WSBW)
         {
             self->emit_expr(args->get(0))
             self->emit_word(mips_wsbw(2, 2))
             return
         }
-        if (name == "allegrex_clz")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_CLZ)
         {
             self->emit_expr(args->get(0))
             self->emit_word(mips_clz(2, 2))
             return
         }
-        if (name == "allegrex_clo")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_CLO)
         {
             self->emit_expr(args->get(0))
             self->emit_word(mips_clo(2, 2))
             return
         }
-        if (name == "allegrex_min" || name == "allegrex_max")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_MIN || bi == ScBuiltinKind.BI_ALLEGREX_MAX)
         {
             self->emit_expr(args->get(0))
             let aslot: int = self->alloc_slot(4)
             self->emit_word(mips_sw(2, aslot, 30))
             self->emit_expr(args->get(1))
             self->emit_word(mips_lw(8, aslot, 30))
-            if (name == "allegrex_min") { self->emit_word(mips_min(2, 8, 2)) }
+            if (bi == ScBuiltinKind.BI_ALLEGREX_MIN) { self->emit_word(mips_min(2, 8, 2)) }
             else { self->emit_word(mips_max(2, 8, 2)) }
             return
         }
-        if (name == "allegrex_madd" || name == "allegrex_msub")
+        if (bi == ScBuiltinKind.BI_ALLEGREX_MADD || bi == ScBuiltinKind.BI_ALLEGREX_MSUB)
         {
             self->emit_expr(args->get(0))
             let acc_slot: int = self->alloc_slot(4)
@@ -1581,7 +2077,7 @@ imp ScCodegen
             self->emit_word(mips_lw(10, acc_slot, 30)) // $t2 = acc
             self->emit_word(mips_mthi(0))
             self->emit_word(mips_mtlo(10))
-            if (name == "allegrex_madd") { self->emit_word(mips_madd(8, 9)) }
+            if (bi == ScBuiltinKind.BI_ALLEGREX_MADD) { self->emit_word(mips_madd(8, 9)) }
             else { self->emit_word(mips_msub(8, 9)) }
             self->emit_word(mips_mflo(2))
             return
@@ -1627,9 +2123,18 @@ imp ScCodegen
         while (ai < args->len())
         {
             let is_slice_param: bool = false
+            let param_tid: int = 0 - 1
             if (fidx >= 0 && ai < self.prog.funcs->get(fidx).params->len())
             {
-                let ptid: int = self.prog.funcs->get(fidx).params->get(ai).type_idx
+                let callee_p: ScFuncDecl = self.prog.funcs->get(fidx)
+                let ptid: int = self->resolve_type_idx(callee_p.params->get(ai).type_idx)
+                if (callee_p.type_param != "" && self.prog.types->get(ptid).kind == ScTypeKind.TY_NAMED && self.prog.types->get(ptid).name == callee_p.type_param)
+                {
+                    let concrete_arg: int = self->resolve_type_idx(e.type_idx)
+                    if (concrete_arg >= 0) { ptid = concrete_arg }
+                }
+                self->check_kind_compatible(ptid, args->get(ai), "call to '" + callee_p.name + "'")
+                param_tid = ptid
                 if (self.prog.types->get(ptid).kind == ScTypeKind.TY_SLICE)
                 {
                     is_slice_param = true
@@ -1649,6 +2154,10 @@ imp ScCodegen
             else
             {
                 self->emit_expr(args->get(ai))
+                if (param_tid >= 0)
+                {
+                    self->emit_coerce_scalar(2, self.prog.types->get(param_tid).kind)
+                }
                 let s_val: int = self->alloc_slot(4)
                 self->emit_word(mips_sw(2, s_val, 30))
                 arg_slots->push(s_val)

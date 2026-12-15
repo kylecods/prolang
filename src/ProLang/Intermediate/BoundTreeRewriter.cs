@@ -308,15 +308,38 @@ namespace ProLang.Intermediate
 
         protected virtual BoundExpression RewriteBinaryExpression(BoundBinaryExpression node)
         {
-            BoundExpression left = RewriteExpression(node.Left);
-            BoundExpression right = RewriteExpression(node.Right);
-
-            if (left == node.Left && right == node.Right)
+            if (node.Left is not BoundBinaryExpression)
             {
-                return node;
+                BoundExpression left = RewriteExpression(node.Left);
+                BoundExpression right = RewriteExpression(node.Right);
+
+                if (left == node.Left && right == node.Right)
+                {
+                    return node;
+                }
+
+                return new BoundBinaryExpression(left, node.Op, right);
             }
 
-            return new BoundBinaryExpression(left, node.Op, right);
+            Stack<BoundBinaryExpression> frames = new Stack<BoundBinaryExpression>();
+            BoundExpression current = node;
+            while (current is BoundBinaryExpression binary)
+            {
+                frames.Push(binary);
+                current = binary.Left;
+            }
+
+            BoundExpression rewrittenLeft = RewriteExpression(current);
+            while (frames.Count > 0)
+            {
+                BoundBinaryExpression frame = frames.Pop();
+                BoundExpression rewrittenRight = RewriteExpression(frame.Right);
+                rewrittenLeft = rewrittenLeft == frame.Left && rewrittenRight == frame.Right
+                    ? frame
+                    : new BoundBinaryExpression(rewrittenLeft, frame.Op, rewrittenRight);
+            }
+
+            return rewrittenLeft;
         }
 
         protected virtual BoundStatement RewriteBlockStatement(BoundBlockStatement node)

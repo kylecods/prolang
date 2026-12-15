@@ -10,7 +10,13 @@ namespace ProLang.Parse
 
         #region Fields
 
+        private const int MaxNestingDepth = 256;
+
         private readonly DiagnosticBag _diagnostics = new();
+
+        private int _nestingDepth;
+
+        private bool _nestingLimitExceeded;
 
         private int _position;
 
@@ -76,51 +82,86 @@ namespace ProLang.Parse
 
         #region Private Methods
 
-        // Converts elifs[startIdx..] + elseClause into a right-recursive IfStatementSyntax tree.
-        private StatementSyntax BuildElifChain(
-            List<(SyntaxToken kw, ExpressionSyntax cond, StatementSyntax body)> elifs,
-            int startIdx,
-            ElseClauseSyntax? elseClause)
+        // Converts trailing elif / else-if arms + final else into a nested IfStatementSyntax tree iteratively.
+        private IfStatementSyntax BuildIfChain(
+            SyntaxToken firstIfKeyword,
+            SyntaxToken firstOpenParen,
+            ExpressionSyntax firstCondition,
+            SyntaxToken firstCloseParen,
+            StatementSyntax firstBody,
+            List<(bool IsElIf, SyntaxToken Keyword, SyntaxToken? IfKeyword, SyntaxToken? OpenParen, ExpressionSyntax Condition, SyntaxToken? CloseParen, StatementSyntax Body)> arms,
+            ElseClauseSyntax? finalElse)
         {
-            var (kw, cond, body) = elifs[startIdx];
-
-            // Synthetic tokens so the binder sees a valid IfStatementSyntax.
-            SyntaxToken syntheticIf = new SyntaxToken(_syntaxTree, SyntaxKind.IfKeyword, kw.Position, "if", null);
-            SyntaxToken syntheticLPar = new SyntaxToken(_syntaxTree, SyntaxKind.LeftParenthesisToken, kw.Position, "(", null);
-            SyntaxToken syntheticRPar = new SyntaxToken(_syntaxTree, SyntaxKind.RightParenthesisToken, kw.Position, ")", null);
-
-            ElseIfClauseSyntax? nestedElif = null;
-            ElseClauseSyntax? nestedElse = null;
-
-            if (startIdx + 1 < elifs.Count)
+            if (arms.Count == 0)
             {
-                // There is at least one more elif after this one.
-                (SyntaxToken kw, ExpressionSyntax cond, StatementSyntax body) next = elifs[startIdx + 1];
-                nestedElif = new ElseIfClauseSyntax(_syntaxTree, next.kw, next.cond, next.body);
-
-                if (startIdx + 2 < elifs.Count)
-                {
-                    // Still more after that — recurse.
-                    StatementSyntax deeper = BuildElifChain(elifs, startIdx + 2, elseClause);
-                    SyntaxToken elseKw = new SyntaxToken(_syntaxTree, SyntaxKind.ElseKeyword, 0, "else", null);
-                    SyntaxToken openBrace = new SyntaxToken(_syntaxTree, SyntaxKind.LeftCurlyToken, 0, "{", null);
-                    SyntaxToken closBrace = new SyntaxToken(_syntaxTree, SyntaxKind.RightCurlyToken, 0, "}", null);
-                    BlockStatementSyntax blk = new BlockStatementSyntax(_syntaxTree, openBrace, ImmutableArray.Create<StatementSyntax>(deeper), closBrace);
-                    nestedElse = new ElseClauseSyntax(_syntaxTree, elseKw, blk);
-                }
-                else
-                {
-                    // No more elifs — terminal else.
-                    nestedElse = elseClause;
-                }
-            }
-            else
-            {
-                // This is the last elif; the original else is its else.
-                nestedElse = elseClause;
+                return new IfStatementSyntax(_syntaxTree, firstIfKeyword, firstOpenParen, firstCondition, firstCloseParen, firstBody, null, finalElse);
             }
 
-            return new IfStatementSyntax(_syntaxTree, syntheticIf, syntheticLPar, cond, syntheticRPar, body, nestedElif, nestedElse);
+            // Build from the back so no recursion is needed even for thousands of arms.
+            ElseClauseSyntax? tailElse = finalElse;
+            int idx = arms.Count - 1;
+
+            while (idx >= 0)
+            {
+                var arm = arms[idx];
+                if (idx == 0 && arm.IsElIf)
+                {
+                    ElseIfClauseSyntax topElIf = new ElseIfClauseSyntax(_syntaxTree, arm.Keyword, arm.Condition, arm.Body);
+                    return new IfStatementSyntax(_syntaxTree, firstIfKeyword, firstOpenParen, firstCondition, firstCloseParen, firstBody, topElIf, tailElse);
+                }
+
+                SyntaxToken ifKw = arm.IfKeyword ?? new SyntaxToken(_syntaxTree, SyntaxKind.IfKeyword, arm.Keyword.Position, "if", null);
+                SyntaxToken openParen = arm.OpenParen ?? new SyntaxToken(_syntaxTree, SyntaxKind.LeftParenthesisToken, arm.Keyword.Position, "(", null);
+                SyntaxToken closeParen = arm.CloseParen ?? new SyntaxToken(_syntaxTree, SyntaxKind.RightParenthesisToken, arm.Keyword.Position, ")", null);
+
+                IfStatementSyntax nestedIf = new IfStatementSyntax(
+                    _syntaxTree,
+                    ifKw,
+                    openParen,
+                    arm.Condition,
+                    closeParen,
+                    arm.Body,
+                    null,
+                    tailElse);
+
+                SyntaxToken elseKw = arm.IsElIf
+                    ? new SyntaxToken(_syntaxTree, SyntaxKind.ElseKeyword, 0, "else", null)
+                    : arm.Keyword;
+                SyntaxToken openBrace = new SyntaxToken(_syntaxTree, SyntaxKind.LeftCurlyToken, 0, "", null);
+                SyntaxToken closeBrace = new SyntaxToken(_syntaxTree, SyntaxKind.RightCurlyToken, 0, "", null);
+                BlockStatementSyntax wrapperBlock = new BlockStatementSyntax(
+                    _syntaxTree,
+                    openBrace,
+                    ImmutableArray.Create<StatementSyntax>(nestedIf),
+                    closeBrace);
+                tailElse = new ElseClauseSyntax(_syntaxTree, elseKw, wrapperBlock);
+                idx--;
+            }
+
+            return new IfStatementSyntax(_syntaxTree, firstIfKeyword, firstOpenParen, firstCondition, firstCloseParen, firstBody, null, tailElse);
+        }
+
+        private bool EnterNesting()
+        {
+            if (_nestingDepth >= MaxNestingDepth)
+            {
+                if (!_nestingLimitExceeded)
+                {
+                    _nestingLimitExceeded = true;
+                    _diagnostics.ReportMaximumNestingDepthExceeded(Current.Location, MaxNestingDepth);
+                    _position = _tokens.Length - 1;
+                }
+
+                return false;
+            }
+
+            _nestingDepth++;
+            return true;
+        }
+
+        private void ExitNesting()
+        {
+            _nestingDepth--;
         }
 
         // Returns true if: after current identifier + '<', there is a balanced '>' followed by 'followedBy'
@@ -181,7 +222,10 @@ namespace ProLang.Parse
                 return NextToken();
             }
 
-            _diagnostics.ReportUnexpectedToken(Current.Location, Current.Kind, kind);
+            if (!_nestingLimitExceeded)
+            {
+                _diagnostics.ReportUnexpectedToken(Current.Location, Current.Kind, kind);
+            }
 
             return new SyntaxToken(_syntaxTree, kind, Current.Position, null!, null!);
         }
@@ -537,8 +581,20 @@ namespace ProLang.Parse
                 Current.Kind == SyntaxKind.SlashEqualsToken)
             {
                 SyntaxToken operatorToken = NextToken();
-                ExpressionSyntax right = ParseAssignmentExpression();
-                return new AssignmentExpressionSyntax(_syntaxTree, left, operatorToken, right);
+                if (!EnterNesting())
+                {
+                    return left;
+                }
+
+                try
+                {
+                    ExpressionSyntax right = ParseAssignmentExpression();
+                    return new AssignmentExpressionSyntax(_syntaxTree, left, operatorToken, right);
+                }
+                finally
+                {
+                    ExitNesting();
+                }
             }
 
             return left;
@@ -552,14 +608,38 @@ namespace ProLang.Parse
             {
                 SyntaxToken ampersand = Match(SyntaxKind.AmpersandToken);
                 SyntaxToken? mutKeyword = Current.Kind == SyntaxKind.MutKeyword ? Match(SyntaxKind.MutKeyword) : null;
-                ExpressionSyntax operand = ParseBinaryExpression(10);
-                left = new AddressOfExpressionSyntax(_syntaxTree, ampersand, mutKeyword, operand);
+                if (!EnterNesting())
+                {
+                    return new LiteralExpressionSyntax(_syntaxTree, new SyntaxToken(_syntaxTree, SyntaxKind.NumberToken, ampersand.Position, "0", 0));
+                }
+
+                try
+                {
+                    ExpressionSyntax operand = ParseBinaryExpression(10);
+                    left = new AddressOfExpressionSyntax(_syntaxTree, ampersand, mutKeyword, operand);
+                }
+                finally
+                {
+                    ExitNesting();
+                }
             }
             else if (Current.Kind == SyntaxKind.StarToken && 10 >= parentPrecedence)
             {
                 SyntaxToken starToken = Match(SyntaxKind.StarToken);
-                ExpressionSyntax operand = ParseBinaryExpression(10);
-                left = new DereferenceExpressionSyntax(_syntaxTree, operand, null, starToken);
+                if (!EnterNesting())
+                {
+                    return new LiteralExpressionSyntax(_syntaxTree, new SyntaxToken(_syntaxTree, SyntaxKind.NumberToken, starToken.Position, "0", 0));
+                }
+
+                try
+                {
+                    ExpressionSyntax operand = ParseBinaryExpression(10);
+                    left = new DereferenceExpressionSyntax(_syntaxTree, operand, null, starToken);
+                }
+                finally
+                {
+                    ExitNesting();
+                }
             }
             else
             {
@@ -568,10 +648,20 @@ namespace ProLang.Parse
                 if (unaryOperator != 0 && unaryOperator >= parentPrecedence)
                 {
                     SyntaxToken operatorToken = NextToken();
+                    if (!EnterNesting())
+                    {
+                        return new LiteralExpressionSyntax(_syntaxTree, new SyntaxToken(_syntaxTree, SyntaxKind.NumberToken, operatorToken.Position, "0", 0));
+                    }
 
-                    ExpressionSyntax operand = ParseBinaryExpression(unaryOperator);
-
-                    left = new UnaryExpressionSyntax(_syntaxTree, operatorToken, operand);
+                    try
+                    {
+                        ExpressionSyntax operand = ParseBinaryExpression(unaryOperator);
+                        left = new UnaryExpressionSyntax(_syntaxTree, operatorToken, operand);
+                    }
+                    finally
+                    {
+                        ExitNesting();
+                    }
                 }
                 else
                 {
@@ -611,26 +701,39 @@ namespace ProLang.Parse
         {
             SyntaxToken openCurlyToken = Match(SyntaxKind.LeftCurlyToken);
 
-            ImmutableArray<StatementSyntax>.Builder proLangStatements = ImmutableArray.CreateBuilder<StatementSyntax>();
-
-            while (Current.Kind != SyntaxKind.EofToken && Current.Kind != SyntaxKind.RightCurlyToken)
+            if (!EnterNesting())
             {
-                SyntaxToken startToken = Current;
-
-                StatementSyntax proLangStatement = ParseProLangStatement();
-
-                proLangStatements.Add(proLangStatement);
-
-                if (Current == startToken)
-                {
-                    NextToken();
-                }
-
+                SyntaxToken missingClose = new SyntaxToken(_syntaxTree, SyntaxKind.RightCurlyToken, openCurlyToken.Position, "}", null);
+                return new BlockStatementSyntax(_syntaxTree, openCurlyToken, ImmutableArray<StatementSyntax>.Empty, missingClose);
             }
 
-            SyntaxToken closeCurlyToken = Match(SyntaxKind.RightCurlyToken);
+            try
+            {
+                ImmutableArray<StatementSyntax>.Builder proLangStatements = ImmutableArray.CreateBuilder<StatementSyntax>();
 
-            return new BlockStatementSyntax(_syntaxTree, openCurlyToken, proLangStatements.ToImmutable(), closeCurlyToken);
+                while (Current.Kind != SyntaxKind.EofToken && Current.Kind != SyntaxKind.RightCurlyToken)
+                {
+                    SyntaxToken startToken = Current;
+
+                    StatementSyntax proLangStatement = ParseProLangStatement();
+
+                    proLangStatements.Add(proLangStatement);
+
+                    if (Current == startToken)
+                    {
+                        NextToken();
+                    }
+
+                }
+
+                SyntaxToken closeCurlyToken = Match(SyntaxKind.RightCurlyToken);
+
+                return new BlockStatementSyntax(_syntaxTree, openCurlyToken, proLangStatements.ToImmutable(), closeCurlyToken);
+            }
+            finally
+            {
+                ExitNesting();
+            }
         }
 
         private ExpressionSyntax ParseBooleanLiteral()
@@ -838,7 +941,19 @@ namespace ProLang.Parse
 
         private ExpressionSyntax ParseExpression()
         {
-            return ParseAssignmentExpression();
+            if (!EnterNesting())
+            {
+                return new LiteralExpressionSyntax(_syntaxTree, new SyntaxToken(_syntaxTree, SyntaxKind.NumberToken, Current.Position, "0", 0));
+            }
+
+            try
+            {
+                return ParseAssignmentExpression();
+            }
+            finally
+            {
+                ExitNesting();
+            }
         }
 
         private StatementSyntax ParseExpressionStatement()
@@ -1077,40 +1192,38 @@ namespace ProLang.Parse
             SyntaxToken closeToken = Match(SyntaxKind.RightParenthesisToken);
             StatementSyntax statement = ParseProLangStatement();// later we ll support html too
 
-            // Collect ALL elif clauses into a list, then build a nested tree.
-            List<(SyntaxToken kw, ExpressionSyntax cond, StatementSyntax body)> elifs = new List<(SyntaxToken kw, ExpressionSyntax cond, StatementSyntax body)>();
-            while (Current.Kind == SyntaxKind.ElIfKeyword)
+            // Collect ALL elif and else-if clauses iteratively so long chains never recurse.
+            List<(bool IsElIf, SyntaxToken Keyword, SyntaxToken? IfKeyword, SyntaxToken? OpenParen, ExpressionSyntax Condition, SyntaxToken? CloseParen, StatementSyntax Body)> arms =
+                new List<(bool, SyntaxToken, SyntaxToken?, SyntaxToken?, ExpressionSyntax, SyntaxToken?, StatementSyntax)>();
+
+            while (!_nestingLimitExceeded)
             {
-                SyntaxToken elifKw = Match(SyntaxKind.ElIfKeyword);
-                ExpressionSyntax elifCond = ParseExpression();
-                StatementSyntax elifBody = ParseBlockStatement();
-                elifs.Add((elifKw, elifCond, elifBody));
+                if (Current.Kind == SyntaxKind.ElIfKeyword)
+                {
+                    SyntaxToken elifKw = Match(SyntaxKind.ElIfKeyword);
+                    ExpressionSyntax elifCond = ParseExpression();
+                    StatementSyntax elifBody = ParseBlockStatement();
+                    arms.Add((true, elifKw, null, null, elifCond, null, elifBody));
+                }
+                else if (Current.Kind == SyntaxKind.ElseKeyword && Peek(1).Kind == SyntaxKind.IfKeyword)
+                {
+                    SyntaxToken elseKw = Match(SyntaxKind.ElseKeyword);
+                    SyntaxToken armIfKw = Match(SyntaxKind.IfKeyword);
+                    SyntaxToken armOpen = Match(SyntaxKind.LeftParenthesisToken);
+                    ExpressionSyntax armCond = ParseExpression();
+                    SyntaxToken armClose = Match(SyntaxKind.RightParenthesisToken);
+                    StatementSyntax armBody = ParseProLangStatement();
+                    arms.Add((false, elseKw, armIfKw, armOpen, armCond, armClose, armBody));
+                }
+                else
+                {
+                    break;
+                }
             }
 
             ElseClauseSyntax? elseClause = ParseElseClause();
 
-            // Convert the flat elif list into the nested AST structure expected by the
-            // binder: IfStatementSyntax allows exactly ONE optional ElseIfClauseSyntax
-            // plus ONE optional ElseClauseSyntax.  Chains are encoded as nested else-if.
-            ElseIfClauseSyntax? elIfClause = null;
-            ElseClauseSyntax? finalElse = elseClause;
-
-            if (elifs.Count == 1)
-            {
-                elIfClause = new ElseIfClauseSyntax(_syntaxTree, elifs[0].kw, elifs[0].cond, elifs[0].body);
-            }
-            else if (elifs.Count > 1)
-            {
-                elIfClause = new ElseIfClauseSyntax(_syntaxTree, elifs[0].kw, elifs[0].cond, elifs[0].body);
-                StatementSyntax innerIf = BuildElifChain(elifs, 1, elseClause);
-                SyntaxToken syntheticElseKw = new SyntaxToken(_syntaxTree, SyntaxKind.ElseKeyword, 0, "else", null);
-                SyntaxToken syntheticOpen = new SyntaxToken(_syntaxTree, SyntaxKind.LeftCurlyToken, 0, "{", null);
-                SyntaxToken syntheticClose = new SyntaxToken(_syntaxTree, SyntaxKind.RightCurlyToken, 0, "}", null);
-                BlockStatementSyntax innerBlock = new BlockStatementSyntax(_syntaxTree, syntheticOpen, ImmutableArray.Create<StatementSyntax>(innerIf), syntheticClose);
-                finalElse = new ElseClauseSyntax(_syntaxTree, syntheticElseKw, innerBlock);
-            }
-
-            return new IfStatementSyntax(_syntaxTree, ifKeyword, openToken, condition, closeToken, statement, elIfClause, finalElse);
+            return BuildIfChain(ifKeyword, openToken, condition, closeToken, statement, arms, elseClause);
         }
 
         /// <summary>
@@ -1775,9 +1888,21 @@ namespace ProLang.Parse
 
         private TypeSyntax ParseTypeSyntax()
         {
-            TypeSyntax baseType = ParseTypeBase();
+            if (!EnterNesting())
+            {
+                return new NameTypeSyntax(_syntaxTree, new SyntaxToken(_syntaxTree, SyntaxKind.IdentifierToken, Current.Position, "int", null));
+            }
 
-            return ParseArraySuffix(baseType);
+            try
+            {
+                TypeSyntax baseType = ParseTypeBase();
+
+                return ParseArraySuffix(baseType);
+            }
+            finally
+            {
+                ExitNesting();
+            }
         }
 
         private StatementSyntax ParseVariableStatement()

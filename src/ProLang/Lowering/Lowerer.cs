@@ -74,68 +74,68 @@ namespace ProLang.Lowering
 
         protected override BoundStatement RewriteIfStatement(BoundIfStatement node)
         {
-            if (node.ElseIfStatement is not null)
+            ImmutableArray<BoundStatement>.Builder statements = ImmutableArray.CreateBuilder<BoundStatement>();
+            List<BoundLabel> endLabels = new List<BoundLabel>();
+            BoundIfStatement? current = node;
+
+            while (current is not null)
             {
-                // Convert elif to an if-else structure: if(cond) { body } else { elif(cond) { body } }
-                // The elif might itself be followed by an else clause
-                BoundLabel elseLabel = GenerateLabel();
-                BoundLabel endLabel = GenerateLabel();
+                if (current.ElseIfStatement is BoundElIfStatement elif)
+                {
+                    BoundLabel elseLabel = GenerateLabel();
+                    BoundLabel endLabel = GenerateLabel();
 
-                BoundConditionalGotoStatement gotoFalse = new BoundConditionalGotoStatement(elseLabel, node.Condition, false);
-                BoundGotoStatement gotoEndStatement = new BoundGotoStatement(endLabel);
-                BoundLabelStatement elseLabelStatement = new BoundLabelStatement(elseLabel);
-                BoundLabelStatement endLabelStatement = new BoundLabelStatement(endLabel);
+                    statements.Add(new BoundConditionalGotoStatement(elseLabel, RewriteExpression(current.Condition), false));
+                    statements.Add(RewriteStatement(current.Body));
+                    statements.Add(new BoundGotoStatement(endLabel));
+                    statements.Add(new BoundLabelStatement(elseLabel));
+                    endLabels.Add(endLabel);
 
-                // Convert the BoundElIfStatement to a BoundIfStatement
-                BoundElIfStatement elif = (BoundElIfStatement)node.ElseIfStatement;
-                BoundStatement elifAsIf = new BoundIfStatement(elif.Condition, elif.Body, null, node.ElseStatement);
-                // Recursively lower the converted if statement
-                elifAsIf = RewriteIfStatement((BoundIfStatement)elifAsIf);
+                    current = new BoundIfStatement(elif.Condition, elif.Body, null, current.ElseStatement);
+                }
+                else if (current.ElseStatement is not null)
+                {
+                    BoundLabel elseLabel = GenerateLabel();
+                    BoundLabel endLabel = GenerateLabel();
 
-                BoundBlockStatement result = new BoundBlockStatement(ImmutableArray.Create<BoundStatement>(
-                    gotoFalse,
-                    node.Body,
-                    gotoEndStatement,
-                    elseLabelStatement,
-                    elifAsIf,
-                    endLabelStatement
-                ));
+                    statements.Add(new BoundConditionalGotoStatement(elseLabel, RewriteExpression(current.Condition), false));
+                    statements.Add(RewriteStatement(current.Body));
+                    statements.Add(new BoundGotoStatement(endLabel));
+                    statements.Add(new BoundLabelStatement(elseLabel));
+                    endLabels.Add(endLabel);
 
-                return RewriteStatement(result);
+                    if (current.ElseStatement is BoundIfStatement nestedIf)
+                    {
+                        current = nestedIf;
+                    }
+                    else if (current.ElseStatement is BoundBlockStatement { Statements.Length: 1 } elseBlock
+                        && elseBlock.Statements[0] is BoundIfStatement blockIf)
+                    {
+                        current = blockIf;
+                    }
+                    else
+                    {
+                        statements.Add(RewriteStatement(current.ElseStatement));
+                        current = null;
+                    }
+                }
+                else
+                {
+                    BoundLabel endLabel = GenerateLabel();
+
+                    statements.Add(new BoundConditionalGotoStatement(endLabel, RewriteExpression(current.Condition), false));
+                    statements.Add(RewriteStatement(current.Body));
+                    statements.Add(new BoundLabelStatement(endLabel));
+                    current = null;
+                }
             }
-            else if (node.ElseStatement is not null)
+
+            for (int i = endLabels.Count - 1; i >= 0; i--)
             {
-                BoundLabel elseLabel = GenerateLabel();
-                BoundLabel endLabel = GenerateLabel();
-
-                BoundConditionalGotoStatement gotoFalse = new BoundConditionalGotoStatement(elseLabel, node.Condition, false);
-                BoundGotoStatement gotoEndStatement = new BoundGotoStatement(endLabel);
-                BoundLabelStatement elseLabelStatement = new BoundLabelStatement(elseLabel);
-                BoundLabelStatement endLabelStatement = new BoundLabelStatement(endLabel);
-
-                BoundBlockStatement result = new BoundBlockStatement(ImmutableArray.Create<BoundStatement>(
-                    gotoFalse,
-                    node.Body,
-                    gotoEndStatement,
-                    elseLabelStatement,
-                    node.ElseStatement,
-                    endLabelStatement
-                ));
-
-                return RewriteStatement(result);
+                statements.Add(new BoundLabelStatement(endLabels[i]));
             }
-            else
-            {
-                BoundLabel endLabel = GenerateLabel();
-                BoundConditionalGotoStatement gotoFalse = new BoundConditionalGotoStatement(endLabel, node.Condition, false);
-                BoundLabelStatement endLabelStatement = new BoundLabelStatement(endLabel);
 
-                BoundBlockStatement result =
-                    new BoundBlockStatement(
-                        ImmutableArray.Create(gotoFalse, node.Body, endLabelStatement));
-
-                return RewriteStatement(result);
-            }
+            return new BoundBlockStatement(statements.ToImmutable());
         }
 
         protected override BoundStatement RewriteWhileStatement(BoundWhileStatement node)
