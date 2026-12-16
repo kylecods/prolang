@@ -64,6 +64,8 @@ class ScMipsOutput
 {
     code: ByteBuffer;
     words: List<uint32>;
+    rodata: ByteBuffer;
+    rodata_base: uint32;
     symbols: List<ScSymbolInfo>;
     relocs: List<ScRelocInfo>;
     errors: List<string>;
@@ -78,6 +80,8 @@ imp ScMipsOutput
         return ScMipsOutput {
             code: ByteBuffer->new(),
             words: List<uint32>->new(),
+            rodata: ByteBuffer->new(),
+            rodata_base: base_pc + 0x00100000,
             symbols: List<ScSymbolInfo>->new(),
             relocs: List<ScRelocInfo>->new(),
             errors: List<string>->new(),
@@ -1513,15 +1517,49 @@ imp ScCodegen
         self->emit_expr(expr_idx)
     }
 
+    func add_rodata_string(self: ScCodegen, text: string) : uint32
+    {
+        self.out.rodata->align_to(4)
+        let off: uint32 = self.out.rodata->len()
+        self.out.rodata->push_ascii(text)
+        self.out.rodata->push_u8(0)
+        return self.out.rodata_base + off
+    }
+
+    func ensure_runtime_extern(self: ScCodegen, sym: string)
+    {
+        if (!self.extern_set->contains(sym))
+        {
+            self.extern_set->set(sym, 1)
+            self.out.symbols->push(ScSymbolInfo {
+                name: sym,
+                word_offset: 0,
+                byte_size: 0,
+                is_extern: true,
+                is_psp_import: false,
+                module_or_lib: "prolang_rt",
+                external_symbol: sym,
+                nid: 0
+            })
+        }
+    }
+
     // ── Expression code generation (result always lands in $v0 / reg 2) ───────
 
     func emit_expr(self: ScCodegen, expr_idx: int)
     {
         let e: ScExprNode = self.prog.exprs->get(expr_idx)
 
-        if (e.kind == ScExprKind.EX_INT || e.kind == ScExprKind.EX_BOOL || e.kind == ScExprKind.EX_NULL)
+        if (e.kind == ScExprKind.EX_INT || e.kind == ScExprKind.EX_BOOL || e.kind == ScExprKind.EX_CHAR || e.kind == ScExprKind.EX_NULL)
         {
             self->emit_load_imm(2, e.u32_val)
+            return
+        }
+
+        if (e.kind == ScExprKind.EX_STR)
+        {
+            let addr: uint32 = self->add_rodata_string(e.text)
+            self->emit_load_imm(2, addr)
             return
         }
 
@@ -1967,6 +2005,30 @@ imp ScCodegen
         let args: List<int> = self.prog->get_expr_list(e.list_idx)
         let name: string = e.text
         let bi: int = sc_lookup_builtin(name)
+
+        // Built-in print(x) -> external runtime helper (__prl_print_*)
+        if (bi == ScBuiltinKind.BI_PRINT)
+        {
+            if (args->len() != 1)
+            {
+                self.out.errors->push("builtin 'print' expects 1 argument, got " + string(args->len()))
+                return
+            }
+            let aty: int = self->resolve_type_idx(self->infer_expr_type(args->get(0)))
+            let ak: int = self.prog.types->get(aty).kind
+            self->emit_expr(args->get(0))
+            self->emit_word(mips_addu(4, 2, 0)) // $a0 = value
+            let helper: string = "__prl_print_int"
+            if (ak == ScTypeKind.TY_STRING) { helper = "__prl_print_str" }
+            else if (ak == ScTypeKind.TY_BOOL) { helper = "__prl_print_bool" }
+            else if (ak == ScTypeKind.TY_CHAR) { helper = "__prl_print_char" }
+            else if (ak == ScTypeKind.TY_UINT32) { helper = "__prl_print_u32" }
+            self->ensure_runtime_extern(helper)
+            let p_jal: int = self->emit_word(mips_jal(0))
+            self->emit_word(mips_nop())
+            self.patches->push(ScPatch { word_index: p_jal, label_id: 0 - 1, is_jump: true, call_symbol: helper })
+            return
+        }
 
         // Direct 1-instruction PSP Allegrex hardware intrinsics!
         if (bi == ScBuiltinKind.BI_ALLEGREX_EXT)

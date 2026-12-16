@@ -5,6 +5,8 @@
  * compiler, including MIPS branch delay slots, stack memory, and all 20 PSP Allegrex extensions.
  */
 
+import "io"
+import "collections/hashmap"
 import "mips/inst"
 import "mips/disasm"
 
@@ -25,6 +27,9 @@ class ScMipsVm
     pc: uint32;
     base_pc: uint32;
     code_bytes: [uint8];
+    rodata_bytes: [uint8];
+    rodata_base: uint32;
+    ext_calls: HashMap<int, string>;
     steps: int;
     halted: bool;
     error: string;
@@ -36,6 +41,7 @@ imp ScMipsVm
     {
         let regs: mut [uint32] = slice_alloc<uint32>(32)
         let ram: mut [uint8] = slice_alloc<uint8>(65536)
+        let empty_ro: mut [uint8] = slice_alloc<uint8>(0)
         regs[29] = 0x0000F000 // $sp
         regs[30] = 0x0000F000 // $fp
         regs[31] = 0xFFFFFFFC // $ra return sentinel
@@ -47,10 +53,44 @@ imp ScMipsVm
             pc: entry_pc,
             base_pc: base_pc,
             code_bytes: code_bytes,
+            rodata_bytes: empty_ro,
+            rodata_base: base_pc + 0x00100000,
+            ext_calls: HashMap<int, string>->new(),
             steps: 0,
             halted: false,
             error: ""
         }
+    }
+
+    func byte_to_str(self: ScMipsVm, code: int) : string
+    {
+        if (code == 9) { return "\t" }
+        if (code == 10) { return "\n" }
+        if (code == 13) { return "\r" }
+        if (code >= 32 && code <= 126)
+        {
+            let tbl: string = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+            let idx: int = code - 32
+            return tbl.substring(idx, idx + 1)
+        }
+        return "?"
+    }
+
+    func read_rodata_cstr(self: ScMipsVm, addr: uint32) : string
+    {
+        let off_u: uint32 = addr - self.rodata_base
+        let off: int = off_u
+        if (off < 0 || off >= self.rodata_bytes.len) { return "" }
+        let out: string = ""
+        let i: int = off
+        while (i < self.rodata_bytes.len)
+        {
+            let b: int = self.rodata_bytes[i]
+            if (b == 0) { break }
+            out = out + self->byte_to_str(b)
+            i = i + 1
+        }
+        return out
     }
 
     func fetch_word(self: ScMipsVm, addr: uint32) : uint32
@@ -508,6 +548,52 @@ imp ScMipsVm
             let word: uint32 = self->fetch_word(self.pc)
             if (self.halted) { break }
             let inst: MipsInst = mips_decode(word, self.pc)
+            if (inst.kind == MipsOpKind.JAL)
+            {
+                let pc_off: int = self.pc - self.base_pc
+                if (self.ext_calls->contains(pc_off))
+                {
+                    let sym: string = self.ext_calls->get_or(pc_off, "")
+                    if (sym == "__prl_print_str")
+                    {
+                        print(self->read_rodata_cstr(self.regs[4]))
+                        self.steps = self.steps + 2
+                        self.pc = self.pc + 8
+                        continue
+                    }
+                    else if (sym == "__prl_print_int")
+                    {
+                        let sv: int = self.regs[4]
+                        print(sv)
+                        self.steps = self.steps + 2
+                        self.pc = self.pc + 8
+                        continue
+                    }
+                    else if (sym == "__prl_print_u32")
+                    {
+                        print(self.regs[4])
+                        self.steps = self.steps + 2
+                        self.pc = self.pc + 8
+                        continue
+                    }
+                    else if (sym == "__prl_print_bool")
+                    {
+                        if (self.regs[4] != 0) { print(true) }
+                        else { print(false) }
+                        self.steps = self.steps + 2
+                        self.pc = self.pc + 8
+                        continue
+                    }
+                    else if (sym == "__prl_print_char")
+                    {
+                        let cv: int = self.regs[4]
+                        print(self->byte_to_str(cv))
+                        self.steps = self.steps + 2
+                        self.pc = self.pc + 8
+                        continue
+                    }
+                }
+            }
             let branch_target: uint32 = self->exec_one(inst)
             self.steps = self.steps + 1
 
@@ -540,5 +626,14 @@ func sc_vm_run(mips_out: ScMipsOutput, max_steps: int) : ScVmResult
 {
     let entry_pc: uint32 = mips_out.base_pc + (mips_out.entry_word * 4)
     let vm: ScMipsVm = ScMipsVm->new(mips_out.code->as_slice(), mips_out.base_pc, entry_pc)
+    vm.rodata_bytes = mips_out.rodata->as_slice()
+    vm.rodata_base = mips_out.rodata_base
+    let ri: int = 0
+    while (ri < mips_out.relocs->len())
+    {
+        let rel: ScRelocInfo = mips_out.relocs->get(ri)
+        vm.ext_calls->set(rel.byte_offset, rel.symbol_name)
+        ri = ri + 1
+    }
     return vm->run(max_steps)
 }

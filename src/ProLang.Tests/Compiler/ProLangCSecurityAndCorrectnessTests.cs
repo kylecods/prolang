@@ -1839,6 +1839,296 @@ namespace ProLang.Tests.Compiler
             }
         }
 
+        [Fact]
+        public void MemoryModule_RegionsAndGcCollect_MatchAcrossDotNetAndNativeWithBoundedRss()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("memory_regions_gc");
+
+            const string source = """
+                import "io"
+                import "memory"
+
+                class Box
+                {
+                    val: int;
+                    tag: string;
+                }
+
+                func main()
+                {
+                    let outer_box: Box = Box { val: 777, tag: "gc_survivor" }
+                    let acc: int64 = 0
+                    let zero_ok: int = 1
+                    let frame: int = 0
+                    while (frame < 50000)
+                    {
+                        let m1: int = region_begin()
+                        let scratch_buf: mut [int] = slice_alloc<int>(1024)
+                        if (scratch_buf[0] != 0 || scratch_buf[512] != 0 || scratch_buf[1023] != 0)
+                        {
+                            zero_ok = 0
+                        }
+                        scratch_buf[0] = frame
+                        scratch_buf[1023] = frame + 1
+                        if (frame == 25000)
+                        {
+                            let m2: int = region_begin()
+                            let hold: Box = Box { val: outer_box.val, tag: outer_box.tag }
+                            gc_collect()
+                            acc = acc + hold.val
+                            region_end(m2)
+                        }
+                        acc = acc + scratch_buf[0] + scratch_buf[1023]
+                        region_end(m1)
+                        frame = frame + 1
+                    }
+                    gc_collect()
+                    print("acc=" + string(acc) + " zero_ok=" + string(zero_ok) + " survivor=" + outer_box.tag + ":" + string(outer_box.val))
+                }
+                """;
+
+            const string expected = "acc=2500000777 zero_ok=1 survivor=gc_survivor:777";
+            string refOut = CompileAndRunReference(scratch.Path, "reg_ref", source, []);
+            Assert.Equal(expected, refOut);
+
+            string natExe = CompileNative(scratch.Path, "reg_nat", source);
+            (RunResult natRun, long peakWs) = RunExecutableWithPeakWorkingSet(natExe, []);
+            Assert.Equal(0, natRun.ExitCode);
+            Assert.Equal(expected, natRun.StandardOutput.Trim());
+            Assert.Equal(string.Empty, natRun.StandardError.Trim());
+            Assert.True(peakWs < 32L * 1024L * 1024L, $"Region peak working set exceeded 32 MB: {peakWs} bytes.");
+        }
+
+        [Fact]
+        public void NativeGc_CollectsSmallAndLargeChurnAndPreservesDeepGraphsRootsAndZeroing()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("native_gc_stress");
+
+            const string graphSource = """
+                import "io"
+                import "collections/list"
+
+                class Node
+                {
+                    val: int;
+                    label: string;
+                    next: Node;
+                }
+
+                struct Entry
+                {
+                    tag: string;
+                    flag: bool;
+                    id: int;
+                }
+
+                global g_keep: Node = null
+
+                func churn_garbage(rounds: int) : int
+                {
+                    let acc: int = 0
+                    let i: int = 0
+                    while (i < rounds)
+                    {
+                        let tmp: mut [int] = slice_alloc<int>(4096)
+                        tmp[0] = 0x55555555
+                        tmp[4095] = i
+                        acc = acc + tmp[4095]
+                        i = i + 1
+                    }
+                    return acc
+                }
+
+                func make_subslice() : [int]
+                {
+                    let arr: mut [int] = slice_alloc<int>(2000)
+                    let i: int = 0
+                    while (i < 2000)
+                    {
+                        arr[i] = i * 3 + 7
+                        i = i + 1
+                    }
+                    return arr[500..510]
+                }
+
+                func main()
+                {
+                    let head: Node = null
+                    let i: int = 0
+                    while (i < 20000)
+                    {
+                        let n: Node = Node { val: i, label: "n" + string(i), next: head }
+                        head = n
+                        i = i + 1
+                    }
+
+                    g_keep = Node { val: 98765, label: "global_alive", next: null }
+                    let sub: [int] = make_subslice()
+
+                    let entries: List<Entry> = List<Entry>->new()
+                    let ei: int = 0
+                    while (ei < 500)
+                    {
+                        entries->push(Entry { tag: "entry_" + string(ei), flag: (ei & 1) == 0, id: ei * 10 })
+                        ei = ei + 1
+                    }
+
+                    let csum: int = churn_garbage(5000)
+
+                    let zero_ok: int = 1
+                    let zi: int = 0
+                    while (zi < 100)
+                    {
+                        let zbuf: mut [int] = slice_alloc<int>(4096)
+                        if (zbuf[0] != 0 || zbuf[2048] != 0 || zbuf[4095] != 0)
+                        {
+                            zero_ok = 0
+                        }
+                        zi = zi + 1
+                    }
+
+                    let count: int = 0
+                    let sum: int64 = 0
+                    let ok_labels: int = 1
+                    let cur: Node = head
+                    while (cur != null)
+                    {
+                        let expected: int = 19999 - count
+                        if (cur.val != expected) { ok_labels = 0 }
+                        if (count == 0 && cur.label != "n19999") { ok_labels = 0 }
+                        if (count == 19999 && cur.label != "n0") { ok_labels = 0 }
+                        sum = sum + cur.val
+                        count = count + 1
+                        cur = cur.next
+                    }
+
+                    let sub_sum: int = 0
+                    let si: int = 0
+                    while (si < sub.len)
+                    {
+                        sub_sum = sub_sum + sub[si]
+                        si = si + 1
+                    }
+
+                    let ent_ok: int = 1
+                    if (entries->get(0).tag != "entry_0" || entries->get(499).tag != "entry_499" || entries->get(499).id != 4990)
+                    {
+                        ent_ok = 0
+                    }
+
+                    print("count=" + string(count) + " sum=" + string(sum) + " ok_labels=" + string(ok_labels) + " zero_ok=" + string(zero_ok) + " sub_sum=" + string(sub_sum) + " g=" + g_keep.label + ":" + string(g_keep.val) + " ent_ok=" + string(ent_ok) + " csum=" + string(csum))
+                }
+                """;
+
+            const string expectedGraph = "count=20000 sum=199990000 ok_labels=1 zero_ok=1 sub_sum=15205 g=global_alive:98765 ent_ok=1 csum=12497500";
+            string graphExe = CompileNative(scratch.Path, "gc_graph", graphSource);
+            (RunResult graphRun, long graphPeakWs) = RunExecutableWithPeakWorkingSet(graphExe, []);
+            Assert.Equal(0, graphRun.ExitCode);
+            Assert.Equal(expectedGraph, graphRun.StandardOutput.Trim());
+            Assert.Equal(string.Empty, graphRun.StandardError.Trim());
+            Assert.True(graphPeakWs < 64L * 1024L * 1024L, $"Graph GC peak working set exceeded 64 MB: {graphPeakWs} bytes.");
+
+            const string largeSource = """
+                import "io"
+
+                func touch_large(k: int) : int
+                {
+                    let buf: mut [int] = slice_alloc<int>(262144)
+                    buf[0] = k
+                    buf[262143] = k + 1
+                    return buf[0] + buf[262143]
+                }
+
+                func main()
+                {
+                    let acc: int64 = 0
+                    let i: int = 0
+                    while (i < 200)
+                    {
+                        acc = acc + touch_large(i)
+                        i = i + 1
+                    }
+                    print(acc)
+                }
+                """;
+
+            string largeExe = CompileNative(scratch.Path, "gc_large", largeSource);
+            (RunResult largeRun, long largePeakWs) = RunExecutableWithPeakWorkingSet(largeExe, []);
+            Assert.Equal(0, largeRun.ExitCode);
+            Assert.Equal("40000", largeRun.StandardOutput.Trim());
+            Assert.Equal(string.Empty, largeRun.StandardError.Trim());
+            Assert.True(largePeakWs < 32L * 1024L * 1024L, $"Large-chunk GC peak working set exceeded 32 MB: {largePeakWs} bytes.");
+        }
+
+        [Fact]
+        public void PrintBuiltin_WorksAcrossMipsVmX64PeCharCoffElfAndChecksArity()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("print_all_targets");
+
+            const string printSource = """
+                import "io"
+
+                func main()
+                {
+                    print("hello")
+                    print(42)
+                    print(true)
+                    let c: char = 'A'
+                    print(c)
+                    let u: uint32 = 0xB2D05E00
+                    print(u)
+                }
+                """;
+
+            const string expectedLines = "hello\n42\nTrue\nA\n3000000000";
+
+            string refOut = CompileAndRunReference(scratch.Path, "print_ref", printSource, []).Replace("\r\n", "\n", StringComparison.Ordinal);
+            Assert.Equal(expectedLines, refOut);
+
+            string x64Exe = CompileNative(scratch.Path, "print_x64", printSource);
+            RunResult x64Run = RunExecutable(x64Exe, []);
+            Assert.Equal(0, x64Run.ExitCode);
+            Assert.Equal(expectedLines, x64Run.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+            Assert.Equal(string.Empty, x64Run.StandardError.Trim());
+
+            string srcPath = Path.Combine(scratch.Path, "print_targets.prl");
+            File.WriteAllText(srcPath, printSource);
+
+            string mipsElfPath = Path.Combine(scratch.Path, "print_mips.o");
+            RunResult mipsRun = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "-o", mipsElfPath, "--run"]);
+            Assert.True(mipsRun.Succeeded, mipsRun.Describe());
+            Assert.True(File.Exists(mipsElfPath));
+            string[] mipsOutLines = mipsRun.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim().Split('\n');
+            Assert.Equal(8, mipsOutLines.Length);
+            Assert.Equal("hello", mipsOutLines[2]);
+            Assert.Equal("42", mipsOutLines[3]);
+            Assert.Equal("True", mipsOutLines[4]);
+            Assert.Equal("A", mipsOutLines[5]);
+            Assert.Equal("3000000000", mipsOutLines[6]);
+
+            string coffPath = Path.Combine(scratch.Path, "print_x64.obj");
+            RunResult coffBuild = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "-o", coffPath]);
+            Assert.True(coffBuild.Succeeded, coffBuild.Describe());
+            Assert.True(File.Exists(coffPath));
+
+            string elf64Path = Path.Combine(scratch.Path, "print_x64.o");
+            RunResult elf64Build = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64-linux", "-o", elf64Path]);
+            Assert.True(elf64Build.Succeeded, elf64Build.Describe());
+            Assert.True(File.Exists(elf64Path));
+
+            const string badAritySource = """
+                import "io"
+
+                func main()
+                {
+                    print()
+                }
+                """;
+            const string expectedArityMsg = "codegen error: builtin 'print' expects 1 argument, got 0";
+            AssertBuildRejectedExactSingleLine(scratch.Path, "print_arity_x64", badAritySource, expectedArityMsg);
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "print_arity_mips", badAritySource, expectedArityMsg);
+        }
+
         #endregion
 
         #region Private Methods
@@ -2105,6 +2395,76 @@ namespace ProLang.Tests.Compiler
             };
 
             return ExecuteProcess(startInfo, executablePath);
+        }
+
+        private static (RunResult Result, long PeakWorkingSetBytes) RunExecutableWithPeakWorkingSet(string executablePath, string[] arguments)
+        {
+            ProcessStartInfo startInfo = new ProcessStartInfo
+            {
+                FileName = executablePath,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = Path.GetDirectoryName(executablePath)!,
+            };
+            foreach (string arg in arguments)
+            {
+                startInfo.ArgumentList.Add(arg);
+            }
+
+            using Process process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException($"Failed to start '{executablePath}'.");
+
+            StringBuilder stdout = new StringBuilder();
+            StringBuilder stderr = new StringBuilder();
+            process.OutputDataReceived += (_, e) => { if (e.Data is not null) { stdout.AppendLine(e.Data); } };
+            process.ErrorDataReceived += (_, e) => { if (e.Data is not null) { stderr.AppendLine(e.Data); } };
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            process.StandardInput.Close();
+
+            long peakWs = 0L;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(60);
+            while (!process.HasExited && DateTime.UtcNow < deadline)
+            {
+                try
+                {
+                    process.Refresh();
+                    if (process.PeakWorkingSet64 > peakWs)
+                    {
+                        peakWs = process.PeakWorkingSet64;
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    break;
+                }
+
+                Thread.Sleep(10);
+            }
+
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                return (new RunResult(-1, stdout.ToString(), stderr.ToString(), TimedOut: true), peakWs);
+            }
+
+            try
+            {
+                process.Refresh();
+                if (process.PeakWorkingSet64 > peakWs)
+                {
+                    peakWs = process.PeakWorkingSet64;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            process.WaitForExit();
+            return (new RunResult(process.ExitCode, stdout.ToString(), stderr.ToString(), TimedOut: false), peakWs);
         }
 
         #endregion

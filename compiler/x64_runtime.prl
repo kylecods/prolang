@@ -298,13 +298,15 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
         out.entry_offset = code->len()
         let s0: int = sc_rt_begin_fn(out, "_start")
         x64_sub_ri32(code, X64Reg.RSP, 40) // 8 align + 32 shadow
-        // Record stack top and user-globals range in `.data` for GC root scanning
+        // Record stack top, user-globals range, and initial GC threshold (8 MB) in `.data`
         sc_rt_lea_data(out, X64Reg.R8, 0)
         x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_STACK_TOP, X64Reg.RSP)
         sc_rt_lea_data(out, X64Reg.RAX, ScX64RtDataOff.RT_DATA_RESERVED)
         x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_GLOBALS_START, X64Reg.RAX)
         sc_rt_lea_data(out, X64Reg.RAX, rt.globals_end_off)
         x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_GLOBALS_END, X64Reg.RAX)
+        x64_mov_ri32(code, X64Reg.RAX, 8388608)
+        x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_THRESHOLD, X64Reg.RAX)
         if (has_globals)
         {
             sc_rt_call(out, "__prl_init_globals")
@@ -337,12 +339,17 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     // 2a2. __prl_alloc_ex(rcx = byte_size, rdx = flags) : rax = zeroed 16B-aligned pointer
     //      Fast path: leaf bump allocation inside 4 MB VirtualAlloc chunk (OS-zeroed pages),
     //      writing 16-byte GC header and setting granule start bit in chunk's 32 KB bitmap.
+    //      Slow path: triggers conservative mark-and-sweep GC at RT_GC_THRESHOLD, reuses
+    //      segregated free lists (__prl_gc_freelist_alloc), or allocates a fresh 4 MB chunk.
     let f_alloc_ex: int = sc_rt_begin_fn(out, "__prl_alloc_ex")
     let lbl_alloc_fail: int = sc_rt_new_lbl(labels)
     let lbl_min_ok: int = sc_rt_new_lbl(labels)
     let lbl_bump_retry: int = sc_rt_new_lbl(labels)
+    let lbl_alloc_slow: int = sc_rt_new_lbl(labels)
+    let lbl_slow_skip_gc: int = sc_rt_new_lbl(labels)
     let lbl_new_chunk: int = sc_rt_new_lbl(labels)
     let lbl_large_alloc: int = sc_rt_new_lbl(labels)
+    let lbl_lg_skip_gc: int = sc_rt_new_lbl(labels)
     let lbl_nc_min_ok: int = sc_rt_new_lbl(labels)
     let lbl_nc_max_ok: int = sc_rt_new_lbl(labels)
     let lbl_lg_min_ok: int = sc_rt_new_lbl(labels)
@@ -362,17 +369,49 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_cmp_ri32(code, X64Reg.RCX, ScX64HeapConst.LARGE_THRESHOLD)
     sc_rt_jcc(out, X64Cc.G, lbl_large_alloc)
 
+    // Opt-in scoped region fast path (when RT_REGION_HEAD != 0 && depth > 0)
+    sc_rt_lea_data(out, X64Reg.R8, 0)
+    let lbl_no_region: int = sc_rt_new_lbl(labels)
+    x64_mov_rm64(code, X64Reg.R11, X64Reg.R8, ScX64RtDataOff.RT_REGION_HEAD)
+    x64_test_rr(code, X64Reg.R11, X64Reg.R11)
+    sc_rt_jcc(out, X64Cc.E, lbl_no_region)
+    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R11, 0)   // depth
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.E, lbl_no_region)
+    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R11, 8)   // cur
+    x64_mov_rr(code, X64Reg.R10, X64Reg.RAX)
+    x64_add_rr(code, X64Reg.R10, X64Reg.RCX)        // next = cur + total
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.R11, 16)   // end
+    x64_cmp_rr(code, X64Reg.R10, X64Reg.R9)
+    sc_rt_jcc(out, X64Cc.A, lbl_no_region)          // fallback to GC heap if region slab full
+    x64_mov_mr64(code, X64Reg.R11, 8, X64Reg.R10)   // commit region cur
+    x64_add_rr(code, X64Reg.RAX, X64Reg.R11)        // hdr = slab + old_cur
+    x64_mov_rr(code, X64Reg.R9, X64Reg.RCX)
+    x64_or_rr(code, X64Reg.R9, X64Reg.RDX)
+    x64_mov_mr64(code, X64Reg.RAX, 0, X64Reg.R9)
+    x64_xor_rr(code, X64Reg.R9, X64Reg.R9)
+    x64_mov_mr64(code, X64Reg.RAX, 8, X64Reg.R9)
+    x64_add_ri32(code, X64Reg.RAX, ScX64HeapConst.OBJ_HDR_SIZE)
+    x64_ret(code)
+
+    sc_rt_bind_lbl(out, labels, lbl_no_region)
+    // Check GC allocation threshold before leaf bump fast path
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC)
+    x64_mov_rm64(code, X64Reg.R10, X64Reg.R8, ScX64RtDataOff.RT_GC_THRESHOLD)
+    x64_cmp_rr(code, X64Reg.R9, X64Reg.R10)
+    sc_rt_jcc(out, X64Cc.AE, lbl_alloc_slow)
+
     // Leaf bump fast path
     sc_rt_bind_lbl(out, labels, lbl_bump_retry)
     sc_rt_lea_data(out, X64Reg.R8, 0)
     x64_mov_rm64(code, X64Reg.RAX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_CUR)
     x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.E, lbl_new_chunk)
+    sc_rt_jcc(out, X64Cc.E, lbl_alloc_slow)
     x64_mov_rr(code, X64Reg.R10, X64Reg.RAX)
     x64_add_rr(code, X64Reg.R10, X64Reg.RCX)
     x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_END)
     x64_cmp_rr(code, X64Reg.R10, X64Reg.R9)
-    sc_rt_jcc(out, X64Cc.A, lbl_new_chunk)
+    sc_rt_jcc(out, X64Cc.A, lbl_alloc_slow)
 
     // Commit bump pointer, chunk.bump_end, object header, bytes_alloc, and granule start bit
     x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_CUR, X64Reg.R10)
@@ -404,13 +443,54 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_add_ri32(code, X64Reg.RAX, ScX64HeapConst.OBJ_HDR_SIZE)
     x64_ret(code)
 
-    // Slow path: allocate a fresh 4 MB chunk via VirtualAlloc
-    sc_rt_bind_lbl(out, labels, lbl_new_chunk)
+    // Slow path: GC collect if threshold reached -> segregated free list -> bump retry -> new 4 MB chunk
+    sc_rt_bind_lbl(out, labels, lbl_alloc_slow)
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
     x64_sub_ri32(code, X64Reg.RSP, 64)
     x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)  // save total
     x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX) // save flags
+
+    sc_rt_lea_data(out, X64Reg.R8, 0)
+    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD)
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.E, lbl_new_chunk)
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC)
+    x64_mov_rm64(code, X64Reg.R10, X64Reg.R8, ScX64RtDataOff.RT_GC_THRESHOLD)
+    x64_cmp_rr(code, X64Reg.R9, X64Reg.R10)
+    sc_rt_jcc(out, X64Cc.B, lbl_slow_skip_gc)
+    sc_rt_call(out, "__prl_gc_collect")
+
+    sc_rt_bind_lbl(out, labels, lbl_slow_skip_gc)
+    // Try segregated free list first
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16)
+    sc_rt_call(out, "__prl_gc_freelist_alloc")
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    let lbl_slow_fl_miss: int = sc_rt_new_lbl(labels)
+    sc_rt_jcc(out, X64Cc.E, lbl_slow_fl_miss)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+
+    sc_rt_bind_lbl(out, labels, lbl_slow_fl_miss)
+    // Retry active chunk bump if room remains (e.g. GC triggered before active chunk filled)
+    sc_rt_lea_data(out, X64Reg.R8, 0)
+    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_CUR)
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.E, lbl_new_chunk)
+    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
+    x64_add_rr(code, X64Reg.RAX, X64Reg.RCX)
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_END)
+    x64_cmp_rr(code, X64Reg.RAX, X64Reg.R9)
+    sc_rt_jcc(out, X64Cc.A, lbl_new_chunk)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    sc_rt_jmp(out, lbl_bump_retry)
+
+    // Allocate a fresh 4 MB chunk via VirtualAlloc
+    sc_rt_bind_lbl(out, labels, lbl_new_chunk)
     x64_xor_rr(code, X64Reg.RCX, X64Reg.RCX)        // lpAddress = NULL
     x64_mov_ri32(code, X64Reg.RDX, ScX64HeapConst.CHUNK_SIZE)
     x64_mov_ri32(code, X64Reg.R8, 0x3000)           // MEM_COMMIT | MEM_RESERVE
@@ -464,7 +544,19 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_sub_ri32(code, X64Reg.RSP, 64)
     x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)  // total
     x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX) // flags
-    x64_mov_rr(code, X64Reg.RDX, X64Reg.RCX)
+    // Trigger GC before allocating a new large chunk if bytes_alloc + total >= threshold
+    sc_rt_lea_data(out, X64Reg.R8, 0)
+    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD)
+    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+    sc_rt_jcc(out, X64Cc.E, lbl_lg_skip_gc)
+    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC)
+    x64_add_rr(code, X64Reg.R9, X64Reg.RCX)
+    x64_mov_rm64(code, X64Reg.R10, X64Reg.R8, ScX64RtDataOff.RT_GC_THRESHOLD)
+    x64_cmp_rr(code, X64Reg.R9, X64Reg.R10)
+    sc_rt_jcc(out, X64Cc.B, lbl_lg_skip_gc)
+    sc_rt_call(out, "__prl_gc_collect")
+    sc_rt_bind_lbl(out, labels, lbl_lg_skip_gc)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)  // total
     x64_add_ri32(code, X64Reg.RDX, ScX64HeapConst.CHUNK_HDR_SIZE + 65535)
     x64_and_ri32(code, X64Reg.RDX, -65536)          // chunk_sz (64 KB aligned)
     x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.RDX)

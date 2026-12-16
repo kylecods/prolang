@@ -102,6 +102,11 @@ namespace ProLang.CodeGen.DotNet.Intrinsics
             [BuiltInFunctions.WriteFile] = Intrinsic.Call("System.IO.File", "WriteAllText", "System.String", "System.String"),
             [BuiltInFunctions.WriteFileBytes] = Intrinsic.Call(RuntimeLibrary.FileOps, "WriteBytes", "System.String", "ProLang.Runtime.Slice`1<System.Byte>"),
 
+            // ── Memory & opt-in regions ──────────────────────────────────────────────────────
+            [BuiltInFunctions.GcCollect] = Intrinsic.Call(RuntimeLibrary.MemoryOps, "GcCollect"),
+            [BuiltInFunctions.RegionBegin] = Intrinsic.Call(RuntimeLibrary.MemoryOps, "RegionBegin"),
+            [BuiltInFunctions.RegionEnd] = Intrinsic.Call(RuntimeLibrary.MemoryOps, "RegionEnd", "System.Int32"),
+
             // ── Threading ────────────────────────────────────────────────────────────────────
             [BuiltInFunctions.ThreadSleep] = Intrinsic.Call("System.Threading.Thread", "Sleep", "System.Int32"),
             [BuiltInFunctions.TimeMillis] = Intrinsic.Call(RuntimeLibrary.TimeOps, "Millis"),

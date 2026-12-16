@@ -60,33 +60,55 @@ is nothing to infer — write the type.
 Comparing a value type against `null` is an error rather than a constant `false`, on the grounds that
 it is always a mistake.
 
-## Lifetime: the backends genuinely differ
+## Lifetime: the backends differ
 
 This is the part to read before writing an allocation-heavy program.
 
-| | `--emit-msil` (.NET) | `--emit-c` / `--emit-psp` |
-|---|---|---|
-| where a class lives | the CLR heap | the runtime arena, `native/prl_memory.h` |
-| reclaimed? | **yes**, by the tracing GC | **no**, never |
+| | `--emit-msil` (.NET) | `prolangc --target x86_64` (native Windows PE) | `--emit-c` / `--emit-psp` |
+|---|---|---|---|
+| where a `struct` lives | stack / inline value | stack / inline value (hidden `sret` for large returns) | stack / inline value |
+| where a `class` / slice / string lives | the CLR heap | chunked `VirtualAlloc` bump heap + segregated free lists | the runtime arena, `native/prl_memory.h` |
+| reclaimed automatically? | **yes**, by the CLR tracing GC | **yes**, by the non-moving conservative mark-and-sweep GC | **no**, never |
+| opt-in scoped regions (`import "memory"`) | logical depth counter (CLR GC manages objects) | 4 MB linear scratch slab, O(1) bulk rewind on `region_end` | not yet wired |
 
-On .NET a class that becomes unreachable is collected, and a program may allocate indefinitely. On
-the C and PSP backends every allocation comes from one process-lifetime bump arena and nothing is
+### .NET (`--emit-msil`)
+
+On .NET a class, string, or slice that becomes unreachable is collected by the CLR GC, and a program
+may allocate indefinitely.
+
+### Native x86-64 (`prolangc --target x86_64`)
+
+The native x86-64 runtime (`compiler/x64_runtime.prl` and `compiler/x64_gc.prl`) combines three layers:
+
+1. **Allocate less by default.** Value `struct` literals stay on the stack (with hidden `sret`
+   returns and inline small copies), and primitive-element slices and strings are flagged `ATOMIC`
+   (pointer-free) so the collector skips scanning their payloads.
+2. **Chunked bump allocation + non-moving conservative mark-and-sweep GC.** Small allocations
+   (`<= 512 KB`) bump-allocate out of 4 MB `VirtualAlloc` chunks with 16-byte object headers and a
+   32 KB per-chunk granule start bitmap (enabling O(1) interior-pointer lookup for strings and
+   sub-slices). Allocations larger than 512 KB get dedicated 64 KB-aligned chunks. When bytes
+   allocated since the last cycle reach the adaptive threshold (`max(8 MB, 2 * live_bytes)`), the
+   collector spills callee-saved registers onto the stack, conservatively scans the stack, user
+   globals, and any active region slab, drains an 8,192-entry mark stack (with full-heap overflow
+   rescan fallback), coalesces dead blocks onto 16 segregated free lists, and returns completely
+   empty normal chunks and dead large chunks to the OS via `VirtualFree`.
+3. **Opt-in scoped bump regions (`import "memory"`).** Per-frame hot paths that want zero GC
+   pressure can wrap temporary work in `let m: int = region_begin()` ... `region_end(m)`. While a
+   region is open, small allocations bump directly out of a lazily allocated 4 MB linear scratch
+   slab (falling back to the GC heap if the slab fills), and `region_end(m)` rewinds and zeroes the
+   rewound slice in bulk. **Safety rule:** never let a reference allocated inside a region escape
+   past its matching `region_end(m)`; use normal GC allocation for anything that outlives the scope.
+   Calling `gc_collect()` triggers an explicit collection cycle on both native x86-64 and .NET.
+
+### C and PSP (`--emit-c` / `--emit-psp`)
+
+On the C and PSP backends every allocation comes from one process-lifetime bump arena and nothing is
 ever freed — `Arena_Pop_To` exists in `native/arena.h` and has no callers.
 
-So the same source, with the same semantics, has different memory behaviour per target. A loop
-allocating per iteration is fine under `--emit-msil` and will exhaust the arena under `--emit-c`.
-Nothing in the type system expresses this.
-
-Note that this is not new with classes. Every `new array`, every string concatenation, every
-`substring` and every file read already allocates from that arena and already never frees. Classes
-raise the rate; they did not introduce the model.
-
-When the arena runs out, the program aborts with a message naming the limit rather than returning
+When that arena runs out, the program aborts with a message naming the limit rather than returning
 null and crashing later somewhere unrelated. `DEFAULT_RESERVE` in `native/arena.h` sets the size:
-16MB on desktop, 4MB on the PSP, whose whole heap is 8MB.
-
-If a native program needs reclamation, the mechanism to build on is `Arena_Pop_To` — scoped regions
-or a per-frame reset — not a collector.
+16MB on desktop, 4MB on the PSP, whose whole heap is 8MB. On the PSP (8 MB total heap, 32-bit
+addresses), scoped arena resets remain the planned reclamation path rather than a collector.
 
 ## What a class costs
 

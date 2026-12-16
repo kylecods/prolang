@@ -19,6 +19,7 @@ import "x64/enc"
 import "token.prl"
 import "ast.prl"
 import "x64_runtime.prl"
+import "x64_gc.prl"
 
 struct ScX64Local
 {
@@ -226,6 +227,24 @@ imp ScX64Codegen
 
     func emit_call_func(self: ScX64Codegen, name: string)
     {
+        if (self.emit_mode == ScX64EmitMode.MODE_OBJ)
+        {
+            if (name.length() >= 6)
+            {
+                if (name.substring(0, 6) == "__prl_")
+                {
+                    let imp_id: int = self.extern_func_to_imp->get_or(name, 0 - 1)
+                    if (imp_id < 0)
+                    {
+                        imp_id = self->add_import("prolang_rt", name, name)
+                        self.extern_func_to_imp->set(name, imp_id)
+                    }
+                    let off_ext: int = x64_call_rel32(self.out.code, 0)
+                    self.out.patches->push(ScX64Patch { code_offset: off_ext, kind: ScX64PatchKind.PATCH_EXT_CALL, label_id: 0 - 1, target_name: name, index: imp_id })
+                    return
+                }
+            }
+        }
         let off: int = x64_call_rel32(self.out.code, 0)
         self.out.patches->push(ScX64Patch { code_offset: off, kind: ScX64PatchKind.PATCH_CALL, label_id: 0 - 1, target_name: name, index: 0 })
     }
@@ -488,6 +507,7 @@ imp ScX64Codegen
     {
         let st: ScStructDecl = self.prog.structs->get(sidx)
         let off: int = 0
+        let max_align: int = 1
         let i: int = 0
         while (i < st.fields->len())
         {
@@ -498,6 +518,7 @@ imp ScX64Codegen
             {
                 let align: int = fsz
                 if (align > 8) { align = 8 }
+                if (align > max_align) { max_align = align }
                 if (align > 1)
                 {
                     let rem: int = off % align
@@ -506,6 +527,11 @@ imp ScX64Codegen
             }
             off = off + fsz
             i = i + 1
+        }
+        if (!st.is_packed && max_align > 1)
+        {
+            let tail_rem: int = off % max_align
+            if (tail_rem != 0) { off = off + (max_align - tail_rem) }
         }
         if (off < 8) { return 8 }
         return off
@@ -822,7 +848,8 @@ imp ScX64Codegen
             let bi: int = sc_lookup_builtin(nm)
             if (bi == ScBuiltinKind.BI_STRING || bi == ScBuiltinKind.BI_READ_FILE) { return self.ty_str }
             if (bi == ScBuiltinKind.BI_FILE_EXISTS || bi == ScBuiltinKind.BI_PROLANG_EQUALS || bi == ScBuiltinKind.BI_CONSOLE_KEY_AVAILABLE) { return self.ty_bool }
-            if (bi == ScBuiltinKind.BI_PROLANG_HASH || bi == ScBuiltinKind.BI_CONSOLE_READ_KEY) { return self.ty_int }
+            if (bi == ScBuiltinKind.BI_PROLANG_HASH || bi == ScBuiltinKind.BI_CONSOLE_READ_KEY || bi == ScBuiltinKind.BI_REGION_BEGIN) { return self.ty_int }
+            if (bi == ScBuiltinKind.BI_GC_COLLECT || bi == ScBuiltinKind.BI_REGION_END) { return self.ty_void }
             if (bi == ScBuiltinKind.BI_READ_FILE_BYTES)
             {
                 return self.prog->add_type(ScTypeNode {
@@ -1484,6 +1511,7 @@ imp ScX64Codegen
         if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
         {
             sc_x64_emit_win64_runtime(self.out, self.labels, rt, true, main_takes_args, has_globals)
+            sc_x64_emit_win64_gc(self.out, self.labels, rt)
         }
 
         // Emit __prl_init_globals() when top-level globals exist
@@ -4250,12 +4278,19 @@ imp ScX64Codegen
         let bi: int = sc_lookup_builtin(name)
 
         // 1. Native print(x)
-        if (bi == ScBuiltinKind.BI_PRINT && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_PRINT)
         {
+            if (args->len() != 1)
+            {
+                self.out.errors->push("builtin 'print' expects 1 argument, got " + string(args->len()))
+                return
+            }
             let aty: int = self->infer_expr_type(args->get(0))
             let ak: int = self.prog.types->get(aty).kind
+            let arg0_reg: int = X64Reg.RCX
+            if (self.abi == ScX64Abi.ABI_SYSV) { arg0_reg = X64Reg.RDI }
             self->emit_expr(args->get(0))
-            x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+            x64_mov_rr(self.out.code, arg0_reg, X64Reg.RAX)
             if (ak == ScTypeKind.TY_STRING)
             {
                 self->emit_call_func("__prl_print_str")
@@ -4263,19 +4298,25 @@ imp ScX64Codegen
             else if (ak == ScTypeKind.TY_BOOL)
             {
                 self->emit_call_func("__prl_bool_to_str")
-                x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+                x64_mov_rr(self.out.code, arg0_reg, X64Reg.RAX)
+                self->emit_call_func("__prl_print_str")
+            }
+            else if (ak == ScTypeKind.TY_CHAR)
+            {
+                self->emit_call_func("__prl_char_to_str")
+                x64_mov_rr(self.out.code, arg0_reg, X64Reg.RAX)
                 self->emit_call_func("__prl_print_str")
             }
             else if (ak == ScTypeKind.TY_UINT32)
             {
                 self->emit_call_func("__prl_u32_to_str")
-                x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+                x64_mov_rr(self.out.code, arg0_reg, X64Reg.RAX)
                 self->emit_call_func("__prl_print_str")
             }
             else if (ak == ScTypeKind.TY_UINT64)
             {
                 self->emit_call_func("__prl_u64_to_str")
-                x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+                x64_mov_rr(self.out.code, arg0_reg, X64Reg.RAX)
                 self->emit_call_func("__prl_print_str")
             }
             else
@@ -4286,16 +4327,23 @@ imp ScX64Codegen
         }
 
         // 2. Native string(x)
-        if (bi == ScBuiltinKind.BI_STRING && args->len() == 1)
+        if (bi == ScBuiltinKind.BI_STRING)
         {
+            if (args->len() != 1)
+            {
+                self.out.errors->push("builtin 'string' expects 1 argument, got " + string(args->len()))
+                return
+            }
             let aty: int = self->infer_expr_type(args->get(0))
             let ak: int = self.prog.types->get(aty).kind
+            let arg0_reg: int = X64Reg.RCX
+            if (self.abi == ScX64Abi.ABI_SYSV) { arg0_reg = X64Reg.RDI }
             self->emit_expr(args->get(0))
             if (ak == ScTypeKind.TY_STRING)
             {
                 return
             }
-            x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
+            x64_mov_rr(self.out.code, arg0_reg, X64Reg.RAX)
             if (ak == ScTypeKind.TY_BOOL) { self->emit_call_func("__prl_bool_to_str") }
             else if (ak == ScTypeKind.TY_CHAR) { self->emit_call_func("__prl_char_to_str") }
             else if (ak == ScTypeKind.TY_UINT32) { self->emit_call_func("__prl_u32_to_str") }
@@ -4355,6 +4403,42 @@ imp ScX64Codegen
             self->emit_expr(args->get(0))
             x64_mov_rr(self.out.code, X64Reg.RCX, X64Reg.RAX)
             self->emit_call_func("__prl_thread_sleep")
+            return
+        }
+
+        // 2c. Native Memory & Opt-In Scoped Region builtins (gc_collect, region_begin, region_end)
+        if (bi == ScBuiltinKind.BI_GC_COLLECT)
+        {
+            if (args->len() != 0)
+            {
+                self.out.errors->push("builtin 'gc_collect' expects 0 arguments, got " + string(args->len()))
+                return
+            }
+            self->emit_call_func("__prl_gc_collect")
+            return
+        }
+        if (bi == ScBuiltinKind.BI_REGION_BEGIN)
+        {
+            if (args->len() != 0)
+            {
+                self.out.errors->push("builtin 'region_begin' expects 0 arguments, got " + string(args->len()))
+                return
+            }
+            self->emit_call_func("__prl_region_begin")
+            return
+        }
+        if (bi == ScBuiltinKind.BI_REGION_END)
+        {
+            if (args->len() != 1)
+            {
+                self.out.errors->push("builtin 'region_end' expects 1 argument, got " + string(args->len()))
+                return
+            }
+            let arg0_reg: int = X64Reg.RCX
+            if (self.abi == ScX64Abi.ABI_SYSV) { arg0_reg = X64Reg.RDI }
+            self->emit_expr(args->get(0))
+            x64_mov_rr(self.out.code, arg0_reg, X64Reg.RAX)
+            self->emit_call_func("__prl_region_end")
             return
         }
 

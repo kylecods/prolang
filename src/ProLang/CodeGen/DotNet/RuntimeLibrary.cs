@@ -40,6 +40,9 @@ namespace ProLang.CodeGen.DotNet
         /// <summary>Metadata full name of the numeric operations type.</summary>
         public const string MathOps = "ProLang.Runtime.MathOps";
 
+        /// <summary>Metadata full name of the memory/region operations type backing <c>import "memory"</c>.</summary>
+        public const string MemoryOps = "ProLang.Runtime.MemoryOps";
+
         /// <summary>Metadata full name of the output-buffering type.</summary>
         public const string Output = "ProLang.Runtime.Output";
 
