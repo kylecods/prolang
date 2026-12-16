@@ -158,7 +158,7 @@ namespace ProLang.CodeGen.DotNet
                 return cached;
             }
 
-            TypeDefinition typeDefinition = type.Resolve();
+            TypeDefinition typeDefinition = FindTypeDefinition(type.GetElementType().FullName) ?? type.Resolve();
             MethodDefinition methodDefinition = typeDefinition.Methods.First(
                 m => m.Name == methodName && m.Parameters.Count == parameterCount);
 

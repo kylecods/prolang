@@ -1,0 +1,1299 @@
+/*
+ * Self-hosted ProLang Stage-1 Compiler — Parser (`compiler/parser.prl`).
+ *
+ * Parses ProLang source (attributes, generics, fixed arrays/slices, raw pointers,
+ * extern functions, structs, control flow, inline asm, expressions) into `ScProgram`.
+ */
+
+import "collections/list"
+import "token.prl"
+import "ast.prl"
+
+class ScParser
+{
+    tokens: List<ScToken>;
+    pos: int;
+    prog: ScProgram;
+    depth: int;
+    depth_exceeded: bool;
+}
+
+imp ScParser
+{
+    func new(tokens: List<ScToken>) : ScParser
+    {
+        return ScParser {
+            tokens: tokens,
+            pos: 0,
+            prog: ScProgram->new(),
+            depth: 0,
+            depth_exceeded: false
+        }
+    }
+
+    func into(prog: ScProgram, tokens: List<ScToken>) : ScParser
+    {
+        return ScParser {
+            tokens: tokens,
+            pos: 0,
+            prog: prog,
+            depth: 0,
+            depth_exceeded: false
+        }
+    }
+
+    func report_error(self: ScParser, msg: string)
+    {
+        if (!self.depth_exceeded)
+        {
+            self.prog.errors->push(msg)
+        }
+    }
+
+    func trigger_depth_exceeded(self: ScParser)
+    {
+        if (!self.depth_exceeded)
+        {
+            self.depth_exceeded = true
+            self.prog.errors->push("line " + string(self->cur().line) + ": maximum nesting depth exceeded")
+            self.pos = self.tokens->len() - 1
+        }
+    }
+
+    func trigger_elif_limit_exceeded(self: ScParser)
+    {
+        if (!self.depth_exceeded)
+        {
+            self.depth_exceeded = true
+            self.prog.errors->push("line " + string(self->cur().line) + ": too many 'else if' arms (limit 4096)")
+            self.pos = self.tokens->len() - 1
+        }
+    }
+
+    func enter_depth(self: ScParser) : bool
+    {
+        self.depth = self.depth + 1
+        if (self.depth > 256)
+        {
+            self->trigger_depth_exceeded()
+            return false
+        }
+        return true
+    }
+
+    func leave_depth(self: ScParser)
+    {
+        self.depth = self.depth - 1
+    }
+
+    func peek(self: ScParser, offset: int) : ScToken
+    {
+        let idx: int = self.pos + offset
+        if (idx >= self.tokens->len())
+        {
+            return self.tokens->get(self.tokens->len() - 1)
+        }
+        return self.tokens->get(idx)
+    }
+
+    func cur(self: ScParser) : ScToken
+    {
+        return self->peek(0)
+    }
+
+    func advance(self: ScParser) : ScToken
+    {
+        let tok: ScToken = self->cur()
+        if (self.pos + 1 < self.tokens->len())
+        {
+            self.pos = self.pos + 1
+        }
+        return tok
+    }
+
+    func match_tok(self: ScParser, kind: int) : bool
+    {
+        if (self->cur().kind == kind)
+        {
+            self->advance()
+            return true
+        }
+        return false
+    }
+
+    func expect(self: ScParser, kind: int, expected_desc: string) : ScToken
+    {
+        let tok: ScToken = self->cur()
+        if (tok.kind == kind)
+        {
+            return self->advance()
+        }
+        self->report_error("line " + string(tok.line) + ": expected " + expected_desc + ", got '" + tok.text + "'")
+        return tok
+    }
+
+    // ── Attributes: @[name] or @[name(k = v, ...)] ────────────────────────────
+
+    func parse_attributes(self: ScParser) : List<ScAttr>
+    {
+        let attrs: List<ScAttr> = List<ScAttr>->new()
+        while (self->cur().kind == TokKind.AT_LBRACKET)
+        {
+            self->advance() // @[
+            while (self->cur().kind != TokKind.RBRACKET && self->cur().kind != TokKind.EOF)
+            {
+                let name_tok: ScToken = self->cur()
+                if (name_tok.kind == TokKind.IDENT || name_tok.kind == TokKind.KW_EXTERN)
+                {
+                    self->advance()
+                }
+                else
+                {
+                    name_tok = self->expect(TokKind.IDENT, "attribute name")
+                }
+                let str1: string = ""
+                let str2: string = ""
+                let u32v: uint32 = 0
+
+                if (self->match_tok(TokKind.LPAREN))
+                {
+                    let arg_idx: int = 0
+                    while (self->cur().kind != TokKind.RPAREN && self->cur().kind != TokKind.EOF)
+                    {
+                        let arg_key: string = ""
+                        if (self->cur().kind == TokKind.IDENT && self->peek(1).kind == TokKind.EQ)
+                        {
+                            arg_key = self->advance().text
+                            self->advance() // =
+                        }
+
+                        let val_tok: ScToken = self->advance()
+                        if (val_tok.kind == TokKind.STR_LIT)
+                        {
+                            if (arg_key == "lib" || arg_key == "module" || (arg_key == "" && arg_idx == 0))
+                            {
+                                str1 = val_tok.text
+                            }
+                            else if (arg_key == "symbol" || arg_key == "abi" || (arg_key == "" && arg_idx == 1))
+                            {
+                                str2 = val_tok.text
+                            }
+                        }
+                        else if (val_tok.kind == TokKind.INT_LIT)
+                        {
+                            u32v = val_tok.int_val
+                        }
+
+                        arg_idx = arg_idx + 1
+                        if (!self->match_tok(TokKind.COMMA))
+                        {
+                            break
+                        }
+                    }
+                    self->expect(TokKind.RPAREN, "')'")
+                }
+
+                attrs->push(ScAttr { name: name_tok.text, str_arg1: str1, str_arg2: str2, u32_arg: u32v })
+                if (!self->match_tok(TokKind.COMMA))
+                {
+                    break
+                }
+            }
+            self->expect(TokKind.RBRACKET, "']'")
+        }
+        return attrs
+    }
+
+    // ── Types: int, uint32, bool, [T; N], [T], mut [T], *T, *mut T, Box<T> ────
+
+    func parse_type(self: ScParser) : int
+    {
+        if (!self->enter_depth())
+        {
+            self->leave_depth()
+            return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_INT, name: "int", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+        }
+        let res: int = self->parse_type_inner()
+        self->leave_depth()
+        return res
+    }
+
+    func parse_type_inner(self: ScParser) : int
+    {
+        // *T or *mut T
+        if (self->match_tok(TokKind.STAR))
+        {
+            let is_mut: bool = self->match_tok(TokKind.KW_MUT)
+            let elem: int = self->parse_type()
+            return self.prog->add_type(ScTypeNode {
+                kind: ScTypeKind.TY_POINTER, name: "", elem_type: elem, fixed_len: 0, is_mut: is_mut, type_arg: 0 - 1, type_arg2: 0 - 1
+            })
+        }
+
+        // mut [T]
+        if (self->match_tok(TokKind.KW_MUT))
+        {
+            self->expect(TokKind.LBRACKET, "'[' after 'mut'")
+            let elem: int = self->parse_type()
+            self->expect(TokKind.RBRACKET, "']'")
+            return self.prog->add_type(ScTypeNode {
+                kind: ScTypeKind.TY_SLICE, name: "", elem_type: elem, fixed_len: 0, is_mut: true, type_arg: 0 - 1, type_arg2: 0 - 1
+            })
+        }
+
+        // [T] or [T; N]
+        if (self->match_tok(TokKind.LBRACKET))
+        {
+            let elem: int = self->parse_type()
+            if (self->match_tok(TokKind.SEMI))
+            {
+                let len_tok: ScToken = self->expect(TokKind.INT_LIT, "fixed array length")
+                self->expect(TokKind.RBRACKET, "']'")
+                let flen: int = len_tok.int_val
+                return self.prog->add_type(ScTypeNode {
+                    kind: ScTypeKind.TY_FIXED_ARRAY, name: "", elem_type: elem, fixed_len: flen, is_mut: true, type_arg: 0 - 1, type_arg2: 0 - 1
+                })
+            }
+            self->expect(TokKind.RBRACKET, "']'")
+            return self.prog->add_type(ScTypeNode {
+                kind: ScTypeKind.TY_SLICE, name: "", elem_type: elem, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
+            })
+        }
+
+        let name_tok: ScToken = self->expect(TokKind.IDENT, "type name")
+        let nm: string = name_tok.text
+        if (nm == "void") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_VOID, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "int" || nm == "int32") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_INT, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "uint32") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_UINT32, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "bool") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_BOOL, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "int8") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_INT8, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "uint8") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_UINT8, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "int16") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_INT16, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "uint16") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_UINT16, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "int64") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_INT64, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "uint64") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_UINT64, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "string") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_STRING, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+        if (nm == "char") { return self.prog->add_type(ScTypeNode { kind: ScTypeKind.TY_CHAR, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 }) }
+
+        let targ: int = 0 - 1
+        let targ2: int = 0 - 1
+        if (self->match_tok(TokKind.LT))
+        {
+            targ = self->parse_type()
+            if (self->match_tok(TokKind.COMMA))
+            {
+                targ2 = self->parse_type()
+            }
+            self->expect(TokKind.GT, "'>'")
+        }
+        return self.prog->add_type(ScTypeNode {
+            kind: ScTypeKind.TY_NAMED, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: targ, type_arg2: targ2
+        })
+    }
+
+    // ── Top-level declarations ────────────────────────────────────────────────
+
+    func parse_program(self: ScParser) : ScProgram
+    {
+        while (self->cur().kind != TokKind.EOF && !self.depth_exceeded)
+        {
+            if (self->cur().kind == TokKind.KW_IMPORT)
+            {
+                self->advance()
+                let imp_tok: ScToken = self->advance()
+                if (imp_tok.kind == TokKind.STR_LIT)
+                {
+                    self.prog.imports->push(imp_tok.text)
+                }
+                continue
+            }
+
+            let attrs: List<ScAttr> = self->parse_attributes()
+            let tok: ScToken = self->cur()
+
+            if (tok.kind == TokKind.KW_ENUM)
+            {
+                self->parse_enum()
+            }
+            else if (tok.kind == TokKind.KW_GLOBAL)
+            {
+                self->parse_global()
+            }
+            else if (tok.kind == TokKind.KW_STRUCT || tok.kind == TokKind.KW_CLASS)
+            {
+                self->parse_struct(attrs)
+            }
+            else if (tok.kind == TokKind.KW_IMP)
+            {
+                self->parse_imp()
+            }
+            else if (tok.kind == TokKind.KW_EXTERN || tok.kind == TokKind.KW_FUNC)
+            {
+                self->parse_func_owned(attrs, "", "", "")
+            }
+            else
+            {
+                self->report_error("line " + string(tok.line) + ": unexpected top-level token '" + tok.text + "'")
+                self->advance()
+            }
+        }
+        return self.prog
+    }
+
+    func parse_global(self: ScParser)
+    {
+        let gline: int = self->expect(TokKind.KW_GLOBAL, "'global'").line
+        let gname: string = self->expect(TokKind.IDENT, "global name").text
+        let gtype: int = 0 - 1
+        if (self->match_tok(TokKind.COLON))
+        {
+            gtype = self->parse_type()
+        }
+        self->expect(TokKind.EQ, "'='")
+        let init_e: int = self->parse_expr()
+        self->match_tok(TokKind.SEMI)
+        if (self.prog->find_global(gname) >= 0)
+        {
+            self->report_error("line " + string(gline) + ": duplicate global '" + gname + "'")
+            return
+        }
+        self.prog.globals->push(ScGlobalDecl { name: gname, type_idx: gtype, init_expr: init_e })
+    }
+
+    func parse_enum(self: ScParser)
+    {
+        let eline: int = self->expect(TokKind.KW_ENUM, "'enum'").line
+        let name: string = self->expect(TokKind.IDENT, "enum name").text
+        self->expect(TokKind.LBRACE, "'{'")
+        let items: List<ScEnumItem> = List<ScEnumItem>->new()
+        let next_val: int = 0
+        while (self->cur().kind != TokKind.RBRACE && self->cur().kind != TokKind.EOF)
+        {
+            let iname: string = self->expect(TokKind.IDENT, "enum variant").text
+            let val: int = next_val
+            if (self->match_tok(TokKind.EQ))
+            {
+                let neg: bool = self->match_tok(TokKind.MINUS)
+                let vtok: ScToken = self->expect(TokKind.INT_LIT, "enum value")
+                let iv: int = vtok.int_val
+                if (neg) { val = 0 - iv }
+                else { val = iv }
+            }
+            items->push(ScEnumItem { name: iname, value: val })
+            next_val = val + 1
+            self->match_tok(TokKind.COMMA)
+        }
+        self->expect(TokKind.RBRACE, "'}'")
+        if (self.prog->find_enum(name) >= 0)
+        {
+            self->report_error("line " + string(eline) + ": duplicate enum '" + name + "'")
+            return
+        }
+        self.prog.enums->push(ScEnumDecl { name: name, items: items })
+    }
+
+    func parse_imp(self: ScParser)
+    {
+        self->expect(TokKind.KW_IMP, "'imp'")
+        let tp1: string = ""
+        let tp2: string = ""
+        if (self->match_tok(TokKind.LT))
+        {
+            tp1 = self->expect(TokKind.IDENT, "imp type parameter").text
+            if (self->match_tok(TokKind.COMMA))
+            {
+                tp2 = self->expect(TokKind.IDENT, "second imp type parameter").text
+            }
+            self->expect(TokKind.GT, "'>'")
+        }
+        let owner: string = self->expect(TokKind.IDENT, "imp target type").text
+        if (self->match_tok(TokKind.LT))
+        {
+            let depth: int = 1
+            while (depth > 0 && self->cur().kind != TokKind.EOF)
+            {
+                if (self->cur().kind == TokKind.LT) { depth = depth + 1 }
+                else if (self->cur().kind == TokKind.GT) { depth = depth - 1 }
+                self->advance()
+            }
+        }
+        self->expect(TokKind.LBRACE, "'{'")
+        while (self->cur().kind != TokKind.RBRACE && self->cur().kind != TokKind.EOF)
+        {
+            let mattrs: List<ScAttr> = self->parse_attributes()
+            self->parse_func_owned(mattrs, owner, tp1, tp2)
+        }
+        self->expect(TokKind.RBRACE, "'}'")
+    }
+
+    func parse_struct(self: ScParser, attrs: List<ScAttr>)
+    {
+        let stok: ScToken = self->advance()
+        let is_class: bool = stok.kind == TokKind.KW_CLASS
+        let sline: int = stok.line
+        let name: string = self->expect(TokKind.IDENT, "struct name").text
+        let tparam: string = ""
+        let tparam2: string = ""
+        if (self->match_tok(TokKind.LT))
+        {
+            tparam = self->expect(TokKind.IDENT, "type parameter").text
+            if (self->match_tok(TokKind.COMMA))
+            {
+                tparam2 = self->expect(TokKind.IDENT, "second type parameter").text
+            }
+            self->expect(TokKind.GT, "'>'")
+        }
+
+        let is_packed: bool = false
+        let ai: int = 0
+        while (ai < attrs->len())
+        {
+            if (attrs->get(ai).name == "packed")
+            {
+                is_packed = true
+            }
+            ai = ai + 1
+        }
+
+        self->expect(TokKind.LBRACE, "'{'")
+        let fields: List<ScFieldDecl> = List<ScFieldDecl>->new()
+        while (self->cur().kind != TokKind.RBRACE && self->cur().kind != TokKind.EOF)
+        {
+            let fname: string = self->expect(TokKind.IDENT, "field name").text
+            self->expect(TokKind.COLON, "':'")
+            let ftype: int = self->parse_type()
+            self->match_tok(TokKind.SEMI)
+            self->match_tok(TokKind.COMMA)
+            fields->push(ScFieldDecl { name: fname, type_idx: ftype })
+        }
+        self->expect(TokKind.RBRACE, "'}'")
+
+        if (self.prog->find_struct(name) >= 0)
+        {
+            self->report_error("line " + string(sline) + ": duplicate struct/class '" + name + "'")
+            return
+        }
+        self.prog.structs->push(ScStructDecl {
+            name: name, is_packed: is_packed, is_class: is_class, type_param: tparam, type_param2: tparam2, fields: fields, attrs: attrs
+        })
+    }
+
+    func parse_func_owned(self: ScParser, attrs: List<ScAttr>, owner: string, owner_tp1: string, owner_tp2: string)
+    {
+        let is_extern: bool = self->match_tok(TokKind.KW_EXTERN)
+        let fline: int = self->expect(TokKind.KW_FUNC, "'func'").line
+        let raw_name: string = self->expect(TokKind.IDENT, "function name").text
+        let name: string = raw_name
+        if (owner != "")
+        {
+            name = owner + "__" + raw_name
+        }
+
+        let tparam: string = owner_tp1
+        let tparam2: string = owner_tp2
+        if (self->match_tok(TokKind.LT))
+        {
+            tparam = self->expect(TokKind.IDENT, "type parameter").text
+            if (self->match_tok(TokKind.COMMA))
+            {
+                tparam2 = self->expect(TokKind.IDENT, "second type parameter").text
+            }
+            self->expect(TokKind.GT, "'>'")
+        }
+
+        self->expect(TokKind.LPAREN, "'('")
+        let params: List<ScParam> = List<ScParam>->new()
+        while (self->cur().kind != TokKind.RPAREN && self->cur().kind != TokKind.EOF)
+        {
+            let pname: string = self->expect(TokKind.IDENT, "parameter name").text
+            self->expect(TokKind.COLON, "':'")
+            let ptype: int = self->parse_type()
+            params->push(ScParam { name: pname, type_idx: ptype })
+            if (!self->match_tok(TokKind.COMMA))
+            {
+                break
+            }
+        }
+        self->expect(TokKind.RPAREN, "')'")
+
+        let ret_type: int = self.prog->add_type(ScTypeNode {
+            kind: ScTypeKind.TY_VOID, name: "void", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
+        })
+        if (self->match_tok(TokKind.COLON))
+        {
+            ret_type = self->parse_type()
+        }
+
+        let body: int = 0 - 1
+        if (is_extern)
+        {
+            self->match_tok(TokKind.SEMI)
+        }
+        else
+        {
+            body = self->parse_block()
+        }
+
+        if (self.prog->find_func(name) >= 0)
+        {
+            self->report_error("line " + string(fline) + ": duplicate function '" + name + "'")
+            return
+        }
+        self.prog.funcs->push(ScFuncDecl {
+            name: name, owner_type: owner, is_extern: is_extern, type_param: tparam, type_param2: tparam2,
+            params: params, ret_type: ret_type, body_stmt: body, attrs: attrs
+        })
+    }
+
+    // ── Statements ────────────────────────────────────────────────────────────
+
+    func parse_block_body(self: ScParser) : int
+    {
+        self->expect(TokKind.LBRACE, "'{'")
+        let stmts: List<int> = List<int>->new()
+        while (self->cur().kind != TokKind.RBRACE && self->cur().kind != TokKind.EOF && !self.depth_exceeded)
+        {
+            stmts->push(self->parse_stmt())
+        }
+        self->expect(TokKind.RBRACE, "'}'")
+        let list_id: int = self.prog->add_stmt_list(stmts)
+        return self.prog->add_stmt(ScStmtNode {
+            kind: ScStmtKind.ST_BLOCK, text: "", type_idx: 0 - 1, expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: list_id
+        })
+    }
+
+    func parse_block(self: ScParser) : int
+    {
+        if (!self->enter_depth())
+        {
+            self->leave_depth()
+            let empty_stmts: List<int> = List<int>->new()
+            let empty_lid: int = self.prog->add_stmt_list(empty_stmts)
+            return self.prog->add_stmt(ScStmtNode {
+                kind: ScStmtKind.ST_BLOCK, text: "", type_idx: 0 - 1, expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: empty_lid
+            })
+        }
+        let res: int = self->parse_block_body()
+        self->leave_depth()
+        return res
+    }
+
+    func parse_stmt(self: ScParser) : int
+    {
+        if (!self->enter_depth())
+        {
+            self->leave_depth()
+            let empty_stmts: List<int> = List<int>->new()
+            let empty_lid: int = self.prog->add_stmt_list(empty_stmts)
+            return self.prog->add_stmt(ScStmtNode {
+                kind: ScStmtKind.ST_BLOCK, text: "", type_idx: 0 - 1, expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: empty_lid
+            })
+        }
+        let res: int = self->parse_stmt_inner()
+        self->leave_depth()
+        return res
+    }
+
+    func parse_stmt_inner(self: ScParser) : int
+    {
+        let k: int = self->cur().kind
+
+        if (k == TokKind.LBRACE)
+        {
+            return self->parse_block_body()
+        }
+
+        if (k == TokKind.KW_LET)
+        {
+            self->advance()
+            let vname: string = self->expect(TokKind.IDENT, "variable name").text
+            let vtype: int = 0 - 1
+            if (self->match_tok(TokKind.COLON))
+            {
+                vtype = self->parse_type()
+            }
+            self->expect(TokKind.EQ, "'='")
+            let init_expr: int = self->parse_expr()
+            self->match_tok(TokKind.SEMI)
+            return self.prog->add_stmt(ScStmtNode {
+                kind: ScStmtKind.ST_LET, text: vname, type_idx: vtype, expr1: init_expr, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+            })
+        }
+
+        if (k == TokKind.KW_IF || k == TokKind.KW_ELIF)
+        {
+            self->advance()
+            self->expect(TokKind.LPAREN, "'('")
+            let first_cond: int = self->parse_expr()
+            self->expect(TokKind.RPAREN, "')'")
+            let first_body: int = self->parse_block_body()
+
+            let conds: List<int> = List<int>->new()
+            let bodies: List<int> = List<int>->new()
+            conds->push(first_cond)
+            bodies->push(first_body)
+            let final_else: int = 0 - 1
+
+            while (!self.depth_exceeded)
+            {
+                if (self->cur().kind == TokKind.KW_ELIF)
+                {
+                    if (conds->len() >= 4096)
+                    {
+                        self->trigger_elif_limit_exceeded()
+                        break
+                    }
+                    self->advance()
+                    self->expect(TokKind.LPAREN, "'('")
+                    let c: int = self->parse_expr()
+                    self->expect(TokKind.RPAREN, "')'")
+                    let b: int = self->parse_block_body()
+                    conds->push(c)
+                    bodies->push(b)
+                }
+                else if (self->match_tok(TokKind.KW_ELSE))
+                {
+                    if (self->cur().kind == TokKind.KW_IF)
+                    {
+                        if (conds->len() >= 4096)
+                        {
+                            self->trigger_elif_limit_exceeded()
+                            break
+                        }
+                        self->advance()
+                        self->expect(TokKind.LPAREN, "'('")
+                        let c: int = self->parse_expr()
+                        self->expect(TokKind.RPAREN, "')'")
+                        let b: int = self->parse_block_body()
+                        conds->push(c)
+                        bodies->push(b)
+                    }
+                    else
+                    {
+                        final_else = self->parse_block_body()
+                        break
+                    }
+                }
+                else
+                {
+                    break
+                }
+            }
+
+            let cur_else: int = final_else
+            let ai: int = conds->len() - 1
+            while (ai >= 0)
+            {
+                cur_else = self.prog->add_stmt(ScStmtNode {
+                    kind: ScStmtKind.ST_IF, text: "", type_idx: 0 - 1,
+                    expr1: conds->get(ai), expr2: 0 - 1,
+                    body1: bodies->get(ai), body2: cur_else, list_idx: 0 - 1
+                })
+                ai = ai - 1
+            }
+            return cur_else
+        }
+
+        if (k == TokKind.KW_WHILE)
+        {
+            self->advance()
+            self->expect(TokKind.LPAREN, "'('")
+            let cond: int = self->parse_expr()
+            self->expect(TokKind.RPAREN, "')'")
+            let body: int = self->parse_block_body()
+            return self.prog->add_stmt(ScStmtNode {
+                kind: ScStmtKind.ST_WHILE, text: "", type_idx: 0 - 1, expr1: cond, expr2: 0 - 1, body1: body, body2: 0 - 1, list_idx: 0 - 1
+            })
+        }
+
+        if (k == TokKind.KW_FOR)
+        {
+            self->advance()
+            self->expect(TokKind.LPAREN, "'('")
+            self->expect(TokKind.KW_LET, "'let'")
+            let var_name: string = self->expect(TokKind.IDENT, "loop variable").text
+            self->expect(TokKind.EQ, "'='")
+            let start_e: int = self->parse_expr()
+            self->expect(TokKind.KW_TO, "'to'")
+            let end_e: int = self->parse_expr()
+            self->expect(TokKind.RPAREN, "')'")
+            let body: int = self->parse_block_body()
+            return self.prog->add_stmt(ScStmtNode {
+                kind: ScStmtKind.ST_FOR, text: var_name, type_idx: 0 - 1, expr1: start_e, expr2: end_e, body1: body, body2: 0 - 1, list_idx: 0 - 1
+            })
+        }
+
+        if (k == TokKind.KW_RETURN)
+        {
+            let ret_line: int = self->advance().line
+            let val: int = 0 - 1
+            if (self->cur().kind != TokKind.RBRACE && self->cur().kind != TokKind.EOF
+                && self->cur().kind != TokKind.SEMI && self->cur().line == ret_line)
+            {
+                val = self->parse_expr()
+            }
+            self->match_tok(TokKind.SEMI)
+            return self.prog->add_stmt(ScStmtNode {
+                kind: ScStmtKind.ST_RETURN, text: "", type_idx: 0 - 1, expr1: val, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+            })
+        }
+
+        if (k == TokKind.KW_BREAK)
+        {
+            self->advance()
+            self->match_tok(TokKind.SEMI)
+            return self.prog->add_stmt(ScStmtNode {
+                kind: ScStmtKind.ST_BREAK, text: "", type_idx: 0 - 1, expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+            })
+        }
+
+        if (k == TokKind.KW_CONTINUE)
+        {
+            self->advance()
+            self->match_tok(TokKind.SEMI)
+            return self.prog->add_stmt(ScStmtNode {
+                kind: ScStmtKind.ST_CONTINUE, text: "", type_idx: 0 - 1, expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+            })
+        }
+
+        if (k == TokKind.KW_ASM)
+        {
+            self->advance()
+            let lines: List<string> = List<string>->new()
+            let close_kind: int = TokKind.RBRACE
+            if (self->match_tok(TokKind.LPAREN))
+            {
+                close_kind = TokKind.RPAREN
+            }
+            else
+            {
+                self->expect(TokKind.LBRACE, "'{' or '(' after 'asm'")
+            }
+
+            while (self->cur().kind != close_kind && self->cur().kind != TokKind.EOF)
+            {
+                let ins_tok: ScToken = self->expect(TokKind.STR_LIT, "assembly string")
+                lines->push(ins_tok.text)
+                self->match_tok(TokKind.COMMA)
+                self->match_tok(TokKind.SEMI)
+            }
+            self->expect(close_kind, "closing asm delimiter")
+            self->match_tok(TokKind.SEMI)
+            let list_id: int = self.prog->add_str_list(lines)
+            return self.prog->add_stmt(ScStmtNode {
+                kind: ScStmtKind.ST_ASM, text: "", type_idx: 0 - 1, expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: list_id
+            })
+        }
+
+        let expr: int = self->parse_expr()
+        self->match_tok(TokKind.SEMI)
+        return self.prog->add_stmt(ScStmtNode {
+            kind: ScStmtKind.ST_EXPR, text: "", type_idx: 0 - 1, expr1: expr, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+        })
+    }
+
+    // ── Expressions (precedence climbing) ─────────────────────────────────────
+
+    func parse_expr(self: ScParser) : int
+    {
+        return self->parse_assign()
+    }
+
+    func parse_assign(self: ScParser) : int
+    {
+        let lhs: int = self->parse_binary(0)
+        let k: int = self->cur().kind
+        if (k == TokKind.EQ || k == TokKind.PLUSEQ || k == TokKind.MINUSEQ)
+        {
+            let op_tok: ScToken = self->advance()
+            if (!self->enter_depth())
+            {
+                self->leave_depth()
+                return lhs
+            }
+            let rhs: int = self->parse_assign()
+            self->leave_depth()
+            let lhs_node: ScExprNode = self.prog.exprs->get(lhs)
+
+            if (lhs_node.kind == ScExprKind.EX_IDENT)
+            {
+                return self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_ASSIGN, op: k, u32_val: 0, text: lhs_node.text,
+                    lhs: lhs, rhs: rhs, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                })
+            }
+            if (lhs_node.kind == ScExprKind.EX_INDEX)
+            {
+                return self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_INDEX_ASSIGN, op: k, u32_val: 0, text: "",
+                    lhs: lhs_node.lhs, rhs: lhs_node.rhs, extra: rhs, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                })
+            }
+            if (lhs_node.kind == ScExprKind.EX_FIELD || lhs_node.kind == ScExprKind.EX_LEN)
+            {
+                return self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_FIELD_ASSIGN, op: k, u32_val: 0, text: lhs_node.text,
+                    lhs: lhs_node.lhs, rhs: rhs, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                })
+            }
+            if (lhs_node.kind == ScExprKind.EX_DEREF)
+            {
+                return self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_DEREF_ASSIGN, op: k, u32_val: 0, text: "",
+                    lhs: lhs_node.lhs, rhs: rhs, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                })
+            }
+            self->report_error("line " + string(op_tok.line) + ": invalid assignment target")
+        }
+        return lhs
+    }
+
+    func bin_prec(self: ScParser, kind: int) : int
+    {
+        if (kind == TokKind.OROR) { return 1 }
+        if (kind == TokKind.ANDAND) { return 2 }
+        if (kind == TokKind.PIPE) { return 3 }
+        if (kind == TokKind.CARET) { return 4 }
+        if (kind == TokKind.AMP) { return 5 }
+        if (kind == TokKind.EQEQ || kind == TokKind.NEQ || kind == TokKind.LT || kind == TokKind.LE || kind == TokKind.GT || kind == TokKind.GE) { return 6 }
+        if (kind == TokKind.SHL || kind == TokKind.SHR) { return 7 }
+        if (kind == TokKind.PLUS || kind == TokKind.MINUS) { return 8 }
+        if (kind == TokKind.STAR || kind == TokKind.SLASH || kind == TokKind.PERCENT) { return 9 }
+        return 0
+    }
+
+    func unary_prec(self: ScParser, kind: int) : int
+    {
+        if (kind == TokKind.PLUS || kind == TokKind.MINUS || kind == TokKind.BANG) { return 6 }
+        return 0
+    }
+
+    func parse_binary(self: ScParser, parent_prec: int) : int
+    {
+        if (!self->enter_depth())
+        {
+            self->leave_depth()
+            return self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_INT, op: 0, u32_val: 0, text: "0",
+                lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
+        let res: int = self->parse_binary_inner(parent_prec)
+        self->leave_depth()
+        return res
+    }
+
+    func parse_binary_inner(self: ScParser, parent_prec: int) : int
+    {
+        let left: int = 0 - 1
+        let k: int = self->cur().kind
+
+        if (k == TokKind.AMP && 10 >= parent_prec)
+        {
+            self->advance()
+            let is_mut: bool = self->match_tok(TokKind.KW_MUT)
+            let operand: int = self->parse_binary(10)
+            left = self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_ADDR_OF, op: 0, u32_val: 0, text: "",
+                lhs: operand, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: is_mut, list_idx: 0 - 1
+            })
+        }
+        else if (k == TokKind.STAR && 10 >= parent_prec)
+        {
+            self->advance()
+            let operand: int = self->parse_binary(10)
+            left = self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_DEREF, op: 0, u32_val: 0, text: "",
+                lhs: operand, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
+        else
+        {
+            let uprec: int = self->unary_prec(k)
+            if (uprec != 0 && uprec >= parent_prec)
+            {
+                self->advance()
+                let operand: int = self->parse_binary(uprec)
+                left = self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_UNARY, op: k, u32_val: 0, text: "",
+                    lhs: operand, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                })
+            }
+            else
+            {
+                left = self->parse_postfix()
+            }
+        }
+
+        while (true)
+        {
+            if (self->cur().kind == TokKind.KW_AS)
+            {
+                self->advance()
+                let target_ty: int = self->parse_type()
+                left = self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_CAST, op: 0, u32_val: 0, text: "",
+                    lhs: left, rhs: 0 - 1, extra: 0 - 1, type_idx: target_ty, is_mut: false, list_idx: 0 - 1
+                })
+            }
+            else
+            {
+                let op_kind: int = self->cur().kind
+                let prec: int = self->bin_prec(op_kind)
+                if (prec == 0 || prec <= parent_prec)
+                {
+                    break
+                }
+                self->advance()
+                let right: int = self->parse_binary(prec)
+                left = self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_BINARY, op: op_kind, u32_val: 0, text: "",
+                    lhs: left, rhs: right, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                })
+            }
+        }
+        return left
+    }
+
+    func parse_postfix(self: ScParser) : int
+    {
+        let expr: int = self->parse_primary()
+        while (true)
+        {
+            if (self->match_tok(TokKind.DOTSTAR))
+            {
+                expr = self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_DEREF, op: 0, u32_val: 0, text: "",
+                    lhs: expr, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                })
+                continue
+            }
+            if (self->match_tok(TokKind.DOT))
+            {
+                let fname: string = self->expect(TokKind.IDENT, "field name").text
+                if (self->match_tok(TokKind.LPAREN))
+                {
+                    let dargs: List<int> = List<int>->new()
+                    while (self->cur().kind != TokKind.RPAREN && self->cur().kind != TokKind.EOF)
+                    {
+                        dargs->push(self->parse_expr())
+                        if (!self->match_tok(TokKind.COMMA)) { break }
+                    }
+                    self->expect(TokKind.RPAREN, "')'")
+                    let dlid: int = self.prog->add_expr_list(dargs)
+                    expr = self.prog->add_expr(ScExprNode {
+                        kind: ScExprKind.EX_DOT_CALL, op: 0, u32_val: 0, text: fname,
+                        lhs: expr, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: dlid
+                    })
+                }
+                else if (fname == "len")
+                {
+                    expr = self.prog->add_expr(ScExprNode {
+                        kind: ScExprKind.EX_LEN, op: 0, u32_val: 0, text: "len",
+                        lhs: expr, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                }
+                else
+                {
+                    expr = self.prog->add_expr(ScExprNode {
+                        kind: ScExprKind.EX_FIELD, op: 0, u32_val: 0, text: fname,
+                        lhs: expr, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                }
+                continue
+            }
+            if (self->match_tok(TokKind.ARROW))
+            {
+                let mname: string = self->expect(TokKind.IDENT, "method name").text
+                self->expect(TokKind.LPAREN, "'('")
+                let margs: List<int> = List<int>->new()
+                while (self->cur().kind != TokKind.RPAREN && self->cur().kind != TokKind.EOF)
+                {
+                    margs->push(self->parse_expr())
+                    if (!self->match_tok(TokKind.COMMA)) { break }
+                }
+                self->expect(TokKind.RPAREN, "')'")
+                let mlid: int = self.prog->add_expr_list(margs)
+                expr = self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_METHOD_CALL, op: 0, u32_val: 0, text: mname,
+                    lhs: expr, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: mlid
+                })
+                continue
+            }
+            if (self->match_tok(TokKind.LBRACKET))
+            {
+                if (self->match_tok(TokKind.DOTDOT))
+                {
+                    let end_e: int = 0 - 1
+                    if (self->cur().kind != TokKind.RBRACKET)
+                    {
+                        end_e = self->parse_expr()
+                    }
+                    self->expect(TokKind.RBRACKET, "']'")
+                    expr = self.prog->add_expr(ScExprNode {
+                        kind: ScExprKind.EX_SLICE, op: 0, u32_val: 0, text: "",
+                        lhs: expr, rhs: 0 - 1, extra: end_e, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                    continue
+                }
+                let idx_e: int = self->parse_expr()
+                if (self->match_tok(TokKind.DOTDOT))
+                {
+                    let end_e: int = 0 - 1
+                    if (self->cur().kind != TokKind.RBRACKET)
+                    {
+                        end_e = self->parse_expr()
+                    }
+                    self->expect(TokKind.RBRACKET, "']'")
+                    expr = self.prog->add_expr(ScExprNode {
+                        kind: ScExprKind.EX_SLICE, op: 0, u32_val: 0, text: "",
+                        lhs: expr, rhs: idx_e, extra: end_e, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                    continue
+                }
+                self->expect(TokKind.RBRACKET, "']'")
+                expr = self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_INDEX, op: 0, u32_val: 0, text: "",
+                    lhs: expr, rhs: idx_e, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                })
+                continue
+            }
+            break
+        }
+        return expr
+    }
+
+    func lookahead_is_generic_call_or_struct(self: ScParser) : bool
+    {
+        if (self->peek(1).kind != TokKind.LT)
+        {
+            return false
+        }
+        let depth: int = 0
+        let i: int = 1
+        while (self.pos + i < self.tokens->len())
+        {
+            let k: int = self->peek(i).kind
+            if (k == TokKind.LT) { depth = depth + 1 }
+            else if (k == TokKind.GT)
+            {
+                depth = depth - 1
+                if (depth == 0)
+                {
+                    let after: int = self->peek(i + 1).kind
+                    return after == TokKind.LPAREN || after == TokKind.LBRACE || after == TokKind.ARROW
+                }
+            }
+            else if (k == TokKind.SEMI || k == TokKind.RBRACE || k == TokKind.EOF)
+            {
+                return false
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    func parse_primary(self: ScParser) : int
+    {
+        let tok: ScToken = self->cur()
+
+        if (tok.kind == TokKind.INT_LIT)
+        {
+            self->advance()
+            return self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_INT, op: 0, u32_val: tok.int_val, text: tok.text,
+                lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
+        if (tok.kind == TokKind.STR_LIT)
+        {
+            self->advance()
+            return self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_STR, op: 0, u32_val: 0, text: tok.text,
+                lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
+        if (tok.kind == TokKind.CHAR_LIT)
+        {
+            self->advance()
+            return self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_CHAR, op: 0, u32_val: tok.int_val, text: tok.text,
+                lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
+        if (tok.kind == TokKind.KW_TRUE || tok.kind == TokKind.KW_FALSE)
+        {
+            self->advance()
+            let bv: uint32 = 0
+            if (tok.kind == TokKind.KW_TRUE) { bv = 1 }
+            return self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_BOOL, op: 0, u32_val: bv, text: tok.text,
+                lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
+        if (tok.kind == TokKind.KW_NULL)
+        {
+            self->advance()
+            return self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_NULL, op: 0, u32_val: 0, text: "null",
+                lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
+        if (tok.kind == TokKind.LPAREN)
+        {
+            self->advance()
+            let inner: int = self->parse_expr()
+            self->expect(TokKind.RPAREN, "')'")
+            return inner
+        }
+        // Array literal `[a, b, c]` or repeat `[v; N]`
+        if (tok.kind == TokKind.LBRACKET)
+        {
+            self->advance()
+            let elems: List<int> = List<int>->new()
+            if (self->cur().kind != TokKind.RBRACKET)
+            {
+                let first: int = self->parse_expr()
+                if (self->match_tok(TokKind.SEMI))
+                {
+                    let count_tok: ScToken = self->expect(TokKind.INT_LIT, "repeat count")
+                    self->expect(TokKind.RBRACKET, "']'")
+                    let cnt: int = count_tok.int_val
+                    return self.prog->add_expr(ScExprNode {
+                        kind: ScExprKind.EX_ARRAY_REPEAT, op: 0, u32_val: count_tok.int_val, text: "",
+                        lhs: first, rhs: 0 - 1, extra: cnt, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                }
+                elems->push(first)
+                while (self->match_tok(TokKind.COMMA))
+                {
+                    if (self->cur().kind == TokKind.RBRACKET) { break }
+                    elems->push(self->parse_expr())
+                }
+            }
+            self->expect(TokKind.RBRACKET, "']'")
+            let lid: int = self.prog->add_expr_list(elems)
+            return self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_ARRAY_LIT, op: 0, u32_val: 0, text: "",
+                lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: lid
+            })
+        }
+
+        if (tok.kind == TokKind.IDENT)
+        {
+            let is_gen: bool = self->lookahead_is_generic_call_or_struct()
+            let name: string = self->advance().text
+            let targ: int = 0 - 1
+            let targ2: int = 0 - 1
+            if (is_gen)
+            {
+                self->expect(TokKind.LT, "'<'")
+                targ = self->parse_type()
+                if (self->match_tok(TokKind.COMMA))
+                {
+                    targ2 = self->parse_type()
+                }
+                self->expect(TokKind.GT, "'>'")
+            }
+
+            // Generic static method call: Type<T>->method(args...) or Type<K, V>->method(args...)
+            if (is_gen)
+            {
+                if (self->match_tok(TokKind.ARROW))
+                {
+                    let sm_name: string = self->expect(TokKind.IDENT, "static method name").text
+                    self->expect(TokKind.LPAREN, "'('")
+                    let sargs: List<int> = List<int>->new()
+                    while (self->cur().kind != TokKind.RPAREN && self->cur().kind != TokKind.EOF)
+                    {
+                        sargs->push(self->parse_expr())
+                        if (!self->match_tok(TokKind.COMMA)) { break }
+                    }
+                    self->expect(TokKind.RPAREN, "')'")
+                    let slid: int = self.prog->add_expr_list(sargs)
+                    let recv_tid: int = self.prog->add_type(ScTypeNode {
+                        kind: ScTypeKind.TY_NAMED, name: name, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: targ, type_arg2: targ2
+                    })
+                    return self.prog->add_expr(ScExprNode {
+                        kind: ScExprKind.EX_STATIC_CALL, op: 0, u32_val: 0, text: sm_name,
+                        lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: recv_tid, is_mut: false, list_idx: slid
+                    })
+                }
+            }
+
+            // Function call: name(args...) or name<T>(args...)
+            if (self->match_tok(TokKind.LPAREN))
+            {
+                let args: List<int> = List<int>->new()
+                while (self->cur().kind != TokKind.RPAREN && self->cur().kind != TokKind.EOF)
+                {
+                    args->push(self->parse_expr())
+                    if (!self->match_tok(TokKind.COMMA)) { break }
+                }
+                self->expect(TokKind.RPAREN, "')'")
+                let lid: int = self.prog->add_expr_list(args)
+                return self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_CALL, op: 0, u32_val: 0, text: name,
+                    lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: targ, is_mut: false, list_idx: lid
+                })
+            }
+
+            // Struct/class literal: Name { field: val, ... } or Name<T> { ... }
+            let looks_like_struct_lit: bool = (self->cur().kind == TokKind.LBRACE)
+                && (is_gen || self.prog->find_struct(name) >= 0
+                    || self->peek(1).kind == TokKind.RBRACE
+                    || (self->peek(1).kind == TokKind.IDENT && self->peek(2).kind == TokKind.COLON))
+            if (looks_like_struct_lit)
+            {
+                self->advance()
+                let vals: List<int> = List<int>->new()
+                let fnames: List<string> = List<string>->new()
+                while (self->cur().kind != TokKind.RBRACE && self->cur().kind != TokKind.EOF)
+                {
+                    let fnm: string = self->expect(TokKind.IDENT, "field name").text
+                    self->expect(TokKind.COLON, "':'")
+                    fnames->push(fnm)
+                    vals->push(self->parse_expr())
+                    if (!self->match_tok(TokKind.COMMA)) { break }
+                }
+                self->expect(TokKind.RBRACE, "'}'")
+                let lid: int = self.prog->add_expr_list(vals)
+                let fn_lid: int = self.prog->add_str_list(fnames)
+                let st_tid: int = self.prog->add_type(ScTypeNode {
+                    kind: ScTypeKind.TY_NAMED, name: name, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: targ, type_arg2: targ2
+                })
+                return self.prog->add_expr(ScExprNode {
+                    kind: ScExprKind.EX_STRUCT_LIT, op: 0, u32_val: 0, text: name,
+                    lhs: 0 - 1, rhs: 0 - 1, extra: fn_lid, type_idx: st_tid, is_mut: false, list_idx: lid
+                })
+            }
+
+            return self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_IDENT, op: 0, u32_val: 0, text: name,
+                lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
+
+        self->report_error("line " + string(tok.line) + ": unexpected expression token '" + tok.text + "'")
+        self->advance()
+        return self.prog->add_expr(ScExprNode {
+            kind: ScExprKind.EX_INT, op: 0, u32_val: 0, text: "0",
+            lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+        })
+    }
+}
+
+func sc_parse(source: string) : ScProgram
+{
+    let prog: ScProgram = ScProgram->new()
+    let tokens: List<ScToken> = sc_lex_into(source, prog.errors)
+    let parser: ScParser = ScParser->into(prog, tokens)
+    return parser->parse_program()
+}
+
+func sc_parse_into(prog: ScProgram, source: string)
+{
+    let tokens: List<ScToken> = sc_lex_into(source, prog.errors)
+    let parser: ScParser = ScParser->into(prog, tokens)
+    parser->parse_program()
+}

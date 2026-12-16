@@ -54,6 +54,13 @@ namespace ProLang.Intermediate
                 case BoundNodeKind.ReturnStatement:
                     WriteReturnStatement((BoundReturnStatement)node, writer);
                     break;
+                case BoundNodeKind.AsmStatement:
+                    writer.WriteKeyword("asm ");
+                    writer.WritePunctuation("{ ");
+                    writer.WriteString(string.Join("; ", ((BoundAsmStatement)node).Instructions));
+                    writer.WritePunctuation(" }");
+                    writer.WriteLine();
+                    break;
                 case BoundNodeKind.ExpressionStatement:
                     WriteExpressionStatement((BoundExpressionStatement)node, writer);
                     break;
@@ -112,6 +119,61 @@ namespace ProLang.Intermediate
                 case BoundNodeKind.BoundArrayNewExpression:
                     writer.WritePunctuation($"array_new({((BoundArrayNewExpression)node).ElementType})");
                     break;
+                case BoundNodeKind.BoundSliceAllocExpression:
+                    writer.WritePunctuation($"slice_alloc<{((BoundSliceAllocExpression)node).ElementType}>(");
+                    ((BoundSliceAllocExpression)node).SizeExpression.WriteTo(writer);
+                    writer.WritePunctuation(")");
+                    break;
+                case BoundNodeKind.BoundArrayRepeatExpression:
+                    WriteArrayRepeatExpression((BoundArrayRepeatExpression)node, writer);
+                    break;
+                case BoundNodeKind.BoundSliceExpression:
+                    WriteSliceExpression((BoundSliceExpression)node, writer);
+                    break;
+                case BoundNodeKind.BoundLengthExpression:
+                    ((BoundLengthExpression)node).Target.WriteTo(writer);
+                    writer.WritePunctuation(".len");
+                    break;
+                case BoundNodeKind.BoundHashExpression:
+                    writer.WritePunctuation("prolang_hash(");
+                    ((BoundHashExpression)node).Operand.WriteTo(writer);
+                    writer.WritePunctuation(")");
+                    break;
+                case BoundNodeKind.BoundAddressOfExpression:
+                    BoundAddressOfExpression addrOf = (BoundAddressOfExpression)node;
+                    writer.WritePunctuation(addrOf.PointerType.IsMutable ? "&mut " : "&");
+                    addrOf.Operand.WriteTo(writer);
+                    break;
+                case BoundNodeKind.BoundDereferenceExpression:
+                    ((BoundDereferenceExpression)node).Operand.WriteTo(writer);
+                    writer.WritePunctuation(".*");
+                    break;
+                case BoundNodeKind.BoundDereferenceAssignmentExpression:
+                    BoundDereferenceAssignmentExpression derefAssign = (BoundDereferenceAssignmentExpression)node;
+                    derefAssign.Pointer.WriteTo(writer);
+                    writer.WritePunctuation(".* = ");
+                    derefAssign.Value.WriteTo(writer);
+                    break;
+                case BoundNodeKind.BoundPointerArithmeticExpression:
+                    BoundPointerArithmeticExpression ptrArith = (BoundPointerArithmeticExpression)node;
+                    ptrArith.Pointer.WriteTo(writer);
+                    writer.WritePunctuation(ptrArith.IsSubtract ? " - " : " + ");
+                    ptrArith.Offset.WriteTo(writer);
+                    break;
+                case BoundNodeKind.BoundAllegrexIntrinsicExpression:
+                    BoundAllegrexIntrinsicExpression allegrex = (BoundAllegrexIntrinsicExpression)node;
+                    writer.WriteIdentifier(allegrex.IntrinsicName);
+                    writer.WritePunctuation("(");
+                    for (int i = 0; i < allegrex.Arguments.Length; i++)
+                    {
+                        if (i > 0)
+                        {
+                            writer.WritePunctuation(", ");
+                        }
+                        allegrex.Arguments[i].WriteTo(writer);
+                    }
+                    writer.WritePunctuation(")");
+                    break;
                 default:
                     throw new Exception($"Unexpected node {node.Kind}");
             }
@@ -138,6 +200,25 @@ namespace ProLang.Intermediate
 
                 element.WriteTo(writer);
             }
+            writer.WritePunctuation("]");
+        }
+
+        private static void WriteArrayRepeatExpression(BoundArrayRepeatExpression node, IndentedTextWriter writer)
+        {
+            writer.WritePunctuation("[");
+            node.Value.WriteTo(writer);
+            writer.WritePunctuation("; ");
+            writer.WriteNumber(node.Count.ToString());
+            writer.WritePunctuation("]");
+        }
+
+        private static void WriteSliceExpression(BoundSliceExpression node, IndentedTextWriter writer)
+        {
+            node.Target.WriteTo(writer);
+            writer.WritePunctuation("[");
+            node.Start?.WriteTo(writer);
+            writer.WritePunctuation("..");
+            node.End?.WriteTo(writer);
             writer.WritePunctuation("]");
         }
 

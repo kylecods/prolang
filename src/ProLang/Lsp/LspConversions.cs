@@ -54,7 +54,8 @@ namespace ProLang.Lsp
         /// <summary>A symbol as Markdown: its signature in a ProLang fence, then its documentation.</summary>
         public static string ToMarkdown(Symbol symbol, string? extra = null)
         {
-            string markdown = $"```prolang\n{Signature(symbol)}\n```";
+            string prefix = FormatAttributes(symbol.Attributes);
+            string markdown = $"```prolang\n{prefix}{Signature(symbol)}\n```";
 
             if (!string.IsNullOrWhiteSpace(symbol.Documentation))
             {
@@ -107,6 +108,55 @@ namespace ProLang.Lsp
             SymbolKind.Field => SymbolKinds.Field,
             _ => SymbolKinds.Variable,
         };
+
+        #endregion
+
+        #region Private Methods
+
+        private static string FormatAttributeArgument(AttributeArgumentData argument)
+        {
+            string valueText = argument.Value switch
+            {
+                string s => $"\"{s}\"",
+                char c => $"'{c}'",
+                bool b => b ? "true" : "false",
+                _ => argument.Value.ToString() ?? string.Empty,
+            };
+
+            return argument.Name is null ? valueText : $"{argument.Name} = {valueText}";
+        }
+
+        private static string FormatAttributes(System.Collections.Immutable.ImmutableArray<AttributeData> attributes)
+        {
+            if (attributes.IsDefaultOrEmpty)
+            {
+                return string.Empty;
+            }
+
+            System.Text.StringBuilder builder = new System.Text.StringBuilder();
+            foreach (AttributeData attribute in attributes)
+            {
+                builder.Append("@[");
+                builder.Append(attribute.Name);
+                if (attribute.Arguments.Length > 0)
+                {
+                    builder.Append('(');
+                    for (int i = 0; i < attribute.Arguments.Length; i++)
+                    {
+                        if (i > 0)
+                        {
+                            builder.Append(", ");
+                        }
+
+                        builder.Append(FormatAttributeArgument(attribute.Arguments[i]));
+                    }
+                    builder.Append(')');
+                }
+                builder.Append("]\n");
+            }
+
+            return builder.ToString();
+        }
 
         #endregion
 

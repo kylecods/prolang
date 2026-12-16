@@ -87,6 +87,63 @@ namespace ProLang.Parse
             Report(location, message);
         }
 
+        public void ReportAttributeDuplicate(TextLocation location, string attributeName)
+        {
+            string message = $"Duplicate attribute '@[{attributeName}]' is not allowed on the same declaration.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeDuplicateNamedArgument(TextLocation location, string attributeName, string argumentName)
+        {
+            string message = $"Attribute '@[{attributeName}]' specifies named argument '{argumentName}' more than once.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeInvalidArgument(TextLocation location, string attributeName, string reason)
+        {
+            string message = $"Invalid argument for attribute '@[{attributeName}]': {reason}";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeInvalidTarget(TextLocation location, string attributeName, string targetKind)
+        {
+            string message = $"Attribute '@[{attributeName}]' is not valid on {targetKind}.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeMutuallyExclusive(TextLocation location, string attributeName, string conflictingAttributeName)
+        {
+            string message = $"Attribute '@[{attributeName}]' cannot be combined with '@[{conflictingAttributeName}]' on the same declaration.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeNotValidOnDeclaration(TextLocation location, string tokenText)
+        {
+            string description = string.IsNullOrWhiteSpace(tokenText) ? "end of file" : $"'{tokenText}'";
+            string message = $"Attribute list cannot precede {description}; expected a function, struct, class, enum, imp, or global declaration.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributePositionalAfterNamed(TextLocation location, string attributeName)
+        {
+            string message = $"Positional argument cannot follow a named argument in attribute '@[{attributeName}]'.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeRequiresConstantArgument(TextLocation location, string attributeName)
+        {
+            string message = $"Arguments to attribute '@[{attributeName}]' must be compile-time constant literals.";
+
+            Report(location, message);
+        }
+
         public void ReportBadCharacter(TextLocation location, char character)
         {
             string message = $"Bad character input: '{character}'";
@@ -125,6 +182,120 @@ namespace ProLang.Parse
             string message =
                 $"'{type}' is a value and can never be null, so comparing it with null is always "
                 + "the same answer. Only a class, 'any', or a .NET type can be null.";
+
+            Report(location, message);
+        }
+
+        public void ReportCannotInferEmptyArrayElementType(TextLocation location)
+        {
+            string message = "Cannot infer element type of empty array literal '[]'; specify an explicit type annotation.";
+
+            Report(location, message);
+        }
+
+        public void ReportCannotMutateReadOnlySlice(TextLocation location, TypeSymbol sliceType)
+        {
+            string message = $"Cannot assign to an element of read-only slice '{sliceType}'; use 'mut {sliceType}' for mutable access.";
+
+            Report(location, message);
+        }
+
+        public void ReportCannotSliceType(TextLocation location, TypeSymbol type)
+        {
+            string message = $"Cannot slice expression of type '{type}'; expected a fixed array '[T; N]', slice '[T]', or array.";
+
+            Report(location, message);
+        }
+
+        public void ReportFixedArrayLengthMismatch(TextLocation location, TypeSymbol expectedType, int expectedLength, int actualLength)
+        {
+            string message = $"Fixed array '{expectedType}' expects {expectedLength} element(s), but got {actualLength}.";
+
+            Report(location, message);
+        }
+
+        public void ReportFixedArrayLengthMustBeNonNegativeConstant(TextLocation location)
+        {
+            string message = "Fixed array length must be a non-negative compile-time integer constant.";
+
+            Report(location, message);
+        }
+
+        public void ReportCouldNotInferTypeArgument(TextLocation location, string functionName, string typeParameterName)
+        {
+            string message = $"Could not infer type argument '{typeParameterName}' for '{functionName}'; specify it explicitly.";
+
+            Report(location, message);
+        }
+
+        public void ReportGenericImpArityMismatch(TextLocation location, string typeName, int expected, int actual)
+        {
+            string message = expected == 0
+                ? $"Non-generic type '{typeName}' cannot have type parameters in an 'imp' block."
+                : $"'imp' block for generic type '{typeName}' must declare {expected} type parameter(s), got {actual}.";
+
+            Report(location, message);
+        }
+
+        public void ReportMissingEqualsHook(TextLocation location, TypeSymbol type)
+        {
+            string message = $"Type '{type}' does not implement 'func equals(self: {type}, other: {type}) : bool' required by 'prolang_equals'.";
+
+            Report(location, message);
+        }
+
+        public void ReportMissingHashHook(TextLocation location, TypeSymbol type)
+        {
+            string message = $"Type '{type}' does not implement 'func hash(self: {type}) : int' required by 'prolang_hash'.";
+
+            Report(location, message);
+        }
+
+        public void ReportUnsupportedHashOrEqualsType(TextLocation location, string intrinsicName, TypeSymbol type)
+        {
+            string message = $"Type '{type}' is not supported by '{intrinsicName}'.";
+
+            Report(location, message);
+        }
+
+        public void ReportCannotDereferenceType(TextLocation location, TypeSymbol type)
+        {
+            string message = $"Cannot dereference value of type '{type}'; expected a raw pointer '*T' or '*mut T'.";
+
+            Report(location, message);
+        }
+
+        public void ReportCannotTakeAddressOfExpression(TextLocation location)
+        {
+            string message = "Cannot take the address of this expression; expected a variable, field, or array/slice/pointer element.";
+
+            Report(location, message);
+        }
+
+        public void ReportCannotWriteThroughReadOnlyPointer(TextLocation location, TypeSymbol pointerType)
+        {
+            string message = $"Cannot write through read-only pointer '{pointerType}'; use '*mut {((PointerTypeSymbol)pointerType).ElementType}' for mutable access.";
+
+            Report(location, message);
+        }
+
+        public void ReportExternFunctionCannotBeGeneric(TextLocation location, string functionName)
+        {
+            string message = $"Extern function '{functionName}' cannot declare generic type parameters.";
+
+            Report(location, message);
+        }
+
+        public void ReportExternFunctionRequiresAttribute(TextLocation location, string functionName)
+        {
+            string message = $"Extern function '{functionName}' must carry either '@[extern(...)]' or '@[psp_import(...)]'.";
+
+            Report(location, message);
+        }
+
+        public void ReportUnsupportedAsmOnBackend(TextLocation location, string backendName)
+        {
+            string message = $"Inline 'asm' statements are not supported on the {backendName} backend.";
 
             Report(location, message);
         }
@@ -370,6 +541,13 @@ namespace ProLang.Parse
         public void ReportMainFunctionMustHaveCorrectSignature(TextLocation location)
         {
             string message = "<main> must return void and have either no parameters or a single parameter of type array<string>.";
+
+            Report(location, message);
+        }
+
+        public void ReportMaximumNestingDepthExceeded(TextLocation location, int limit)
+        {
+            string message = $"Maximum nesting depth exceeded (limit {limit}).";
 
             Report(location, message);
         }

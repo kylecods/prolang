@@ -31,7 +31,15 @@ namespace ProLang.Symbols
         public string DisplayName =>
             ContainingTypeName is null ? Name : $"{ContainingTypeName}->{SimpleName}";
 
+        public bool IsExtern { get; init; }
+
         public bool IsGeneric => TypeParameters.Length > 0;
+
+        /// <summary>
+        /// Number of leading entries in <see cref="TypeParameters"/> inherited from the enclosing generic
+        /// <c>imp Type&lt;...&gt;</c> block.
+        /// </summary>
+        public int ImpTypeParameterCount { get; init; }
 
         /// <summary>
         /// Whether the first parameter is <c>self</c>, making this callable on a value.
@@ -98,6 +106,9 @@ namespace ProLang.Symbols
 
             ImmutableArray<ParameterSymbol> concreteParams = Parameters.Select(p =>
                 new ParameterSymbol(p.Name, SubstituteType(p.Type, substitution), p.Ordinal, p.DefaultValue)
+                {
+                    Attributes = p.Attributes,
+                }
             ).ToImmutableArray();
 
             TypeSymbol concreteReturn = SubstituteType(Type, substitution);
@@ -112,6 +123,9 @@ namespace ProLang.Symbols
                 ContainingTypeName = ContainingTypeName,
                 SimpleName = SimpleName,
                 IsInstanceMethod = IsInstanceMethod,
+                IsExtern = IsExtern,
+                ImpTypeParameterCount = ImpTypeParameterCount,
+                Attributes = Attributes,
             };
 
             return instantiated;
@@ -133,6 +147,16 @@ namespace ProLang.Symbols
             {
                 TypeSymbol[] substitutedArgs = structSym.TypeArgs.Select(a => SubstituteType(a, substitution)).ToArray();
                 return structSym.OriginalGeneric.InstantiateGeneric(substitutedArgs);
+            }
+
+            if (type is FunctionTypeSymbol funcType)
+            {
+                ImmutableArray<TypeSymbol> paramTypes = funcType.ParameterTypes
+                    .Select(p => SubstituteType(p, substitution))
+                    .ToImmutableArray();
+                TypeSymbol retType = SubstituteType(funcType.ReturnType, substitution);
+
+                return new FunctionTypeSymbol(paramTypes, retType);
             }
 
             if (type.TypeArguments.Length > 0)

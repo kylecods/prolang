@@ -20,6 +20,8 @@ namespace ProLang.Syntax
 
         #region Properties
 
+        public ImmutableArray<AttributeListSyntax> AttributeLists { get; }
+
         public SyntaxToken Identifier { get; }
 
         public TypeClauseSyntax Type { get; }
@@ -30,8 +32,9 @@ namespace ProLang.Syntax
 
         #region Constructors
 
-        public FieldDeclarationSyntax(SyntaxTree syntaxTree, SyntaxToken identifier, TypeClauseSyntax type) : base(syntaxTree)
+        public FieldDeclarationSyntax(SyntaxTree syntaxTree, SyntaxToken identifier, TypeClauseSyntax type, ImmutableArray<AttributeListSyntax> attributeLists = default) : base(syntaxTree)
         {
+            AttributeLists = attributeLists.IsDefault ? ImmutableArray<AttributeListSyntax>.Empty : attributeLists;
             Identifier = identifier;
             Type = type;
         }

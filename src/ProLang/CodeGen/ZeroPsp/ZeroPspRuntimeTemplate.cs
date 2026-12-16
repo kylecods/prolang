@@ -271,6 +271,218 @@ namespace ProLang.CodeGen.ZeroPsp
                         return new T[size < 0 ? 0 : size];
                     }
 
+                    public static T[] CloneFixed<T>(T[]? source, int length)
+                    {
+                        T[] copy = new T[length];
+                        if (source is not null)
+                        {
+                            int count = source.Length < length ? source.Length : length;
+                            for (int i = 0; i < count; i++)
+                            {
+                                copy[i] = source[i];
+                            }
+                        }
+
+                        return copy;
+                    }
+
+                    public static T[] Repeat<T>(T value, int count)
+                    {
+                        T[] result = new T[count];
+                        for (int i = 0; i < count; i++)
+                        {
+                            result[i] = value;
+                        }
+
+                        return result;
+                    }
+
+                    public static int HashBool(bool value)
+                    {
+                        return value ? 1231 : 1237;
+                    }
+
+                    public static int HashChar(char value)
+                    {
+                        return HashInt(value);
+                    }
+
+                    public static int HashFloat32(float value)
+                    {
+                        float normalized = value == 0.0f ? 0.0f : value;
+                        unsafe
+                        {
+                            return HashInt(*(int*)&normalized);
+                        }
+                    }
+
+                    public static int HashFloat64(double value)
+                    {
+                        double normalized = value == 0.0 ? 0.0 : value;
+                        unsafe
+                        {
+                            return HashLong(*(long*)&normalized);
+                        }
+                    }
+
+                    public static int HashInt(int value)
+                    {
+                        uint x = unchecked((uint)value);
+                        x ^= x >> 16;
+                        x = unchecked(x * 0x85EBCA6BU);
+                        x ^= x >> 13;
+                        x = unchecked(x * 0xC2B2AE35U);
+                        x ^= x >> 16;
+                        return unchecked((int)x);
+                    }
+
+                    public static int HashLong(long value)
+                    {
+                        ulong u = unchecked((ulong)value);
+                        int lo = HashInt(unchecked((int)u));
+                        int hi = HashInt(unchecked((int)(u >> 32)));
+                        return unchecked((int)(((uint)lo * 16777619U) ^ (uint)hi));
+                    }
+
+                    public static int HashString(string? value)
+                    {
+                        if (value is null)
+                        {
+                            return 0;
+                        }
+
+                        uint hash = 2166136261U;
+                        for (int i = 0; i < value.Length; i++)
+                        {
+                            hash ^= value[i];
+                            hash = unchecked(hash * 16777619U);
+                        }
+
+                        return unchecked((int)hash);
+                    }
+
+                    public static int HashUInt(uint value)
+                    {
+                        return HashInt(unchecked((int)value));
+                    }
+
+                    public static int HashULong(ulong value)
+                    {
+                        return HashLong(unchecked((long)value));
+                    }
+
+                    public static uint AllegrexBitRev(uint value)
+                    {
+                        uint x = value;
+                        x = ((x & 0x55555555U) << 1) | ((x >> 1) & 0x55555555U);
+                        x = ((x & 0x33333333U) << 2) | ((x >> 2) & 0x33333333U);
+                        x = ((x & 0x0F0F0F0FU) << 4) | ((x >> 4) & 0x0F0F0F0FU);
+                        x = ((x & 0x00FF00FFU) << 8) | ((x >> 8) & 0x00FF00FFU);
+                        return (x << 16) | (x >> 16);
+                    }
+
+                    public static uint AllegrexClz(uint value)
+                    {
+                        if (value == 0U)
+                        {
+                            return 32U;
+                        }
+
+                        uint count = 0U;
+                        uint mask = 0x80000000U;
+                        while ((value & mask) == 0U)
+                        {
+                            count++;
+                            mask >>= 1;
+                        }
+
+                        return count;
+                    }
+
+                    public static uint AllegrexClo(uint value)
+                    {
+                        return AllegrexClz(~value);
+                    }
+
+                    public static uint AllegrexExt(uint value, int pos, int size)
+                    {
+                        int p = pos & 31;
+                        if (size <= 0)
+                        {
+                            return 0U;
+                        }
+
+                        if (size >= 32)
+                        {
+                            return value >> p;
+                        }
+
+                        uint mask = (1U << size) - 1U;
+                        return (value >> p) & mask;
+                    }
+
+                    public static uint AllegrexIns(uint destination, uint source, int pos, int size)
+                    {
+                        int p = pos & 31;
+                        if (size <= 0)
+                        {
+                            return destination;
+                        }
+
+                        uint mask = size >= 32 ? 0xFFFFFFFFU : ((1U << size) - 1U);
+                        uint shiftedMask = mask << p;
+                        return (destination & ~shiftedMask) | ((source & mask) << p);
+                    }
+
+                    public static long AllegrexMadd(long accumulator, int a, int b)
+                    {
+                        return unchecked(accumulator + ((long)a * b));
+                    }
+
+                    public static int AllegrexMax(int a, int b)
+                    {
+                        return a > b ? a : b;
+                    }
+
+                    public static int AllegrexMin(int a, int b)
+                    {
+                        return a < b ? a : b;
+                    }
+
+                    public static long AllegrexMsub(long accumulator, int a, int b)
+                    {
+                        return unchecked(accumulator - ((long)a * b));
+                    }
+
+                    public static uint AllegrexRotr(uint value, int amount)
+                    {
+                        int a = amount & 31;
+                        return a == 0 ? value : (value >> a) | (value << (32 - a));
+                    }
+
+                    public static int AllegrexSeb(int value)
+                    {
+                        return unchecked((sbyte)value);
+                    }
+
+                    public static int AllegrexSeh(int value)
+                    {
+                        return unchecked((short)value);
+                    }
+
+                    public static uint AllegrexWsbh(uint value)
+                    {
+                        return ((value & 0x00FF00FFU) << 8) | ((value & 0xFF00FF00U) >> 8);
+                    }
+
+                    public static uint AllegrexWsbw(uint value)
+                    {
+                        return ((value & 0x000000FFU) << 24)
+                            | ((value & 0x0000FF00U) << 8)
+                            | ((value & 0x00FF0000U) >> 8)
+                            | ((value & 0xFF000000U) >> 24);
+                    }
+
                     public static void Assert(bool condition, string? message)
                     {
                         if (condition)
@@ -938,6 +1150,136 @@ namespace ProLang.CodeGen.ZeroPsp
                                 _ = IoFileMgrForUser.sceIoWrite(fd, ptr, count + 1);
                             }
                         }
+                    }
+
+                    #endregion
+                }
+
+                internal readonly struct PrlSlice<T>
+                {
+                    #region Fields
+
+                    private readonly T[]? _array;
+                    private readonly int _length;
+                    private readonly int _offset;
+
+                    #endregion
+
+                    #region Properties
+
+                    public int Length => _length;
+
+                    #endregion
+
+                    #region Constructors
+
+                    public PrlSlice(T[] array, int offset, int length)
+                    {
+                        _array = array;
+                        _offset = offset;
+                        _length = length;
+                    }
+
+                    #endregion
+
+                    #region Public Methods
+
+                    public static PrlSlice<T> FromArray(T[]? array)
+                    {
+                        if (array is null || array.Length == 0)
+                        {
+                            return default;
+                        }
+
+                        return new PrlSlice<T>(array, 0, array.Length);
+                    }
+
+                    public static PrlSlice<T> FromArrayFrom(T[]? array, int start)
+                    {
+                        return FromArrayRange(array, start, array is null ? 0 : array.Length);
+                    }
+
+                    public static PrlSlice<T> FromArrayRange(T[]? array, int start, int end)
+                    {
+                        int arrayLen = array is null ? 0 : array.Length;
+                        if (start < 0 || end < start || end > arrayLen)
+                        {
+                            throw new ArgumentOutOfRangeException();
+                        }
+
+                        int length = end - start;
+                        if (length == 0 || array is null)
+                        {
+                            return default;
+                        }
+
+                        return new PrlSlice<T>(array, start, length);
+                    }
+
+                    public static PrlSlice<T> FromArrayTo(T[]? array, int end)
+                    {
+                        return FromArrayRange(array, 0, end);
+                    }
+
+                    public static T Get(PrlSlice<T> slice, int index)
+                    {
+                        if ((uint)index >= (uint)slice._length || slice._array is null)
+                        {
+                            throw new IndexOutOfRangeException();
+                        }
+
+                        return slice._array[slice._offset + index];
+                    }
+
+                    public static int GetLength(PrlSlice<T> slice)
+                    {
+                        return slice._length;
+                    }
+
+                    public static ref T GetRef(PrlSlice<T> slice, int index)
+                    {
+                        if ((uint)index >= (uint)slice._length || slice._array is null)
+                        {
+                            throw new IndexOutOfRangeException();
+                        }
+
+                        return ref slice._array[slice._offset + index];
+                    }
+
+                    public static void Set(PrlSlice<T> slice, int index, T value)
+                    {
+                        if ((uint)index >= (uint)slice._length || slice._array is null)
+                        {
+                            throw new IndexOutOfRangeException();
+                        }
+
+                        slice._array[slice._offset + index] = value;
+                    }
+
+                    public static PrlSlice<T> SubSlice(PrlSlice<T> slice, int start, int end)
+                    {
+                        if (start < 0 || end < start || end > slice._length)
+                        {
+                            throw new ArgumentOutOfRangeException();
+                        }
+
+                        int length = end - start;
+                        if (length == 0 || slice._array is null)
+                        {
+                            return default;
+                        }
+
+                        return new PrlSlice<T>(slice._array, slice._offset + start, length);
+                    }
+
+                    public static PrlSlice<T> SubSliceFrom(PrlSlice<T> slice, int start)
+                    {
+                        return SubSlice(slice, start, slice._length);
+                    }
+
+                    public static PrlSlice<T> SubSliceTo(PrlSlice<T> slice, int end)
+                    {
+                        return SubSlice(slice, 0, end);
                     }
 
                     #endregion

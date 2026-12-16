@@ -1,9 +1,13 @@
+using System.Collections.Immutable;
+
 namespace ProLang.Syntax
 {
     public sealed class ParameterSyntax : SyntaxNode
     {
 
         #region Properties
+
+        public ImmutableArray<AttributeListSyntax> AttributeLists { get; }
 
         public override SyntaxKind Kind => SyntaxKind.Parameter;
 
@@ -30,8 +34,10 @@ namespace ProLang.Syntax
         #region Constructors
 
         internal ParameterSyntax(SyntaxTree syntaxTree, SyntaxToken identifier, TypeClauseSyntax type,
-            SyntaxToken? equalsToken = null, ExpressionSyntax? defaultValue = null) : base(syntaxTree)
+            SyntaxToken? equalsToken = null, ExpressionSyntax? defaultValue = null,
+            ImmutableArray<AttributeListSyntax> attributeLists = default) : base(syntaxTree)
         {
+            AttributeLists = attributeLists.IsDefault ? ImmutableArray<AttributeListSyntax>.Empty : attributeLists;
             Identifier = identifier;
             Type = type;
             EqualsToken = equalsToken;

@@ -56,6 +56,9 @@ namespace ProLang.Syntax
                 { "as", SyntaxKind.AsKeyword },
                 { "enum", SyntaxKind.EnumKeyword },
                 { "global", SyntaxKind.GlobalKeyword },
+                { "mut", SyntaxKind.MutKeyword },
+                { "extern", SyntaxKind.ExternKeyword },
+                { "asm", SyntaxKind.AsmKeyword },
             }.ToFrozenDictionary(StringComparer.Ordinal);
 
         private static readonly FrozenDictionary<string, SyntaxKind>.AlternateLookup<ReadOnlySpan<char>> KeywordSpanLookup =
@@ -154,6 +157,8 @@ namespace ProLang.Syntax
                     return "$";
                 case SyntaxKind.DollarCurlyToken:
                     return "${";
+                case SyntaxKind.AtToken:
+                    return "@";
                 case SyntaxKind.LeftCurlyToken:
                     return "{";
                 case SyntaxKind.RightCurlyToken:
@@ -168,6 +173,8 @@ namespace ProLang.Syntax
                     return ",";
                 case SyntaxKind.DotToken:
                     return ".";
+                case SyntaxKind.DotDotToken:
+                    return "..";
                 case SyntaxKind.IfKeyword:
                     return "if";
                 case SyntaxKind.ElIfKeyword:
@@ -204,6 +211,12 @@ namespace ProLang.Syntax
                     return "enum";
                 case SyntaxKind.GlobalKeyword:
                     return "global";
+                case SyntaxKind.MutKeyword:
+                    return "mut";
+                case SyntaxKind.ExternKeyword:
+                    return "extern";
+                case SyntaxKind.AsmKeyword:
+                    return "asm";
                 default:
                     return null;
             }
@@ -212,6 +225,11 @@ namespace ProLang.Syntax
         public static int GetUnaryOperatorPrecedence(this SyntaxKind kind)
         {
             return UnaryOperatorPrecedenceMap.TryGetValue(kind, out int precedence) ? precedence : 0;
+        }
+
+        public static bool IsKeyword(SyntaxKind kind)
+        {
+            return kind >= SyntaxKind.LetKeyword && kind <= SyntaxKind.ScriptKeyword;
         }
 
         #endregion

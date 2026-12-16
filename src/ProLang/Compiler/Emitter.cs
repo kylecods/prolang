@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Collections.Immutable;
 
 using Mono.Cecil;
@@ -22,6 +23,25 @@ namespace ProLang.Compiler
 
         #region Fields
 
+        private static readonly FrozenDictionary<string, (string MethodName, string[] ParamTypes)> AllegrexRuntimeMethods =
+            new Dictionary<string, (string MethodName, string[] ParamTypes)>(StringComparer.Ordinal)
+            {
+                { "allegrex_bitrev", ("BitRev", ["System.UInt32"]) },
+                { "allegrex_clo", ("Clo", ["System.UInt32"]) },
+                { "allegrex_clz", ("Clz", ["System.UInt32"]) },
+                { "allegrex_ext", ("Ext", ["System.UInt32", "System.Int32", "System.Int32"]) },
+                { "allegrex_ins", ("Ins", ["System.UInt32", "System.UInt32", "System.Int32", "System.Int32"]) },
+                { "allegrex_madd", ("Madd", ["System.Int64", "System.Int32", "System.Int32"]) },
+                { "allegrex_max", ("Max", ["System.Int32", "System.Int32"]) },
+                { "allegrex_min", ("Min", ["System.Int32", "System.Int32"]) },
+                { "allegrex_msub", ("Msub", ["System.Int64", "System.Int32", "System.Int32"]) },
+                { "allegrex_rotr", ("Rotr", ["System.UInt32", "System.Int32"]) },
+                { "allegrex_seb", ("Seb", ["System.Int32"]) },
+                { "allegrex_seh", ("Seh", ["System.Int32"]) },
+                { "allegrex_wsbh", ("Wsbh", ["System.UInt32"]) },
+                { "allegrex_wsbw", ("Wsbw", ["System.UInt32"]) },
+            }.ToFrozenDictionary(StringComparer.Ordinal);
+
         private readonly AssemblyDefinition _assemblyDefinition;
 
         private readonly DiagnosticBag _diagnostics = new();
@@ -33,6 +53,8 @@ namespace ProLang.Compiler
         private readonly InteropEmitter _interop;
 
         private readonly Dictionary<FunctionSymbol, MethodDefinition> _methods = new();
+
+        private readonly Dictionary<string, ModuleReference> _moduleReferences = new(StringComparer.Ordinal);
 
         private readonly EmitOptions _options;
 
@@ -247,6 +269,11 @@ namespace ProLang.Compiler
             // so every body can reference them.
             EmitGlobalFields(program.GlobalVariables);
 
+            foreach (FunctionSymbol externFunction in program.ExternFunctions)
+            {
+                EmitExternFunctionDeclaration(externFunction);
+            }
+
             foreach (KeyValuePair<FunctionSymbol, BoundBlockStatement> functionWithBody in program.Functions)
             {
                 // Skip synthetic functions - they will be emitted separately
@@ -366,9 +393,17 @@ namespace ProLang.Compiler
             scope.IL.Emit(OpCodes.Newarr, elementTypeRef);
         }
 
+        private void EmitArrayRepeatExpression(MethodBodyScope scope, BoundArrayRepeatExpression node)
+        {
+            EmitExpression(scope, node.Value);
+            scope.IL.Emit(OpCodes.Ldc_I4, node.Count);
+            MethodReference repeatMethod = GetSliceMethod(node.FixedType.ElementType, "Repeat", 2);
+            scope.IL.Emit(OpCodes.Call, repeatMethod);
+        }
+
         private void EmitAssignmentExpression(MethodBodyScope scope, BoundAssignmentExpression node)
         {
-            EmitExpression(scope, node.Expression);
+            EmitExpressionForDestination(scope, node.Expression, node.Variable.Type);
             scope.IL.Emit(OpCodes.Dup);
 
             if (node.Variable is ParameterSymbol parameter)
@@ -388,24 +423,94 @@ namespace ProLang.Compiler
 
         private void EmitBinaryExpression(MethodBodyScope scope, BoundBinaryExpression node)
         {
-            bool isStringConcatenation =
-                node.Op.Kind == BoundBinaryOperatorKind.Addition && node.Op.Type == TypeSymbol.String;
+            if (node.Left is not BoundBinaryExpression)
+            {
+                bool isStringConcatenation =
+                    node.Op.Kind == BoundBinaryOperatorKind.Addition && node.Op.Type == TypeSymbol.String;
+                bool concatAsStrings = isStringConcatenation && CanConcatAsStrings(node);
+                bool isPointerNullCompare =
+                    (node.Left.Type is PointerTypeSymbol && node.Right.Type == TypeSymbol.Null)
+                    || (node.Left.Type == TypeSymbol.Null && node.Right.Type is PointerTypeSymbol);
 
-            // When both sides can become strings without boxing, each is converted in place and
-            // the concatenation takes Concat(string, string) — no allocation beyond the result.
-            bool concatAsStrings = isStringConcatenation && CanConcatAsStrings(node);
+                if (isPointerNullCompare && node.Left.Type == TypeSymbol.Null)
+                {
+                    scope.IL.Emit(OpCodes.Ldc_I4_0);
+                    scope.IL.Emit(OpCodes.Conv_U);
+                }
+                else
+                {
+                    EmitExpression(scope, node.Left);
+                }
 
-            EmitExpression(scope, node.Left);
+                EmitBinaryTail(scope, node, isStringConcatenation, concatAsStrings, isPointerNullCompare);
+                return;
+            }
+
+            Stack<BoundBinaryExpression> frames = new Stack<BoundBinaryExpression>();
+            BoundExpression current = node;
+            while (current is BoundBinaryExpression binary)
+            {
+                frames.Push(binary);
+                current = binary.Left;
+            }
+
+            BoundBinaryExpression innermost = frames.Peek();
+            bool innermostPtrNull =
+                (innermost.Left.Type is PointerTypeSymbol && innermost.Right.Type == TypeSymbol.Null)
+                || (innermost.Left.Type == TypeSymbol.Null && innermost.Right.Type is PointerTypeSymbol);
+
+            if (innermostPtrNull && current.Type == TypeSymbol.Null)
+            {
+                scope.IL.Emit(OpCodes.Ldc_I4_0);
+                scope.IL.Emit(OpCodes.Conv_U);
+            }
+            else
+            {
+                EmitExpression(scope, current);
+            }
+
+            while (frames.Count > 0)
+            {
+                BoundBinaryExpression frame = frames.Pop();
+                bool isStringConcatenation =
+                    frame.Op.Kind == BoundBinaryOperatorKind.Addition && frame.Op.Type == TypeSymbol.String;
+                bool concatAsStrings = isStringConcatenation && CanConcatAsStrings(frame);
+                bool isPointerNullCompare =
+                    (frame.Left.Type is PointerTypeSymbol && frame.Right.Type == TypeSymbol.Null)
+                    || (frame.Left.Type == TypeSymbol.Null && frame.Right.Type is PointerTypeSymbol);
+
+                EmitBinaryTail(scope, frame, isStringConcatenation, concatAsStrings, isPointerNullCompare);
+            }
+        }
+
+        private void EmitBinaryTail(
+            MethodBodyScope scope,
+            BoundBinaryExpression node,
+            bool isStringConcatenation,
+            bool concatAsStrings,
+            bool isPointerNullCompare)
+        {
             if (isStringConcatenation)
             {
                 CoerceForStringConcat(scope, node.Left.Type);
             }
 
-            EmitExpression(scope, node.Right);
+            if (isPointerNullCompare && node.Right.Type == TypeSymbol.Null)
+            {
+                scope.IL.Emit(OpCodes.Ldc_I4_0);
+                scope.IL.Emit(OpCodes.Conv_U);
+            }
+            else
+            {
+                EmitExpression(scope, node.Right);
+            }
+
             if (isStringConcatenation)
             {
                 CoerceForStringConcat(scope, node.Right.Type);
             }
+
+            bool isUnsigned = IsUnsignedIntegerType(node.Op.LeftType) && IsUnsignedIntegerType(node.Op.RightType);
 
             if (node.Op.Kind == BoundBinaryOperatorKind.Addition)
             {
@@ -428,7 +533,7 @@ namespace ProLang.Compiler
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.Division)
             {
-                scope.IL.Emit(OpCodes.Div);
+                scope.IL.Emit(isUnsigned ? OpCodes.Div_Un : OpCodes.Div);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.LogicalAnd)
             {
@@ -482,27 +587,27 @@ namespace ProLang.Compiler
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.LessThan)
             {
-                scope.IL.Emit(OpCodes.Clt);
+                scope.IL.Emit(isUnsigned ? OpCodes.Clt_Un : OpCodes.Clt);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.LessEqual)
             {
-                scope.IL.Emit(OpCodes.Cgt);
+                scope.IL.Emit(isUnsigned ? OpCodes.Cgt_Un : OpCodes.Cgt);
                 scope.IL.Emit(OpCodes.Ldc_I4_0);
                 scope.IL.Emit(OpCodes.Ceq);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.GreaterThan)
             {
-                scope.IL.Emit(OpCodes.Cgt);
+                scope.IL.Emit(isUnsigned ? OpCodes.Cgt_Un : OpCodes.Cgt);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.GreaterEqual)
             {
-                scope.IL.Emit(OpCodes.Clt);
+                scope.IL.Emit(isUnsigned ? OpCodes.Clt_Un : OpCodes.Clt);
                 scope.IL.Emit(OpCodes.Ldc_I4_0);
                 scope.IL.Emit(OpCodes.Ceq);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.Modulo)
             {
-                scope.IL.Emit(OpCodes.Rem);
+                scope.IL.Emit(isUnsigned ? OpCodes.Rem_Un : OpCodes.Rem);
             }
             else if (node.Op.Kind == BoundBinaryOperatorKind.BitwiseAnd)
             {
@@ -550,9 +655,13 @@ namespace ProLang.Compiler
                 return;
             }
 
-            foreach (BoundExpression argument in node.Arguments)
+            for (int i = 0; i < node.Arguments.Length; i++)
             {
-                EmitExpression(scope, argument);
+                BoundExpression argument = node.Arguments[i];
+                TypeSymbol destType = i < node.Function.Parameters.Length
+                    ? node.Function.Parameters[i].Type
+                    : argument.Type;
+                EmitExpressionForDestination(scope, argument, destType);
             }
 
             if (IntrinsicRegistry.TryGet(node.Function, out Intrinsic? intrinsic))
@@ -578,11 +687,109 @@ namespace ProLang.Compiler
             }
         }
 
+        private void EmitAddressOfExpression(MethodBodyScope scope, BoundAddressOfExpression node)
+        {
+            switch (node.Operand)
+            {
+                case BoundVariableExpression variable:
+                    if (variable.Variable is ParameterSymbol parameter)
+                    {
+                        scope.IL.Emit(OpCodes.Ldarga, scope.Method.Parameters[parameter.Ordinal]);
+                    }
+                    else if (variable.Variable is GlobalVariableSymbol)
+                    {
+                        scope.IL.Emit(OpCodes.Ldsflda, MakeGlobalFieldReference(variable.Variable));
+                    }
+                    else
+                    {
+                        scope.IL.Emit(OpCodes.Ldloca, scope.GetLocal(variable.Variable));
+                    }
+
+                    scope.IL.Emit(OpCodes.Conv_U);
+                    return;
+
+                case BoundFieldAccessExpression field:
+                    if (!TryEmitStructAddress(scope, field.Expression))
+                    {
+                        throw new InvalidOperationException($"Cannot take address of field '{field.FieldName}' on '{field.Expression.Kind}'.");
+                    }
+
+                    scope.IL.Emit(OpCodes.Ldflda, MakeFieldReference(field.Expression.Type, field.FieldName, field.Field.Type));
+                    scope.IL.Emit(OpCodes.Conv_U);
+                    return;
+
+                case BoundIndexExpression index when index.Expression.Type is FixedArrayTypeSymbol || index.Expression.Type.Name == "array":
+                    TypeReference elementType = index.Expression.Type.TypeArguments.Length > 0
+                        ? GetTypeReference(index.Expression.Type.TypeArguments[0])
+                        : GetCachedType("System.Object");
+                    EmitExpression(scope, index.Expression);
+                    EmitExpression(scope, index.Index);
+                    scope.IL.Emit(OpCodes.Ldelema, elementType);
+                    scope.IL.Emit(OpCodes.Conv_U);
+                    return;
+
+                case BoundIndexExpression sliceIndex when sliceIndex.Expression.Type is SliceTypeSymbol sliceType:
+                    EmitExpression(scope, sliceIndex.Expression);
+                    EmitExpression(scope, sliceIndex.Index);
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(sliceType.ElementType, "GetRef", 2));
+                    scope.IL.Emit(OpCodes.Conv_U);
+                    return;
+
+                case BoundIndexExpression ptrIndex when ptrIndex.Expression.Type is PointerTypeSymbol ptrType:
+                    EmitPointerOffset(scope, ptrIndex.Expression, ptrIndex.Index, isSubtract: false, ptrType.ElementType);
+                    return;
+
+                case BoundDereferenceExpression deref:
+                    EmitExpression(scope, deref.Operand);
+                    return;
+
+                default:
+                    throw new InvalidOperationException($"Cannot take address of bound node '{node.Operand.Kind}'.");
+            }
+        }
+
+        private void EmitAllegrexIntrinsicExpression(MethodBodyScope scope, BoundAllegrexIntrinsicExpression node)
+        {
+            if (!AllegrexRuntimeMethods.TryGetValue(node.IntrinsicName, out (string MethodName, string[] ParamTypes) runtimeSpec))
+            {
+                throw new NotSupportedException($"Unknown Allegrex intrinsic '{node.IntrinsicName}'.");
+            }
+
+            foreach (BoundExpression arg in node.Arguments)
+            {
+                EmitExpression(scope, arg);
+            }
+
+            MethodReference method = ResolveMethod(RuntimeLibrary.AllegrexOps, runtimeSpec.MethodName, runtimeSpec.ParamTypes)
+                ?? throw new InvalidOperationException(
+                    $"Could not resolve '{RuntimeLibrary.AllegrexOps}.{runtimeSpec.MethodName}'. Ensure ProLang.Runtime is up to date.");
+
+            scope.IL.Emit(OpCodes.Call, method);
+        }
+
         private void EmitCastExpression(MethodBodyScope scope, BoundCastExpression node)
         {
             EmitExpression(scope, node.Expression);
 
+            TypeSymbol sourceType = node.Expression.Type;
             TypeSymbol targetType = node.TargetType;
+
+            if (sourceType is PointerTypeSymbol && targetType is PointerTypeSymbol)
+            {
+                return;
+            }
+
+            if (targetType is PointerTypeSymbol)
+            {
+                scope.IL.Emit(OpCodes.Conv_U);
+                return;
+            }
+
+            if (sourceType is PointerTypeSymbol)
+            {
+                scope.IL.Emit(NumericConvOpCode(targetType));
+                return;
+            }
 
             // Safe casting from 'any' type to target type
             if (targetType == TypeSymbol.Int || targetType == TypeSymbol.Bool || targetType == TypeSymbol.Char)
@@ -620,10 +827,38 @@ namespace ProLang.Compiler
 
         private void EmitConversionExpression(MethodBodyScope scope, BoundConversionExpression node)
         {
-            EmitExpression(scope, node.Expression);
-
             TypeSymbol fromType = node.Expression.Type;
             TypeSymbol toType = node.Type;
+
+            if (node.Expression.Kind == BoundNodeKind.BoundNullExpression && toType is PointerTypeSymbol)
+            {
+                scope.IL.Emit(OpCodes.Ldc_I4_0);
+                scope.IL.Emit(OpCodes.Conv_U);
+                return;
+            }
+
+            EmitExpression(scope, node.Expression);
+
+            if (toType is PointerTypeSymbol)
+            {
+                if (fromType == TypeSymbol.Null)
+                {
+                    scope.IL.Emit(OpCodes.Conv_U);
+                }
+
+                return;
+            }
+
+            if (toType is SliceTypeSymbol sliceTo)
+            {
+                if (fromType is FixedArrayTypeSymbol || fromType.Name == "array")
+                {
+                    MethodReference fromArray = GetSliceMethod(sliceTo.ElementType, "FromArray", 1);
+                    scope.IL.Emit(OpCodes.Call, fromArray);
+                }
+
+                return;
+            }
 
             if (toType == TypeSymbol.String)
             {
@@ -665,7 +900,12 @@ namespace ProLang.Compiler
                     scope.IL.Emit(OpCodes.Ldnull);
                     return;
                 default:
-                    if (type.IsValueType)
+                    if (type is PointerType)
+                    {
+                        scope.IL.Emit(OpCodes.Ldc_I4_0);
+                        scope.IL.Emit(OpCodes.Conv_U);
+                    }
+                    else if (type.IsValueType)
                     {
                         VariableDefinition local = scope.DeclareTemporary(type);
                         scope.IL.Emit(OpCodes.Ldloca, local);
@@ -711,6 +951,18 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundArrayExpression:
                     EmitArrayExpression(scope, (BoundArrayExpression)node);
                     break;
+                case BoundNodeKind.BoundArrayRepeatExpression:
+                    EmitArrayRepeatExpression(scope, (BoundArrayRepeatExpression)node);
+                    break;
+                case BoundNodeKind.BoundSliceExpression:
+                    EmitSliceExpression(scope, (BoundSliceExpression)node);
+                    break;
+                case BoundNodeKind.BoundLengthExpression:
+                    EmitLengthExpression(scope, (BoundLengthExpression)node);
+                    break;
+                case BoundNodeKind.BoundHashExpression:
+                    EmitHashExpression(scope, (BoundHashExpression)node);
+                    break;
                 case BoundNodeKind.BoundMapExpression:
                     EmitMapExpression(scope, (BoundMapExpression)node);
                     break;
@@ -735,6 +987,9 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundArrayNewExpression:
                     EmitArrayNewExpression(scope, (BoundArrayNewExpression)node);
                     break;
+                case BoundNodeKind.BoundSliceAllocExpression:
+                    EmitSliceAllocExpression(scope, (BoundSliceAllocExpression)node);
+                    break;
                 case BoundNodeKind.BoundEnumMemberExpression:
                     scope.IL.Emit(OpCodes.Ldc_I4, ((BoundEnumMemberExpression)node).Member.Value);
                     break;
@@ -744,8 +999,127 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundIndirectCallExpression:
                     EmitIndirectCallExpression(scope, (BoundIndirectCallExpression)node);
                     break;
+                case BoundNodeKind.BoundAddressOfExpression:
+                    EmitAddressOfExpression(scope, (BoundAddressOfExpression)node);
+                    break;
+                case BoundNodeKind.BoundDereferenceExpression:
+                    EmitDereferenceExpression(scope, (BoundDereferenceExpression)node);
+                    break;
+                case BoundNodeKind.BoundDereferenceAssignmentExpression:
+                    EmitDereferenceAssignmentExpression(scope, (BoundDereferenceAssignmentExpression)node);
+                    break;
+                case BoundNodeKind.BoundPointerArithmeticExpression:
+                    EmitPointerArithmeticExpression(scope, (BoundPointerArithmeticExpression)node);
+                    break;
+                case BoundNodeKind.BoundAllegrexIntrinsicExpression:
+                    EmitAllegrexIntrinsicExpression(scope, (BoundAllegrexIntrinsicExpression)node);
+                    break;
                 default:
                     throw new NotSupportedException($"Unexpected node kind {node.Kind}");
+            }
+        }
+
+        private void EmitDereferenceAssignmentExpression(MethodBodyScope scope, BoundDereferenceAssignmentExpression node)
+        {
+            TypeSymbol elementType = node.PointerType.ElementType;
+            TypeReference elementTypeRef = GetTypeReference(elementType);
+            VariableDefinition temp = scope.DeclareTemporary(elementTypeRef);
+
+            EmitExpression(scope, node.Pointer);
+            EmitExpressionForDestination(scope, node.Value, elementType);
+            scope.IL.Emit(OpCodes.Dup);
+            scope.IL.Emit(OpCodes.Stloc, temp);
+            EmitStindForType(scope, elementType);
+            scope.IL.Emit(OpCodes.Ldloc, temp);
+        }
+
+        private void EmitDereferenceExpression(MethodBodyScope scope, BoundDereferenceExpression node)
+        {
+            EmitExpression(scope, node.Operand);
+            EmitLdindForType(scope, node.PointerType.ElementType);
+        }
+
+        private void EmitExternFunctionDeclaration(FunctionSymbol function)
+        {
+            TypeReference returnType = GetTypeReference(function.Type);
+            AttributeData? externAttr = function.Attributes.FirstOrDefault(static a => string.Equals(a.Name, "extern", StringComparison.Ordinal));
+            AttributeData? pspImportAttr = function.Attributes.FirstOrDefault(static a => string.Equals(a.Name, "psp_import", StringComparison.Ordinal));
+
+            if (externAttr is not null)
+            {
+                string libName = externAttr.GetStringArgument("lib", 0) ?? "";
+                string entryPoint = externAttr.GetStringArgument("symbol") ?? function.Name;
+                string abi = externAttr.GetStringArgument("abi") ?? "c";
+
+                PInvokeAttributes pinvokeAttributes = PInvokeAttributes.CharSetAnsi;
+                if (string.Equals(abi, "stdcall", StringComparison.Ordinal))
+                {
+                    pinvokeAttributes |= PInvokeAttributes.CallConvStdCall;
+                }
+                else if (string.Equals(abi, "winapi", StringComparison.Ordinal))
+                {
+                    pinvokeAttributes |= PInvokeAttributes.CallConvWinapi;
+                }
+                else
+                {
+                    pinvokeAttributes |= PInvokeAttributes.CallConvCdecl;
+                }
+
+                ModuleReference moduleRef = GetOrAddModuleReference(libName);
+                MethodDefinition pinvokeMethod = new MethodDefinition(
+                    function.Name,
+                    CecilMethodAttributes.Static | CecilMethodAttributes.Public | CecilMethodAttributes.PInvokeImpl | CecilMethodAttributes.HideBySig,
+                    returnType);
+                pinvokeMethod.ImplAttributes = MethodImplAttributes.PreserveSig;
+                pinvokeMethod.PInvokeInfo = new PInvokeInfo(pinvokeAttributes, entryPoint, moduleRef);
+
+                foreach (ParameterSymbol parameter in function.Parameters)
+                {
+                    TypeReference parameterType = GetTypeReference(parameter.Type);
+                    pinvokeMethod.Parameters.Add(new ParameterDefinition(parameter.Name, CecilParameterAttributes.None, parameterType));
+                }
+
+                ProgramType.Methods.Add(pinvokeMethod);
+                _methods.Add(function, pinvokeMethod);
+                return;
+            }
+
+            MethodDefinition stubMethod = new MethodDefinition(
+                function.Name,
+                CecilMethodAttributes.Static | CecilMethodAttributes.Public | CecilMethodAttributes.HideBySig,
+                returnType);
+
+            foreach (ParameterSymbol parameter in function.Parameters)
+            {
+                TypeReference parameterType = GetTypeReference(parameter.Type);
+                stubMethod.Parameters.Add(new ParameterDefinition(parameter.Name, CecilParameterAttributes.None, parameterType));
+            }
+
+            ProgramType.Methods.Add(stubMethod);
+            _methods.Add(function, stubMethod);
+
+            string moduleName = pspImportAttr?.GetStringArgument("module") ?? "unknown";
+            string message = $"PSP NID import '{function.Name}' (module '{moduleName}') is only available on PSP targets.";
+            MethodReference? pnseCtor = ResolveMethod("System.PlatformNotSupportedException", ".ctor", stringArray);
+            ILProcessor il = stubMethod.Body.GetILProcessor();
+
+            if (pnseCtor is not null)
+            {
+                il.Emit(OpCodes.Ldstr, message);
+                il.Emit(OpCodes.Newobj, pnseCtor);
+                il.Emit(OpCodes.Throw);
+            }
+            else
+            {
+                MethodReference fallbackCtor = ResolveMethod("System.Exception", ".ctor", stringArray)
+                    ?? ResolveMethod("System.Exception", ".ctor", [])!;
+                if (fallbackCtor.Parameters.Count == 1)
+                {
+                    il.Emit(OpCodes.Ldstr, message);
+                }
+
+                il.Emit(OpCodes.Newobj, fallbackCtor);
+                il.Emit(OpCodes.Throw);
             }
         }
 
@@ -797,7 +1171,7 @@ namespace ProLang.Compiler
                 return;
             }
 
-            EmitExpression(scope, node.Value);
+            EmitExpressionForDestination(scope, node.Value, node.Field.Type);
 
             // The assignment is an expression, so the assigned value has to be left behind. It is
             // stashed rather than duplicated under the address, because stfld wants the value on
@@ -855,6 +1229,18 @@ namespace ProLang.Compiler
             TypeReference functionType = GetTypeReference(function.Type);
 
             MethodDefinition method = new MethodDefinition(function.Name, CecilMethodAttributes.Static | CecilMethodAttributes.Public, functionType);
+
+            if (function.GetAttribute("inline") is { } inlineAttribute)
+            {
+                string? mode = inlineAttribute.GetStringArgument("mode", positionalIndex: 0);
+                method.ImplAttributes |= string.Equals(mode, "never", StringComparison.Ordinal)
+                    ? MethodImplAttributes.NoInlining
+                    : MethodImplAttributes.AggressiveInlining;
+            }
+            else if (function.HasAttribute("noinline"))
+            {
+                method.ImplAttributes |= MethodImplAttributes.NoInlining;
+            }
 
             foreach (ParameterSymbol parameter in function.Parameters)
             {
@@ -975,14 +1361,35 @@ namespace ProLang.Compiler
 
         private void EmitIndexAssignmentExpression(MethodBodyScope scope, BoundIndexAssignmentExpression node)
         {
-            if (node.LHS.Type.Name == "array")
+            if (node.LHS.Type is PointerTypeSymbol pointerType)
             {
-                TypeReference elementTypeRef = node.LHS.Type.TypeArguments.Length > 0
-                    ? GetTypeReference(node.LHS.Type.TypeArguments[0])
-                    : GetCachedType("System.Object");
+                EmitPointerOffset(scope, node.LHS, node.Index, isSubtract: false, pointerType.ElementType);
+                EmitExpressionForDestination(scope, node.RHS, pointerType.ElementType);
+                EmitStindForType(scope, pointerType.ElementType);
+                scope.IL.Emit(OpCodes.Ldnull);
+                return;
+            }
+
+            if (node.LHS.Type is SliceTypeSymbol sliceType)
+            {
                 EmitExpression(scope, node.LHS);
                 EmitExpression(scope, node.Index);
-                EmitExpression(scope, node.RHS);
+                EmitExpressionForDestination(scope, node.RHS, sliceType.ElementType);
+                MethodReference setMethod = GetSliceMethod(sliceType.ElementType, "Set", 3);
+                scope.IL.Emit(OpCodes.Call, setMethod);
+                scope.IL.Emit(OpCodes.Ldnull);
+                return;
+            }
+
+            if (node.LHS.Type is FixedArrayTypeSymbol || node.LHS.Type.Name == "array")
+            {
+                TypeSymbol elementSymbol = node.LHS.Type is FixedArrayTypeSymbol fa
+                    ? fa.ElementType
+                    : (node.LHS.Type.TypeArguments.Length > 0 ? node.LHS.Type.TypeArguments[0] : TypeSymbol.Any);
+                TypeReference elementTypeRef = GetTypeReference(elementSymbol);
+                EmitExpression(scope, node.LHS);
+                EmitExpression(scope, node.Index);
+                EmitExpressionForDestination(scope, node.RHS, elementSymbol);
                 EmitStelemForType(scope, elementTypeRef);
                 // stelem is void; push null as dummy return value
                 scope.IL.Emit(OpCodes.Ldnull);
@@ -1001,10 +1408,24 @@ namespace ProLang.Compiler
 
         private void EmitIndexExpression(MethodBodyScope scope, BoundIndexExpression node)
         {
+            if (node.Expression.Type is PointerTypeSymbol pointerType)
+            {
+                EmitPointerOffset(scope, node.Expression, node.Index, isSubtract: false, pointerType.ElementType);
+                EmitLdindForType(scope, pointerType.ElementType);
+                return;
+            }
+
             EmitExpression(scope, node.Expression);
             EmitExpression(scope, node.Index);
 
-            if (node.Expression.Type.Name == "array")
+            if (node.Expression.Type is SliceTypeSymbol sliceType)
+            {
+                MethodReference getMethod = GetSliceMethod(sliceType.ElementType, "Get", 2);
+                scope.IL.Emit(OpCodes.Call, getMethod);
+                return;
+            }
+
+            if (node.Expression.Type is FixedArrayTypeSymbol || node.Expression.Type.Name == "array")
             {
                 TypeReference elementTypeRef = node.Expression.Type.TypeArguments.Length > 0
                     ? GetTypeReference(node.Expression.Type.TypeArguments[0])
@@ -1019,6 +1440,135 @@ namespace ProLang.Compiler
             }
         }
 
+        private void EmitHashExpression(MethodBodyScope scope, BoundHashExpression node)
+        {
+            EmitExpression(scope, node.Operand);
+
+            (string methodName, string paramType) = node.ValueType switch
+            {
+                _ when node.ValueType == TypeSymbol.String => ("HashString", "System.String"),
+                _ when node.ValueType == TypeSymbol.Bool => ("HashBool", "System.Boolean"),
+                _ when node.ValueType == TypeSymbol.Char => ("HashChar", "System.Char"),
+                _ when node.ValueType == TypeSymbol.UInt32 => ("HashUInt", "System.UInt32"),
+                _ when node.ValueType == TypeSymbol.Int64 => ("HashLong", "System.Int64"),
+                _ when node.ValueType == TypeSymbol.UInt64 => ("HashULong", "System.UInt64"),
+                _ when node.ValueType == TypeSymbol.Float32 => ("HashFloat32", "System.Single"),
+                _ when node.ValueType == TypeSymbol.Float64 || node.ValueType == TypeSymbol.Float => ("HashFloat64", "System.Double"),
+                _ => ("HashInt", "System.Int32"),
+            };
+
+            MethodReference? hashMethod = ResolveMethod(RuntimeLibrary.HashOps, methodName, [paramType]);
+            if (hashMethod is not null)
+            {
+                scope.IL.Emit(OpCodes.Call, hashMethod);
+            }
+        }
+
+        private void EmitLengthExpression(MethodBodyScope scope, BoundLengthExpression node)
+        {
+            if (node.Target.Type is FixedArrayTypeSymbol fixedArray)
+            {
+                EmitExpression(scope, node.Target);
+                scope.IL.Emit(OpCodes.Pop);
+                scope.IL.Emit(OpCodes.Ldc_I4, fixedArray.Length);
+                return;
+            }
+
+            if (node.Target.Type is SliceTypeSymbol sliceType)
+            {
+                EmitExpression(scope, node.Target);
+                MethodReference getLen = GetSliceMethod(sliceType.ElementType, "GetLength", 1);
+                scope.IL.Emit(OpCodes.Call, getLen);
+                return;
+            }
+
+            EmitExpression(scope, node.Target);
+            scope.IL.Emit(OpCodes.Ldlen);
+            scope.IL.Emit(OpCodes.Conv_I4);
+        }
+
+        private void EmitSliceAllocExpression(MethodBodyScope scope, BoundSliceAllocExpression node)
+        {
+            TypeReference elementTypeRef = GetTypeReference(node.ElementType);
+            EmitExpression(scope, node.SizeExpression);
+            scope.IL.Emit(OpCodes.Newarr, elementTypeRef);
+            scope.IL.Emit(OpCodes.Call, GetSliceMethod(node.ElementType, "FromArray", 1));
+        }
+
+        private void EmitSliceExpression(MethodBodyScope scope, BoundSliceExpression node)
+        {
+            EmitExpression(scope, node.Target);
+            TypeSymbol elem = node.SliceType.ElementType;
+
+            if (node.Target.Type is SliceTypeSymbol)
+            {
+                if (node.Start is null && node.End is null)
+                {
+                    return;
+                }
+
+                if (node.Start is not null && node.End is not null)
+                {
+                    EmitExpression(scope, node.Start);
+                    EmitExpression(scope, node.End);
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "SubSlice", 3));
+                }
+                else if (node.Start is not null)
+                {
+                    EmitExpression(scope, node.Start);
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "SubSliceFrom", 2));
+                }
+                else
+                {
+                    EmitExpression(scope, node.End!);
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "SubSliceTo", 2));
+                }
+
+                return;
+            }
+
+            if (node.Start is null && node.End is null)
+            {
+                scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "FromArray", 1));
+            }
+            else if (node.Start is not null && node.End is not null)
+            {
+                EmitExpression(scope, node.Start);
+                EmitExpression(scope, node.End);
+                scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "FromArrayRange", 3));
+            }
+            else if (node.Start is not null)
+            {
+                EmitExpression(scope, node.Start);
+                scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "FromArrayFrom", 2));
+            }
+            else
+            {
+                EmitExpression(scope, node.End!);
+                scope.IL.Emit(OpCodes.Call, GetSliceMethod(elem, "FromArrayTo", 2));
+            }
+        }
+
+        private void EmitExpressionForDestination(MethodBodyScope scope, BoundExpression expr, TypeSymbol destinationType)
+        {
+            EmitExpression(scope, expr);
+
+            if (destinationType is FixedArrayTypeSymbol fixedDest
+                && expr is not (BoundArrayExpression or BoundArrayRepeatExpression))
+            {
+                scope.IL.Emit(OpCodes.Ldc_I4, fixedDest.Length);
+                MethodReference cloneMethod = GetSliceMethod(fixedDest.ElementType, "CloneFixed", 2);
+                scope.IL.Emit(OpCodes.Call, cloneMethod);
+            }
+        }
+
+        private MethodReference GetSliceMethod(TypeSymbol elementType, string methodName, int parameterCount)
+        {
+            TypeReference sliceInstanceType = GetTypeReference(new SliceTypeSymbol(elementType, false));
+
+            return GetGenericMethod(sliceInstanceType, methodName, parameterCount);
+        }
+
         /// <summary>
         /// Emits a call through a function value: push the delegate, push the arguments, then
         /// <c>Invoke</c>.
@@ -1027,9 +1577,13 @@ namespace ProLang.Compiler
         {
             EmitExpression(scope, node.Target);
 
-            foreach (BoundExpression argument in node.Arguments)
+            for (int i = 0; i < node.Arguments.Length; i++)
             {
-                EmitExpression(scope, argument);
+                BoundExpression argument = node.Arguments[i];
+                TypeSymbol destType = i < node.FunctionType.ParameterTypes.Length
+                    ? node.FunctionType.ParameterTypes[i]
+                    : argument.Type;
+                EmitExpressionForDestination(scope, argument, destType);
             }
 
             TypeReference delegateType = GetTypeReference(node.FunctionType);
@@ -1124,7 +1678,11 @@ namespace ProLang.Compiler
             || node.Type == TypeSymbol.Char)
             {
                 // A char rides the stack in int32 form, as everything narrower than int32 does.
-                int value = node.Value is char ch ? ch : Convert.ToInt32(node.Value);
+                int value = node.Value is char ch
+                    ? ch
+                    : node.Value is uint u32
+                        ? unchecked((int)u32)
+                        : Convert.ToInt32(node.Value);
 
                 scope.IL.Emit(OpCodes.Ldc_I4, value);
             }
@@ -1137,7 +1695,9 @@ namespace ProLang.Compiler
             else if (node.Type == TypeSymbol.Int64
             || node.Type == TypeSymbol.UInt64)
             {
-                long value = (long)node.Value;
+                long value = node.Value is ulong u64
+                    ? unchecked((long)u64)
+                    : Convert.ToInt64(node.Value);
 
                 scope.IL.Emit(OpCodes.Ldc_I8, value);
             }
@@ -1228,7 +1788,7 @@ namespace ProLang.Compiler
         {
             if (node.Expression is not null)
             {
-                EmitExpression(scope, node.Expression);
+                EmitExpressionForDestination(scope, node.Expression, node.Expression.Type);
             }
 
             scope.IL.Emit(OpCodes.Ret);
@@ -1256,9 +1816,149 @@ namespace ProLang.Compiler
                 case BoundNodeKind.ExpressionStatement:
                     EmitExpressionStatement(scope, (BoundExpressionStatement)node);
                     break;
+                case BoundNodeKind.AsmStatement:
+                    _diagnostics.ReportUnsupportedAsmOnBackend(default, ".NET MSIL");
+                    break;
                 default:
                     throw new Exception($"Unexpected node kind {node.Kind}");
             }
+        }
+
+        private void EmitLdindForType(MethodBodyScope scope, TypeSymbol elementType)
+        {
+            if (elementType == TypeSymbol.Bool || elementType == TypeSymbol.UInt8)
+            {
+                scope.IL.Emit(OpCodes.Ldind_U1);
+            }
+            else if (elementType == TypeSymbol.Int8)
+            {
+                scope.IL.Emit(OpCodes.Ldind_I1);
+            }
+            else if (elementType == TypeSymbol.Int16)
+            {
+                scope.IL.Emit(OpCodes.Ldind_I2);
+            }
+            else if (elementType == TypeSymbol.UInt16 || elementType == TypeSymbol.Char)
+            {
+                scope.IL.Emit(OpCodes.Ldind_U2);
+            }
+            else if (elementType == TypeSymbol.Int || elementType is EnumSymbol)
+            {
+                scope.IL.Emit(OpCodes.Ldind_I4);
+            }
+            else if (elementType == TypeSymbol.UInt32)
+            {
+                scope.IL.Emit(OpCodes.Ldind_U4);
+            }
+            else if (elementType == TypeSymbol.Int64 || elementType == TypeSymbol.UInt64)
+            {
+                scope.IL.Emit(OpCodes.Ldind_I8);
+            }
+            else if (elementType == TypeSymbol.Float32)
+            {
+                scope.IL.Emit(OpCodes.Ldind_R4);
+            }
+            else if (elementType == TypeSymbol.Float || elementType == TypeSymbol.Float64)
+            {
+                scope.IL.Emit(OpCodes.Ldind_R8);
+            }
+            else if (elementType is PointerTypeSymbol)
+            {
+                scope.IL.Emit(OpCodes.Ldind_I);
+            }
+            else
+            {
+                TypeReference typeRef = GetTypeReference(elementType);
+                if (typeRef.IsValueType)
+                {
+                    scope.IL.Emit(OpCodes.Ldobj, typeRef);
+                }
+                else
+                {
+                    scope.IL.Emit(OpCodes.Ldind_Ref);
+                }
+            }
+        }
+
+        private void EmitPointerArithmeticExpression(MethodBodyScope scope, BoundPointerArithmeticExpression node)
+        {
+            EmitPointerOffset(scope, node.Pointer, node.Offset, node.IsSubtract, node.PointerType.ElementType);
+        }
+
+        private void EmitPointerOffset(
+            MethodBodyScope scope,
+            BoundExpression pointer,
+            BoundExpression offset,
+            bool isSubtract,
+            TypeSymbol elementType)
+        {
+            TypeReference elementTypeRef = GetTypeReference(elementType);
+
+            EmitExpression(scope, pointer);
+            EmitExpression(scope, offset);
+            scope.IL.Emit(OpCodes.Conv_I);
+            scope.IL.Emit(OpCodes.Sizeof, elementTypeRef);
+            scope.IL.Emit(OpCodes.Conv_I);
+            scope.IL.Emit(OpCodes.Mul);
+            scope.IL.Emit(isSubtract ? OpCodes.Sub : OpCodes.Add);
+        }
+
+        private void EmitStindForType(MethodBodyScope scope, TypeSymbol elementType)
+        {
+            if (elementType == TypeSymbol.Bool || elementType == TypeSymbol.Int8 || elementType == TypeSymbol.UInt8)
+            {
+                scope.IL.Emit(OpCodes.Stind_I1);
+            }
+            else if (elementType == TypeSymbol.Int16 || elementType == TypeSymbol.UInt16 || elementType == TypeSymbol.Char)
+            {
+                scope.IL.Emit(OpCodes.Stind_I2);
+            }
+            else if (elementType == TypeSymbol.Int || elementType == TypeSymbol.UInt32 || elementType is EnumSymbol)
+            {
+                scope.IL.Emit(OpCodes.Stind_I4);
+            }
+            else if (elementType == TypeSymbol.Int64 || elementType == TypeSymbol.UInt64)
+            {
+                scope.IL.Emit(OpCodes.Stind_I8);
+            }
+            else if (elementType == TypeSymbol.Float32)
+            {
+                scope.IL.Emit(OpCodes.Stind_R4);
+            }
+            else if (elementType == TypeSymbol.Float || elementType == TypeSymbol.Float64)
+            {
+                scope.IL.Emit(OpCodes.Stind_R8);
+            }
+            else if (elementType is PointerTypeSymbol)
+            {
+                scope.IL.Emit(OpCodes.Stind_I);
+            }
+            else
+            {
+                TypeReference typeRef = GetTypeReference(elementType);
+                if (typeRef.IsValueType)
+                {
+                    scope.IL.Emit(OpCodes.Stobj, typeRef);
+                }
+                else
+                {
+                    scope.IL.Emit(OpCodes.Stind_Ref);
+                }
+            }
+        }
+
+        private ModuleReference GetOrAddModuleReference(string moduleName)
+        {
+            if (_moduleReferences.TryGetValue(moduleName, out ModuleReference? existing))
+            {
+                return existing;
+            }
+
+            ModuleReference created = new ModuleReference(moduleName);
+            _assemblyDefinition.MainModule.ModuleReferences.Add(created);
+            _moduleReferences[moduleName] = created;
+
+            return created;
         }
 
         private void EmitStelemForType(MethodBodyScope scope, TypeReference elementType)
@@ -1383,7 +2083,7 @@ namespace ProLang.Compiler
 
                 int fieldIndex = structSymbol.Fields.IndexOf(field);
                 BoundExpression fieldValue = node.FieldValues[fieldIndex];
-                EmitExpression(scope, fieldValue);
+                EmitExpressionForDestination(scope, fieldValue, field.Type);
 
                 TypeReference fieldType = GetTypeReference(field.Type);
 
@@ -1450,9 +2150,12 @@ namespace ProLang.Compiler
 
             if (userMainFunction.Parameters.Any())
             {
-                // __UserMain expects array<string> parameter - pass args directly
-                // (string[] from CLR maps directly to array<string> in ProLang IL)
-                scope.IL.Emit(OpCodes.Ldarg_0);  // Load args parameter
+                scope.IL.Emit(OpCodes.Ldarg_0);
+                if (userMainFunction.Parameters[0].Type is SliceTypeSymbol)
+                {
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(TypeSymbol.String, "FromArray", 1));
+                }
+
                 scope.IL.Emit(OpCodes.Call, _methods[userMainFunction]);
             }
             else
@@ -1505,7 +2208,7 @@ namespace ProLang.Compiler
             // initializer runs here, storing into the field rather than a local.
             if (node.Variable is GlobalVariableSymbol)
             {
-                EmitExpression(scope, node.Initializer);
+                EmitExpressionForDestination(scope, node.Initializer, node.Variable.Type);
                 scope.IL.Emit(OpCodes.Stsfld, MakeGlobalFieldReference(node.Variable));
                 return;
             }
@@ -1522,7 +2225,7 @@ namespace ProLang.Compiler
                 scope.IL.Emit(OpCodes.Initobj, typeReference);
             }
 
-            EmitExpression(scope, node.Initializer);
+            EmitExpressionForDestination(scope, node.Initializer, node.Variable.Type);
 
             if (node.Variable.Type == TypeSymbol.Any && typeReference.IsValueType)
             {
@@ -1577,6 +2280,9 @@ namespace ProLang.Compiler
             type == TypeSymbol.UInt8 || type == TypeSymbol.UInt16 || type == TypeSymbol.UInt32 || type == TypeSymbol.UInt64 ||
             type == TypeSymbol.Float32 || type == TypeSymbol.Float64 || type == TypeSymbol.Float ||
             type == TypeSymbol.Char;
+
+        private static bool IsUnsignedIntegerType(TypeSymbol type) =>
+            type == TypeSymbol.UInt8 || type == TypeSymbol.UInt16 || type == TypeSymbol.UInt32 || type == TypeSymbol.UInt64;
 
         /// <summary>
         /// Whether an array element needs the typed <c>ldelem</c>/<c>stelem</c> form.
@@ -1817,7 +2523,7 @@ namespace ProLang.Compiler
 
                 // ldelema yields the address of the element in the array itself, so the write
                 // lands in the array rather than in a copy of the element.
-                case BoundIndexExpression index when index.Expression.Type.Name == "array":
+                case BoundIndexExpression index when index.Expression.Type is FixedArrayTypeSymbol || index.Expression.Type.Name == "array":
                     TypeReference elementType = index.Expression.Type.TypeArguments.Length > 0
                         ? GetTypeReference(index.Expression.Type.TypeArguments[0])
                         : GetCachedType("System.Object");
@@ -1825,6 +2531,20 @@ namespace ProLang.Compiler
                     EmitExpression(scope, index.Expression);
                     EmitExpression(scope, index.Index);
                     scope.IL.Emit(OpCodes.Ldelema, elementType);
+                    return true;
+
+                case BoundIndexExpression sliceIndex when sliceIndex.Expression.Type is SliceTypeSymbol sliceType:
+                    EmitExpression(scope, sliceIndex.Expression);
+                    EmitExpression(scope, sliceIndex.Index);
+                    scope.IL.Emit(OpCodes.Call, GetSliceMethod(sliceType.ElementType, "GetRef", 2));
+                    return true;
+
+                case BoundIndexExpression ptrIndex when ptrIndex.Expression.Type is PointerTypeSymbol ptrType:
+                    EmitPointerOffset(scope, ptrIndex.Expression, ptrIndex.Index, isSubtract: false, ptrType.ElementType);
+                    return true;
+
+                case BoundDereferenceExpression deref:
+                    EmitExpression(scope, deref.Operand);
                     return true;
 
                 case BoundFieldAccessExpression field when field.Expression.Type is StructSymbol:

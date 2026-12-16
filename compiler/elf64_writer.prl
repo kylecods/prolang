@@ -1,0 +1,280 @@
+/*
+ * ELF64-LE x86-64 Relocatable Object Emitter (`compiler/elf64_writer.prl`).
+ *
+ * Emits standard 64-bit little-endian ELF relocatable objects (`ET_REL = 1`, `EM_X86_64 = 62`)
+ * targeting the System V AMD64 ABI, linkable directly with `lld` / `zig cc -target x86_64-linux-musl`:
+ *   Sections:
+ *     0: (null)
+ *     1: .text           (SHT_PROGBITS, ALLOC | EXECINSTR)
+ *     2: .rodata         (SHT_PROGBITS, ALLOC)
+ *     3: .rela.text      (SHT_RELA, link=.symtab, info=.text)
+ *     4: .symtab         (SHT_SYMTAB, link=.strtab, info=first_global_idx)
+ *     5: .strtab         (SHT_STRTAB)
+ *     6: .shstrtab       (SHT_STRTAB)
+ *     7: .note.GNU-stack (SHT_PROGBITS, flags=0 — non-executable stack marker)
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "collections/bytebuf"
+import "x64_codegen.prl"
+
+func sc_elf64_add_str(tab: ByteBuffer, s: string) : uint32
+{
+    let off: uint32 = tab->len()
+    tab->push_ascii(s)
+    tab->push_u8(0)
+    return off
+}
+
+func sc_elf64_push_u64_small(buf: ByteBuffer, val: uint32)
+{
+    buf->push_u32_le(val)
+    buf->push_u32_le(0)
+}
+
+func sc_elf64_push_i64_small(buf: ByteBuffer, val: int)
+{
+    let lo: uint32 = val
+    let hi: uint32 = 0
+    if (val < 0) { hi = 0xFFFFFFFF }
+    buf->push_u32_le(lo)
+    buf->push_u32_le(hi)
+}
+
+func sc_elf64_push_sym(
+    symtab: ByteBuffer,
+    st_name: uint32,
+    st_info: uint8,
+    st_shndx: uint16,
+    st_value: uint32,
+    st_size: uint32)
+{
+    symtab->push_u32_le(st_name)
+    symtab->push_u8(st_info)
+    symtab->push_u8(0) // st_other = STV_DEFAULT
+    symtab->push_u16_le(st_shndx)
+    sc_elf64_push_u64_small(symtab, st_value)
+    sc_elf64_push_u64_small(symtab, st_size)
+}
+
+func sc_elf64_push_shdr(
+    buf: ByteBuffer,
+    sh_name: uint32,
+    sh_type: uint32,
+    sh_flags: uint32,
+    sh_addr: uint32,
+    sh_offset: uint32,
+    sh_size: uint32,
+    sh_link: uint32,
+    sh_info: uint32,
+    sh_addralign: uint32,
+    sh_entsize: uint32)
+{
+    buf->push_u32_le(sh_name)
+    buf->push_u32_le(sh_type)
+    sc_elf64_push_u64_small(buf, sh_flags)
+    sc_elf64_push_u64_small(buf, sh_addr)
+    sc_elf64_push_u64_small(buf, sh_offset)
+    sc_elf64_push_u64_small(buf, sh_size)
+    buf->push_u32_le(sh_link)
+    buf->push_u32_le(sh_info)
+    sc_elf64_push_u64_small(buf, sh_addralign)
+    sc_elf64_push_u64_small(buf, sh_entsize)
+}
+
+func sc_emit_elf64_x64(x64_out: ScX64Output) : ByteBuffer
+{
+    // 1. Section name string table (.shstrtab)
+    let shstrtab: ByteBuffer = ByteBuffer->new()
+    shstrtab->push_u8(0)
+    let shn_text: uint32 = sc_elf64_add_str(shstrtab, ".text")
+    let shn_rodata: uint32 = sc_elf64_add_str(shstrtab, ".rodata")
+    let shn_rela: uint32 = sc_elf64_add_str(shstrtab, ".rela.text")
+    let shn_symtab: uint32 = sc_elf64_add_str(shstrtab, ".symtab")
+    let shn_strtab: uint32 = sc_elf64_add_str(shstrtab, ".strtab")
+    let shn_shstrtab: uint32 = sc_elf64_add_str(shstrtab, ".shstrtab")
+    let shn_gnustack: uint32 = sc_elf64_add_str(shstrtab, ".note.GNU-stack")
+
+    // 2. Symbol string table (.strtab) + Symbol table (.symtab)
+    // ELF64 invariant: ALL STB_LOCAL symbols MUST precede ALL STB_GLOBAL symbols,
+    // and .symtab's sh_info MUST equal the index of the first STB_GLOBAL symbol!
+    let strtab: ByteBuffer = ByteBuffer->new()
+    strtab->push_u8(0)
+
+    let symtab: ByteBuffer = ByteBuffer->new()
+    let sym_count: int = 0
+
+    // Symbol 0: STN_UNDEF (24 zero bytes)
+    symtab->push_zeros(24)
+    sym_count = sym_count + 1
+
+    // Symbol 1: .text section symbol (STB_LOCAL=0, STT_SECTION=3 -> st_info=0x03, shndx=1)
+    sc_elf64_push_sym(symtab, 0, 0x03, 1, 0, 0)
+    let sym_text_idx: int = sym_count
+    sym_count = sym_count + 1
+
+    // Symbol 2: .rodata section symbol (STB_LOCAL=0, STT_SECTION=3 -> st_info=0x03, shndx=2)
+    sc_elf64_push_sym(symtab, 0, 0x03, 2, 0, 0)
+    let sym_rodata_idx: int = sym_count
+    sym_count = sym_count + 1
+
+    // Local defined functions first (STB_LOCAL=0 | STT_FUNC=2 -> 0x02)
+    let defined_names: HashMap<string, int> = HashMap<string, int>->new()
+    let fi: int = 0
+    while (fi < x64_out.defined_funcs->len())
+    {
+        let fn: ScX64FuncSym = x64_out.defined_funcs->get(fi)
+        if (!fn.is_global)
+        {
+            let name_off: uint32 = sc_elf64_add_str(strtab, fn.name)
+            sc_elf64_push_sym(symtab, name_off, 0x02, 1, fn.offset, fn.size)
+            defined_names->set(fn.name, sym_count)
+            sym_count = sym_count + 1
+        }
+        fi = fi + 1
+    }
+
+    let first_global_idx: uint32 = sym_count
+
+    // Global defined functions (STB_GLOBAL=1<<4 | STT_FUNC=2 -> 0x12)
+    fi = 0
+    while (fi < x64_out.defined_funcs->len())
+    {
+        let fn: ScX64FuncSym = x64_out.defined_funcs->get(fi)
+        if (fn.is_global)
+        {
+            let name_off: uint32 = sc_elf64_add_str(strtab, fn.name)
+            sc_elf64_push_sym(symtab, name_off, 0x12, 1, fn.offset, fn.size)
+            defined_names->set(fn.name, sym_count)
+            sym_count = sym_count + 1
+        }
+        fi = fi + 1
+    }
+
+    // Global undefined external functions (STB_GLOBAL=1<<4 | STT_NOTYPE=0 -> 0x10, shndx=0 SHN_UNDEF)
+    let ext_sym_idx: HashMap<string, int> = HashMap<string, int>->new()
+    let ii: int = 0
+    while (ii < x64_out.imports->len())
+    {
+        let imp_entry: ScX64Import = x64_out.imports->get(ii)
+        if (!ext_sym_idx->contains(imp_entry.symbol_name) && !defined_names->contains(imp_entry.symbol_name))
+        {
+            let name_off: uint32 = sc_elf64_add_str(strtab, imp_entry.symbol_name)
+            sc_elf64_push_sym(symtab, name_off, 0x10, 0, 0, 0)
+            ext_sym_idx->set(imp_entry.symbol_name, sym_count)
+            sym_count = sym_count + 1
+        }
+        ii = ii + 1
+    }
+
+    // 3. Build .rela.text (Elf64_Rela = 24 bytes: u64 r_offset, u64 r_info, i64 r_addend)
+    let relatab: ByteBuffer = ByteBuffer->new()
+    let pi: int = 0
+    while (pi < x64_out.patches->len())
+    {
+        let p: ScX64Patch = x64_out.patches->get(pi)
+        if (p.kind == ScX64PatchKind.PATCH_EXT_CALL)
+        {
+            // R_X86_64_PLT32 = 4, r_addend = -4
+            let sidx: uint32 = ext_sym_idx->get_or(p.target_name, 0)
+            sc_elf64_push_u64_small(relatab, p.code_offset)
+            relatab->push_u32_le(4)    // r_info low 32: R_X86_64_PLT32
+            relatab->push_u32_le(sidx) // r_info high 32: sym_idx
+            sc_elf64_push_i64_small(relatab, 0 - 4)
+        }
+        else if (p.kind == ScX64PatchKind.PATCH_RDATA)
+        {
+            // R_X86_64_PC32 = 2 against .rodata section symbol, r_addend = rdata_off - 4
+            let sidx: uint32 = sym_rodata_idx
+            sc_elf64_push_u64_small(relatab, p.code_offset)
+            relatab->push_u32_le(2)    // r_info low 32: R_X86_64_PC32
+            relatab->push_u32_le(sidx) // r_info high 32: .rodata section sym
+            sc_elf64_push_i64_small(relatab, p.index - 4)
+        }
+        pi = pi + 1
+    }
+
+    let unused_t: int = sym_text_idx
+
+    // 4. Assemble full ELF64-LE file
+    let elf: ByteBuffer = ByteBuffer->with_capacity(1024 + x64_out.code->len() + x64_out.rdata->len())
+
+    // 4a. 64-byte ELF64 Header (e_shoff patched at offset 40 once section headers are placed)
+    elf->push_u8(0x7F)
+    elf->push_u8(69) // 'E'
+    elf->push_u8(76) // 'L'
+    elf->push_u8(70) // 'F'
+    elf->push_u8(2)  // EI_CLASS = ELFCLASS64
+    elf->push_u8(1)  // EI_DATA = ELFDATA2LSB
+    elf->push_u8(1)  // EI_VERSION = EV_CURRENT
+    elf->push_u8(0)  // EI_OSABI = ELFOSABI_NONE (System V)
+    elf->push_zeros(8)
+    elf->push_u16_le(1)  // e_type = ET_REL
+    elf->push_u16_le(62) // e_machine = EM_X86_64
+    elf->push_u32_le(1)  // e_version = EV_CURRENT
+    sc_elf64_push_u64_small(elf, 0) // e_entry
+    sc_elf64_push_u64_small(elf, 0) // e_phoff
+    let shoff_patch: int = elf->len()
+    sc_elf64_push_u64_small(elf, 0) // e_shoff (patched below)
+    elf->push_u32_le(0)  // e_flags
+    elf->push_u16_le(64) // e_ehsize
+    elf->push_u16_le(0)  // e_phentsize
+    elf->push_u16_le(0)  // e_phnum
+    elf->push_u16_le(64) // e_shentsize
+    elf->push_u16_le(8)  // e_shnum (0..7)
+    elf->push_u16_le(6)  // e_shstrndx (.shstrtab = section 6)
+
+    // 4b. Section payloads (aligned)
+    elf->align_to(16)
+    let off_text: uint32 = elf->len()
+    let sz_text: uint32 = x64_out.code->len()
+    elf->push_bytes(x64_out.code->as_slice())
+
+    elf->align_to(8)
+    let off_rodata: uint32 = elf->len()
+    let sz_rodata: uint32 = x64_out.rdata->len()
+    elf->push_bytes(x64_out.rdata->as_slice())
+
+    elf->align_to(8)
+    let off_rela: uint32 = elf->len()
+    let sz_rela: uint32 = relatab->len()
+    elf->push_bytes(relatab->as_slice())
+
+    elf->align_to(8)
+    let off_symtab: uint32 = elf->len()
+    let sz_symtab: uint32 = symtab->len()
+    elf->push_bytes(symtab->as_slice())
+
+    let off_strtab: uint32 = elf->len()
+    let sz_strtab: uint32 = strtab->len()
+    elf->push_bytes(strtab->as_slice())
+
+    let off_shstrtab: uint32 = elf->len()
+    let sz_shstrtab: uint32 = shstrtab->len()
+    elf->push_bytes(shstrtab->as_slice())
+
+    // 4c. Section Header Table (8 * 64 = 512 bytes, 8-byte aligned)
+    elf->align_to(8)
+    let shoff: uint32 = elf->len()
+    elf->patch_u32_le(shoff_patch, shoff)
+
+    // 0: SHT_NULL
+    sc_elf64_push_shdr(elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    // 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=0x6)
+    sc_elf64_push_shdr(elf, shn_text, 1, 6, 0, off_text, sz_text, 0, 0, 16, 0)
+    // 2: .rodata (SHT_PROGBITS=1, SHF_ALLOC=0x2)
+    sc_elf64_push_shdr(elf, shn_rodata, 1, 2, 0, off_rodata, sz_rodata, 0, 0, 8, 0)
+    // 3: .rela.text (SHT_RELA=4, SHF_INFO_LINK=0x40, link=4 (.symtab), info=1 (.text), entsize=24)
+    sc_elf64_push_shdr(elf, shn_rela, 4, 0x40, 0, off_rela, sz_rela, 4, 1, 8, 24)
+    // 4: .symtab (SHT_SYMTAB=2, link=5 (.strtab), info=first_global_idx, entsize=24)
+    sc_elf64_push_shdr(elf, shn_symtab, 2, 0, 0, off_symtab, sz_symtab, 5, first_global_idx, 8, 24)
+    // 5: .strtab (SHT_STRTAB=3)
+    sc_elf64_push_shdr(elf, shn_strtab, 3, 0, 0, off_strtab, sz_strtab, 0, 0, 1, 0)
+    // 6: .shstrtab (SHT_STRTAB=3)
+    sc_elf64_push_shdr(elf, shn_shstrtab, 3, 0, 0, off_shstrtab, sz_shstrtab, 0, 0, 1, 0)
+    // 7: .note.GNU-stack (SHT_PROGBITS=1, flags=0)
+    sc_elf64_push_shdr(elf, shn_gnustack, 1, 0, 0, off_shstrtab + sz_shstrtab, 0, 0, 0, 1, 0)
+
+    return elf
+}

@@ -36,6 +36,7 @@ namespace ProLang.Symbols
         {
             Declaring = declaring;
             Member = member;
+            Attributes = member.Attributes;
         }
 
         #endregion

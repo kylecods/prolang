@@ -25,16 +25,31 @@ namespace ProLang.CodeGen.DotNet
         /// <summary>Assembly file name, used for both probing and deployment.</summary>
         public const string AssemblyFileName = "ProLang.Runtime.dll";
 
+        /// <summary>Metadata full name of the Allegrex hardware-intrinsic software fallbacks.</summary>
+        public const string AllegrexOps = "ProLang.Runtime.AllegrexOps";
+
         /// <summary>Metadata full name of the console operations type.</summary>
         public const string ConsoleOps = "ProLang.Runtime.ConsoleOps";
 
+        /// <summary>Metadata full name of the binary file I/O helpers.</summary>
+        public const string FileOps = "ProLang.Runtime.FileOps";
+
+        /// <summary>Metadata full name of the deterministic hash helpers backing <c>prolang_hash</c>.</summary>
+        public const string HashOps = "ProLang.Runtime.HashOps";
+
         /// <summary>Metadata full name of the numeric operations type.</summary>
         public const string MathOps = "ProLang.Runtime.MathOps";
+
+        /// <summary>Metadata full name of the memory/region operations type backing <c>import "memory"</c>.</summary>
+        public const string MemoryOps = "ProLang.Runtime.MemoryOps";
 
         /// <summary>Metadata full name of the output-buffering type.</summary>
         public const string Output = "ProLang.Runtime.Output";
 
         public const string PspOps = "ProLang.Runtime.PspOps";
+
+        /// <summary>Metadata full name of the generic slice type backing <c>[T]</c> and <c>mut [T]</c>.</summary>
+        public const string Slice = "ProLang.Runtime.Slice`1";
 
         /// <summary>Metadata full name of the string operations type.</summary>
         public const string StringOps = "ProLang.Runtime.StringOps";

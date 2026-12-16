@@ -36,6 +36,8 @@ namespace ProLang.Syntax
 
         #region Properties
 
+        public ImmutableArray<AttributeListSyntax> AttributeLists { get; }
+
         public SyntaxToken ImpKeyword { get; }
 
         /// <summary>The type these functions belong to.</summary>
@@ -68,8 +70,10 @@ namespace ProLang.Syntax
             SyntaxToken? greaterThanToken,
             SyntaxToken openCurlyToken,
             ImmutableArray<FunctionDeclarationSyntax> functions,
-            SyntaxToken closeCurlyToken) : base(syntaxTree)
+            SyntaxToken closeCurlyToken,
+            ImmutableArray<AttributeListSyntax> attributeLists = default) : base(syntaxTree)
         {
+            AttributeLists = attributeLists.IsDefault ? ImmutableArray<AttributeListSyntax>.Empty : attributeLists;
             ImpKeyword = impKeyword;
             Identifier = identifier;
             LessThanToken = lessThanToken;
@@ -88,6 +92,8 @@ namespace ProLang.Syntax
     {
 
         #region Properties
+
+        public ImmutableArray<AttributeListSyntax> AttributeLists { get; }
 
         /// <summary>Either <c>struct</c> or <c>class</c>.</summary>
         public SyntaxToken StructKeyword { get; }
@@ -124,8 +130,9 @@ namespace ProLang.Syntax
 
         #region Constructors
 
-        public StructDeclarationSyntax(SyntaxTree syntaxTree, SyntaxToken structKeyword, SyntaxToken identifier, SyntaxToken? lessThanToken, SeparatedSyntaxList<SyntaxToken> typeParameters, SyntaxToken? greaterThanToken, SyntaxToken openCurlyToken, ImmutableArray<FieldDeclarationSyntax> fields, SyntaxToken closeCurlyToken) : base(syntaxTree)
+        public StructDeclarationSyntax(SyntaxTree syntaxTree, SyntaxToken structKeyword, SyntaxToken identifier, SyntaxToken? lessThanToken, SeparatedSyntaxList<SyntaxToken> typeParameters, SyntaxToken? greaterThanToken, SyntaxToken openCurlyToken, ImmutableArray<FieldDeclarationSyntax> fields, SyntaxToken closeCurlyToken, ImmutableArray<AttributeListSyntax> attributeLists = default) : base(syntaxTree)
         {
+            AttributeLists = attributeLists.IsDefault ? ImmutableArray<AttributeListSyntax>.Empty : attributeLists;
             StructKeyword = structKeyword;
             Identifier = identifier;
             LessThanToken = lessThanToken;

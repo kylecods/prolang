@@ -162,7 +162,7 @@ namespace ProLang.Symbols
             return $"{Name}<{string.Join(", ", TypeArguments)}>";
         }
 
-        public TypeSymbol WithArgs(params TypeSymbol[] args)
+        public virtual TypeSymbol WithArgs(params TypeSymbol[] args)
         {
             return new TypeSymbol(Name, args.ToImmutableArray());
         }

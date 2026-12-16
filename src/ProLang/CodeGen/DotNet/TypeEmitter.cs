@@ -36,6 +36,8 @@ namespace ProLang.CodeGen.DotNet
 
         private readonly ReferenceResolver _references;
 
+        private TypeReference? _sliceType;
+
         /// <summary>
         /// Emitted struct definitions, keyed by name.
         /// </summary>
@@ -97,6 +99,12 @@ namespace ProLang.CodeGen.DotNet
                 attributes,
                 _references.GetRequiredType(isReference ? "System.Object" : "System.ValueType"));
 
+            if (!isReference && structSymbol.HasAttribute("packed"))
+            {
+                typeDef.PackingSize = 1;
+                typeDef.ClassSize = 0;
+            }
+
             // Registered before the fields are added, so that a struct containing itself by
             // reference — or two structs referring to each other — does not recurse forever.
             _structTypes[structSymbol.Name] = typeDef;
@@ -133,7 +141,7 @@ namespace ProLang.CodeGen.DotNet
             }
 
             TypeReference resolved = Resolve(type);
-            _knownTypes.Add(type, resolved);
+            _knownTypes[type] = resolved;
 
             return resolved;
         }
@@ -205,6 +213,23 @@ namespace ProLang.CodeGen.DotNet
                     // The type is not in the loaded reference set — the value still behaves as `any`
                     // does, which is what it was typed as before DotNetTypeSymbol existed.
                     ?? _references.GetRequiredType("System.Object");
+            }
+
+            if (type is FixedArrayTypeSymbol fixedArray)
+            {
+                return new ArrayType(GetReference(fixedArray.ElementType));
+            }
+
+            if (type is SliceTypeSymbol slice)
+            {
+                TypeReference sliceOpenType = _sliceType ??= _references.GetRequiredType(RuntimeLibrary.Slice);
+
+                return sliceOpenType.MakeGenericInstanceType(GetReference(slice.ElementType));
+            }
+
+            if (type is PointerTypeSymbol pointer)
+            {
+                return new PointerType(GetReference(pointer.ElementType));
             }
 
             if (type.TypeArguments.Length > 0)

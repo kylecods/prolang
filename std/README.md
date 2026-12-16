@@ -19,7 +19,23 @@ so an application's own modules and the library's never collide.
 | `util` | integer helpers the ~25-function builtin library does not have: `util_abs`, `util_clamp`, `util_floor_div`, `util_pad_left`, `util_parse_int` |
 | `char` | ASCII helpers for the `char` type: `char_is_digit`, `char_digit_value`, `char_is_alpha`, `char_to_upper`, `char_is_whitespace`, and friends |
 | `intstack` | an explicit stack of ints, for algorithms that cannot recurse |
-| `dynarray` | a growable array, generic |
+| `collections` | umbrella module for generic collections (`List<T>`, `Stack<T>`, `Deque<T>`, `HashMap<K, V>`, `HashSet<T>`, `ByteBuffer`, `slice_*` helpers) |
+| `collections/slice` | generic slice helpers (`slice_copy`, `slice_fill`, `slice_reverse`, `slice_equal`, `slice_index_of`, `slice_contains`, `slice_clone`) |
+| `collections/list` | growable generic `List<T>` class backed by `mut [T]` |
+| `collections/stack` | growable generic LIFO `Stack<T>` class |
+| `collections/deque` | power-of-two ring-buffer `Deque<T>` class |
+| `collections/hashmap` | open-addressing `HashMap<K, V>` using `prolang_hash` / `prolang_equals` |
+| `collections/hashset` | open-addressing `HashSet<T>` using `prolang_hash` / `prolang_equals` |
+| `collections/bytebuf` | growable little-endian `ByteBuffer` for binary encoding/decoding |
+| `mips` | umbrella module for the pure-ProLang MIPS32r1 + PSP Allegrex + COP1 encoder, disassembler, and validator |
+| `mips/inst` | `MipsInst`, `MipsOpKind`, `MipsFormat`, ABI register names, and hex formatting helpers |
+| `mips/enc` | bit-exact MIPS32r1, PSP Allegrex (`ext`/`ins`/`rotr`/`seb`/`seh`/`wsbh`/`wsbw`/`bitrev`/`min`/`max`/`clz`/`clo`/`madd`/`msub`), and COP1 FPU encoder |
+| `mips/disasm` | two-layer MIPS/Allegrex disassembler (`mips_decode`, `mips_format_inst`, `mips_format_line`, `mips_disasm_bytes`, `mips_validate_stream`) |
+| `x64` | umbrella module for the pure-ProLang x86-64 encoder, disassembler, and validator |
+| `x64/inst` | `X64Reg`, `X64Cc`, `X64OpKind`, `X64Inst`, Intel register & hex formatters |
+| `x64/enc` | byte-exact x86-64 machine-code encoder (REX, ModR/M, SIB, RIP-relative, IAT calls) |
+| `x64/disasm` | variable-length x86-64 decoder, Intel-syntax formatter, and stream validator |
+| `dynarray` | legacy growable array on `array<T>` (superseded by `collections/list`) |
 | `testing` | the test harness: a `TestRun` tally threaded through checks, failed by the `assert` builtin |
 | `winforms` | the Windows Forms shim, a C# assembly rather than prolang |
 | `gl` | OpenGL 3D graphics bindings and native windowing via `GLHelper` |

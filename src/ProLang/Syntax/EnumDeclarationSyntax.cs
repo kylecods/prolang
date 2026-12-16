@@ -7,6 +7,8 @@ namespace ProLang.Syntax
 
         #region Properties
 
+        public ImmutableArray<AttributeListSyntax> AttributeLists { get; }
+
         public SyntaxToken Identifier { get; }
 
         public SyntaxToken? EqualsToken { get; }
@@ -19,8 +21,9 @@ namespace ProLang.Syntax
 
         #region Constructors
 
-        public EnumMemberSyntax(SyntaxTree syntaxTree, SyntaxToken identifier, SyntaxToken? equalsToken, ExpressionSyntax? initializer) : base(syntaxTree)
+        public EnumMemberSyntax(SyntaxTree syntaxTree, SyntaxToken identifier, SyntaxToken? equalsToken, ExpressionSyntax? initializer, ImmutableArray<AttributeListSyntax> attributeLists = default) : base(syntaxTree)
         {
+            AttributeLists = attributeLists.IsDefault ? ImmutableArray<AttributeListSyntax>.Empty : attributeLists;
             Identifier = identifier;
             EqualsToken = equalsToken;
             Initializer = initializer;
@@ -34,6 +37,8 @@ namespace ProLang.Syntax
     {
 
         #region Properties
+
+        public ImmutableArray<AttributeListSyntax> AttributeLists { get; }
 
         public SyntaxToken EnumKeyword { get; }
 
@@ -51,8 +56,9 @@ namespace ProLang.Syntax
 
         #region Constructors
 
-        public EnumDeclarationSyntax(SyntaxTree syntaxTree, SyntaxToken enumKeyword, SyntaxToken identifier, SyntaxToken openCurlyToken, ImmutableArray<EnumMemberSyntax> members, SyntaxToken closeCurlyToken) : base(syntaxTree)
+        public EnumDeclarationSyntax(SyntaxTree syntaxTree, SyntaxToken enumKeyword, SyntaxToken identifier, SyntaxToken openCurlyToken, ImmutableArray<EnumMemberSyntax> members, SyntaxToken closeCurlyToken, ImmutableArray<AttributeListSyntax> attributeLists = default) : base(syntaxTree)
         {
+            AttributeLists = attributeLists.IsDefault ? ImmutableArray<AttributeListSyntax>.Empty : attributeLists;
             EnumKeyword = enumKeyword;
             Identifier = identifier;
             OpenCurlyToken = openCurlyToken;

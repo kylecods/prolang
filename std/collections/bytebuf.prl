@@ -1,0 +1,228 @@
+/*
+ * Growable little-endian byte buffer (`ByteBuffer`) for binary emission and decoding
+ * (MIPS instruction streams, ELF32-LE objects, PSP PRX/SFO/PBP headers).
+ */
+
+class ByteBuffer
+{
+    data: mut [uint8];
+    size: int;
+}
+
+imp ByteBuffer
+{
+    func new() : ByteBuffer
+    {
+        let buf: mut [uint8] = slice_alloc<uint8>(64)
+        return ByteBuffer { data: buf, size: 0 }
+    }
+
+    func with_capacity(capacity: int) : ByteBuffer
+    {
+        let cap: int = capacity
+        if (cap < 16)
+        {
+            cap = 16
+        }
+        let buf: mut [uint8] = slice_alloc<uint8>(cap)
+        return ByteBuffer { data: buf, size: 0 }
+    }
+
+    func len(self: ByteBuffer) : int
+    {
+        return self.size
+    }
+
+    func is_empty(self: ByteBuffer) : bool
+    {
+        return self.size == 0
+    }
+
+    func clear(self: ByteBuffer)
+    {
+        self.size = 0
+    }
+
+    func reserve(self: ByteBuffer, min_capacity: int)
+    {
+        if (min_capacity <= self.data.len)
+        {
+            return
+        }
+
+        let new_cap: int = self.data.len
+        if (new_cap < 64)
+        {
+            new_cap = 64
+        }
+        while (new_cap < min_capacity)
+        {
+            new_cap = new_cap * 2
+        }
+
+        let next: mut [uint8] = slice_alloc<uint8>(new_cap)
+        let i: int = 0
+        while (i < self.size)
+        {
+            next[i] = self.data[i]
+            i = i + 1
+        }
+        self.data = next
+    }
+
+    func as_slice(self: ByteBuffer) : [uint8]
+    {
+        return self.data[0..self.size]
+    }
+
+    func as_mut_slice(self: ByteBuffer) : mut [uint8]
+    {
+        return self.data[0..self.size]
+    }
+
+    func push_u8(self: ByteBuffer, value: uint8)
+    {
+        self->reserve(self.size + 1)
+        self.data[self.size] = value
+        self.size = self.size + 1
+    }
+
+    func push_u16_le(self: ByteBuffer, value: uint16)
+    {
+        self->reserve(self.size + 2)
+        let w: uint32 = value
+        self.data[self.size] = allegrex_ext(w, 0, 8)
+        self.data[self.size + 1] = allegrex_ext(w, 8, 8)
+        self.size = self.size + 2
+    }
+
+    func push_u32_le(self: ByteBuffer, value: uint32)
+    {
+        self->reserve(self.size + 4)
+        self.data[self.size] = allegrex_ext(value, 0, 8)
+        self.data[self.size + 1] = allegrex_ext(value, 8, 8)
+        self.data[self.size + 2] = allegrex_ext(value, 16, 8)
+        self.data[self.size + 3] = allegrex_ext(value, 24, 8)
+        self.size = self.size + 4
+    }
+
+    func push_i32_le(self: ByteBuffer, value: int)
+    {
+        let u: uint32 = value
+        self->push_u32_le(u)
+    }
+
+    func push_u64_le(self: ByteBuffer, value: uint64)
+    {
+        let lo: uint32 = value
+        let shift16: uint64 = 65536
+        let hi: uint32 = value / (shift16 * shift16)
+        self->push_u32_le(lo)
+        self->push_u32_le(hi)
+    }
+
+    func push_bytes(self: ByteBuffer, src: [uint8])
+    {
+        if (src.len == 0)
+        {
+            return
+        }
+        self->reserve(self.size + src.len)
+        let i: int = 0
+        while (i < src.len)
+        {
+            self.data[self.size] = src[i]
+            self.size = self.size + 1
+            i = i + 1
+        }
+    }
+
+    func push_zeros(self: ByteBuffer, count: int)
+    {
+        if (count <= 0)
+        {
+            return
+        }
+        self->reserve(self.size + count)
+        let i: int = 0
+        while (i < count)
+        {
+            self.data[self.size] = 0
+            self.size = self.size + 1
+            i = i + 1
+        }
+    }
+
+    // Writes ASCII bytes of `text` (low 8 bits per character) without a trailing NUL byte.
+    func push_ascii(self: ByteBuffer, text: string)
+    {
+        let n: int = text.length()
+        if (n == 0)
+        {
+            return
+        }
+        self->reserve(self.size + n)
+        let i: int = 0
+        while (i < n)
+        {
+            let code: uint32 = text.charCode(i)
+            self.data[self.size] = allegrex_ext(code, 0, 8)
+            self.size = self.size + 1
+            i = i + 1
+        }
+    }
+
+    // Pads with zero bytes until `self.size` is a multiple of `alignment`.
+    func align_to(self: ByteBuffer, alignment: int)
+    {
+        if (alignment <= 1)
+        {
+            return
+        }
+        let rem: int = self.size % alignment
+        if (rem != 0)
+        {
+            self->push_zeros(alignment - rem)
+        }
+    }
+
+    func patch_u16_le(self: ByteBuffer, offset: int, value: uint16)
+    {
+        let w: uint32 = value
+        self.data[offset] = allegrex_ext(w, 0, 8)
+        self.data[offset + 1] = allegrex_ext(w, 8, 8)
+    }
+
+    func patch_u32_le(self: ByteBuffer, offset: int, value: uint32)
+    {
+        self.data[offset] = allegrex_ext(value, 0, 8)
+        self.data[offset + 1] = allegrex_ext(value, 8, 8)
+        self.data[offset + 2] = allegrex_ext(value, 16, 8)
+        self.data[offset + 3] = allegrex_ext(value, 24, 8)
+    }
+
+    func read_u8(self: ByteBuffer, offset: int) : uint8
+    {
+        return self.data[offset]
+    }
+
+    func read_u16_le(self: ByteBuffer, offset: int) : uint16
+    {
+        let lo: uint32 = self.data[offset]
+        let hi: uint32 = self.data[offset + 1]
+        let w: uint32 = allegrex_ins(lo, hi, 8, 8)
+        return w
+    }
+
+    func read_u32_le(self: ByteBuffer, offset: int) : uint32
+    {
+        let b0: uint32 = self.data[offset]
+        let b1: uint32 = self.data[offset + 1]
+        let b2: uint32 = self.data[offset + 2]
+        let b3: uint32 = self.data[offset + 3]
+        let w: uint32 = allegrex_ins(b0, b1, 8, 8)
+        w = allegrex_ins(w, b2, 16, 8)
+        w = allegrex_ins(w, b3, 24, 8)
+        return w
+    }
+}

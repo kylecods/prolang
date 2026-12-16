@@ -7,6 +7,12 @@ namespace ProLang.Syntax
 
         #region Properties
 
+        public ImmutableArray<AttributeListSyntax> AttributeLists { get; }
+
+        public SyntaxToken? ExternKeyword { get; }
+
+        public bool IsExtern => ExternKeyword is not null;
+
         public override SyntaxKind Kind => SyntaxKind.FunctionDeclaration;
 
         public SyntaxToken FunctionKeyword { get; }
@@ -27,7 +33,7 @@ namespace ProLang.Syntax
 
         public TypeClauseSyntax? Type { get; }
 
-        public BlockStatementSyntax Body { get; }
+        public BlockStatementSyntax? Body { get; }
 
         #endregion
 
@@ -36,9 +42,13 @@ namespace ProLang.Syntax
         public FunctionDeclarationSyntax(SyntaxTree syntaxTree, SyntaxToken functionKeyword, SyntaxToken identifier,
             SyntaxToken? lessThanToken, SeparatedSyntaxList<SyntaxToken> typeParameters, SyntaxToken? greaterThanToken,
             SyntaxToken openParenthesisToken, SeparatedSyntaxList<ParameterSyntax> parameters,
-            SyntaxToken closeParenthesisToken, TypeClauseSyntax? type, BlockStatementSyntax body)
+            SyntaxToken closeParenthesisToken, TypeClauseSyntax? type, BlockStatementSyntax? body,
+            ImmutableArray<AttributeListSyntax> attributeLists = default,
+            SyntaxToken? externKeyword = null)
             : base(syntaxTree)
         {
+            AttributeLists = attributeLists.IsDefault ? ImmutableArray<AttributeListSyntax>.Empty : attributeLists;
+            ExternKeyword = externKeyword;
             FunctionKeyword = functionKeyword;
             Identifier = identifier;
             LessThanToken = lessThanToken;

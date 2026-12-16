@@ -47,6 +47,36 @@ namespace ProLang.Intermediate
                 return Identity;
             }
 
+            // Fixed arrays `[T; N]` implicitly coerce to `[T]` and `mut [T]` views.
+            if (from is FixedArrayTypeSymbol fixedFrom && to is SliceTypeSymbol sliceTo
+                && fixedFrom.ElementType == sliceTo.ElementType)
+            {
+                return Implicit;
+            }
+
+            // Mutable slice `mut [T]` implicitly widens to read-only `[T]`; the reverse is forbidden.
+            if (from is SliceTypeSymbol sliceFrom && to is SliceTypeSymbol sliceDest
+                && sliceFrom.IsMutable && !sliceDest.IsMutable
+                && sliceFrom.ElementType == sliceDest.ElementType)
+            {
+                return Implicit;
+            }
+
+            // Mutable raw pointer `*mut T` implicitly widens to read-only `*T`; the reverse requires an explicit `as` cast.
+            if (from is PointerTypeSymbol ptrFrom && to is PointerTypeSymbol ptrTo
+                && ptrFrom.IsMutable && !ptrTo.IsMutable
+                && ptrFrom.ElementType == ptrTo.ElementType)
+            {
+                return Implicit;
+            }
+
+            // Staged migration: legacy `array<T>` implicitly views as `[T]` or `mut [T]`.
+            if (from.Name == "array" && from.TypeArguments.Length == 1 && to is SliceTypeSymbol legacySliceTo
+                && from.TypeArguments[0] == legacySliceTo.ElementType)
+            {
+                return Implicit;
+            }
+
             // `null` converts to any reference type. Deliberately not to `string`, `array<T>` or
             // `map<K, V>` — all three are CLR-nullable and would work, but widening `null` across them
             // touches every existing string- and array-heavy program for no gain here. Adding them later
@@ -56,7 +86,7 @@ namespace ProLang.Intermediate
             // classifying.
             if (from == TypeSymbol.Null)
             {
-                return to is StructSymbol { IsReferenceType: true } ? Implicit : None;
+                return to is StructSymbol { IsReferenceType: true } or PointerTypeSymbol ? Implicit : None;
             }
 
             // A .NET value is System.Object at the IL level, so it converts wherever `any` does.

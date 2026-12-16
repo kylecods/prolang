@@ -1,0 +1,264 @@
+/*
+ * Generic open-addressing hash map (`HashMap<K, V>`) with linear probing and tombstones.
+ *
+ * Uses `prolang_hash(key)` and `prolang_equals(a, b)`, so primitives, `string`, and any user
+ * `struct`/`class` implementing `->hash() : int` and `->equals(other) : bool` work automatically.
+ *
+ * Slot states: 0 = empty, 1 = occupied, 2 = deleted (tombstone).
+ */
+
+import "collections/list"
+
+class HashMap<K, V>
+{
+    keys: mut [K];
+    values: mut [V];
+    states: mut [uint8];
+    size: int;
+    used: int;
+}
+
+imp<K, V> HashMap<K, V>
+{
+    func new() : HashMap<K, V>
+    {
+        let cap: int = 8
+        let keys: mut [K] = slice_alloc<K>(cap)
+        let values: mut [V] = slice_alloc<V>(cap)
+        let states: mut [uint8] = slice_alloc<uint8>(cap)
+        return HashMap<K, V> { keys: keys, values: values, states: states, size: 0, used: 0 }
+    }
+
+    func with_capacity(min_capacity: int) : HashMap<K, V>
+    {
+        let cap: int = 8
+        let target: int = (min_capacity * 10) / 7 + 1
+        while (cap < target)
+        {
+            cap = cap * 2
+        }
+        let keys: mut [K] = slice_alloc<K>(cap)
+        let values: mut [V] = slice_alloc<V>(cap)
+        let states: mut [uint8] = slice_alloc<uint8>(cap)
+        return HashMap<K, V> { keys: keys, values: values, states: states, size: 0, used: 0 }
+    }
+
+    func len(self: HashMap<K, V>) : int
+    {
+        return self.size
+    }
+
+    func is_empty(self: HashMap<K, V>) : bool
+    {
+        return self.size == 0
+    }
+
+    func clear(self: HashMap<K, V>)
+    {
+        let i: int = 0
+        while (i < self.states.len)
+        {
+            self.states[i] = 0
+            i = i + 1
+        }
+        self.size = 0
+        self.used = 0
+    }
+
+    func rehash(self: HashMap<K, V>, new_cap: int)
+    {
+        let old_keys: mut [K] = self.keys
+        let old_values: mut [V] = self.values
+        let old_states: mut [uint8] = self.states
+
+        let next_keys: mut [K] = slice_alloc<K>(new_cap)
+        let next_values: mut [V] = slice_alloc<V>(new_cap)
+        let next_states: mut [uint8] = slice_alloc<uint8>(new_cap)
+        let mask: int = new_cap - 1
+
+        let i: int = 0
+        while (i < old_states.len)
+        {
+            if (old_states[i] == 1)
+            {
+                let k: K = old_keys[i]
+                let v: V = old_values[i]
+                let idx: int = prolang_hash(k) & mask
+                while (next_states[idx] == 1)
+                {
+                    idx = (idx + 1) & mask
+                }
+                next_keys[idx] = k
+                next_values[idx] = v
+                next_states[idx] = 1
+            }
+            i = i + 1
+        }
+
+        self.keys = next_keys
+        self.values = next_values
+        self.states = next_states
+        self.used = self.size
+    }
+
+    // Inserts or updates `key -> value`. Returns true if a new entry was inserted, false if updated.
+    func set(self: HashMap<K, V>, key: K, value: V) : bool
+    {
+        if ((self.used + 1) * 10 >= self.states.len * 7)
+        {
+            let next_cap: int = self.states.len * 2
+            if (self.size * 2 < self.states.len)
+            {
+                // Mostly tombstones: compact in place at current capacity.
+                next_cap = self.states.len
+            }
+            self->rehash(next_cap)
+        }
+
+        let mask: int = self.states.len - 1
+        let idx: int = prolang_hash(key) & mask
+        let first_tombstone: int = 0 - 1
+
+        while (true)
+        {
+            let st: uint8 = self.states[idx]
+            if (st == 0)
+            {
+                let dst: int = idx
+                if (first_tombstone >= 0)
+                {
+                    dst = first_tombstone
+                }
+                else
+                {
+                    self.used = self.used + 1
+                }
+                self.keys[dst] = key
+                self.values[dst] = value
+                self.states[dst] = 1
+                self.size = self.size + 1
+                return true
+            }
+            if (st == 1 && prolang_equals(self.keys[idx], key))
+            {
+                self.values[idx] = value
+                return false
+            }
+            if (st == 2 && first_tombstone < 0)
+            {
+                first_tombstone = idx
+            }
+            idx = (idx + 1) & mask
+        }
+
+        return false
+    }
+
+    // Looks up `key`, returning `fallback` when absent.
+    func get_or(self: HashMap<K, V>, key: K, fallback: V) : V
+    {
+        let mask: int = self.states.len - 1
+        let idx: int = prolang_hash(key) & mask
+        let probes: int = 0
+
+        while (probes < self.states.len)
+        {
+            let st: uint8 = self.states[idx]
+            if (st == 0)
+            {
+                return fallback
+            }
+            if (st == 1 && prolang_equals(self.keys[idx], key))
+            {
+                return self.values[idx]
+            }
+            idx = (idx + 1) & mask
+            probes = probes + 1
+        }
+
+        return fallback
+    }
+
+    func contains(self: HashMap<K, V>, key: K) : bool
+    {
+        let mask: int = self.states.len - 1
+        let idx: int = prolang_hash(key) & mask
+        let probes: int = 0
+
+        while (probes < self.states.len)
+        {
+            let st: uint8 = self.states[idx]
+            if (st == 0)
+            {
+                return false
+            }
+            if (st == 1 && prolang_equals(self.keys[idx], key))
+            {
+                return true
+            }
+            idx = (idx + 1) & mask
+            probes = probes + 1
+        }
+
+        return false
+    }
+
+    // Removes `key` if present. Returns true if an entry was removed.
+    func remove(self: HashMap<K, V>, key: K) : bool
+    {
+        let mask: int = self.states.len - 1
+        let idx: int = prolang_hash(key) & mask
+        let probes: int = 0
+
+        while (probes < self.states.len)
+        {
+            let st: uint8 = self.states[idx]
+            if (st == 0)
+            {
+                return false
+            }
+            if (st == 1 && prolang_equals(self.keys[idx], key))
+            {
+                self.states[idx] = 2
+                self.size = self.size - 1
+                return true
+            }
+            idx = (idx + 1) & mask
+            probes = probes + 1
+        }
+
+        return false
+    }
+
+    // Collects all occupied keys into a new `List<K>`.
+    func keys(self: HashMap<K, V>) : List<K>
+    {
+        let result: List<K> = List<K>->with_capacity(self.size)
+        let i: int = 0
+        while (i < self.states.len)
+        {
+            if (self.states[i] == 1)
+            {
+                result->push(self.keys[i])
+            }
+            i = i + 1
+        }
+        return result
+    }
+
+    // Collects all occupied values into a new `List<V>`.
+    func values(self: HashMap<K, V>) : List<V>
+    {
+        let result: List<V> = List<V>->with_capacity(self.size)
+        let i: int = 0
+        while (i < self.states.len)
+        {
+            if (self.states[i] == 1)
+            {
+                result->push(self.values[i])
+            }
+            i = i + 1
+        }
+        return result
+    }
+}

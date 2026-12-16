@@ -101,6 +101,11 @@ namespace ProLang.Symbols
 
         private static void WriteFunctionTo(FunctionSymbol symbol, TextWriter writer)
         {
+            if (symbol.IsExtern)
+            {
+                writer.WriteKeyword("extern ");
+            }
+
             writer.WriteKeyword("func ");
             writer.WriteIdentifier(symbol.Name);
 
@@ -221,6 +226,41 @@ namespace ProLang.Symbols
 
         private static void WriteTypeTo(TypeSymbol symbol, TextWriter writer)
         {
+            if (symbol is FixedArrayTypeSymbol fixedArray)
+            {
+                writer.WritePunctuation("[");
+                WriteTypeTo(fixedArray.ElementType, writer);
+                writer.WritePunctuation("; ");
+                writer.WriteNumber(fixedArray.Length.ToString());
+                writer.WritePunctuation("]");
+                return;
+            }
+
+            if (symbol is SliceTypeSymbol slice)
+            {
+                if (slice.IsMutable)
+                {
+                    writer.WriteKeyword("mut ");
+                }
+
+                writer.WritePunctuation("[");
+                WriteTypeTo(slice.ElementType, writer);
+                writer.WritePunctuation("]");
+                return;
+            }
+
+            if (symbol is PointerTypeSymbol pointer)
+            {
+                writer.WritePunctuation("*");
+                if (pointer.IsMutable)
+                {
+                    writer.WriteKeyword("mut ");
+                }
+
+                WriteTypeTo(pointer.ElementType, writer);
+                return;
+            }
+
             writer.WriteIdentifier(symbol.Name);
 
             // array<int> used to print as "array". The name alone is not the type.

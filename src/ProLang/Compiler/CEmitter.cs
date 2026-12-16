@@ -209,6 +209,56 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundArrayNewExpression:
                     NoteArrayType(((BoundArrayNewExpression)expr).Type);
                     break;
+                case BoundNodeKind.BoundSliceAllocExpression:
+                    NoteArrayType(((BoundSliceAllocExpression)expr).Type);
+                    CollectFromExpression(((BoundSliceAllocExpression)expr).SizeExpression);
+                    break;
+                case BoundNodeKind.BoundArrayRepeatExpression:
+                    BoundArrayRepeatExpression repeat = (BoundArrayRepeatExpression)expr;
+                    NoteArrayType(repeat.Type);
+                    CollectFromExpression(repeat.Value);
+                    break;
+                case BoundNodeKind.BoundSliceExpression:
+                    BoundSliceExpression slice = (BoundSliceExpression)expr;
+                    NoteArrayType(slice.Type);
+                    CollectFromExpression(slice.Target);
+                    if (slice.Start is not null)
+                    {
+                        CollectFromExpression(slice.Start);
+                    }
+                    if (slice.End is not null)
+                    {
+                        CollectFromExpression(slice.End);
+                    }
+                    break;
+                case BoundNodeKind.BoundLengthExpression:
+                    CollectFromExpression(((BoundLengthExpression)expr).Target);
+                    break;
+                case BoundNodeKind.BoundHashExpression:
+                    CollectFromExpression(((BoundHashExpression)expr).Operand);
+                    break;
+                case BoundNodeKind.BoundAddressOfExpression:
+                    CollectFromExpression(((BoundAddressOfExpression)expr).Operand);
+                    break;
+                case BoundNodeKind.BoundDereferenceExpression:
+                    CollectFromExpression(((BoundDereferenceExpression)expr).Operand);
+                    break;
+                case BoundNodeKind.BoundDereferenceAssignmentExpression:
+                    BoundDereferenceAssignmentExpression derefAssign = (BoundDereferenceAssignmentExpression)expr;
+                    CollectFromExpression(derefAssign.Pointer);
+                    CollectFromExpression(derefAssign.Value);
+                    break;
+                case BoundNodeKind.BoundPointerArithmeticExpression:
+                    BoundPointerArithmeticExpression ptrArith = (BoundPointerArithmeticExpression)expr;
+                    CollectFromExpression(ptrArith.Pointer);
+                    CollectFromExpression(ptrArith.Offset);
+                    break;
+                case BoundNodeKind.BoundAllegrexIntrinsicExpression:
+                    foreach (BoundExpression a in ((BoundAllegrexIntrinsicExpression)expr).Arguments)
+                    {
+                        CollectFromExpression(a);
+                    }
+                    break;
                 case BoundNodeKind.BoundBinaryExpression:
                     BoundBinaryExpression b = (BoundBinaryExpression)expr;
                     CollectFromExpression(b.Left);
@@ -469,6 +519,17 @@ namespace ProLang.Compiler
                 Line();
             }
 
+            // Extern FFI / PSP import declarations
+            foreach (FunctionSymbol externFunc in _program.ExternFunctions)
+            {
+                EmitExternDeclaration(externFunc);
+            }
+
+            if (!_program.ExternFunctions.IsDefaultOrEmpty)
+            {
+                Line();
+            }
+
             // Function forward declarations
             foreach (var (func, _) in _program.Functions)
             {
@@ -561,6 +622,203 @@ namespace ProLang.Compiler
             _sb.Append($"prl_array_new_{suffix}(");
             EmitExpression(expr.SizeExpression);
             _sb.Append(")");
+        }
+
+        private void EmitArrayRepeat(BoundArrayRepeatExpression expr)
+        {
+            string suffix = GetArraySuffix(expr.FixedType.ElementType);
+            int count = expr.Count;
+            _sb.Append($"({{ PrlArray_{suffix} _prl_rep = prl_array_new_{suffix}({count}); ");
+            _sb.Append($"{EmitTypeName(expr.FixedType.ElementType)} _prl_val = ");
+            EmitExpression(expr.Value);
+            _sb.Append($"; for (int32_t _prl_i = 0; _prl_i < {count}; _prl_i++) {{ _prl_rep.data[_prl_i] = _prl_val; }} _prl_rep; }})");
+        }
+
+        private void EmitAllegrexIntrinsic(BoundAllegrexIntrinsicExpression expr)
+        {
+            switch (expr.IntrinsicName)
+            {
+                case "allegrex_ext":
+                    _sb.Append("({ uint32_t _prl_v = (uint32_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("); int32_t _prl_p = (int32_t)(");
+                    EmitExpression(expr.Arguments[1]);
+                    _sb.Append(") & 31; int32_t _prl_s = (int32_t)(");
+                    EmitExpression(expr.Arguments[2]);
+                    _sb.Append("); _prl_s <= 0 ? 0u : (_prl_s >= 32 ? (_prl_v >> _prl_p) : ((_prl_v >> _prl_p) & ((1u << _prl_s) - 1u))); })");
+                    break;
+                case "allegrex_ins":
+                    _sb.Append("({ uint32_t _prl_d = (uint32_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("); uint32_t _prl_src = (uint32_t)(");
+                    EmitExpression(expr.Arguments[1]);
+                    _sb.Append("); int32_t _prl_p = (int32_t)(");
+                    EmitExpression(expr.Arguments[2]);
+                    _sb.Append(") & 31; int32_t _prl_s = (int32_t)(");
+                    EmitExpression(expr.Arguments[3]);
+                    _sb.Append("); uint32_t _prl_m = _prl_s <= 0 ? 0u : (_prl_s >= 32 ? 0xFFFFFFFFu : ((1u << _prl_s) - 1u)); (_prl_d & ~(_prl_m << _prl_p)) | ((_prl_src & _prl_m) << _prl_p); })");
+                    break;
+                case "allegrex_rotr":
+                    _sb.Append("({ uint32_t _prl_v = (uint32_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("); uint32_t _prl_a = (uint32_t)(");
+                    EmitExpression(expr.Arguments[1]);
+                    _sb.Append(") & 31u; _prl_a == 0u ? _prl_v : ((_prl_v >> _prl_a) | (_prl_v << (32u - _prl_a))); })");
+                    break;
+                case "allegrex_bitrev":
+                    _sb.Append("({ uint32_t _prl_x = (uint32_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("); _prl_x = ((_prl_x & 0x55555555u) << 1) | ((_prl_x >> 1) & 0x55555555u); _prl_x = ((_prl_x & 0x33333333u) << 2) | ((_prl_x >> 2) & 0x33333333u); _prl_x = ((_prl_x & 0x0F0F0F0Fu) << 4) | ((_prl_x >> 4) & 0x0F0F0F0Fu); _prl_x = ((_prl_x & 0x00FF00FFu) << 8) | ((_prl_x >> 8) & 0x00FF00FFu); (_prl_x << 16) | (_prl_x >> 16); })");
+                    break;
+                case "allegrex_seb":
+                    _sb.Append("((int32_t)(int8_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("))");
+                    break;
+                case "allegrex_seh":
+                    _sb.Append("((int32_t)(int16_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("))");
+                    break;
+                case "allegrex_wsbh":
+                    _sb.Append("({ uint32_t _prl_v = (uint32_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("); ((_prl_v & 0x00FF00FFu) << 8) | ((_prl_v & 0xFF00FF00u) >> 8); })");
+                    break;
+                case "allegrex_wsbw":
+                    _sb.Append("({ uint32_t _prl_v = (uint32_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("); ((_prl_v & 0x000000FFu) << 24) | ((_prl_v & 0x0000FF00u) << 8) | ((_prl_v & 0x00FF0000u) >> 8) | ((_prl_v & 0xFF000000u) >> 24); })");
+                    break;
+                case "allegrex_min":
+                    _sb.Append("({ int32_t _prl_a = (int32_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("); int32_t _prl_b = (int32_t)(");
+                    EmitExpression(expr.Arguments[1]);
+                    _sb.Append("); _prl_a < _prl_b ? _prl_a : _prl_b; })");
+                    break;
+                case "allegrex_max":
+                    _sb.Append("({ int32_t _prl_a = (int32_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("); int32_t _prl_b = (int32_t)(");
+                    EmitExpression(expr.Arguments[1]);
+                    _sb.Append("); _prl_a > _prl_b ? _prl_a : _prl_b; })");
+                    break;
+                case "allegrex_clz":
+                    _sb.Append("({ uint32_t _prl_v = (uint32_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("); _prl_v == 0u ? 32u : (uint32_t)__builtin_clz(_prl_v); })");
+                    break;
+                case "allegrex_clo":
+                    _sb.Append("({ uint32_t _prl_v = ~(uint32_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append("); _prl_v == 0u ? 32u : (uint32_t)__builtin_clz(_prl_v); })");
+                    break;
+                case "allegrex_madd":
+                    _sb.Append("((int64_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append(") + ((int64_t)(int32_t)(");
+                    EmitExpression(expr.Arguments[1]);
+                    _sb.Append(") * (int64_t)(int32_t)(");
+                    EmitExpression(expr.Arguments[2]);
+                    _sb.Append(")))");
+                    break;
+                case "allegrex_msub":
+                    _sb.Append("((int64_t)(");
+                    EmitExpression(expr.Arguments[0]);
+                    _sb.Append(") - ((int64_t)(int32_t)(");
+                    EmitExpression(expr.Arguments[1]);
+                    _sb.Append(") * (int64_t)(int32_t)(");
+                    EmitExpression(expr.Arguments[2]);
+                    _sb.Append(")))");
+                    break;
+                default:
+                    _sb.Append($"/* unknown allegrex intrinsic: {expr.IntrinsicName} */0");
+                    break;
+            }
+        }
+
+        private void EmitExternDeclaration(FunctionSymbol func)
+        {
+            AttributeData? externAttr = func.Attributes.FirstOrDefault(static a => string.Equals(a.Name, "extern", StringComparison.Ordinal));
+            AttributeData? pspImportAttr = func.Attributes.FirstOrDefault(static a => string.Equals(a.Name, "psp_import", StringComparison.Ordinal));
+            string retType = EmitTypeName(func.Type);
+            string paramList = func.Parameters.IsEmpty
+                ? "void"
+                : string.Join(", ", func.Parameters.Select(p => $"{EmitTypeName(p.Type)} {SanitizeName(p.Name)}"));
+            string argList = string.Join(", ", func.Parameters.Select(p => SanitizeName(p.Name)));
+            string localName = SanitizeName(func.Name);
+
+            if (pspImportAttr is not null)
+            {
+                string module = pspImportAttr.GetStringArgument("module") ?? "unknown";
+                int nid = pspImportAttr.GetIntArgument("nid") ?? 0;
+                Line($"/* @[psp_import(module = \"{module}\", nid = 0x{nid:X8})] */");
+            }
+            else if (externAttr is not null)
+            {
+                string lib = externAttr.GetStringArgument("lib", 0) ?? "";
+                Line($"/* @[extern(lib = \"{lib}\")] */");
+            }
+
+            string symbolName = externAttr?.GetStringArgument("symbol") ?? func.Name;
+            string sanitizedSymbol = SanitizeName(symbolName);
+            Line($"extern {retType} {sanitizedSymbol}({paramList});");
+
+            if (!string.Equals(sanitizedSymbol, localName, StringComparison.Ordinal))
+            {
+                string returnPrefix = func.Type == TypeSymbol.Void ? "" : "return ";
+                Line($"static inline {retType} {localName}({paramList}) {{ {returnPrefix}{sanitizedSymbol}({argList}); }}");
+            }
+        }
+
+        private void EmitHashExpression(BoundHashExpression expr)
+        {
+            if (expr.ValueType == TypeSymbol.String)
+            {
+                _sb.Append("({ PrlString _prl_s = ");
+                EmitExpression(expr.Operand);
+                _sb.Append("; uint32_t _prl_h = 2166136261u; for (int32_t _prl_i = 0; _prl_i < _prl_s.len; _prl_i++) { _prl_h ^= (uint8_t)_prl_s.data[_prl_i]; _prl_h *= 16777619u; } (int32_t)_prl_h; })");
+                return;
+            }
+
+            if (expr.ValueType == TypeSymbol.Bool)
+            {
+                _sb.Append("((");
+                EmitExpression(expr.Operand);
+                _sb.Append(") ? 1231 : 1237)");
+                return;
+            }
+
+            _sb.Append("({ uint32_t _prl_x = (uint32_t)(");
+            EmitExpression(expr.Operand);
+            _sb.Append("); _prl_x ^= _prl_x >> 16; _prl_x *= 0x85EBCA6Bu; _prl_x ^= _prl_x >> 13; _prl_x *= 0xC2B2AE35u; _prl_x ^= _prl_x >> 16; (int32_t)_prl_x; })");
+        }
+
+        private void EmitSliceExpression(BoundSliceExpression expr)
+        {
+            string suffix = GetArraySuffix(expr.SliceType.ElementType);
+            _sb.Append($"({{ PrlArray_{suffix} _prl_src = ");
+            EmitExpression(expr.Target);
+            _sb.Append("; int32_t _prl_s = ");
+            if (expr.Start is not null)
+            {
+                EmitExpression(expr.Start);
+            }
+            else
+            {
+                _sb.Append("0");
+            }
+            _sb.Append("; int32_t _prl_e = ");
+            if (expr.End is not null)
+            {
+                EmitExpression(expr.End);
+            }
+            else
+            {
+                _sb.Append("_prl_src.len");
+            }
+            _sb.Append($"; (PrlArray_{suffix}){{ _prl_src.data + _prl_s, _prl_e - _prl_s }}; }})");
         }
 
         private void EmitBinaryExpression(BoundBinaryExpression expr)
@@ -821,6 +1079,13 @@ namespace ProLang.Compiler
             TypeSymbol targetType = expr.Type;
             TypeSymbol sourceType = expr.Expression.Type;
 
+            if (targetType is SliceTypeSymbol)
+            {
+                // Fixed arrays, slices, and legacy arrays share the PrlArray_{suffix} fat-pointer layout in C99.
+                EmitExpression(expr.Expression);
+                return;
+            }
+
             if (targetType == TypeSymbol.String)
             {
                 EmitStringCoerce(expr.Expression);
@@ -913,8 +1178,58 @@ namespace ProLang.Compiler
                 case BoundNodeKind.BoundArrayNewExpression:
                     EmitArrayNew((BoundArrayNewExpression)expr);
                     break;
+                case BoundNodeKind.BoundSliceAllocExpression:
+                    BoundSliceAllocExpression sliceAlloc = (BoundSliceAllocExpression)expr;
+                    string sliceSuffix = GetArraySuffix(sliceAlloc.ElementType);
+                    _sb.Append($"prl_array_new_{sliceSuffix}(");
+                    EmitExpression(sliceAlloc.SizeExpression);
+                    _sb.Append(")");
+                    break;
                 case BoundNodeKind.BoundArrayExpression:
                     EmitArrayLiteral((BoundArrayExpression)expr);
+                    break;
+                case BoundNodeKind.BoundArrayRepeatExpression:
+                    EmitArrayRepeat((BoundArrayRepeatExpression)expr);
+                    break;
+                case BoundNodeKind.BoundSliceExpression:
+                    EmitSliceExpression((BoundSliceExpression)expr);
+                    break;
+                case BoundNodeKind.BoundLengthExpression:
+                    _sb.Append("(");
+                    EmitExpression(((BoundLengthExpression)expr).Target);
+                    _sb.Append(").len");
+                    break;
+                case BoundNodeKind.BoundHashExpression:
+                    EmitHashExpression((BoundHashExpression)expr);
+                    break;
+                case BoundNodeKind.BoundAddressOfExpression:
+                    _sb.Append("(&(");
+                    EmitExpression(((BoundAddressOfExpression)expr).Operand);
+                    _sb.Append("))");
+                    break;
+                case BoundNodeKind.BoundDereferenceExpression:
+                    _sb.Append("(*(");
+                    EmitExpression(((BoundDereferenceExpression)expr).Operand);
+                    _sb.Append("))");
+                    break;
+                case BoundNodeKind.BoundDereferenceAssignmentExpression:
+                    BoundDereferenceAssignmentExpression derefAssign = (BoundDereferenceAssignmentExpression)expr;
+                    _sb.Append("((*(");
+                    EmitExpression(derefAssign.Pointer);
+                    _sb.Append(")) = (");
+                    EmitExpression(derefAssign.Value);
+                    _sb.Append("))");
+                    break;
+                case BoundNodeKind.BoundPointerArithmeticExpression:
+                    BoundPointerArithmeticExpression ptrArith = (BoundPointerArithmeticExpression)expr;
+                    _sb.Append("((");
+                    EmitExpression(ptrArith.Pointer);
+                    _sb.Append(ptrArith.IsSubtract ? ") - (" : ") + (");
+                    EmitExpression(ptrArith.Offset);
+                    _sb.Append("))");
+                    break;
+                case BoundNodeKind.BoundAllegrexIntrinsicExpression:
+                    EmitAllegrexIntrinsic((BoundAllegrexIntrinsicExpression)expr);
                     break;
                 case BoundNodeKind.BoundIndexExpression:
                     EmitIndexExpression((BoundIndexExpression)expr);
@@ -1114,6 +1429,17 @@ namespace ProLang.Compiler
 
         private void EmitIndexAssignment(BoundIndexAssignmentExpression expr)
         {
+            if (expr.LHS.Type is PointerTypeSymbol)
+            {
+                _sb.Append("(");
+                EmitExpression(expr.LHS);
+                _sb.Append(")[");
+                EmitExpression(expr.Index);
+                _sb.Append("] = ");
+                EmitExpression(expr.RHS);
+                return;
+            }
+
             EmitExpression(expr.LHS);
             _sb.Append(".data[");
             EmitExpression(expr.Index);
@@ -1123,6 +1449,16 @@ namespace ProLang.Compiler
 
         private void EmitIndexExpression(BoundIndexExpression expr)
         {
+            if (expr.Expression.Type is PointerTypeSymbol)
+            {
+                _sb.Append("(");
+                EmitExpression(expr.Expression);
+                _sb.Append(")[");
+                EmitExpression(expr.Index);
+                _sb.Append("]");
+                return;
+            }
+
             EmitExpression(expr.Expression);
             _sb.Append(".data[");
             EmitExpression(expr.Index);
@@ -1267,6 +1603,11 @@ namespace ProLang.Compiler
                     }
 
                     break;
+                case BoundNodeKind.AsmStatement:
+                    BoundAsmStatement asmStmt = (BoundAsmStatement)stmt;
+                    string joinedAsm = string.Join("\\n\\t", asmStmt.Instructions.Select(EscapeString));
+                    Line($"__asm__ volatile(\"{joinedAsm}\");");
+                    break;
                 default:
                     Line($"/* unhandled statement kind: {stmt.Kind} */");
                     break;
@@ -1366,7 +1707,20 @@ namespace ProLang.Compiler
 
         private void EmitStructDefinition(StructSymbol s)
         {
-            Line($"struct {SanitizeStructName(s.Name)}_s {{");
+            string structAttr = string.Empty;
+            if (!s.IsReferenceType)
+            {
+                if (s.HasAttribute("packed"))
+                {
+                    structAttr = "__attribute__((packed)) ";
+                }
+                else if (s.GetAttribute("align") is { } alignAttr && alignAttr.GetIntArgument("bytes", positionalIndex: 0) is int alignBytes)
+                {
+                    structAttr = $"__attribute__((aligned({alignBytes}))) ";
+                }
+            }
+
+            Line($"struct {structAttr}{SanitizeStructName(s.Name)}_s {{");
             _indent++;
             foreach (StructField field in s.Fields)
             {
@@ -1383,6 +1737,23 @@ namespace ProLang.Compiler
             if (type is FunctionTypeSymbol functionType)
             {
                 return FunctionTypeName(functionType);
+            }
+
+            if (type is FixedArrayTypeSymbol fixedType)
+            {
+                return $"PrlArray_{GetArraySuffix(fixedType.ElementType)}";
+            }
+
+            if (type is SliceTypeSymbol sliceType)
+            {
+                return $"PrlArray_{GetArraySuffix(sliceType.ElementType)}";
+            }
+
+            if (type is PointerTypeSymbol pointerType)
+            {
+                return pointerType.IsMutable
+                    ? $"{EmitTypeName(pointerType.ElementType)}*"
+                    : $"const {EmitTypeName(pointerType.ElementType)}*";
             }
 
             if (type.Name == "array")
@@ -1602,6 +1973,22 @@ namespace ProLang.Compiler
 
         private void NoteArrayType(TypeSymbol type)
         {
+            if (type is FixedArrayTypeSymbol fixedArray)
+            {
+                string fixedSuffix = GetArraySuffix(fixedArray.ElementType);
+                _emittedArrayTypes[fixedSuffix] = fixedArray.ElementType;
+                NoteType(fixedArray.ElementType);
+                return;
+            }
+
+            if (type is SliceTypeSymbol slice)
+            {
+                string sliceSuffix = GetArraySuffix(slice.ElementType);
+                _emittedArrayTypes[sliceSuffix] = slice.ElementType;
+                NoteType(slice.ElementType);
+                return;
+            }
+
             if (type.Name != "array" || type.TypeArguments.IsEmpty)
             {
                 return;

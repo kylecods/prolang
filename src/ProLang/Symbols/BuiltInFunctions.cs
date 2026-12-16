@@ -130,6 +130,14 @@ namespace ProLang.Symbols
             Documentation = "Whether a file exists at `path`. False for a directory, and for a path that cannot be read.",
         };
 
+        public static readonly FunctionSymbol GcCollect = new("gc_collect",
+            ImmutableArray<ParameterSymbol>.Empty, TypeSymbol.Void)
+        {
+            Documentation =
+                "Requests a garbage collection cycle to reclaim unreachable heap memory.\n\n" +
+                "Runs the native conservative mark-and-sweep collector on x86-64 and `GC.Collect()` on .NET.",
+        };
+
         public static readonly FunctionSymbol Max = new("max",
             ImmutableArray.Create(new ParameterSymbol("a", TypeSymbol.Int, 0), new ParameterSymbol("b", TypeSymbol.Int, 1)),
             TypeSymbol.Int)
@@ -283,6 +291,26 @@ namespace ProLang.Symbols
                 "Returns the empty string at end of input, so a read loop ends rather than blocking.",
         };
 
+        public static readonly FunctionSymbol RegionBegin = new("region_begin",
+            ImmutableArray<ParameterSymbol>.Empty, TypeSymbol.Int)
+        {
+            Documentation =
+                "Opens an opt-in scoped bump region for temporary allocations and returns its nesting mark.\n\n" +
+                "On native x86-64, small allocations made until the matching `region_end(mark)` come from a " +
+                "linear scratch slab with zero GC pressure and are reclaimed in bulk on exit. Do not retain " +
+                "references allocated inside a region past `region_end(mark)`. On .NET, allocations stay " +
+                "safely on the CLR GC heap.",
+        };
+
+        public static readonly FunctionSymbol RegionEnd = new("region_end",
+            ImmutableArray.Create(new ParameterSymbol("mark", TypeSymbol.Int, 0)), TypeSymbol.Void)
+        {
+            Documentation =
+                "Closes the scoped region opened by `region_begin()` and rewinds its scratch allocator to `mark`.\n\n" +
+                "Reclaims all temporary allocations made inside that scope in O(1) on native x86-64. " +
+                "Invalid or out-of-order marks are ignored safely.",
+        };
+
         public static readonly FunctionSymbol StringCharAt = new("charAt",
             ImmutableArray.Create(
                 new ParameterSymbol("str", TypeSymbol.String, 0),
@@ -377,10 +405,17 @@ namespace ProLang.Symbols
         };
 
         public static readonly FunctionSymbol WriteFile = new("writeFile",
-            [new ParameterSymbol("path", TypeSymbol.String, 0), new ParameterSymbol("contents", TypeSymbol.String, 0)],
+            [new ParameterSymbol("path", TypeSymbol.String, 0), new ParameterSymbol("contents", TypeSymbol.String, 1)],
             TypeSymbol.Void)
         {
             Documentation = "Writes `contents` to `path`, replacing the file if it already exists.",
+        };
+
+        public static readonly FunctionSymbol WriteFileBytes = new("writeFileBytes",
+            [new ParameterSymbol("path", TypeSymbol.String, 0), new ParameterSymbol("data", new SliceTypeSymbol(TypeSymbol.UInt8, isMutable: false), 1)],
+            TypeSymbol.Void)
+        {
+            Documentation = "Writes the raw bytes in `data` (`[uint8]`) to `path`, creating or replacing the file.",
         };
 
         #endregion

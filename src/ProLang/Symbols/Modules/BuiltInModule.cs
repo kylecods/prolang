@@ -51,6 +51,7 @@ namespace ProLang.Symbols.Modules
         {
             Register(new IOModule());
             Register(new MathModule());
+            Register(new MemoryModule());
             Register(new FileSystemModule());
             Register(new ArrayModule());
             Register(new ConsoleModule());

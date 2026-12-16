@@ -2,7 +2,16 @@ using System.Collections.Immutable;
 
 namespace ProLang.Symbols
 {
-    public sealed record EnumMember(string Name, int Value);
+    public sealed record EnumMember(string Name, int Value, ImmutableArray<AttributeData> Attributes = default)
+    {
+        public ImmutableArray<AttributeData> Attributes { get; } =
+            Attributes.IsDefault ? ImmutableArray<AttributeData>.Empty : Attributes;
+
+        public bool Equals(EnumMember? other) =>
+            other is not null && string.Equals(Name, other.Name, StringComparison.Ordinal) && Value == other.Value;
+
+        public override int GetHashCode() => HashCode.Combine(Name, Value);
+    }
 
     public sealed class EnumSymbol : TypeSymbol
     {

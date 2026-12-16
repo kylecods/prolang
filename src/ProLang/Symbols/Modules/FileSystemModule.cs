@@ -10,7 +10,8 @@ namespace ProLang.Symbols.Modules
             BuiltInFunctions.FileExists,
             BuiltInFunctions.ReadFile,
             BuiltInFunctions.ReadFileBytes,
-            BuiltInFunctions.WriteFile
+            BuiltInFunctions.WriteFile,
+            BuiltInFunctions.WriteFileBytes
         ];
 
         public override string Name => "fs";

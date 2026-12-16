@@ -37,10 +37,12 @@ namespace ProLang.Syntax
         LessThanToken,//Can be used as open angle in html '<'div..
         GreaterThanToken,//Can be used as open angle in html ..div'>'
         DollarToken,// '$"
+        AtToken, // '@'
 
         AmpersandAmpersandToken, // '&&'
         PipePipeToken, // '||'
         DotToken, // '.'
+        DotDotToken, // '..'
 
         EqualsEqualsToken,// '=='
         LessThanEqualToken,// '<='
@@ -84,6 +86,9 @@ namespace ProLang.Syntax
         AsKeyword,
         EnumKeyword,
         GlobalKeyword,
+        MutKeyword,
+        ExternKeyword,
+        AsmKeyword,
 
         //html keywords
         ScriptKeyword,
@@ -96,15 +101,20 @@ namespace ProLang.Syntax
         UnaryExpression,
         AssignmentExpression,
         NameExpression,
+        GenericNameExpression,
         CallExpression,
         ArrayExpression,
+        ArrayRepeatExpression,
         MapExpression,
         IndexExpression,
+        SliceExpression,
         MethodCallExpression,
         ArrowCallExpression,
         ArrowAccessExpression,
         MapEntry,
         CastExpression,
+        AddressOfExpression,
+        DereferenceExpression,
 
         //statements
         VariableDeclaration,
@@ -120,9 +130,13 @@ namespace ProLang.Syntax
         BreakStatement,
         ContinueStatement,
         ReturnStatement,
+        AsmStatement,
 
 
         //nodes
+        AttributeList,
+        Attribute,
+        AttributeArgument,
         GlobalDeclaration,
         GlobalStatement,
         GlobalVariableDeclaration,
@@ -133,6 +147,9 @@ namespace ProLang.Syntax
         NameType,
         GenericType,
         ArrayType,
+        FixedArrayType,
+        SliceType,
+        PointerType,
         FunctionType,
         Parameter,
         NamedArgument,

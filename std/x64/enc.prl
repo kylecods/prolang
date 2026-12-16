@@ -1,0 +1,537 @@
+/*
+ * Pure-ProLang x86-64 machine-code encoder (`std/x64/enc.prl`).
+ *
+ * Emits exact x86-64 bytes (REX, ModR/M, SIB, disp8/disp32, imm32/imm64, RIP-relative)
+ * into a `ByteBuffer`. Verified byte-for-byte against LLVM (`zig cc -target x86_64-windows-gnu`).
+ */
+
+import "collections/bytebuf"
+import "x64/inst"
+
+func x64_rex(w: int, r: int, x: int, b: int) : uint8
+{
+    let v: int = 0x40
+    if (w != 0) { v = v | 8 }
+    if (r != 0) { v = v | 4 }
+    if (x != 0) { v = v | 2 }
+    if (b != 0) { v = v | 1 }
+    return v
+}
+
+func x64_modrm(m: int, reg: int, rm: int) : uint8
+{
+    return ((m & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
+}
+
+func x64_emit_rex_if_needed(buf: ByteBuffer, w: int, reg: int, rm: int)
+{
+    let rbit: int = (reg >> 3) & 1
+    let bbit: int = (rm >> 3) & 1
+    if (w != 0 || rbit != 0 || bbit != 0)
+    {
+        buf->push_u8(x64_rex(w, rbit, 0, bbit))
+    }
+}
+
+// Emits ModR/M (+ SIB for RSP/R12) + disp8/disp32 for [base + disp].
+func x64_emit_mem_disp(buf: ByteBuffer, reg_field: int, base: int, disp: int)
+{
+    let base3: int = base & 7
+    let need_sib: bool = (base3 == 4) // RSP (4) or R12 (12)
+
+    if (disp == 0 && base3 != 5) // RBP (5) and R13 (13) require at least disp8
+    {
+        buf->push_u8(x64_modrm(0, reg_field, base3))
+        if (need_sib) { buf->push_u8(0x24) }
+        return
+    }
+    if (disp >= -128 && disp <= 127)
+    {
+        buf->push_u8(x64_modrm(1, reg_field, base3))
+        if (need_sib) { buf->push_u8(0x24) }
+        let d8: uint8 = disp & 0xFF
+        buf->push_u8(d8)
+        return
+    }
+    buf->push_u8(x64_modrm(2, reg_field, base3))
+    if (need_sib) { buf->push_u8(0x24) }
+    buf->push_i32_le(disp)
+}
+
+// ── Zero-operand & stack ──────────────────────────────────────────────────────
+
+func x64_nop(buf: ByteBuffer)    { buf->push_u8(0x90) }
+func x64_ret(buf: ByteBuffer)    { buf->push_u8(0xC3) }
+func x64_int3(buf: ByteBuffer)   { buf->push_u8(0xCC) }
+func x64_mfence(buf: ByteBuffer) { buf->push_u8(0x0F)
+    buf->push_u8(0xAE)
+    buf->push_u8(0xF0) }
+
+func x64_push(buf: ByteBuffer, r: int)
+{
+    if (r >= 8) { buf->push_u8(0x41) }
+    buf->push_u8(0x50 + (r & 7))
+}
+
+func x64_pop(buf: ByteBuffer, r: int)
+{
+    if (r >= 8) { buf->push_u8(0x41) }
+    buf->push_u8(0x58 + (r & 7))
+}
+
+// ── Moves & LEA ───────────────────────────────────────────────────────────────
+
+// mov dst, src (64-bit)
+func x64_mov_rr(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, src, dst)
+    buf->push_u8(0x89)
+    buf->push_u8(x64_modrm(3, src, dst))
+}
+
+// mov dst, imm64 (10 bytes: REX.W B8+rd imm64)
+func x64_mov_ri64(buf: ByteBuffer, dst: int, imm64: uint64)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0xB8 + (dst & 7))
+    buf->push_u64_le(imm64)
+}
+
+// mov dst, sign_ext(imm32) (7 bytes: REX.W C7 /0 imm32)
+func x64_mov_ri32(buf: ByteBuffer, dst: int, imm32: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0xC7)
+    buf->push_u8(x64_modrm(3, 0, dst))
+    buf->push_i32_le(imm32)
+}
+
+// mov dst, qword ptr [base + disp]
+func x64_mov_rm64(buf: ByteBuffer, dst: int, base: int, disp: int)
+{
+    x64_emit_rex_if_needed(buf, 1, dst, base)
+    buf->push_u8(0x8B)
+    x64_emit_mem_disp(buf, dst, base, disp)
+}
+
+// mov qword ptr [base + disp], src
+func x64_mov_mr64(buf: ByteBuffer, base: int, disp: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, src, base)
+    buf->push_u8(0x89)
+    x64_emit_mem_disp(buf, src, base, disp)
+}
+
+// mov r32, dword ptr [base + disp] (zero-extends to 64-bit!)
+func x64_mov_rm32(buf: ByteBuffer, dst: int, base: int, disp: int)
+{
+    x64_emit_rex_if_needed(buf, 0, dst, base)
+    buf->push_u8(0x8B)
+    x64_emit_mem_disp(buf, dst, base, disp)
+}
+
+// mov dword ptr [base + disp], r32
+func x64_mov_mr32(buf: ByteBuffer, base: int, disp: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 0, src, base)
+    buf->push_u8(0x89)
+    x64_emit_mem_disp(buf, src, base, disp)
+}
+
+// mov word ptr [base + disp], r16
+func x64_mov_mr16(buf: ByteBuffer, base: int, disp: int, src: int)
+{
+    buf->push_u8(0x66)
+    x64_emit_rex_if_needed(buf, 0, src, base)
+    buf->push_u8(0x89)
+    x64_emit_mem_disp(buf, src, base, disp)
+}
+
+// mov byte ptr [base + disp], r8
+func x64_mov_mr8(buf: ByteBuffer, base: int, disp: int, src: int)
+{
+    if (src >= 4 || base >= 8)
+    {
+        buf->push_u8(x64_rex(0, (src >> 3) & 1, 0, (base >> 3) & 1))
+    }
+    buf->push_u8(0x88)
+    x64_emit_mem_disp(buf, src, base, disp)
+}
+
+// movzx r64, byte ptr [base + disp]
+func x64_movzx_rm8(buf: ByteBuffer, dst: int, base: int, disp: int)
+{
+    x64_emit_rex_if_needed(buf, 0, dst, base)
+    buf->push_u8(0x0F)
+    buf->push_u8(0xB6)
+    x64_emit_mem_disp(buf, dst, base, disp)
+}
+
+// movzx r64, word ptr [base + disp]
+func x64_movzx_rm16(buf: ByteBuffer, dst: int, base: int, disp: int)
+{
+    x64_emit_rex_if_needed(buf, 0, dst, base)
+    buf->push_u8(0x0F)
+    buf->push_u8(0xB7)
+    x64_emit_mem_disp(buf, dst, base, disp)
+}
+
+// movsx r64, r8 (sign-extend low 8 bits to 64 bits)
+func x64_movsx_rr8(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, dst, src)
+    buf->push_u8(0x0F)
+    buf->push_u8(0xBE)
+    buf->push_u8(x64_modrm(3, dst, src))
+}
+
+// movsx r64, r16 (sign-extend low 16 bits to 64 bits)
+func x64_movsx_rr16(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, dst, src)
+    buf->push_u8(0x0F)
+    buf->push_u8(0xBF)
+    buf->push_u8(x64_modrm(3, dst, src))
+}
+
+// movsxd dst64, src32 (sign-extend 32-bit to 64-bit)
+func x64_movsxd_rr(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, dst, src)
+    buf->push_u8(0x63)
+    buf->push_u8(x64_modrm(3, dst, src))
+}
+
+// movsxd dst64, dword ptr [base + disp] (sign-extend 32-bit memory load to 64-bit)
+func x64_movsxd_rm32(buf: ByteBuffer, dst: int, base: int, disp: int)
+{
+    x64_emit_rex_if_needed(buf, 1, dst, base)
+    buf->push_u8(0x63)
+    x64_emit_mem_disp(buf, dst, base, disp)
+}
+
+// movsx dst64, byte ptr [base + disp] (sign-extend 8-bit memory load to 64-bit)
+func x64_movsx_rm8(buf: ByteBuffer, dst: int, base: int, disp: int)
+{
+    x64_emit_rex_if_needed(buf, 1, dst, base)
+    buf->push_u8(0x0F)
+    buf->push_u8(0xBE)
+    x64_emit_mem_disp(buf, dst, base, disp)
+}
+
+// movsx dst64, word ptr [base + disp] (sign-extend 16-bit memory load to 64-bit)
+func x64_movsx_rm16(buf: ByteBuffer, dst: int, base: int, disp: int)
+{
+    x64_emit_rex_if_needed(buf, 1, dst, base)
+    buf->push_u8(0x0F)
+    buf->push_u8(0xBF)
+    x64_emit_mem_disp(buf, dst, base, disp)
+}
+
+// lea dst, [base + disp]
+func x64_lea_disp(buf: ByteBuffer, dst: int, base: int, disp: int)
+{
+    x64_emit_rex_if_needed(buf, 1, dst, base)
+    buf->push_u8(0x8D)
+    x64_emit_mem_disp(buf, dst, base, disp)
+}
+
+// lea dst, [rip + disp32] (returns byte offset of the disp32 for patching!)
+func x64_lea_rip(buf: ByteBuffer, dst: int, disp32: int) : int
+{
+    x64_emit_rex_if_needed(buf, 1, dst, 0)
+    buf->push_u8(0x8D)
+    buf->push_u8(x64_modrm(0, dst, 5))
+    let disp_off: int = buf->len()
+    buf->push_i32_le(disp32)
+    return disp_off
+}
+
+// ── Arithmetic & Bitwise ALU ──────────────────────────────────────────────────
+
+func x64_add_rr(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, src, dst)
+    buf->push_u8(0x01)
+    buf->push_u8(x64_modrm(3, src, dst))
+}
+
+func x64_add_ri32(buf: ByteBuffer, dst: int, imm: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0x81)
+    buf->push_u8(x64_modrm(3, 0, dst))
+    buf->push_i32_le(imm)
+}
+
+func x64_sub_rr(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, src, dst)
+    buf->push_u8(0x29)
+    buf->push_u8(x64_modrm(3, src, dst))
+}
+
+func x64_sub_ri32(buf: ByteBuffer, dst: int, imm: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0x81)
+    buf->push_u8(x64_modrm(3, 5, dst))
+    buf->push_i32_le(imm)
+}
+
+func x64_imul_rr(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, dst, src)
+    buf->push_u8(0x0F)
+    buf->push_u8(0xAF)
+    buf->push_u8(x64_modrm(3, dst, src))
+}
+
+func x64_cqo(buf: ByteBuffer)
+{
+    buf->push_u8(0x48)
+    buf->push_u8(0x99)
+}
+
+func x64_cdq(buf: ByteBuffer)
+{
+    buf->push_u8(0x99)
+}
+
+func x64_idiv64(buf: ByteBuffer, divisor: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, divisor)
+    buf->push_u8(0xF7)
+    buf->push_u8(x64_modrm(3, 7, divisor))
+}
+
+func x64_idiv32(buf: ByteBuffer, divisor: int)
+{
+    x64_emit_rex_if_needed(buf, 0, 0, divisor)
+    buf->push_u8(0xF7)
+    buf->push_u8(x64_modrm(3, 7, divisor))
+}
+
+func x64_div64(buf: ByteBuffer, divisor: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, divisor)
+    buf->push_u8(0xF7)
+    buf->push_u8(x64_modrm(3, 6, divisor))
+}
+
+func x64_neg64(buf: ByteBuffer, r: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, r)
+    buf->push_u8(0xF7)
+    buf->push_u8(x64_modrm(3, 3, r))
+}
+
+func x64_not64(buf: ByteBuffer, r: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, r)
+    buf->push_u8(0xF7)
+    buf->push_u8(x64_modrm(3, 2, r))
+}
+
+func x64_and_rr(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, src, dst)
+    buf->push_u8(0x21)
+    buf->push_u8(x64_modrm(3, src, dst))
+}
+
+func x64_and_ri32(buf: ByteBuffer, dst: int, imm: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0x81)
+    buf->push_u8(x64_modrm(3, 4, dst))
+    buf->push_i32_le(imm)
+}
+
+func x64_or_rr(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, src, dst)
+    buf->push_u8(0x09)
+    buf->push_u8(x64_modrm(3, src, dst))
+}
+
+func x64_xor_rr(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, src, dst)
+    buf->push_u8(0x31)
+    buf->push_u8(x64_modrm(3, src, dst))
+}
+
+// Shifts & Rotates
+func x64_shl_cl(buf: ByteBuffer, dst: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0xD3)
+    buf->push_u8(x64_modrm(3, 4, dst))
+}
+
+func x64_shr_cl(buf: ByteBuffer, dst: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0xD3)
+    buf->push_u8(x64_modrm(3, 5, dst))
+}
+
+func x64_sar_cl(buf: ByteBuffer, dst: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0xD3)
+    buf->push_u8(x64_modrm(3, 7, dst))
+}
+
+func x64_shl32_cl(buf: ByteBuffer, dst: int)
+{
+    x64_emit_rex_if_needed(buf, 0, 0, dst)
+    buf->push_u8(0xD3)
+    buf->push_u8(x64_modrm(3, 4, dst))
+}
+
+func x64_shr32_cl(buf: ByteBuffer, dst: int)
+{
+    x64_emit_rex_if_needed(buf, 0, 0, dst)
+    buf->push_u8(0xD3)
+    buf->push_u8(x64_modrm(3, 5, dst))
+}
+
+func x64_shl_imm(buf: ByteBuffer, dst: int, imm8: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0xC1)
+    buf->push_u8(x64_modrm(3, 4, dst))
+    buf->push_u8(imm8 & 63)
+}
+
+func x64_shr_imm(buf: ByteBuffer, dst: int, imm8: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0xC1)
+    buf->push_u8(x64_modrm(3, 5, dst))
+    buf->push_u8(imm8 & 63)
+}
+
+func x64_sar_imm(buf: ByteBuffer, dst: int, imm8: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, dst)
+    buf->push_u8(0xC1)
+    buf->push_u8(x64_modrm(3, 7, dst))
+    buf->push_u8(imm8 & 63)
+}
+
+// 32-bit rotate right (matches Allegrex rotr/rotrv!)
+func x64_ror32_imm(buf: ByteBuffer, dst: int, imm8: int)
+{
+    x64_emit_rex_if_needed(buf, 0, 0, dst)
+    buf->push_u8(0xC1)
+    buf->push_u8(x64_modrm(3, 1, dst))
+    buf->push_u8(imm8 & 31)
+}
+
+func x64_ror32_cl(buf: ByteBuffer, dst: int)
+{
+    x64_emit_rex_if_needed(buf, 0, 0, dst)
+    buf->push_u8(0xD3)
+    buf->push_u8(x64_modrm(3, 1, dst))
+}
+
+// bswap r32 (matches Allegrex wsbw!)
+func x64_bswap32(buf: ByteBuffer, r: int)
+{
+    x64_emit_rex_if_needed(buf, 0, 0, r)
+    buf->push_u8(0x0F)
+    buf->push_u8(0xC8 + (r & 7))
+}
+
+// bsr r32, r32 (highest set bit index -> 31 - bsr = clz!)
+func x64_bsr32(buf: ByteBuffer, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 0, dst, src)
+    buf->push_u8(0x0F)
+    buf->push_u8(0xBD)
+    buf->push_u8(x64_modrm(3, dst, src))
+}
+
+// ── Comparisons, SETcc, CMOVcc, Branches, Calls ───────────────────────────────
+
+func x64_cmp_rr(buf: ByteBuffer, left: int, right: int)
+{
+    x64_emit_rex_if_needed(buf, 1, right, left)
+    buf->push_u8(0x39)
+    buf->push_u8(x64_modrm(3, right, left))
+}
+
+func x64_cmp_ri32(buf: ByteBuffer, left: int, imm: int)
+{
+    x64_emit_rex_if_needed(buf, 1, 0, left)
+    buf->push_u8(0x81)
+    buf->push_u8(x64_modrm(3, 7, left))
+    buf->push_i32_le(imm)
+}
+
+func x64_test_rr(buf: ByteBuffer, left: int, right: int)
+{
+    x64_emit_rex_if_needed(buf, 1, right, left)
+    buf->push_u8(0x85)
+    buf->push_u8(x64_modrm(3, right, left))
+}
+
+func x64_setcc(buf: ByteBuffer, cc: int, dst: int)
+{
+    if (dst >= 4)
+    {
+        buf->push_u8(x64_rex(0, 0, 0, (dst >> 3) & 1))
+    }
+    buf->push_u8(0x0F)
+    buf->push_u8(0x90 + (cc & 15))
+    buf->push_u8(x64_modrm(3, 0, dst))
+}
+
+func x64_cmovcc(buf: ByteBuffer, cc: int, dst: int, src: int)
+{
+    x64_emit_rex_if_needed(buf, 1, dst, src)
+    buf->push_u8(0x0F)
+    buf->push_u8(0x40 + (cc & 15))
+    buf->push_u8(x64_modrm(3, dst, src))
+}
+
+// jmp rel32 — returns byte offset of rel32 for patching
+func x64_jmp_rel32(buf: ByteBuffer, rel32: int) : int
+{
+    buf->push_u8(0xE9)
+    let off: int = buf->len()
+    buf->push_i32_le(rel32)
+    return off
+}
+
+// jcc rel32 — returns byte offset of rel32 for patching
+func x64_jcc_rel32(buf: ByteBuffer, cc: int, rel32: int) : int
+{
+    buf->push_u8(0x0F)
+    buf->push_u8(0x80 + (cc & 15))
+    let off: int = buf->len()
+    buf->push_i32_le(rel32)
+    return off
+}
+
+// call rel32 — returns byte offset of rel32 for patching
+func x64_call_rel32(buf: ByteBuffer, rel32: int) : int
+{
+    buf->push_u8(0xE8)
+    let off: int = buf->len()
+    buf->push_i32_le(rel32)
+    return off
+}
+
+// call qword ptr [rip + disp32] (PE IAT indirect call) — returns byte offset of disp32
+func x64_call_rip_ind(buf: ByteBuffer, disp32: int) : int
+{
+    buf->push_u8(0xFF)
+    buf->push_u8(0x15)
+    let off: int = buf->len()
+    buf->push_i32_le(disp32)
+    return off
+}
