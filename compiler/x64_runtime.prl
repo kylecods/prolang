@@ -5,9 +5,9 @@
  * `kernel32.dll` (VirtualAlloc, VirtualFree, CreateFileA, ReadFile, WriteFile,
  * GetFileSizeEx, CloseHandle, GetFileAttributesA, GetCommandLineA, GetStdHandle, ExitProcess):
  *   - _start (records stack/globals root bounds, parses Win32 command line, calls `main`)
- *   - __prl_alloc, __prl_alloc_atomic, __prl_alloc_ex (chunked VirtualAlloc bump allocator with
- *     16-byte GC-ready object headers and per-chunk 32 KB granule start-bit bitmaps)
- *   - __prl_slice_alloc, __prl_slice_alloc_atomic, __prl_str_alloc, __prl_memcpy
+ *   - Allocator, conservative GC & scoped regions live in ProLang inside `compiler/x64_gc.prl`
+ *     (leaving only the tiny register-spill trampoline `__prl_gc_collect` in assembly)
+ *   - __prl_slice_alloc, __prl_slice_alloc_atomic, __prl_chkstk, __prl_fail*, __prl_str_alloc, __prl_memcpy
  *   - __prl_strlen (O(1) header load), __prl_cstr_len, __prl_str_from_cstr
  *   - __prl_str_eq, __prl_str_concat, __prl_str_charcode, __prl_str_substring, __prl_str_hash
  *   - __prl_int_to_str, __prl_u32_to_str, __prl_u64_to_str, __prl_bool_to_str, __prl_char_to_str
@@ -293,20 +293,29 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     let code: ByteBuffer = out.code
 
     // 1. _start entry trampoline (PE32+ .exe only)
+    //
+    // Pseudocode:
+    //   func _start()
+    //   {
+    //       rt_data.stack_top     = current_RSP()
+    //       rt_data.globals_start = &.data[RT_DATA_RESERVED]
+    //       rt_data.globals_end   = &.data[globals_end_off]
+    //       if (has_globals) { __prl_init_globals() }
+    //       let exit_code: int = main_takes_args ? main(__prl_parse_argv()) : main()
+    //       ExitProcess(exit_code)
+    //   }
     if (emit_start)
     {
         out.entry_offset = code->len()
         let s0: int = sc_rt_begin_fn(out, "_start")
         x64_sub_ri32(code, X64Reg.RSP, 40) // 8 align + 32 shadow
-        // Record stack top, user-globals range, and initial GC threshold (8 MB) in `.data`
+        // Record stack top and user-globals range in `.data` for GC root scanning
         sc_rt_lea_data(out, X64Reg.R8, 0)
         x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_STACK_TOP, X64Reg.RSP)
         sc_rt_lea_data(out, X64Reg.RAX, ScX64RtDataOff.RT_DATA_RESERVED)
         x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_GLOBALS_START, X64Reg.RAX)
         sc_rt_lea_data(out, X64Reg.RAX, rt.globals_end_off)
         x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_GLOBALS_END, X64Reg.RAX)
-        x64_mov_ri32(code, X64Reg.RAX, 8388608)
-        x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_THRESHOLD, X64Reg.RAX)
         if (has_globals)
         {
             sc_rt_call(out, "__prl_init_globals")
@@ -324,301 +333,21 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
         sc_rt_end_fn(out, "_start", s0, true)
     }
 
-    // 2. __prl_alloc(rcx = byte_size) : rax = zeroed 16B-aligned pointer (scannable)
-    let f_alloc: int = sc_rt_begin_fn(out, "__prl_alloc")
-    x64_xor_rr(code, X64Reg.RDX, X64Reg.RDX)
-    sc_rt_jmp_func(out, "__prl_alloc_ex")
-    sc_rt_end_fn(out, "__prl_alloc", f_alloc, false)
+    // NOTE: __prl_alloc, __prl_alloc_atomic, __prl_alloc_ex, the conservative mark-and-sweep GC,
+    // segregated free lists, and opt-in scoped regions (__prl_region_begin / __prl_region_end)
+    // are implemented in ProLang inside `sc_x64_gc_runtime_source()` (`compiler/x64_gc.prl`).
 
-    // 2a. __prl_alloc_atomic(rcx = byte_size) : rax = zeroed 16B-aligned pointer (pointer-free payload)
-    let f_alloc_at: int = sc_rt_begin_fn(out, "__prl_alloc_atomic")
-    x64_mov_ri32(code, X64Reg.RDX, ScX64HeapConst.OBJ_FLAG_ATOMIC)
-    sc_rt_jmp_func(out, "__prl_alloc_ex")
-    sc_rt_end_fn(out, "__prl_alloc_atomic", f_alloc_at, false)
-
-    // 2a2. __prl_alloc_ex(rcx = byte_size, rdx = flags) : rax = zeroed 16B-aligned pointer
-    //      Fast path: leaf bump allocation inside 4 MB VirtualAlloc chunk (OS-zeroed pages),
-    //      writing 16-byte GC header and setting granule start bit in chunk's 32 KB bitmap.
-    //      Slow path: triggers conservative mark-and-sweep GC at RT_GC_THRESHOLD, reuses
-    //      segregated free lists (__prl_gc_freelist_alloc), or allocates a fresh 4 MB chunk.
-    let f_alloc_ex: int = sc_rt_begin_fn(out, "__prl_alloc_ex")
-    let lbl_alloc_fail: int = sc_rt_new_lbl(labels)
-    let lbl_min_ok: int = sc_rt_new_lbl(labels)
-    let lbl_bump_retry: int = sc_rt_new_lbl(labels)
-    let lbl_alloc_slow: int = sc_rt_new_lbl(labels)
-    let lbl_slow_skip_gc: int = sc_rt_new_lbl(labels)
-    let lbl_new_chunk: int = sc_rt_new_lbl(labels)
-    let lbl_large_alloc: int = sc_rt_new_lbl(labels)
-    let lbl_lg_skip_gc: int = sc_rt_new_lbl(labels)
-    let lbl_nc_min_ok: int = sc_rt_new_lbl(labels)
-    let lbl_nc_max_ok: int = sc_rt_new_lbl(labels)
-    let lbl_lg_min_ok: int = sc_rt_new_lbl(labels)
-    let lbl_lg_max_ok: int = sc_rt_new_lbl(labels)
-
-    // Validate size and compute 16-byte aligned total block size (header + payload >= 32)
-    x64_cmp_ri32(code, X64Reg.RCX, 0)
-    sc_rt_jcc(out, X64Cc.L, lbl_alloc_fail)
-    x64_cmp_ri32(code, X64Reg.RCX, 0x7FFF0000)
-    sc_rt_jcc(out, X64Cc.G, lbl_alloc_fail)
-    x64_add_ri32(code, X64Reg.RCX, ScX64HeapConst.OBJ_HDR_SIZE + 15)
-    x64_and_ri32(code, X64Reg.RCX, -16)
-    x64_cmp_ri32(code, X64Reg.RCX, 32)
-    sc_rt_jcc(out, X64Cc.GE, lbl_min_ok)
-    x64_mov_ri32(code, X64Reg.RCX, 32)
-    sc_rt_bind_lbl(out, labels, lbl_min_ok)
-    x64_cmp_ri32(code, X64Reg.RCX, ScX64HeapConst.LARGE_THRESHOLD)
-    sc_rt_jcc(out, X64Cc.G, lbl_large_alloc)
-
-    // Opt-in scoped region fast path (when RT_REGION_HEAD != 0 && depth > 0)
-    sc_rt_lea_data(out, X64Reg.R8, 0)
-    let lbl_no_region: int = sc_rt_new_lbl(labels)
-    x64_mov_rm64(code, X64Reg.R11, X64Reg.R8, ScX64RtDataOff.RT_REGION_HEAD)
-    x64_test_rr(code, X64Reg.R11, X64Reg.R11)
-    sc_rt_jcc(out, X64Cc.E, lbl_no_region)
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R11, 0)   // depth
-    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.E, lbl_no_region)
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R11, 8)   // cur
-    x64_mov_rr(code, X64Reg.R10, X64Reg.RAX)
-    x64_add_rr(code, X64Reg.R10, X64Reg.RCX)        // next = cur + total
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.R11, 16)   // end
-    x64_cmp_rr(code, X64Reg.R10, X64Reg.R9)
-    sc_rt_jcc(out, X64Cc.A, lbl_no_region)          // fallback to GC heap if region slab full
-    x64_mov_mr64(code, X64Reg.R11, 8, X64Reg.R10)   // commit region cur
-    x64_add_rr(code, X64Reg.RAX, X64Reg.R11)        // hdr = slab + old_cur
-    x64_mov_rr(code, X64Reg.R9, X64Reg.RCX)
-    x64_or_rr(code, X64Reg.R9, X64Reg.RDX)
-    x64_mov_mr64(code, X64Reg.RAX, 0, X64Reg.R9)
-    x64_xor_rr(code, X64Reg.R9, X64Reg.R9)
-    x64_mov_mr64(code, X64Reg.RAX, 8, X64Reg.R9)
-    x64_add_ri32(code, X64Reg.RAX, ScX64HeapConst.OBJ_HDR_SIZE)
-    x64_ret(code)
-
-    sc_rt_bind_lbl(out, labels, lbl_no_region)
-    // Check GC allocation threshold before leaf bump fast path
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC)
-    x64_mov_rm64(code, X64Reg.R10, X64Reg.R8, ScX64RtDataOff.RT_GC_THRESHOLD)
-    x64_cmp_rr(code, X64Reg.R9, X64Reg.R10)
-    sc_rt_jcc(out, X64Cc.AE, lbl_alloc_slow)
-
-    // Leaf bump fast path
-    sc_rt_bind_lbl(out, labels, lbl_bump_retry)
-    sc_rt_lea_data(out, X64Reg.R8, 0)
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_CUR)
-    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.E, lbl_alloc_slow)
-    x64_mov_rr(code, X64Reg.R10, X64Reg.RAX)
-    x64_add_rr(code, X64Reg.R10, X64Reg.RCX)
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_END)
-    x64_cmp_rr(code, X64Reg.R10, X64Reg.R9)
-    sc_rt_jcc(out, X64Cc.A, lbl_alloc_slow)
-
-    // Commit bump pointer, chunk.bump_end, object header, bytes_alloc, and granule start bit
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_CUR, X64Reg.R10)
-    x64_mov_rm64(code, X64Reg.R11, X64Reg.R8, ScX64RtDataOff.RT_HEAP_ACTIVE_CHUNK)
-    x64_mov_mr64(code, X64Reg.R11, 16, X64Reg.R10) // chunk.bump_end
-    x64_mov_rr(code, X64Reg.R9, X64Reg.RCX)
-    x64_or_rr(code, X64Reg.R9, X64Reg.RDX)
-    x64_mov_mr64(code, X64Reg.RAX, 0, X64Reg.R9)   // hdr.size_and_flags
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC)
-    x64_add_rr(code, X64Reg.R9, X64Reg.RCX)
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC, X64Reg.R9)
-
-    // Set start bit in chunk's 32 KB granule bitmap: g = (hdr - (chunk + CHUNK_OBJ_OFF)) >> 4
-    x64_mov_rr(code, X64Reg.R9, X64Reg.RAX)
-    x64_sub_rr(code, X64Reg.R9, X64Reg.R11)
-    x64_sub_ri32(code, X64Reg.R9, ScX64HeapConst.CHUNK_OBJ_OFF)
-    x64_shr_imm(code, X64Reg.R9, 4)
-    x64_mov_rr(code, X64Reg.RCX, X64Reg.R9)
-    x64_and_ri32(code, X64Reg.RCX, 7)
-    x64_shr_imm(code, X64Reg.R9, 3)
-    x64_add_ri32(code, X64Reg.R9, ScX64HeapConst.CHUNK_HDR_SIZE)
-    x64_add_rr(code, X64Reg.R9, X64Reg.R11)
-    x64_mov_ri32(code, X64Reg.R10, 1)
-    x64_shl_cl(code, X64Reg.R10)
-    x64_movzx_rm8(code, X64Reg.R11, X64Reg.R9, 0)
-    x64_or_rr(code, X64Reg.R11, X64Reg.R10)
-    x64_mov_mr8(code, X64Reg.R9, 0, X64Reg.R11)
-
-    x64_add_ri32(code, X64Reg.RAX, ScX64HeapConst.OBJ_HDR_SIZE)
-    x64_ret(code)
-
-    // Slow path: GC collect if threshold reached -> segregated free list -> bump retry -> new 4 MB chunk
-    sc_rt_bind_lbl(out, labels, lbl_alloc_slow)
-    x64_push(code, X64Reg.RBP)
-    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 64)
-    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)  // save total
-    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX) // save flags
-
-    sc_rt_lea_data(out, X64Reg.R8, 0)
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD)
-    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.E, lbl_new_chunk)
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC)
-    x64_mov_rm64(code, X64Reg.R10, X64Reg.R8, ScX64RtDataOff.RT_GC_THRESHOLD)
-    x64_cmp_rr(code, X64Reg.R9, X64Reg.R10)
-    sc_rt_jcc(out, X64Cc.B, lbl_slow_skip_gc)
-    sc_rt_call(out, "__prl_gc_collect")
-
-    sc_rt_bind_lbl(out, labels, lbl_slow_skip_gc)
-    // Try segregated free list first
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16)
-    sc_rt_call(out, "__prl_gc_freelist_alloc")
-    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    let lbl_slow_fl_miss: int = sc_rt_new_lbl(labels)
-    sc_rt_jcc(out, X64Cc.E, lbl_slow_fl_miss)
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
-    x64_ret(code)
-
-    sc_rt_bind_lbl(out, labels, lbl_slow_fl_miss)
-    // Retry active chunk bump if room remains (e.g. GC triggered before active chunk filled)
-    sc_rt_lea_data(out, X64Reg.R8, 0)
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_CUR)
-    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.E, lbl_new_chunk)
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
-    x64_add_rr(code, X64Reg.RAX, X64Reg.RCX)
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_END)
-    x64_cmp_rr(code, X64Reg.RAX, X64Reg.R9)
-    sc_rt_jcc(out, X64Cc.A, lbl_new_chunk)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16)
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
-    sc_rt_jmp(out, lbl_bump_retry)
-
-    // Allocate a fresh 4 MB chunk via VirtualAlloc
-    sc_rt_bind_lbl(out, labels, lbl_new_chunk)
-    x64_xor_rr(code, X64Reg.RCX, X64Reg.RCX)        // lpAddress = NULL
-    x64_mov_ri32(code, X64Reg.RDX, ScX64HeapConst.CHUNK_SIZE)
-    x64_mov_ri32(code, X64Reg.R8, 0x3000)           // MEM_COMMIT | MEM_RESERVE
-    x64_mov_ri32(code, X64Reg.R9, 4)                // PAGE_READWRITE
-    sc_rt_call_iat(out, rt.imp_virtual_alloc)
-    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.E, lbl_alloc_fail)
-    // Link chunk and initialize chunk header & bump state
-    sc_rt_lea_data(out, X64Reg.R8, 0)
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD)
-    x64_mov_mr64(code, X64Reg.RAX, 0, X64Reg.R9)    // chunk.next
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD, X64Reg.RAX)
-    x64_mov_ri32(code, X64Reg.R9, ScX64HeapConst.CHUNK_SIZE)
-    x64_mov_mr64(code, X64Reg.RAX, 8, X64Reg.R9)    // chunk.chunk_size
-    x64_mov_rr(code, X64Reg.R10, X64Reg.RAX)
-    x64_add_ri32(code, X64Reg.R10, ScX64HeapConst.CHUNK_OBJ_OFF)
-    x64_mov_mr64(code, X64Reg.RAX, 16, X64Reg.R10)  // chunk.bump_end = obj_start
-    x64_xor_rr(code, X64Reg.R11, X64Reg.R11)
-    x64_mov_mr64(code, X64Reg.RAX, 24, X64Reg.R11)  // chunk.flags = 0 (normal)
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_ACTIVE_CHUNK, X64Reg.RAX)
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_CUR, X64Reg.R10)
-    x64_mov_rr(code, X64Reg.R11, X64Reg.RAX)
-    x64_add_rr(code, X64Reg.R11, X64Reg.R9)         // chunk_end = chunk + CHUNK_SIZE
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_BUMP_END, X64Reg.R11)
-    // Update RT_HEAP_MIN_ADDR and RT_HEAP_MAX_ADDR
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MIN_ADDR)
-    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
-    sc_rt_jcc(out, X64Cc.E, lbl_nc_min_ok)
-    x64_cmp_rr(code, X64Reg.RAX, X64Reg.RCX)
-    sc_rt_jcc(out, X64Cc.AE, lbl_nc_max_ok)
-    sc_rt_bind_lbl(out, labels, lbl_nc_min_ok)
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MIN_ADDR, X64Reg.RAX)
-    sc_rt_bind_lbl(out, labels, lbl_nc_max_ok)
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MAX_ADDR)
-    x64_cmp_rr(code, X64Reg.R11, X64Reg.RCX)
-    let lbl_nc_done: int = sc_rt_new_lbl(labels)
-    sc_rt_jcc(out, X64Cc.BE, lbl_nc_done)
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MAX_ADDR, X64Reg.R11)
-    sc_rt_bind_lbl(out, labels, lbl_nc_done)
-    // Restore total & flags, unwind frame, and satisfy allocation on fast path
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16)
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
-    sc_rt_jmp(out, lbl_bump_retry)
-
-    // Dedicated large allocation (> 512 KB): own 64 KB-aligned VirtualAlloc chunk
-    sc_rt_bind_lbl(out, labels, lbl_large_alloc)
-    x64_push(code, X64Reg.RBP)
-    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 64)
-    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)  // total
-    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX) // flags
-    // Trigger GC before allocating a new large chunk if bytes_alloc + total >= threshold
-    sc_rt_lea_data(out, X64Reg.R8, 0)
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD)
-    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.E, lbl_lg_skip_gc)
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC)
-    x64_add_rr(code, X64Reg.R9, X64Reg.RCX)
-    x64_mov_rm64(code, X64Reg.R10, X64Reg.R8, ScX64RtDataOff.RT_GC_THRESHOLD)
-    x64_cmp_rr(code, X64Reg.R9, X64Reg.R10)
-    sc_rt_jcc(out, X64Cc.B, lbl_lg_skip_gc)
-    sc_rt_call(out, "__prl_gc_collect")
-    sc_rt_bind_lbl(out, labels, lbl_lg_skip_gc)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)  // total
-    x64_add_ri32(code, X64Reg.RDX, ScX64HeapConst.CHUNK_HDR_SIZE + 65535)
-    x64_and_ri32(code, X64Reg.RDX, -65536)          // chunk_sz (64 KB aligned)
-    x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.RDX)
-    x64_xor_rr(code, X64Reg.RCX, X64Reg.RCX)
-    x64_mov_ri32(code, X64Reg.R8, 0x3000)           // MEM_COMMIT | MEM_RESERVE
-    x64_mov_ri32(code, X64Reg.R9, 4)                // PAGE_READWRITE
-    sc_rt_call_iat(out, rt.imp_virtual_alloc)
-    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.E, lbl_alloc_fail)
-    sc_rt_lea_data(out, X64Reg.R8, 0)
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD)
-    x64_mov_mr64(code, X64Reg.RAX, 0, X64Reg.R9)    // chunk.next
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_CHUNKS_HEAD, X64Reg.RAX)
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.RBP, -24)  // chunk_sz
-    x64_mov_mr64(code, X64Reg.RAX, 8, X64Reg.R9)
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)  // total
-    x64_mov_rr(code, X64Reg.R10, X64Reg.RAX)
-    x64_add_ri32(code, X64Reg.R10, ScX64HeapConst.CHUNK_HDR_SIZE)
-    x64_add_rr(code, X64Reg.R10, X64Reg.RCX)
-    x64_mov_mr64(code, X64Reg.RAX, 16, X64Reg.R10)  // chunk.bump_end = chunk + 64 + total
-    x64_mov_ri32(code, X64Reg.R11, 1)
-    x64_mov_mr64(code, X64Reg.RAX, 24, X64Reg.R11)  // chunk.flags = 1 (LARGE)
-    x64_mov_rr(code, X64Reg.R11, X64Reg.RAX)
-    x64_add_rr(code, X64Reg.R11, X64Reg.R9)         // chunk_end
-    // Update RT_HEAP_MIN_ADDR / RT_HEAP_MAX_ADDR
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MIN_ADDR)
-    x64_test_rr(code, X64Reg.RDX, X64Reg.RDX)
-    sc_rt_jcc(out, X64Cc.E, lbl_lg_min_ok)
-    x64_cmp_rr(code, X64Reg.RAX, X64Reg.RDX)
-    sc_rt_jcc(out, X64Cc.AE, lbl_lg_max_ok)
-    sc_rt_bind_lbl(out, labels, lbl_lg_min_ok)
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MIN_ADDR, X64Reg.RAX)
-    sc_rt_bind_lbl(out, labels, lbl_lg_max_ok)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MAX_ADDR)
-    x64_cmp_rr(code, X64Reg.R11, X64Reg.RDX)
-    let lbl_lg_done: int = sc_rt_new_lbl(labels)
-    sc_rt_jcc(out, X64Cc.BE, lbl_lg_done)
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_HEAP_MAX_ADDR, X64Reg.R11)
-    sc_rt_bind_lbl(out, labels, lbl_lg_done)
-    // Write object header at [chunk + CHUNK_HDR_SIZE]
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16) // flags
-    x64_mov_rr(code, X64Reg.R9, X64Reg.RCX)         // total
-    x64_or_rr(code, X64Reg.R9, X64Reg.RDX)
-    x64_mov_ri32(code, X64Reg.R10, ScX64HeapConst.OBJ_FLAG_LARGE)
-    x64_or_rr(code, X64Reg.R9, X64Reg.R10)
-    x64_mov_mr64(code, X64Reg.RAX, ScX64HeapConst.CHUNK_HDR_SIZE, X64Reg.R9)
-    x64_mov_rm64(code, X64Reg.R9, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC)
-    x64_add_rr(code, X64Reg.R9, X64Reg.RCX)
-    x64_mov_mr64(code, X64Reg.R8, ScX64RtDataOff.RT_GC_BYTES_ALLOC, X64Reg.R9)
-    x64_add_ri32(code, X64Reg.RAX, ScX64HeapConst.CHUNK_HDR_SIZE + ScX64HeapConst.OBJ_HDR_SIZE)
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
-    x64_ret(code)
-
-    sc_rt_bind_lbl(out, labels, lbl_alloc_fail)
-    x64_and_ri32(code, X64Reg.RSP, -16)
-    sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_alloc_fail_off)
-    sc_rt_call(out, "__prl_fail")
-    x64_int3(code)
-    sc_rt_end_fn(out, "__prl_alloc_ex", f_alloc_ex, false)
-
-    // 2b. __prl_slice_alloc(rcx = count, rdx = elem_size) : (rax = ptr, rdx = count)
+    // 2b. __prl_slice_alloc / __prl_slice_alloc_atomic / __prl_slice_alloc_ex
+    //
+    // Pseudocode:
+    //   func __prl_slice_alloc(count, elem_size)        -> __prl_slice_alloc_ex(count, elem_size, 0)
+    //   func __prl_slice_alloc_atomic(count, elem_size) -> __prl_slice_alloc_ex(count, elem_size, ATOMIC)
+    //   func __prl_slice_alloc_ex(count: int64, elem_size: int64, flags: uint64) : (ptr, count)
+    //   {
+    //       if (count < 0 || elem_size <= 0) { __prl_fail("memory allocation failed") }
+    //       let bytes: int64 = checked_mul(count, elem_size) // traps on overflow or < 0
+    //       return (__prl_alloc_ex(bytes, flags), count)
+    //   }
     let f_salloc: int = sc_rt_begin_fn(out, "__prl_slice_alloc")
     x64_xor_rr(code, X64Reg.R8, X64Reg.R8)
     sc_rt_jmp_func(out, "__prl_slice_alloc_ex")
@@ -661,6 +390,16 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
 
     // 2c. __prl_chkstk(rax = frame_size) — probes stack guard pages in 4096-byte steps (frames >= 4096)
     //     Preserves RAX, RCX, RDX, R8, R9, RBP, RSP; clobbers R10, R11.
+    //
+    // Pseudocode:
+    //   func __prl_chkstk(frame_size: int64)
+    //   {
+    //       if (frame_size < 4096) { return }
+    //       let probe: uint64 = caller_RSP
+    //       let rem: int64 = frame_size
+    //       while (rem > 4096) { probe -= 4096; touch_read(probe); rem -= 4096 }
+    //       touch_read(caller_RSP - frame_size) // commit final guard page
+    //   }
     let f_chkstk: int = sc_rt_begin_fn(out, "__prl_chkstk")
     let lbl_cs_done: int = sc_rt_new_lbl(labels)
     let lbl_cs_loop: int = sc_rt_new_lbl(labels)
@@ -685,6 +424,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_chkstk", f_chkstk, false)
 
     // 2d. __prl_fail(rcx = msg_cstr) — prints msg + newline to stderr and exits with code 1
+    //
+    // Pseudocode:
+    //   func __prl_fail(msg: string) { write_stderr(msg); write_stderr("\n"); ExitProcess(1) }
     let f_fail: int = sc_rt_begin_fn(out, "__prl_fail")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -705,6 +447,14 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_fail", f_fail, false)
 
     // 2d2. __prl_fail2(rcx = prefix, rdx = detail) — prints prefix + detail + newline to stderr and exits 1
+    //
+    // Pseudocode:
+    //   func __prl_fail2(prefix: string, detail: string)
+    //   {
+    //       write_stderr(prefix)
+    //       if (detail != null) { write_stderr(detail) }
+    //       write_stderr("\n"); ExitProcess(1)
+    //   }
     let f_fail2: int = sc_rt_begin_fn(out, "__prl_fail2")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -735,7 +485,13 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_int3(code)
     sc_rt_end_fn(out, "__prl_fail2", f_fail2, false)
 
-    // 2e. __prl_bounds_fail() & __prl_slice_fail() — cold trap helpers reached only on failed inline checks
+    // 2e/2g. Cold trap thunks — tail-call __prl_fail with static .rdata diagnostic messages
+    //
+    // Pseudocode:
+    //   func __prl_bounds_fail()  { __prl_fail("index out of bounds") }
+    //   func __prl_slice_fail()   { __prl_fail("slice bounds out of range") }
+    //   func __prl_div_zero()     { __prl_fail("division by zero") }
+    //   func __prl_div_overflow() { __prl_fail("arithmetic overflow") }
     let f_bf: int = sc_rt_begin_fn(out, "__prl_bounds_fail")
     sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_oob_off)
     sc_rt_jmp_func(out, "__prl_fail")
@@ -758,6 +514,13 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_div_overflow", f_do, false)
 
     // 3. __prl_memcpy(rcx = dst, rdx = src, r8 = len) — 8-byte fast loop + 1-byte tail
+    //
+    // Pseudocode:
+    //   func __prl_memcpy(dst: *mut uint8, src: *uint8, len: int64)
+    //   {
+    //       while (len >= 8) { *(uint64*)dst = *(uint64*)src; dst += 8; src += 8; len -= 8 }
+    //       while (len > 0)  { *dst = *src; dst += 1; src += 1; len -= 1 }
+    //   }
     let f_mc: int = sc_rt_begin_fn(out, "__prl_memcpy")
     let lbl_mc_loop8: int = sc_rt_new_lbl(labels)
     let lbl_mc_loop1: int = sc_rt_new_lbl(labels)
@@ -785,6 +548,16 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_memcpy", f_mc, false)
 
     // 3b. __prl_str_alloc(rcx = byte_len) : rax = char_ptr (with length header at [rax - HEADER_BYTES] and trailing NUL)
+    //
+    // Pseudocode:
+    //   func __prl_str_alloc(byte_len: int64) : *mut uint8
+    //   {
+    //       if (byte_len < 0 || byte_len + 9 overflows) { __prl_fail("memory allocation failed") }
+    //       let raw = __prl_alloc_atomic(byte_len + 8 + 1) // zeroed -> trailing NUL already 0
+    //       let ptr = raw + 8
+    //       *(int64*)(ptr - 8) = byte_len
+    //       return ptr
+    //   }
     let f_str_alloc: int = sc_rt_begin_fn(out, "__prl_str_alloc")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -811,6 +584,13 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_str_alloc", f_str_alloc, false)
 
     // 3c. __prl_cstr_len(rcx = raw NUL-terminated C string) : rax = byte length
+    //
+    // Pseudocode:
+    //   func __prl_cstr_len(s: *uint8) : int64
+    //   {
+    //       if (s == null) { return 0 }
+    //       let n: int64 = 0; while (s[n] != 0) { n += 1 }; return n
+    //   }
     let f_csl: int = sc_rt_begin_fn(out, "__prl_cstr_len")
     x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
     let lbl_csl_done: int = sc_rt_new_lbl(labels)
@@ -829,6 +609,16 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_cstr_len", f_csl, false)
 
     // 3d. __prl_str_from_cstr(rcx = raw C string) : rax = headered managed string (or NULL if rcx == NULL)
+    //
+    // Pseudocode:
+    //   func __prl_str_from_cstr(cstr: *uint8) : string
+    //   {
+    //       if (cstr == null) { return null }
+    //       let len = __prl_cstr_len(cstr)
+    //       let dst = __prl_str_alloc(len)
+    //       __prl_memcpy(dst, cstr, len)
+    //       return dst
+    //   }
     let f_sfc: int = sc_rt_begin_fn(out, "__prl_str_from_cstr")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -858,6 +648,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_str_from_cstr", f_sfc, false)
 
     // 4. __prl_strlen(rcx = managed s) : rax = O(1) byte length from header (0 if NULL)
+    //
+    // Pseudocode:
+    //   func __prl_strlen(s: string) : int64 { return s == null ? 0 : *(int64*)(s - 8) }
     let f_sl: int = sc_rt_begin_fn(out, "__prl_strlen")
     x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
     let lbl_sl_done: int = sc_rt_new_lbl(labels)
@@ -869,6 +662,17 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_strlen", f_sl, false)
 
     // 5. __prl_str_eq(rcx = a, rdx = b) : rax = 1 if equal else 0 (O(1) length check + 8B compare loop)
+    //
+    // Pseudocode:
+    //   func __prl_str_eq(a: string, b: string) : bool
+    //   {
+    //       if (a == b) { return true }
+    //       if (a == null || b == null) { return false }
+    //       let n = *(int64*)(a - 8); if (n != *(int64*)(b - 8)) { return false }
+    //       while (n >= 8) { if (*(uint64*)a != *(uint64*)b) { return false }; a += 8; b += 8; n -= 8 }
+    //       while (n > 0)  { if (*a != *b) { return false }; a += 1; b += 1; n -= 1 }
+    //       return true
+    //   }
     let f_eq: int = sc_rt_begin_fn(out, "__prl_str_eq")
     let lbl_eq_true: int = sc_rt_new_lbl(labels)
     let lbl_eq_false: int = sc_rt_new_lbl(labels)
@@ -915,6 +719,15 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_str_eq", f_eq, false)
 
     // 6. __prl_str_concat(rcx = a, rdx = b) : rax = new managed heap string (O(len_a + len_b))
+    //
+    // Pseudocode:
+    //   func __prl_str_concat(a: string, b: string) : string
+    //   {
+    //       let la = __prl_strlen(a); let lb = __prl_strlen(b)
+    //       let buf = __prl_str_alloc(la + lb)
+    //       __prl_memcpy(buf, a, la); __prl_memcpy(buf + la, b, lb)
+    //       return buf
+    //   }
     let f_cat: int = sc_rt_begin_fn(out, "__prl_str_concat")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -947,6 +760,13 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_str_concat", f_cat, false)
 
     // 7. __prl_str_charcode(rcx = s, rdx = index) : rax = byte value (O(1) bounds-checked, leaf fast path)
+    //
+    // Pseudocode:
+    //   func __prl_str_charcode(s: string, index: uint64) : int
+    //   {
+    //       if (s == null || index >= *(uint64*)(s - 8)) { __prl_fail("string index out of bounds") }
+    //       return s[index]
+    //   }
     let f_cc: int = sc_rt_begin_fn(out, "__prl_str_charcode")
     let lbl_cc_fail: int = sc_rt_new_lbl(labels)
     x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
@@ -963,6 +783,16 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_str_charcode", f_cc, false)
 
     // 8. __prl_str_substring(rcx = s, rdx = start, r8 = end) : rax = new managed string (O(1) bounds check)
+    //
+    // Pseudocode:
+    //   func __prl_str_substring(s: string, start: uint64, end: uint64) : string
+    //   {
+    //       let slen = s == null ? 0 : *(uint64*)(s - 8)
+    //       if (end > slen || start > end) { __prl_fail("substring bounds out of range") }
+    //       let out = __prl_str_alloc(end - start)
+    //       __prl_memcpy(out, s + start, end - start)
+    //       return out
+    //   }
     let f_sub: int = sc_rt_begin_fn(out, "__prl_str_substring")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1003,6 +833,14 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_str_substring", f_sub, false)
 
     // 9. __prl_str_hash(rcx = s) : rax = 31-bit non-negative FNV-1a hash (length-driven)
+    //
+    // Pseudocode:
+    //   func __prl_str_hash(s: string) : int
+    //   {
+    //       let h: uint64 = 0x811C9DC5
+    //       if (s != null) { for i in 0..*(int64*)(s - 8) { h = (h ^ s[i]) * 0x01000193 } }
+    //       return h & 0x7FFFFFFF
+    //   }
     let f_sh: int = sc_rt_begin_fn(out, "__prl_str_hash")
     let fnv_init: uint64 = sc_u32_to_u64(0x811C9DC5)
     let fnv_prime: uint64 = 0x01000193
@@ -1028,6 +866,14 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_str_hash", f_sh, false)
 
     // 10. __prl_int_to_str(rcx = signed 64-bit integer) : rax = heap string
+    //
+    // Pseudocode:
+    //   func __prl_int_to_str(v: int64) : string
+    //   {
+    //       let neg = v < 0; let u: uint64 = neg ? -v : v
+    //       // Format digits right-to-left into a 32-byte stack buffer, prepend '-' if neg,
+    //       // allocate exact-length managed string via __prl_str_alloc and memcpy.
+    //   }
     let f_i2s: int = sc_rt_begin_fn(out, "__prl_int_to_str")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1077,6 +923,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_int_to_str", f_i2s, false)
 
     // 11. __prl_u32_to_str(rcx = uint32) : rax = heap string
+    //
+    // Pseudocode:
+    //   func __prl_u32_to_str(v: uint32) : string { return __prl_u64_to_str(v & 0xFFFFFFFF) }
     let f_u2s: int = sc_rt_begin_fn(out, "__prl_u32_to_str")
     let u32_m: uint64 = sc_u32_to_u64(0xFFFFFFFF)
     x64_mov_ri64(code, X64Reg.RAX, u32_m)
@@ -1091,6 +940,12 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_u32_to_str", f_u2s, false)
 
     // 11b. __prl_u64_to_str(rcx = unsigned 64-bit integer) : rax = heap string
+    //
+    // Pseudocode:
+    //   func __prl_u64_to_str(u: uint64) : string
+    //   {
+    //       // Repeatedly divide by 10 into stack buffer right-to-left, then __prl_str_alloc + memcpy.
+    //   }
     let f_u64s: int = sc_rt_begin_fn(out, "__prl_u64_to_str")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1125,6 +980,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_u64_to_str", f_u64s, false)
 
     // 12. __prl_bool_to_str(rcx = bool) : rax = "True" or "False"
+    //
+    // Pseudocode:
+    //   func __prl_bool_to_str(b: bool) : string { return b ? "True" : "False" }
     let f_b2s: int = sc_rt_begin_fn(out, "__prl_bool_to_str")
     let lbl_b_false: int = sc_rt_new_lbl(labels)
     x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
@@ -1137,6 +995,13 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_bool_to_str", f_b2s, false)
 
     // 13. __prl_write_handle(rcx = std_handle_id (-11 or -12), rdx = ptr, r8 = len)
+    //
+    // Pseudocode:
+    //   func __prl_write_handle(std_id: int, ptr: *uint8, len: int)
+    //   {
+    //       let h = GetStdHandle(std_id); let written: uint32 = 0
+    //       WriteFile(h, ptr, len, &written, null)
+    //   }
     let f_wh: int = sc_rt_begin_fn(out, "__prl_write_handle")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1157,6 +1022,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_write_handle", f_wh, false)
 
     // 14. __prl_write_stdout(rcx = ptr, rdx = len)
+    //
+    // Pseudocode:
+    //   func __prl_write_stdout(ptr: *uint8, len: int) { __prl_write_handle(-11, ptr, len) }
     let f_ws: int = sc_rt_begin_fn(out, "__prl_write_stdout")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1171,6 +1039,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_write_stdout", f_ws, false)
 
     // 15. __prl_print_str(rcx = cstr)
+    //
+    // Pseudocode:
+    //   func __prl_print_str(s: string) { __prl_write_stdout(s, __prl_strlen(s)); __prl_write_stdout("\n", 1) }
     let f_ps: int = sc_rt_begin_fn(out, "__prl_print_str")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1189,6 +1060,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_print_str", f_ps, false)
 
     // 16. __prl_print_int(rcx = signed i64)
+    //
+    // Pseudocode:
+    //   func __prl_print_int(v: int64) { __prl_print_str(__prl_int_to_str(v)) }
     let f_pi: int = sc_rt_begin_fn(out, "__prl_print_int")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1202,6 +1076,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_print_int", f_pi, false)
 
     // 17. __prl_assert(rcx = cond, rdx = msg_cstr)
+    //
+    // Pseudocode:
+    //   func __prl_assert(cond: bool, msg: string) { if (!cond) { __prl_fail(msg) } }
     let f_as: int = sc_rt_begin_fn(out, "__prl_assert")
     let lbl_as_ok: int = sc_rt_new_lbl(labels)
     x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
@@ -1213,6 +1090,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_assert", f_as, false)
 
     // 18. __prl_file_exists(rcx = path) : rax = 1 if exists else 0
+    //
+    // Pseudocode:
+    //   func __prl_file_exists(path: string) : bool { return GetFileAttributesA(path) != 0xFFFFFFFF }
     let f_fe: int = sc_rt_begin_fn(out, "__prl_file_exists")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1232,6 +1112,17 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     // 19. __prl_read_file_bytes(rcx = path) : (rax = ptr, rdx = len)
     // Buffer is allocated with size + 1 zeroed bytes so it is ALSO a valid NUL-terminated string!
     // Fails to stderr + ExitProcess(1) on open/size/read failure; loops on short reads.
+    //
+    // Pseudocode:
+    //   func __prl_read_file_bytes(path: string) : (ptr: *uint8, len: int64)
+    //   {
+    //       let h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, null, OPEN_EXISTING, NORMAL, null)
+    //       if (h == -1 || !GetFileSizeEx(h, &fsize) || fsize < 0 || fsize > 0x7FFFFFFE) { __prl_fail2("failed to read file: ", path) }
+    //       let buf = __prl_str_alloc(fsize); let total = 0
+    //       while (total < fsize) { ReadFile(h, buf + total, fsize - total, &n, null); if (n == 0) { break }; total += n }
+    //       CloseHandle(h); *(int64*)(buf - 8) = total; buf[total] = 0
+    //       return (buf, total)
+    //   }
     let f_rf: int = sc_rt_begin_fn(out, "__prl_read_file_bytes")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1330,6 +1221,17 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
 
     // 20. __prl_write_file_bytes(rcx = path, rdx = data_ptr, r8 = data_len)
     // Fails to stderr + ExitProcess(1) on open/write/close failure; loops on short writes.
+    //
+    // Pseudocode:
+    //   func __prl_write_file_bytes(path: string, data: *uint8, len: int64)
+    //   {
+    //       if (len < 0) { __prl_fail2("failed to write file: ", path) }
+    //       let h = CreateFileA(path, GENERIC_WRITE, 0, null, CREATE_ALWAYS, NORMAL, null)
+    //       if (h == -1) { __prl_fail2("failed to write file: ", path) }
+    //       let total = 0
+    //       while (total < len) { if (!WriteFile(h, data + total, len - total, &n, null) || n == 0) { CloseHandle(h); __prl_fail2(...) }; total += n }
+    //       if (!CloseHandle(h)) { __prl_fail2("failed to write file: ", path) }
+    //   }
     let f_wf: int = sc_rt_begin_fn(out, "__prl_write_file_bytes")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1406,6 +1308,16 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     // 21. __prl_parse_argv() : (rax = string* array, rdx = count excluding argv[0])
     // Implements documented Windows CommandLineToArgvW / .NET backslash + quote + "" rules,
     // using a two-pass scan to dynamically allocate the exact pointer array and string buffer.
+    //
+    // Pseudocode:
+    //   func __prl_parse_argv() : (argv: *string, argc: int64)
+    //   {
+    //       let p = skip_argv0(GetCommandLineA())
+    //       // Pass 0: count `argc` and total aligned byte length `str_bytes` (with 8B length header + NUL per arg)
+    //       // Allocate: argv_arr = __prl_alloc(argc * 8), str_buf = __prl_alloc_atomic(str_bytes + 1)
+    //       // Pass 1: re-parse Win32 quoting/backslash rules into `str_buf`, store each arg's 8B length header
+    //       //         and pointer into `argv_arr[i]`. Return (argv_arr, argc).
+    //   }
     // Locals:
     //   [rbp-8]  = cmd_base
     //   [rbp-16] = args_start (pointer right after argv[0])
@@ -1756,6 +1668,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_parse_argv", f_av, false)
 
     // 22. __prl_char_to_str(rcx = char byte) : rax = 1-char managed heap string
+    //
+    // Pseudocode:
+    //   func __prl_char_to_str(ch: uint8) : string { let s = __prl_str_alloc(1); s[0] = ch; return s }
     let f_c2s: int = sc_rt_begin_fn(out, "__prl_char_to_str")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1771,6 +1686,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_char_to_str", f_c2s, false)
 
     // 23. __prl_console_write(rcx = cstr) — writes string to stdout WITHOUT trailing newline
+    //
+    // Pseudocode:
+    //   func __prl_console_write(s: string) { __prl_write_stdout(s, __prl_strlen(s)) }
     let f_cw: int = sc_rt_begin_fn(out, "__prl_console_write")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1786,6 +1704,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_console_write", f_cw, false)
 
     // 24. __prl_console_hide_cursor()
+    //
+    // Pseudocode:
+    //   func __prl_console_hide_cursor() { let ci = CONSOLE_CURSOR_INFO { dwSize: 1, bVisible: 0 }; SetConsoleCursorInfo(GetStdHandle(-11), &ci) }
     let f_chc: int = sc_rt_begin_fn(out, "__prl_console_hide_cursor")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1805,6 +1726,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_console_hide_cursor", f_chc, false)
 
     // 25. __prl_console_set_cursor(rcx = x, rdx = y)
+    //
+    // Pseudocode:
+    //   func __prl_console_set_cursor(x: int, y: int) { SetConsoleCursorPosition(GetStdHandle(-11), (y << 16) | (x & 0xFFFF)) }
     let f_csc: int = sc_rt_begin_fn(out, "__prl_console_set_cursor")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1825,6 +1749,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_console_set_cursor", f_csc, false)
 
     // 26. __prl_console_set_color(rcx = color_attr)
+    //
+    // Pseudocode:
+    //   func __prl_console_set_color(attr: int) { SetConsoleTextAttribute(GetStdHandle(-11), attr & 0xFFFF) }
     let f_ccl: int = sc_rt_begin_fn(out, "__prl_console_set_color")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1842,6 +1769,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_console_set_color", f_ccl, false)
 
     // 27. __prl_console_reset_color()
+    //
+    // Pseudocode:
+    //   func __prl_console_reset_color() { __prl_console_set_color(7) }
     let f_crc: int = sc_rt_begin_fn(out, "__prl_console_reset_color")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1855,6 +1785,18 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
 
     // 28. __prl_console_key_available() : rax = 1 if key-down pending else 0
     // INPUT_RECORD (20 bytes) at [rbp-32..-13], count DWORD at [rbp-40], hIn at [rbp-8]
+    //
+    // Pseudocode:
+    //   func __prl_console_key_available() : bool
+    //   {
+    //       let h = GetStdHandle(-10)
+    //       while (PeekConsoleInputA(h, &rec, 1, &n) && n > 0)
+    //       {
+    //           if (rec.EventType == KEY_EVENT && rec.bKeyDown != 0) { return true }
+    //           ReadConsoleInputA(h, &rec, 1, &n) // discard non-keydown event
+    //       }
+    //       return false
+    //   }
     let f_cka: int = sc_rt_begin_fn(out, "__prl_console_key_available")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1907,6 +1849,17 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_console_key_available", f_cka, false)
 
     // 29. __prl_console_read_key() : rax = Win32 wVirtualKeyCode (matches ConsoleKey)
+    //
+    // Pseudocode:
+    //   func __prl_console_read_key() : int
+    //   {
+    //       let h = GetStdHandle(-10)
+    //       while (ReadConsoleInputA(h, &rec, 1, &n) && n > 0)
+    //       {
+    //           if (rec.EventType == KEY_EVENT && rec.bKeyDown != 0) { return rec.wVirtualKeyCode }
+    //       }
+    //       return 0
+    //   }
     let f_crk: int = sc_rt_begin_fn(out, "__prl_console_read_key")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
@@ -1947,6 +1900,9 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_console_read_key", f_crk, false)
 
     // 30. __prl_thread_sleep(rcx = milliseconds)
+    //
+    // Pseudocode:
+    //   func __prl_thread_sleep(ms: int) { Sleep(ms) }
     let f_slp: int = sc_rt_begin_fn(out, "__prl_thread_sleep")
     x64_push(code, X64Reg.RBP)
     x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)

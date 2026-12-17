@@ -18,6 +18,7 @@ import "x64/inst"
 import "x64/enc"
 import "token.prl"
 import "ast.prl"
+import "parser.prl"
 import "x64_runtime.prl"
 import "x64_gc.prl"
 
@@ -76,6 +77,7 @@ class ScX64Codegen
     bounds_fail_label: int;
     slice_fail_label: int;
     imp_puts: int;
+    user_global_count: int;
     ty_void: int;
     ty_int: int;
     ty_u32: int;
@@ -130,6 +132,7 @@ imp ScX64Codegen
             bounds_fail_label: 0 - 1,
             slice_fail_label: 0 - 1,
             imp_puts: 0 - 1,
+            user_global_count: 0,
             ty_void: tv,
             ty_int: ti,
             ty_u32: tu,
@@ -1442,7 +1445,25 @@ imp ScX64Codegen
             rt.rdata_io_write_off = self->add_rdata_string("failed to write file: ", false)
         }
 
-        // Lay out runtime state block (0..255 in PE_EXE) and mutable user globals in `.data`
+        // Inject the ProLang-written allocator, GC, and scoped-region runtime into MODE_PE_EXE
+        // programs BEFORE laying out globals/imports, keeping user globals strictly before
+        // runtime bookkeeping globals so the GC never scans runtime internals as user roots.
+        let user_global_count: int = self.prog.globals->len()
+        if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE && self.prog->find_func("__prl_alloc_ex") < 0)
+        {
+            let prev_errs: int = self.prog.errors->len()
+            sc_parse_into(self.prog, sc_x64_gc_runtime_source())
+            let pei: int = prev_errs
+            while (pei < self.prog.errors->len())
+            {
+                self.out.errors->push("runtime parse error: " + self.prog.errors->get(pei))
+                pei = pei + 1
+            }
+        }
+        self.user_global_count = user_global_count
+
+        // Lay out runtime state block (0..255 in PE_EXE), user globals (GC-scanned),
+        // and runtime bookkeeping globals (unscanned, zero-initialized by PE `.data`).
         let next_data_off: int = 0
         if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
         {
@@ -1451,6 +1472,10 @@ imp ScX64Codegen
         let gi: int = 0
         while (gi < self.prog.globals->len())
         {
+            if (gi == user_global_count)
+            {
+                rt.globals_end_off = next_data_off
+            }
             let gd: ScGlobalDecl = self.prog.globals->get(gi)
             let gtid: int = self->resolve_type(gd.type_idx)
             if (gtid < 0) { gtid = self->infer_expr_type(gd.init_expr) }
@@ -1462,7 +1487,10 @@ imp ScX64Codegen
             next_data_off = next_data_off + gsz
             gi = gi + 1
         }
-        rt.globals_end_off = next_data_off
+        if (user_global_count == self.prog.globals->len())
+        {
+            rt.globals_end_off = next_data_off
+        }
         self.out.data_size = next_data_off
 
         // Register user @[extern(...)] and @[psp_import(...)] functions
@@ -1507,7 +1535,7 @@ imp ScX64Codegen
             }
         }
 
-        let has_globals: bool = (self.prog.globals->len() > 0)
+        let has_globals: bool = (self.user_global_count > 0)
         if (self.emit_mode == ScX64EmitMode.MODE_PE_EXE)
         {
             sc_x64_emit_win64_runtime(self.out, self.labels, rt, true, main_takes_args, has_globals)
@@ -1701,7 +1729,7 @@ imp ScX64Codegen
         }
 
         let gi: int = 0
-        while (gi < self.prog.globals->len())
+        while (gi < self.user_global_count)
         {
             let gd: ScGlobalDecl = self.prog.globals->get(gi)
             let gv: ScX64Global = self.globals->get(gi)
