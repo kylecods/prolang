@@ -1,0 +1,272 @@
+/*
+ * File paths (`import "path"`)
+ *
+ * Pure text operations on paths: nothing here touches the file system. Both separators are
+ * accepted on input, `/` and `\`, and every result uses `/`, which Windows accepts everywhere a
+ * program passes a path and which keeps results identical across platforms.
+ *
+ *   import "path"
+ *
+ *   path_normalize("C:\\work\\.\\app\\..\\lib\\io.prl")    // C:/work/lib/io.prl
+ *   path_join("C:/work/app", "../lib")                     // C:/work/lib
+ *   path_dir_of("C:/work/lib/io.prl")                      // C:/work/lib
+ *   path_file_name("C:/work/lib/io.prl")                   // io.prl
+ *   path_extension("C:/work/lib/io.prl")                   // .prl
+ *
+ * A path has a root — `C:/` (a drive), `//` (a network share), `/`, the drive-relative `C:`, or
+ * none — followed by segments. Normalizing drops empty and `.` segments and resolves each `..`
+ * against the segment before it. A `..` that would climb above a root is dropped, as the
+ * operating system does; in a relative path it is kept, because there it still means something.
+ */
+
+import "string"
+import "collections/list"
+import "text/builder"
+
+// True for either path separator.
+func path_is_separator(ch: int) : bool
+{
+    return ch == '/' || ch == '\\'
+}
+
+func path_is_drive_letter(ch: int) : bool
+{
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+}
+
+// `text` with A-Z folded to a-z and every other unit left alone. Paths are compared this way
+// where the file system ignores case; it is ASCII-only by design, so it never depends on the
+// machine's locale.
+func path_ascii_lower(text: string) : string
+{
+    let n: int = text.length()
+    let sb: StringBuilder = StringBuilder->with_capacity(n)
+    let lowers: string = "abcdefghijklmnopqrstuvwxyz"
+    let i: int = 0
+    while (i < n)
+    {
+        let ch: int = text.charCode(i)
+        if (ch >= 'A' && ch <= 'Z')
+        {
+            sb->append_char(lowers.charAt(ch - 'A'))
+        }
+        else
+        {
+            sb->append_char(text.charAt(i))
+        }
+        i = i + 1
+    }
+    return sb->to_string()
+}
+
+// How many units of `path` its root takes: 3 for `C:/`, 2 for `C:` or `//`, 1 for `/`, 0 for a
+// relative path.
+func path_root_length(path: string) : int
+{
+    let n: int = path.length()
+    if (n == 0) { return 0 }
+    let c0: int = path.charCode(0)
+    if (n >= 2)
+    {
+        let c1: int = path.charCode(1)
+        if (path_is_drive_letter(c0) && c1 == ':')
+        {
+            if (n >= 3)
+            {
+                if (path_is_separator(path.charCode(2))) { return 3 }
+            }
+            return 2
+        }
+        if (path_is_separator(c0) && path_is_separator(c1)) { return 2 }
+    }
+    if (path_is_separator(c0)) { return 1 }
+    return 0
+}
+
+// True when `path` names one place whatever the working directory: it starts at a drive root
+// (`C:/`), a share (`//`) or `/`. The drive-relative `C:x` does not.
+func path_is_absolute(path: string) : bool
+{
+    let root: int = path_root_length(path)
+    if (root == 0) { return false }
+    if (root == 2)
+    {
+        // `//share` is absolute, `C:` is not
+        return path_is_separator(path.charCode(0))
+    }
+    return true
+}
+
+// The root of `path` in normal form: "C:/", "C:", "//", "/" or "".
+func path_root(path: string) : string
+{
+    let root: int = path_root_length(path)
+    if (root == 0) { return "" }
+    if (root == 3) { return path.substring(0, 2) + "/" }
+    if (root == 1) { return "/" }
+    if (path_is_separator(path.charCode(0))) { return "//" }
+    return path.substring(0, 2)
+}
+
+// `path` in normal form: `/` separators, no empty or `.` segments, `..` resolved where there is
+// a segment to resolve it against. The empty relative path is ".".
+func path_normalize(path: string) : string
+{
+    let n: int = path.length()
+    let prefix: string = path_root(path)
+    let i: int = path_root_length(path)
+    let segs: List<string> = List<string>->new()
+
+    while (i < n)
+    {
+        while (i < n)
+        {
+            if (!path_is_separator(path.charCode(i))) { break }
+            i = i + 1
+        }
+        let start: int = i
+        while (i < n)
+        {
+            if (path_is_separator(path.charCode(i))) { break }
+            i = i + 1
+        }
+        if (i > start)
+        {
+            let seg: string = path.substring(start, i)
+            if (seg == ".")
+            {
+                // the directory it is already in
+            }
+            else if (seg == "..")
+            {
+                let climbs: bool = false
+                if (segs->len() > 0)
+                {
+                    if (segs->get(segs->len() - 1) != "..") { climbs = true }
+                }
+                if (climbs)
+                {
+                    segs->pop()
+                }
+                else if (prefix == "")
+                {
+                    segs->push("..")
+                }
+            }
+            else
+            {
+                segs->push(seg)
+            }
+        }
+    }
+
+    if (segs->len() == 0)
+    {
+        if (prefix != "") { return prefix }
+        return "."
+    }
+
+    let sb: StringBuilder = StringBuilder->with_capacity(n)
+    sb->append(prefix)
+    let si: int = 0
+    while (si < segs->len())
+    {
+        if (si > 0) { sb->append_char('/') }
+        sb->append(segs->get(si))
+        si = si + 1
+    }
+    return sb->to_string()
+}
+
+// `rel` resolved against the directory `dir`, normalized. An absolute `rel` is returned on its
+// own, and so is any `rel` when `dir` is "" or ".".
+func path_join(dir: string, rel: string) : string
+{
+    if (dir == "" || dir == ".") { return path_normalize(rel) }
+    if (path_is_absolute(rel)) { return path_normalize(rel) }
+    return path_normalize(dir + "/" + rel)
+}
+
+// The offset just past the last separator of `path`, or the length of its root when it has none.
+func path_name_start(path: string) : int
+{
+    let n: int = path.length()
+    let start: int = path_root_length(path)
+    let i: int = start
+    while (i < n)
+    {
+        if (path_is_separator(path.charCode(i))) { start = i + 1 }
+        i = i + 1
+    }
+    return start
+}
+
+// The directory holding `path`: everything before its last segment. "." for a bare file name,
+// and a root for something directly under it (`C:/a` -> `C:/`). Text only: `path` is not
+// normalized first, so a trailing separator counts as an empty last segment.
+func path_dir_of(path: string) : string
+{
+    let root: int = path_root_length(path)
+    let cut: int = path_name_start(path)
+    if (cut <= root)
+    {
+        if (root == 0) { return "." }
+        return path_root(path)
+    }
+    // drop the separator that ends the directory part
+    return path.substring(0, cut - 1)
+}
+
+// The last segment of `path`: the file name with its extension, or "" when the path ends in a
+// separator or is only a root.
+func path_file_name(path: string) : string
+{
+    return path.substring(path_name_start(path), path.length())
+}
+
+// The extension of the last segment of `path`, dot included (".prl"), or "" when it has none. A
+// name that only starts with a dot (".gitignore") has no extension.
+func path_extension(path: string) : string
+{
+    let name: string = path_file_name(path)
+    let n: int = name.length()
+    let i: int = n - 1
+    while (i > 0)
+    {
+        if (name.charCode(i) == '.') { return name.substring(i, n) }
+        i = i - 1
+    }
+    return ""
+}
+
+// True when `path` ends with the extension `ext` (dot included), ignoring ASCII case.
+func path_has_extension(path: string, ext: string) : bool
+{
+    return path_ascii_lower(path_extension(path)) == path_ascii_lower(ext)
+}
+
+// True when `path` is `dir` itself or lies anywhere beneath it. Both are normalized first and
+// compared ignoring ASCII case, as Windows file systems do.
+func path_is_within(path: string, dir: string) : bool
+{
+    let p: string = path_ascii_lower(path_normalize(path))
+    let d: string = path_ascii_lower(path_normalize(dir))
+    if (d == ".")
+    {
+        // everything relative that does not climb out is beneath the working directory
+        if (path_root_length(p) != 0) { return false }
+        if (p == "..") { return false }
+        if (p.length() >= 3)
+        {
+            if (p.substring(0, 3) == "../") { return false }
+        }
+        return true
+    }
+    if (p == d) { return true }
+    let dn: int = d.length()
+    if (p.length() <= dn) { return false }
+    if (p.substring(0, dn) != d) { return false }
+    // a root already ends in its separator; anything else needs one before the next segment
+    if (path_is_separator(d.charCode(dn - 1))) { return true }
+    return p.charCode(dn) == '/'
+}

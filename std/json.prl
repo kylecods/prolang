@@ -1,0 +1,927 @@
+/*
+ * JSON (`import "json"`)
+ *
+ * A strict RFC 8259 parser. `json_parse` reads one JSON value and returns a `JsonDoc`: either the
+ * parsed tree or the first error, never both.
+ *
+ *   import "json"
+ *
+ *   let doc: JsonDoc = json_parse(readFile("prolang.json"))
+ *   if (!doc->ok())
+ *   {
+ *       print(doc.error)                      // line 3, column 14: expected ',' or '}'
+ *       return
+ *   }
+ *   let name: int = doc->member(doc.root, "name")
+ *   if (name >= 0)
+ *   {
+ *       print(doc->text(name))
+ *   }
+ *
+ * The language has no `any` type, so a value is not an object you hold: it is a node number, and
+ * every question about it goes through the document — `kind`, `text`, `count`, `first`/`next` to
+ * walk the elements of an array or the members of an object in source order, `member` and `at` to
+ * pick one. -1 is "no such node". Each node also records the line and column it started on, so a
+ * program that rejects a well-formed document for its content can say where.
+ *
+ * Numbers are kept as written. There is no floating point in the self-hosted compiler, so
+ * `text` returns the validated lexeme, `is_int` says whether it is a whole number that fits an
+ * `int`, and `int_value` converts it.
+ *
+ * Stricter than the RFC requires in two places: an object may not repeat a key (the RFC only
+ * says keys "should" be unique, and leaves which one wins undefined), and nesting stops at 64
+ * levels, so hostile input cannot overflow the stack. Everything else the RFC forbids is an error
+ * too: comments, trailing commas, single quotes, leading zeros, unescaped control characters,
+ * anything after the value.
+ *
+ * Strings are decoded. Text outside escapes passes through untouched, so UTF-8 stays UTF-8. A
+ * `\uXXXX` escape becomes the backend's own encoding of that code point — UTF-8 bytes natively,
+ * UTF-16 code units on .NET — and an unpaired surrogate is an error on both.
+ */
+
+import "string"
+import "collections/list"
+import "text/builder"
+import "text/utf8"
+
+enum JsonKind
+{
+    JSON_NULL = 0,
+    JSON_BOOL = 1,
+    JSON_NUMBER = 2,
+    JSON_STRING = 3,
+    JSON_ARRAY = 4,
+    JSON_OBJECT = 5
+}
+
+// The name of a `JsonKind` as error messages spell it.
+func json_kind_name(kind: int) : string
+{
+    if (kind == JsonKind.JSON_NULL) { return "null" }
+    if (kind == JsonKind.JSON_BOOL) { return "boolean" }
+    if (kind == JsonKind.JSON_NUMBER) { return "number" }
+    if (kind == JsonKind.JSON_STRING) { return "string" }
+    if (kind == JsonKind.JSON_ARRAY) { return "array" }
+    if (kind == JsonKind.JSON_OBJECT) { return "object" }
+    return "unknown"
+}
+
+// True on a backend whose strings are UTF-16 code units (the .NET build), false where they are
+// UTF-8 bytes (native). The probe is U+00E9: one unit there, two bytes natively.
+func json_host_is_utf16() : bool
+{
+    let probe: string = "é"
+    return probe.length() == 1
+}
+
+// U+0008, what the escape `\b` stands for. The language has no literal for it.
+func json_backspace() : int
+{
+    return 8
+}
+
+// U+000C, what the escape `\f` stands for. The language has no literal for it.
+func json_form_feed() : int
+{
+    return 12
+}
+
+// The deepest arrays and objects may nest.
+func json_max_depth() : int
+{
+    return 64
+}
+
+// A parsed document: the nodes of the tree, stored column-wise and addressed by node number.
+class JsonDoc
+{
+    kinds: List<int>;
+    keys: List<string>;
+    texts: List<string>;
+    firsts: List<int>;
+    nexts: List<int>;
+    counts: List<int>;
+    lines: List<int>;
+    columns: List<int>;
+    root: int;       // the document's value, or -1 when parsing failed
+    error: string;   // "" when the document parsed, else "line L, column C: what went wrong"
+}
+
+imp JsonDoc
+{
+    func new() : JsonDoc
+    {
+        return JsonDoc {
+            kinds: List<int>->new(),
+            keys: List<string>->new(),
+            texts: List<string>->new(),
+            firsts: List<int>->new(),
+            nexts: List<int>->new(),
+            counts: List<int>->new(),
+            lines: List<int>->new(),
+            columns: List<int>->new(),
+            root: 0 - 1,
+            error: ""
+        }
+    }
+
+    // True when the source parsed; `root` is then its value.
+    func ok(self: JsonDoc) : bool
+    {
+        return self.error == ""
+    }
+
+    // True when `node` is a node of this document.
+    func has(self: JsonDoc, node: int) : bool
+    {
+        if (node < 0) { return false }
+        return node < self.kinds->len()
+    }
+
+    // The `JsonKind` of `node`.
+    func kind(self: JsonDoc, node: int) : int
+    {
+        return self.kinds->get(node)
+    }
+
+    // A string's decoded value, a number exactly as written, "true" or "false" for a boolean,
+    // "null" for null, and "" for an array or object.
+    func text(self: JsonDoc, node: int) : string
+    {
+        return self.texts->get(node)
+    }
+
+    // The name of an object member, or "" for a node that is not one.
+    func key(self: JsonDoc, node: int) : string
+    {
+        return self.keys->get(node)
+    }
+
+    // How many elements an array has, or members an object; 0 for anything else.
+    func count(self: JsonDoc, node: int) : int
+    {
+        return self.counts->get(node)
+    }
+
+    // The first element or member of `node`, or -1 when it has none.
+    func first(self: JsonDoc, node: int) : int
+    {
+        return self.firsts->get(node)
+    }
+
+    // The element or member after `node` in its parent, or -1 after the last.
+    func next(self: JsonDoc, node: int) : int
+    {
+        return self.nexts->get(node)
+    }
+
+    // The 1-based line `node` starts on.
+    func line(self: JsonDoc, node: int) : int
+    {
+        return self.lines->get(node)
+    }
+
+    // The 1-based column `node` starts at, counted in the string's own units.
+    func column(self: JsonDoc, node: int) : int
+    {
+        return self.columns->get(node)
+    }
+
+    // The member of object `node` named `name`, or -1 when there is none or `node` is not an
+    // object.
+    func member(self: JsonDoc, node: int, name: string) : int
+    {
+        if (!self->has(node)) { return 0 - 1 }
+        if (self.kinds->get(node) != JsonKind.JSON_OBJECT) { return 0 - 1 }
+        let at: int = self.firsts->get(node)
+        while (at >= 0)
+        {
+            if (self.keys->get(at) == name) { return at }
+            at = self.nexts->get(at)
+        }
+        return 0 - 1
+    }
+
+    // Element `index` of array `node`, counting from 0, or -1 when it is out of range or `node`
+    // is not an array.
+    func at(self: JsonDoc, node: int, index: int) : int
+    {
+        if (!self->has(node)) { return 0 - 1 }
+        if (self.kinds->get(node) != JsonKind.JSON_ARRAY) { return 0 - 1 }
+        if (index < 0) { return 0 - 1 }
+        let cur: int = self.firsts->get(node)
+        let i: int = 0
+        while (cur >= 0)
+        {
+            if (i == index) { return cur }
+            cur = self.nexts->get(cur)
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    // The value of a boolean node; false for any other kind.
+    func bool_value(self: JsonDoc, node: int) : bool
+    {
+        if (self.kinds->get(node) != JsonKind.JSON_BOOL) { return false }
+        return self.texts->get(node) == "true"
+    }
+
+    // True when `node` is a number written without a fraction or exponent whose value fits an
+    // `int` (-2147483648 through 2147483647).
+    func is_int(self: JsonDoc, node: int) : bool
+    {
+        if (self.kinds->get(node) != JsonKind.JSON_NUMBER) { return false }
+        return json_int_fits(self.texts->get(node))
+    }
+
+    // The value of a number node for which `is_int` holds; 0 for any other node.
+    func int_value(self: JsonDoc, node: int) : int
+    {
+        if (!self->is_int(node)) { return 0 }
+        return json_int_parse(self.texts->get(node))
+    }
+
+    // "line L, column C" for `node`, the prefix a content error about it should carry.
+    func location(self: JsonDoc, node: int) : string
+    {
+        return "line " + string(self.lines->get(node)) + ", column " + string(self.columns->get(node))
+    }
+
+    func add(self: JsonDoc, kind: int, key: string, text: string, line: int, column: int) : int
+    {
+        let id: int = self.kinds->len()
+        self.kinds->push(kind)
+        self.keys->push(key)
+        self.texts->push(text)
+        self.firsts->push(0 - 1)
+        self.nexts->push(0 - 1)
+        self.counts->push(0)
+        self.lines->push(line)
+        self.columns->push(column)
+        return id
+    }
+}
+
+// True when `lexeme`, a JSON number, is a whole number within the range of `int`.
+func json_int_fits(lexeme: string) : bool
+{
+    let n: int = lexeme.length()
+    let i: int = 0
+    let negative: bool = false
+    if (n > 0)
+    {
+        if (lexeme.charCode(0) == '-')
+        {
+            negative = true
+            i = 1
+        }
+    }
+    if (i >= n) { return false }
+
+    // Accumulated as a negative number: the range reaches one further down than up.
+    let acc: int = 0
+    while (i < n)
+    {
+        let ch: int = lexeme.charCode(i)
+        if (ch < '0' || ch > '9') { return false }
+        let d: int = ch - '0'
+        // acc * 10 - d must stay at or above -2147483648
+        if (acc < 0 - 214748364) { return false }
+        if (acc == 0 - 214748364)
+        {
+            if (d > 8) { return false }
+        }
+        acc = acc * 10 - d
+        i = i + 1
+    }
+    if (!negative)
+    {
+        if (acc == 0 - 2147483647 - 1) { return false }
+    }
+    return true
+}
+
+// The value of a lexeme `json_int_fits` accepts.
+func json_int_parse(lexeme: string) : int
+{
+    let n: int = lexeme.length()
+    let i: int = 0
+    let negative: bool = false
+    if (n > 0)
+    {
+        if (lexeme.charCode(0) == '-')
+        {
+            negative = true
+            i = 1
+        }
+    }
+    let acc: int = 0
+    while (i < n)
+    {
+        acc = acc * 10 - (lexeme.charCode(i) - '0')
+        i = i + 1
+    }
+    if (negative) { return acc }
+    return 0 - acc
+}
+
+class JsonParser
+{
+    src: string;
+    n: int;
+    pos: int;
+    line: int;
+    line_start: int;   // offset of the first unit of the current line
+    depth: int;
+    utf16: bool;
+    doc: JsonDoc;
+}
+
+imp JsonParser
+{
+    func new(source: string) : JsonParser
+    {
+        return JsonParser {
+            src: source, n: source.length(), pos: 0, line: 1, line_start: 0, depth: 0,
+            utf16: json_host_is_utf16(), doc: JsonDoc->new()
+        }
+    }
+
+    func failed(self: JsonParser) : bool
+    {
+        return self.doc.error != ""
+    }
+
+    // Records the first error, at offset `at`. Later ones are consequences of it and are dropped.
+    func fail_at(self: JsonParser, at: int, message: string)
+    {
+        if (self.doc.error != "")
+        {
+            return
+        }
+        self.doc.error = "line " + string(self.line) + ", column " + string(at - self.line_start + 1) + ": " + message
+    }
+
+    func fail(self: JsonParser, message: string)
+    {
+        self->fail_at(self.pos, message)
+    }
+
+    // The unit at the cursor, or -1 at the end.
+    func peek(self: JsonParser) : int
+    {
+        if (self.pos >= self.n) { return 0 - 1 }
+        return self.src.charCode(self.pos)
+    }
+
+    // How `fail_unexpected` shows a unit: itself when printable ASCII, else its code.
+    func describe(self: JsonParser, ch: int) : string
+    {
+        if (ch >= ' ' && ch <= '~')
+        {
+            return "'" + self.src.substring(self.pos, self.pos + 1) + "'"
+        }
+        let digits: string = "0123456789ABCDEF"
+        let out: string = "0x"
+        let shift: int = 12
+        let started: bool = false
+        while (shift >= 0)
+        {
+            let nib: int = (ch >> shift) & 15
+            if (nib != 0 || shift <= 4) { started = true }
+            if (started)
+            {
+                out = out + digits.substring(nib, nib + 1)
+            }
+            shift = shift - 4
+        }
+        return out
+    }
+
+    func fail_unexpected(self: JsonParser)
+    {
+        let ch: int = self->peek()
+        if (ch < 0)
+        {
+            self->fail("unexpected end of input")
+            return
+        }
+        self->fail("unexpected character " + self->describe(ch))
+    }
+
+    func skip_ws(self: JsonParser)
+    {
+        while (self.pos < self.n)
+        {
+            let ch: int = self.src.charCode(self.pos)
+            if (ch == '\n')
+            {
+                self.pos = self.pos + 1
+                self.line = self.line + 1
+                self.line_start = self.pos
+            }
+            else if (ch == ' ' || ch == '\t' || ch == '\r')
+            {
+                self.pos = self.pos + 1
+            }
+            else
+            {
+                break
+            }
+        }
+    }
+
+    // Four hex digits at the cursor as a number, or -1 (with the error recorded).
+    func parse_hex4(self: JsonParser) : int
+    {
+        if (self.pos + 4 > self.n)
+        {
+            self->fail("invalid \\u escape")
+            return 0 - 1
+        }
+        let value: int = 0
+        let k: int = 0
+        while (k < 4)
+        {
+            let ch: int = self.src.charCode(self.pos + k)
+            let d: int = 0 - 1
+            if (ch >= '0' && ch <= '9') { d = ch - '0' }
+            else if (ch >= 'a' && ch <= 'f') { d = ch - 'a' + 10 }
+            else if (ch >= 'A' && ch <= 'F') { d = ch - 'A' + 10 }
+            if (d < 0)
+            {
+                self->fail("invalid \\u escape")
+                return 0 - 1
+            }
+            value = value * 16 + d
+            k = k + 1
+        }
+        self.pos = self.pos + 4
+        return value
+    }
+
+    // The escape after a `\u`, appended to `sb` in the backend's own string encoding.
+    func parse_unicode_escape(self: JsonParser, sb: StringBuilder)
+    {
+        let escape_at: int = self.pos - 2
+        let unit: int = self->parse_hex4()
+        if (unit < 0)
+        {
+            return
+        }
+        let cp: int = unit
+        let low: int = 0 - 1
+        if (unit >= 0xDC00 && unit <= 0xDFFF)
+        {
+            self->fail_at(escape_at, "unpaired surrogate in \\u escape")
+            return
+        }
+        if (unit >= 0xD800 && unit <= 0xDBFF)
+        {
+            let paired: bool = false
+            if (self.pos + 2 <= self.n)
+            {
+                if (self.src.charCode(self.pos) == '\\')
+                {
+                    if (self.src.charCode(self.pos + 1) == 'u')
+                    {
+                        self.pos = self.pos + 2
+                        low = self->parse_hex4()
+                        if (low < 0)
+                        {
+                            return
+                        }
+                        if (low >= 0xDC00 && low <= 0xDFFF) { paired = true }
+                    }
+                }
+            }
+            if (!paired)
+            {
+                self->fail_at(escape_at, "unpaired surrogate in \\u escape")
+                return
+            }
+            cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+        }
+
+        if (self.utf16)
+        {
+            let zero: char = '\0'
+            sb->append_char(zero + unit)
+            if (low >= 0)
+            {
+                sb->append_char(zero + low)
+            }
+            return
+        }
+        utf8_append(sb, cp)
+    }
+
+    // The string literal at the cursor, decoded. The cursor must be on its opening quote.
+    func parse_string(self: JsonParser) : string
+    {
+        let open_at: int = self.pos
+        self.pos = self.pos + 1
+        let sb: StringBuilder = StringBuilder->new()
+        while (true)
+        {
+            if (self.pos >= self.n)
+            {
+                self->fail_at(open_at, "unterminated string")
+                return ""
+            }
+            let ch: int = self.src.charCode(self.pos)
+            if (ch == '"')
+            {
+                self.pos = self.pos + 1
+                return sb->to_string()
+            }
+            if (ch < ' ')
+            {
+                if (ch == '\n' || ch == '\r')
+                {
+                    self->fail_at(open_at, "unterminated string")
+                }
+                else
+                {
+                    self->fail("control character in string (write it as an escape)")
+                }
+                return ""
+            }
+            if (ch != '\\')
+            {
+                sb->append_char(self.src.charAt(self.pos))
+                self.pos = self.pos + 1
+            }
+            else
+            {
+                if (self.pos + 1 >= self.n)
+                {
+                    self->fail_at(open_at, "unterminated string")
+                    return ""
+                }
+                let esc: int = self.src.charCode(self.pos + 1)
+                if (esc == '"') { sb->append_char('"') }
+                else if (esc == '\\') { sb->append_char('\\') }
+                else if (esc == '/') { sb->append_char('/') }
+                else if (esc == 'b') { sb->append_char(utf8_byte(json_backspace())) }
+                else if (esc == 'f') { sb->append_char(utf8_byte(json_form_feed())) }
+                else if (esc == 'n') { sb->append_char('\n') }
+                else if (esc == 'r') { sb->append_char('\r') }
+                else if (esc == 't') { sb->append_char('\t') }
+                else if (esc == 'u')
+                {
+                    self.pos = self.pos + 2
+                    self->parse_unicode_escape(sb)
+                    if (self->failed()) { return "" }
+                    // parse_unicode_escape left the cursor after the escape; undo the step below
+                    self.pos = self.pos - 2
+                }
+                else
+                {
+                    self->fail("invalid escape in string")
+                    return ""
+                }
+                self.pos = self.pos + 2
+            }
+        }
+        return ""
+    }
+
+    // Skips a run of digits and returns how many there were.
+    func skip_digits(self: JsonParser) : int
+    {
+        let start: int = self.pos
+        while (self.pos < self.n)
+        {
+            let ch: int = self.src.charCode(self.pos)
+            if (ch < '0' || ch > '9') { break }
+            self.pos = self.pos + 1
+        }
+        return self.pos - start
+    }
+
+    // The number at the cursor, as written, or "" (with the error recorded).
+    func parse_number(self: JsonParser) : string
+    {
+        let start: int = self.pos
+        if (self->peek() == '-')
+        {
+            self.pos = self.pos + 1
+        }
+        let int_start: int = self.pos
+        let int_digits: int = self->skip_digits()
+        if (int_digits == 0)
+        {
+            self->fail_at(start, "invalid number")
+            return ""
+        }
+        if (int_digits > 1)
+        {
+            if (self.src.charCode(int_start) == '0')
+            {
+                self->fail_at(start, "invalid number (leading zero)")
+                return ""
+            }
+        }
+        if (self->peek() == '.')
+        {
+            self.pos = self.pos + 1
+            if (self->skip_digits() == 0)
+            {
+                self->fail_at(start, "invalid number")
+                return ""
+            }
+        }
+        let e: int = self->peek()
+        if (e == 'e' || e == 'E')
+        {
+            self.pos = self.pos + 1
+            let sign: int = self->peek()
+            if (sign == '+' || sign == '-')
+            {
+                self.pos = self.pos + 1
+            }
+            if (self->skip_digits() == 0)
+            {
+                self->fail_at(start, "invalid number")
+                return ""
+            }
+        }
+        return self.src.substring(start, self.pos)
+    }
+
+    // True when the source continues with `word` at the cursor; the cursor then moves past it.
+    func match_word(self: JsonParser, word: string) : bool
+    {
+        let wn: int = word.length()
+        if (self.pos + wn > self.n) { return false }
+        if (self.src.substring(self.pos, self.pos + wn) != word) { return false }
+        // `truex` is not `true` followed by something else
+        if (self.pos + wn < self.n)
+        {
+            let after: int = self.src.charCode(self.pos + wn)
+            if ((after >= 'a' && after <= 'z') || (after >= 'A' && after <= 'Z') || (after >= '0' && after <= '9') || after == '_')
+            {
+                return false
+            }
+        }
+        self.pos = self.pos + wn
+        return true
+    }
+
+    // Links `child` in as the next element or member of `parent`, after `last` (-1 for the first).
+    func link(self: JsonParser, parent: int, last: int, child: int)
+    {
+        if (last < 0)
+        {
+            self.doc.firsts->set(parent, child)
+        }
+        else
+        {
+            self.doc.nexts->set(last, child)
+        }
+        self.doc.counts->set(parent, self.doc.counts->get(parent) + 1)
+    }
+
+    func enter(self: JsonParser) : bool
+    {
+        if (self.depth >= json_max_depth())
+        {
+            self->fail("nested too deeply (the limit is " + string(json_max_depth()) + " levels)")
+            return false
+        }
+        self.depth = self.depth + 1
+        return true
+    }
+
+    func parse_array(self: JsonParser, key: string) : int
+    {
+        let node: int = self.doc->add(JsonKind.JSON_ARRAY, key, "", self.line, self.pos - self.line_start + 1)
+        if (!self->enter()) { return 0 - 1 }
+        self.pos = self.pos + 1
+        self->skip_ws()
+        if (self->peek() == ']')
+        {
+            self.pos = self.pos + 1
+            self.depth = self.depth - 1
+            return node
+        }
+        let last: int = 0 - 1
+        while (true)
+        {
+            let child: int = self->parse_value("")
+            if (child < 0) { return 0 - 1 }
+            self->link(node, last, child)
+            last = child
+            self->skip_ws()
+            let ch: int = self->peek()
+            if (ch == ',')
+            {
+                self.pos = self.pos + 1
+                self->skip_ws()
+            }
+            else if (ch == ']')
+            {
+                self.pos = self.pos + 1
+                self.depth = self.depth - 1
+                return node
+            }
+            else
+            {
+                self->fail("expected ',' or ']'")
+                return 0 - 1
+            }
+        }
+        return 0 - 1
+    }
+
+    func parse_object(self: JsonParser, key: string) : int
+    {
+        let node: int = self.doc->add(JsonKind.JSON_OBJECT, key, "", self.line, self.pos - self.line_start + 1)
+        if (!self->enter()) { return 0 - 1 }
+        self.pos = self.pos + 1
+        self->skip_ws()
+        if (self->peek() == '}')
+        {
+            self.pos = self.pos + 1
+            self.depth = self.depth - 1
+            return node
+        }
+        let last: int = 0 - 1
+        while (true)
+        {
+            if (self->peek() != '"')
+            {
+                self->fail("expected a string key")
+                return 0 - 1
+            }
+            let key_at: int = self.pos
+            let name: string = self->parse_string()
+            if (self->failed()) { return 0 - 1 }
+            if (self.doc->member(node, name) >= 0)
+            {
+                self->fail_at(key_at, "duplicate key '" + name + "'")
+                return 0 - 1
+            }
+            self->skip_ws()
+            if (self->peek() != ':')
+            {
+                self->fail("expected ':' after the key")
+                return 0 - 1
+            }
+            self.pos = self.pos + 1
+            self->skip_ws()
+            let child: int = self->parse_value(name)
+            if (child < 0) { return 0 - 1 }
+            self->link(node, last, child)
+            last = child
+            self->skip_ws()
+            let ch: int = self->peek()
+            if (ch == ',')
+            {
+                self.pos = self.pos + 1
+                self->skip_ws()
+            }
+            else if (ch == '}')
+            {
+                self.pos = self.pos + 1
+                self.depth = self.depth - 1
+                return node
+            }
+            else
+            {
+                self->fail("expected ',' or '}'")
+                return 0 - 1
+            }
+        }
+        return 0 - 1
+    }
+
+    // The value at the cursor as a new node carrying `key`, or -1 (with the error recorded).
+    func parse_value(self: JsonParser, key: string) : int
+    {
+        let ch: int = self->peek()
+        let line: int = self.line
+        let column: int = self.pos - self.line_start + 1
+        if (ch == '{') { return self->parse_object(key) }
+        if (ch == '[') { return self->parse_array(key) }
+        if (ch == '"')
+        {
+            let value: string = self->parse_string()
+            if (self->failed()) { return 0 - 1 }
+            return self.doc->add(JsonKind.JSON_STRING, key, value, line, column)
+        }
+        if (ch == '-' || (ch >= '0' && ch <= '9'))
+        {
+            let lexeme: string = self->parse_number()
+            if (self->failed()) { return 0 - 1 }
+            return self.doc->add(JsonKind.JSON_NUMBER, key, lexeme, line, column)
+        }
+        if (self->match_word("true")) { return self.doc->add(JsonKind.JSON_BOOL, key, "true", line, column) }
+        if (self->match_word("false")) { return self.doc->add(JsonKind.JSON_BOOL, key, "false", line, column) }
+        if (self->match_word("null")) { return self.doc->add(JsonKind.JSON_NULL, key, "null", line, column) }
+        if (ch < 0)
+        {
+            self->fail("expected a value, found the end of input")
+            return 0 - 1
+        }
+        self->fail_unexpected()
+        return 0 - 1
+    }
+}
+
+// Parses `source` as one JSON value. On success `doc->ok()` is true and `doc.root` is the value;
+// otherwise `doc.error` says what is wrong and where, and `doc.root` is -1.
+func json_parse(source: string) : JsonDoc
+{
+    let p: JsonParser = JsonParser->new(source)
+
+    // A byte-order mark is not JSON, but files carry one often enough to step over it: U+FEFF
+    // on .NET, the bytes EF BB BF natively.
+    if (p.n >= 1)
+    {
+        if (source.charCode(0) == 0xFEFF)
+        {
+            p.pos = 1
+            p.line_start = 1
+        }
+    }
+    if (p.n >= 3)
+    {
+        if (source.charCode(0) == 0xEF)
+        {
+            if (source.charCode(1) == 0xBB)
+            {
+                if (source.charCode(2) == 0xBF)
+                {
+                    p.pos = 3
+                    p.line_start = 3
+                }
+            }
+        }
+    }
+
+    p->skip_ws()
+    let root: int = p->parse_value("")
+    if (root >= 0)
+    {
+        p->skip_ws()
+        if (p.pos < p.n)
+        {
+            p->fail("unexpected text after the value")
+        }
+    }
+    if (p->failed())
+    {
+        return JsonDoc {
+            kinds: List<int>->new(),
+            keys: List<string>->new(),
+            texts: List<string>->new(),
+            firsts: List<int>->new(),
+            nexts: List<int>->new(),
+            counts: List<int>->new(),
+            lines: List<int>->new(),
+            columns: List<int>->new(),
+            root: 0 - 1,
+            error: p.doc.error
+        }
+    }
+    p.doc.root = root
+    return p.doc
+}
+
+// `text` as a JSON string literal, quotes included: `"` and `\` escaped, control characters
+// written as \b \f \n \r \t or \u00XX, everything else as it is.
+func json_quote(text: string) : string
+{
+    let digits: string = "0123456789abcdef"
+    let sb: StringBuilder = StringBuilder->with_capacity(text.length() + 2)
+    sb->append_char('"')
+    let n: int = text.length()
+    let i: int = 0
+    while (i < n)
+    {
+        let ch: int = text.charCode(i)
+        if (ch == '"') { sb->append("\\\"") }
+        else if (ch == '\\') { sb->append("\\\\") }
+        else if (ch == '\n') { sb->append("\\n") }
+        else if (ch == '\r') { sb->append("\\r") }
+        else if (ch == '\t') { sb->append("\\t") }
+        else if (ch == json_backspace()) { sb->append("\\b") }
+        else if (ch == json_form_feed()) { sb->append("\\f") }
+        else if (ch < ' ')
+        {
+            sb->append("\\u00")
+            sb->append_char(digits.charAt((ch >> 4) & 15))
+            sb->append_char(digits.charAt(ch & 15))
+        }
+        else
+        {
+            sb->append_char(text.charAt(i))
+        }
+        i = i + 1
+    }
+    sb->append_char('"')
+    return sb->to_string()
+}
