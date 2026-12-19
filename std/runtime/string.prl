@@ -1,0 +1,289 @@
+/*
+ * Native runtime: strings (`runtime/string`)
+ *
+ * What the compiler calls for string operations it does not expand inline, in ordinary prolang:
+ * equality, concatenation, `substring`, `indexOf`, `prolang_hash`, and the `string(x)`
+ * conversions for `int`, `uint32`, `uint64`, `bool` and `char`. `prolangc` loads this module
+ * into every native x86-64 executable after the program's own modules; a program may also
+ * `import "runtime/string"` and call the helpers directly.
+ *
+ * A managed string is a pointer to its first byte. The 8 bytes before it hold the byte length
+ * and a NUL byte follows the payload, so the pointer is also a valid C string. Strings are
+ * immutable byte sequences; text is UTF-8 and every length and index counts bytes.
+ *
+ * The helpers take and return `uint64` because the compiler calls them by name with raw
+ * machine words: a `string` argument arrives as its address, a result leaves as one. From
+ * prolang, cast at the call: `__prl_str_hash(s as uint64)`.
+ *
+ * Native x86-64 only, like everything under `runtime/` — see `runtime/gc` for the rules.
+ */
+
+import "runtime/gc"
+
+// Byte length of a managed string: the 8 bytes before its first byte. A null string is empty.
+func __prl_rt_str_len(s: uint64) : uint64
+{
+    if (s == 0)
+    {
+        return 0
+    }
+    let hdr: *uint64 = (s - 8) as *uint64
+    return hdr.*
+}
+
+// A new managed string of `len` bytes: length header, zeroed payload, trailing NUL.
+func __prl_rt_str_new(len: uint64) : uint64
+{
+    // The allocator zeroes the block, so the payload and the NUL after it are already 0;
+    // a length too large to allocate fails there with "memory allocation failed".
+    let raw: uint64 = __prl_alloc_atomic((len + 9) as int64)
+    let hdr: *mut uint64 = raw as *mut uint64
+    hdr.* = len
+    return raw + 8
+}
+
+// Copies `n` bytes; the ranges must not overlap.
+func __prl_rt_copy(dst: uint64, src: uint64, n: uint64)
+{
+    let d8: *mut uint64 = dst as *mut uint64
+    let s8: *uint64 = src as *uint64
+    let words: uint64 = n >> 3
+    let i: uint64 = 0
+    while (i < words)
+    {
+        d8[i] = s8[i]
+        i = i + 1
+    }
+    let d1: *mut uint8 = dst as *mut uint8
+    let s1: *uint8 = src as *uint8
+    i = words << 3
+    while (i < n)
+    {
+        d1[i] = s1[i]
+        i = i + 1
+    }
+}
+
+// a == b for strings: same bytes, same length. Null equals only null.
+func __prl_str_eq(a: uint64, b: uint64) : uint64
+{
+    if (a == b)
+    {
+        return 1
+    }
+    if (a == 0)
+    {
+        return 0
+    }
+    if (b == 0)
+    {
+        return 0
+    }
+    let n: uint64 = __prl_rt_str_len(a)
+    if (n != __prl_rt_str_len(b))
+    {
+        return 0
+    }
+    let a8: *uint64 = a as *uint64
+    let b8: *uint64 = b as *uint64
+    let words: uint64 = n >> 3
+    let i: uint64 = 0
+    while (i < words)
+    {
+        if (a8[i] != b8[i])
+        {
+            return 0
+        }
+        i = i + 1
+    }
+    let a1: *uint8 = a as *uint8
+    let b1: *uint8 = b as *uint8
+    i = words << 3
+    while (i < n)
+    {
+        if (a1[i] != b1[i])
+        {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// a + b for strings.
+func __prl_str_concat(a: uint64, b: uint64) : uint64
+{
+    let la: uint64 = __prl_rt_str_len(a)
+    let lb: uint64 = __prl_rt_str_len(b)
+    let res: uint64 = __prl_rt_str_new(la + lb)
+    __prl_rt_copy(res, a, la)
+    __prl_rt_copy(res + la, b, lb)
+    return res
+}
+
+// s.charCode(index) / s.charAt(index): the byte at `index`.
+func __prl_str_charcode(s: uint64, index: uint64) : uint64
+{
+    if (index >= __prl_rt_str_len(s))
+    {
+        assert(false, "string index out of bounds")
+    }
+    let p: *uint8 = s as *uint8
+    return p[index]
+}
+
+// s.substring(start, end): the bytes in [start, end).
+func __prl_str_substring(s: uint64, start: uint64, end: uint64) : uint64
+{
+    if (end > __prl_rt_str_len(s))
+    {
+        assert(false, "substring bounds out of range")
+    }
+    if (start > end)
+    {
+        assert(false, "substring bounds out of range")
+    }
+    let n: uint64 = end - start
+    let res: uint64 = __prl_rt_str_new(n)
+    __prl_rt_copy(res, s + start, n)
+    return res
+}
+
+// s.indexOf(needle): the byte offset where `needle` first appears, or -1 (all bits set).
+// The empty string is found at 0.
+func __prl_str_index_of(s: uint64, needle: uint64) : uint64
+{
+    let n: uint64 = __prl_rt_str_len(s)
+    let m: uint64 = __prl_rt_str_len(needle)
+    if (m == 0)
+    {
+        return 0
+    }
+    // All bits set: 0 - 1 in a full word
+    let zero: uint64 = 0
+    let missing: uint64 = zero - 1
+    if (m > n)
+    {
+        return missing
+    }
+    let hay: *uint8 = s as *uint8
+    let pat: *uint8 = needle as *uint8
+    let first: uint8 = pat[0]
+    let last: uint64 = n - m
+    let i: uint64 = 0
+    while (i <= last)
+    {
+        if (hay[i] == first)
+        {
+            let k: uint64 = 1
+            let same: uint64 = 1
+            while (k < m)
+            {
+                if (hay[i + k] != pat[k])
+                {
+                    same = 0
+                    k = m
+                }
+                k = k + 1
+            }
+            if (same != 0)
+            {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return missing
+}
+
+// prolang_hash for strings: 32-bit FNV-1a over the bytes, reduced to a non-negative int.
+func __prl_str_hash(s: uint64) : uint64
+{
+    let h: uint64 = 0x811C9DC5
+    let n: uint64 = __prl_rt_str_len(s)
+    let p: *uint8 = s as *uint8
+    let i: uint64 = 0
+    while (i < n)
+    {
+        let b: uint64 = p[i]
+        h = (h ^ b) * 0x01000193
+        i = i + 1
+    }
+    return h & 0x7FFFFFFF
+}
+
+// Decimal text of `u`, preceded by '-' when `negative` is non-zero.
+func __prl_rt_fmt_u64(u: uint64, negative: uint64) : uint64
+{
+    let digits: uint64 = 1
+    let t: uint64 = u
+    while (t >= 10)
+    {
+        t = t / 10
+        digits = digits + 1
+    }
+    let lead: uint64 = 0
+    if (negative != 0)
+    {
+        lead = 1
+    }
+    let res: uint64 = __prl_rt_str_new(lead + digits)
+    let p: *mut uint8 = res as *mut uint8
+    if (negative != 0)
+    {
+        p[0] = 45
+    }
+    let i: uint64 = lead + digits
+    t = u
+    while (i > lead)
+    {
+        i = i - 1
+        p[i] = (48 + t % 10) as uint8
+        t = t / 10
+    }
+    return res
+}
+
+// string(v) for uint64.
+func __prl_u64_to_str(u: uint64) : uint64
+{
+    return __prl_rt_fmt_u64(u, 0)
+}
+
+// string(v) for uint32: only the low 32 bits are the value.
+func __prl_u32_to_str(v: uint64) : uint64
+{
+    let low: uint64 = 0xFFFFFFFF
+    return __prl_rt_fmt_u64(v & low, 0)
+}
+
+// string(v) for signed integers of every width (the value arrives sign-extended).
+func __prl_int_to_str(v: int64) : uint64
+{
+    if (v >= 0)
+    {
+        return __prl_rt_fmt_u64(v as uint64, 0)
+    }
+    // 0 - v in unsigned arithmetic is the magnitude, including for the most negative value
+    let zero: uint64 = 0
+    return __prl_rt_fmt_u64(zero - (v as uint64), 1)
+}
+
+// string(b) for bool.
+func __prl_bool_to_str(b: uint64) : uint64
+{
+    if (b != 0)
+    {
+        return "True" as uint64
+    }
+    return "False" as uint64
+}
+
+// string(c) for char: a one-byte string.
+func __prl_char_to_str(ch: uint64) : uint64
+{
+    let res: uint64 = __prl_rt_str_new(1)
+    let p: *mut uint8 = res as *mut uint8
+    p[0] = ch as uint8
+    return res
+}

@@ -86,6 +86,7 @@ namespace ProLang.CodeGen.DotNet.Intrinsics
             [BuiltInFunctions.StringCharAt] = Intrinsic.Call(RuntimeLibrary.StringOps, "CharAt", "System.String", "System.Int32"),
             [BuiltInFunctions.StringCharCode] = Intrinsic.Call(RuntimeLibrary.StringOps, "CharCode", "System.String", "System.Int32"),
             [BuiltInFunctions.StringSubstring] = Intrinsic.Call(RuntimeLibrary.StringOps, "Substring", "System.String", "System.Int32", "System.Int32"),
+            [BuiltInFunctions.StringFromChars] = Intrinsic.Call(RuntimeLibrary.StringOps, "FromChars", "ProLang.Runtime.Slice`1<System.Char>"),
 
             // ── Arrays ───────────────────────────────────────────────────────────────────────
             [BuiltInFunctions.ArrayLength] = Intrinsic.Inline(ctx =>

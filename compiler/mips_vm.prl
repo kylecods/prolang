@@ -64,13 +64,13 @@ imp ScMipsVm
 
     func byte_to_str(self: ScMipsVm, code: int) : string
     {
-        if (code == 9) { return "\t" }
-        if (code == 10) { return "\n" }
-        if (code == 13) { return "\r" }
-        if (code >= 32 && code <= 126)
+        if (code == '\t') { return "\t" }
+        if (code == '\n') { return "\n" }
+        if (code == '\r') { return "\r" }
+        if (code >= ' ' && code <= '~')
         {
             let tbl: string = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-            let idx: int = code - 32
+            let idx: int = code - ' '
             return tbl.substring(idx, idx + 1)
         }
         return "?"
@@ -412,6 +412,75 @@ imp ScMipsVm
         if (k == MipsOpKind.SH)
         {
             self->ram_write_u16(eff_addr, rt_v)
+            return no_branch
+        }
+
+        // Unaligned word access (little-endian): the "left" instruction covers the bytes from
+        // `eff_addr` down to its word boundary (the most significant ones), the "right" one the
+        // bytes from `eff_addr` up to the next boundary.
+        if (k == MipsOpKind.LWL || k == MipsOpKind.LWR)
+        {
+            let lw_val: uint32 = rt_v
+            let lw_low: int = eff_addr & 3
+            let lw_i: int = 0
+            if (k == MipsOpKind.LWL)
+            {
+                while (lw_i <= lw_low)
+                {
+                    let lw_off: uint32 = lw_i
+                    let lw_b: uint32 = self->ram_read_u8(eff_addr - lw_off)
+                    lw_val = allegrex_ins(lw_val, lw_b, (3 - lw_i) * 8, 8)
+                    lw_i = lw_i + 1
+                }
+            }
+            else
+            {
+                while (lw_i <= 3 - lw_low)
+                {
+                    let lw_off: uint32 = lw_i
+                    let lw_b: uint32 = self->ram_read_u8(eff_addr + lw_off)
+                    lw_val = allegrex_ins(lw_val, lw_b, lw_i * 8, 8)
+                    lw_i = lw_i + 1
+                }
+            }
+            self->set_reg(inst.rt, lw_val)
+            return no_branch
+        }
+        if (k == MipsOpKind.SWL || k == MipsOpKind.SWR)
+        {
+            let sw_low: int = eff_addr & 3
+            let sw_i: int = 0
+            if (k == MipsOpKind.SWL)
+            {
+                while (sw_i <= sw_low)
+                {
+                    let sw_off: uint32 = sw_i
+                    self->ram_write_u8(eff_addr - sw_off, allegrex_ext(rt_v, (3 - sw_i) * 8, 8))
+                    sw_i = sw_i + 1
+                }
+            }
+            else
+            {
+                while (sw_i <= 3 - sw_low)
+                {
+                    let sw_off: uint32 = sw_i
+                    self->ram_write_u8(eff_addr + sw_off, allegrex_ext(rt_v, sw_i * 8, 8))
+                    sw_i = sw_i + 1
+                }
+            }
+            return no_branch
+        }
+
+        // Runtime checks compiled by `compiler/mips_backend.prl` end in `break <code>`
+        if (k == MipsOpKind.BREAK)
+        {
+            if (inst.imm == 1) { self.error = "index out of bounds" }
+            else if (inst.imm == 2) { self.error = "slice bounds out of range" }
+            else if (inst.imm == 3) { self.error = "string index out of bounds" }
+            else if (inst.imm == 7) { self.error = "division by zero" }
+            else if (inst.imm == 6) { self.error = "arithmetic overflow" }
+            else { self.error = "break " + string(inst.imm) }
+            self.halted = true
             return no_branch
         }
 

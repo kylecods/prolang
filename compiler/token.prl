@@ -87,19 +87,27 @@ struct ScToken
 
 func sc_is_alpha(ch: int) : bool
 {
-    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_'
+}
+
+// True when `ch` is an ASCII character: one byte of UTF-8 that stands for itself. ASCII is the
+// first 0x80 code points; anything from there up is part of a longer sequence (or, on a UTF-16
+// host, a non-ASCII code unit).
+func sc_is_ascii(ch: int) : bool
+{
+    return ch < 0x80
 }
 
 func sc_is_digit(ch: int) : bool
 {
-    return ch >= 48 && ch <= 57
+    return ch >= '0' && ch <= '9'
 }
 
 func sc_hex_digit_val(ch: int) : int
 {
-    if (ch >= 48 && ch <= 57) { return ch - 48 }
-    if (ch >= 65 && ch <= 70) { return ch - 65 + 10 }
-    if (ch >= 97 && ch <= 102) { return ch - 97 + 10 }
+    if (ch >= '0' && ch <= '9') { return ch - '0' }
+    if (ch >= 'A' && ch <= 'F') { return ch - 'A' + 10 }
+    if (ch >= 'a' && ch <= 'f') { return ch - 'a' + 10 }
     return 0 - 1
 }
 
@@ -132,6 +140,224 @@ func sc_keyword_kind(word: string) : int
     return TokKind.IDENT
 }
 
+// ── Raw string literals ───────────────────────────────────────────────────────
+//
+//     let usage: string = """
+//         usage: tool <file>
+//           -o   "output" path, C:\out\ is fine
+//         """
+//
+// Three quotes at the end of a line open the literal and the first later line that starts with
+// three quotes closes it. Everything between is text exactly as written: no escapes, quotes
+// allowed. The content has no leading or trailing line break, line breaks inside it are '\n'
+// whatever the file uses, and the whitespace before the closing quotes is removed from every
+// line (a line of only spaces and tabs becomes empty; any other line must start with it).
+//
+// The opening quotes must end their line because a regular literal can never contain a line
+// break, so nothing that was valid before changes meaning.
+
+class ScRawString
+{
+    text: string;       // the literal in the escaped form an ordinary string token carries
+    end_pos: int;       // offset just past the closing quotes
+    line_breaks: int;   // line breaks consumed, for the lexer's line counter
+}
+
+// The offset of the first character at or after `at` that is not a space or a tab.
+func sc_lex_skip_blanks(source: string, at: int, n: int) : int
+{
+    let p: int = at
+    let going: bool = true
+    while (going)
+    {
+        going = false
+        if (p < n)
+        {
+            let c: int = source.charCode(p)
+            if (c == ' ' || c == '\t')
+            {
+                p = p + 1
+                going = true
+            }
+        }
+    }
+    return p
+}
+
+// The offset of the line break that ends the line containing `at`, or `n` on the last line.
+func sc_lex_line_end(source: string, at: int, n: int) : int
+{
+    let p: int = at
+    let going: bool = true
+    while (going)
+    {
+        going = false
+        if (p < n)
+        {
+            let c: int = source.charCode(p)
+            if (c != '\r' && c != '\n')
+            {
+                p = p + 1
+                going = true
+            }
+        }
+    }
+    return p
+}
+
+// The offset just past one line break (CR LF, CR or LF) at `at`, or `at` when there is none.
+func sc_lex_skip_line_break(source: string, at: int, n: int) : int
+{
+    let p: int = at
+    if (p < n)
+    {
+        let c: int = source.charCode(p)
+        if (c == '\r')
+        {
+            p = p + 1
+            if (p < n)
+            {
+                if (source.charCode(p) == '\n')
+                {
+                    p = p + 1
+                }
+            }
+        }
+        else if (c == '\n')
+        {
+            p = p + 1
+        }
+    }
+    return p
+}
+
+// True when three quote characters start at `at`.
+func sc_lex_is_triple_quote(source: string, at: int, n: int) : bool
+{
+    if (at + 2 >= n)
+    {
+        return false
+    }
+    if (source.charCode(at) != '"')
+    {
+        return false
+    }
+    if (source.charCode(at + 1) != '"')
+    {
+        return false
+    }
+    return source.charCode(at + 2) == '"'
+}
+
+// Where the content of a raw string literal opening at `at` begins — the start of the next
+// line — or -1 when the quote at `at` does not open one.
+func sc_lex_raw_string_start(source: string, at: int, n: int) : int
+{
+    if (!sc_lex_is_triple_quote(source, at, n))
+    {
+        return 0 - 1
+    }
+    let p: int = sc_lex_skip_blanks(source, at + 3, n)
+    if (p >= n)
+    {
+        return 0 - 1
+    }
+    let c: int = source.charCode(p)
+    if (c != '\r' && c != '\n')
+    {
+        return 0 - 1
+    }
+    return sc_lex_skip_line_break(source, p, n)
+}
+
+// source[start..stop) in the form a string token's text has, where a backslash starts an escape:
+// every backslash doubled, everything else unchanged.
+func sc_lex_raw_escape(source: string, start: int, stop: int) : string
+{
+    let out: string = ""
+    let seg: int = start
+    let i: int = start
+    while (i < stop)
+    {
+        if (source.charCode(i) == '\\')
+        {
+            out = out + source.substring(seg, i) + "\\\\"
+            seg = i + 1
+        }
+        i = i + 1
+    }
+    return out + source.substring(seg, stop)
+}
+
+// Lexes the raw string literal whose content starts at `content_start` (see
+// sc_lex_raw_string_start). `open_line` is the line of the opening quotes.
+func sc_lex_raw_string(source: string, content_start: int, n: int, open_line: int, errors: List<string>) : ScRawString
+{
+    // Find the closing line first: its leading whitespace is what every line gives up
+    let line_start: int = content_start
+    let close_line: int = 0 - 1
+    let close_quote: int = 0 - 1
+    let breaks: int = 1
+    while (line_start < n && close_quote < 0)
+    {
+        let p: int = sc_lex_skip_blanks(source, line_start, n)
+        if (sc_lex_is_triple_quote(source, p, n))
+        {
+            close_line = line_start
+            close_quote = p
+        }
+        else
+        {
+            p = sc_lex_line_end(source, p, n)
+            if (p < n)
+            {
+                breaks = breaks + 1
+            }
+            line_start = sc_lex_skip_line_break(source, p, n)
+        }
+    }
+    if (close_quote < 0)
+    {
+        errors->push("line " + string(open_line) + ": unterminated raw string literal: '\"\"\"' has no closing '\"\"\"' at the start of a later line")
+        return ScRawString { text: "", end_pos: n, line_breaks: breaks }
+    }
+
+    let indent_len: int = close_quote - close_line
+    let indent: string = source.substring(close_line, close_quote)
+    let text: string = ""
+    let cur_line: int = open_line + 1
+    line_start = content_start
+    while (line_start < close_line)
+    {
+        let line_end: int = sc_lex_line_end(source, line_start, n)
+        if (line_start > content_start)
+        {
+            text = text + "\\n"
+        }
+        let first: int = sc_lex_skip_blanks(source, line_start, line_end)
+        if (first < line_end)
+        {
+            let indented: bool = (first - line_start >= indent_len)
+            if (indented)
+            {
+                indented = (source.substring(line_start, line_start + indent_len) == indent)
+            }
+            if (indented)
+            {
+                text = text + sc_lex_raw_escape(source, line_start + indent_len, line_end)
+            }
+            else
+            {
+                errors->push("line " + string(cur_line) + ": raw string line does not start with the whitespace before the closing '\"\"\"'")
+                text = text + sc_lex_raw_escape(source, first, line_end)
+            }
+        }
+        line_start = sc_lex_skip_line_break(source, line_end, n)
+        cur_line = cur_line + 1
+    }
+    return ScRawString { text: text, end_pos: close_quote + 3, line_breaks: breaks }
+}
+
 func sc_lex(source: string) : List<ScToken>
 {
     let ignored: List<string> = List<string>->new()
@@ -150,12 +376,12 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
         let ch: int = source.charCode(pos)
 
         // Whitespace
-        if (ch == 32 || ch == 9 || ch == 13)
+        if (ch == ' ' || ch == '\t' || ch == '\r')
         {
             pos = pos + 1
             continue
         }
-        if (ch == 10)
+        if (ch == '\n')
         {
             line = line + 1
             pos = pos + 1
@@ -163,30 +389,30 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
         }
 
         // Comments: // ... and /* ... */
-        if (ch == 47 && pos + 1 < n)
+        if (ch == '/' && pos + 1 < n)
         {
             let next: int = source.charCode(pos + 1)
-            if (next == 47)
+            if (next == '/')
             {
                 pos = pos + 2
-                while (pos < n && source.charCode(pos) != 10)
+                while (pos < n && source.charCode(pos) != '\n')
                 {
                     pos = pos + 1
                 }
                 continue
             }
-            if (next == 42)
+            if (next == '*')
             {
                 let comment_line: int = line
                 let closed: bool = false
                 pos = pos + 2
                 while (pos + 1 < n)
                 {
-                    if (source.charCode(pos) == 10)
+                    if (source.charCode(pos) == '\n')
                     {
                         line = line + 1
                     }
-                    if (source.charCode(pos) == 42 && source.charCode(pos + 1) == 47)
+                    if (source.charCode(pos) == '*' && source.charCode(pos + 1) == '/')
                     {
                         pos = pos + 2
                         closed = true
@@ -224,7 +450,7 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
             let val: uint32 = 0
             let overflow: bool = false
             let invalid_num: bool = false
-            if (ch == 48 && pos + 1 < n && (source.charCode(pos + 1) == 120 || source.charCode(pos + 1) == 88))
+            if (ch == '0' && pos + 1 < n && (source.charCode(pos + 1) == 'x' || source.charCode(pos + 1) == 'X'))
             {
                 pos = pos + 2
                 let hex_digits: int = 0
@@ -256,7 +482,7 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
             {
                 while (pos < n && sc_is_digit(source.charCode(pos)))
                 {
-                    let dv: uint32 = source.charCode(pos) - 48
+                    let dv: uint32 = source.charCode(pos) - '0'
                     if (val > 214748364 || (val == 214748364 && dv > 7))
                     {
                         overflow = true
@@ -281,8 +507,22 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
             continue
         }
 
+        // Raw string literals: """ at the end of a line, closed by """ at the start of a later one
+        if (ch == '"')
+        {
+            let raw_start: int = sc_lex_raw_string_start(source, pos, n)
+            if (raw_start >= 0)
+            {
+                let raw: ScRawString = sc_lex_raw_string(source, raw_start, n, line, errors)
+                tokens->push(ScToken { kind: TokKind.STR_LIT, text: raw.text, int_val: 0, line: line })
+                pos = raw.end_pos
+                line = line + raw.line_breaks
+                continue
+            }
+        }
+
         // String literals "..."
-        if (ch == 34)
+        if (ch == '"')
         {
             let str_line: int = line
             let terminated: bool = false
@@ -291,19 +531,19 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
             while (pos < n)
             {
                 let sc: int = source.charCode(pos)
-                if (sc == 34)
+                if (sc == '"')
                 {
                     terminated = true
                     break
                 }
-                if (sc == 10 || sc == 13)
+                if (sc == '\n' || sc == '\r')
                 {
                     break
                 }
-                if (sc == 92 && pos + 1 < n)
+                if (sc == '\\' && pos + 1 < n)
                 {
                     let esc_ch: int = source.charCode(pos + 1)
-                    if (esc_ch == 10 || esc_ch == 13)
+                    if (esc_ch == '\n' || esc_ch == '\r')
                     {
                         pos = pos + 1
                         break
@@ -329,32 +569,54 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
         }
 
         // Character literals '...'
-        if (ch == 39)
+        if (ch == '\'')
         {
             let char_line: int = line
             pos = pos + 1
             let code: uint32 = 0
             let char_ok: bool = false
+            let char_wide: bool = false
             if (pos < n)
             {
                 let c0: int = source.charCode(pos)
-                if (c0 != 39 && c0 != 10 && c0 != 13)
+                if (!sc_is_ascii(c0))
                 {
-                    if (c0 == 92 && pos + 1 < n)
+                    // Not ASCII. A char is one byte of UTF-8, so this is no char at all: skip
+                    // the rest of the character (several bytes natively, one or two code units
+                    // on a UTF-16 host) so the closing quote is still found.
+                    char_wide = true
+                    let skipping: bool = true
+                    while (skipping)
+                    {
+                        skipping = false
+                        if (pos < n)
+                        {
+                            if (!sc_is_ascii(source.charCode(pos)))
+                            {
+                                pos = pos + 1
+                                skipping = true
+                            }
+                        }
+                    }
+                    char_ok = true
+                }
+                else if (c0 != '\'' && c0 != '\n' && c0 != '\r')
+                {
+                    if (c0 == '\\' && pos + 1 < n)
                     {
                         let esc: int = source.charCode(pos + 1)
-                        if (esc != 10 && esc != 13)
+                        if (esc != '\n' && esc != '\r')
                         {
-                            if (esc == 110) { code = 10 }
-                            else if (esc == 114) { code = 13 }
-                            else if (esc == 116) { code = 9 }
-                            else if (esc == 48) { code = 0 }
+                            if (esc == 'n') { code = '\n' }
+                            else if (esc == 'r') { code = '\r' }
+                            else if (esc == 't') { code = '\t' }
+                            else if (esc == '0') { code = '\0' }
                             else { code = esc }
                             pos = pos + 2
                             char_ok = true
                         }
                     }
-                    else if (c0 != 92)
+                    else if (c0 != '\\')
                     {
                         code = c0
                         pos = pos + 1
@@ -362,13 +624,17 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
                     }
                 }
             }
-            if (char_ok && pos < n && source.charCode(pos) == 39)
+            if (char_ok && pos < n && source.charCode(pos) == '\'')
             {
                 pos = pos + 1
             }
             else
             {
                 errors->push("line " + string(char_line) + ": unterminated or invalid character literal")
+            }
+            if (char_wide)
+            {
+                errors->push("line " + string(char_line) + ": character literal is not a single byte; a char is one UTF-8 code unit, use a string for non-ASCII text")
             }
             tokens->push(ScToken { kind: TokKind.CHAR_LIT, text: "", int_val: code, line: char_line })
             continue
@@ -383,33 +649,33 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
 
         let two_kind: int = TokKind.EOF
         let two_text: string = ""
-        if (ch == 64 && c2 == 91) { two_kind = TokKind.AT_LBRACKET
+        if (ch == '@' && c2 == '[') { two_kind = TokKind.AT_LBRACKET
             two_text = "@[" }
-        else if (ch == 45 && c2 == 62) { two_kind = TokKind.ARROW
+        else if (ch == '-' && c2 == '>') { two_kind = TokKind.ARROW
             two_text = "->" }
-        else if (ch == 46 && c2 == 46) { two_kind = TokKind.DOTDOT
+        else if (ch == '.' && c2 == '.') { two_kind = TokKind.DOTDOT
             two_text = ".." }
-        else if (ch == 46 && c2 == 42) { two_kind = TokKind.DOTSTAR
+        else if (ch == '.' && c2 == '*') { two_kind = TokKind.DOTSTAR
             two_text = ".*" }
-        else if (ch == 61 && c2 == 61) { two_kind = TokKind.EQEQ
+        else if (ch == '=' && c2 == '=') { two_kind = TokKind.EQEQ
             two_text = "==" }
-        else if (ch == 33 && c2 == 61) { two_kind = TokKind.NEQ
+        else if (ch == '!' && c2 == '=') { two_kind = TokKind.NEQ
             two_text = "!=" }
-        else if (ch == 60 && c2 == 61) { two_kind = TokKind.LE
+        else if (ch == '<' && c2 == '=') { two_kind = TokKind.LE
             two_text = "<=" }
-        else if (ch == 62 && c2 == 61) { two_kind = TokKind.GE
+        else if (ch == '>' && c2 == '=') { two_kind = TokKind.GE
             two_text = ">=" }
-        else if (ch == 60 && c2 == 60) { two_kind = TokKind.SHL
+        else if (ch == '<' && c2 == '<') { two_kind = TokKind.SHL
             two_text = "<<" }
-        else if (ch == 62 && c2 == 62) { two_kind = TokKind.SHR
+        else if (ch == '>' && c2 == '>') { two_kind = TokKind.SHR
             two_text = ">>" }
-        else if (ch == 38 && c2 == 38) { two_kind = TokKind.ANDAND
+        else if (ch == '&' && c2 == '&') { two_kind = TokKind.ANDAND
             two_text = "&&" }
-        else if (ch == 124 && c2 == 124) { two_kind = TokKind.OROR
+        else if (ch == '|' && c2 == '|') { two_kind = TokKind.OROR
             two_text = "||" }
-        else if (ch == 43 && c2 == 61) { two_kind = TokKind.PLUSEQ
+        else if (ch == '+' && c2 == '=') { two_kind = TokKind.PLUSEQ
             two_text = "+=" }
-        else if (ch == 45 && c2 == 61) { two_kind = TokKind.MINUSEQ
+        else if (ch == '-' && c2 == '=') { two_kind = TokKind.MINUSEQ
             two_text = "-=" }
 
         if (two_kind != TokKind.EOF)
@@ -422,28 +688,28 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
         // Single-character tokens
         let one: string = source.substring(pos, pos + 1)
         let k: int = TokKind.EOF
-        if (ch == 40) { k = TokKind.LPAREN }
-        else if (ch == 41) { k = TokKind.RPAREN }
-        else if (ch == 123) { k = TokKind.LBRACE }
-        else if (ch == 125) { k = TokKind.RBRACE }
-        else if (ch == 91) { k = TokKind.LBRACKET }
-        else if (ch == 93) { k = TokKind.RBRACKET }
-        else if (ch == 44) { k = TokKind.COMMA }
-        else if (ch == 58) { k = TokKind.COLON }
-        else if (ch == 59) { k = TokKind.SEMI }
-        else if (ch == 46) { k = TokKind.DOT }
-        else if (ch == 43) { k = TokKind.PLUS }
-        else if (ch == 45) { k = TokKind.MINUS }
-        else if (ch == 42) { k = TokKind.STAR }
-        else if (ch == 47) { k = TokKind.SLASH }
-        else if (ch == 37) { k = TokKind.PERCENT }
-        else if (ch == 38) { k = TokKind.AMP }
-        else if (ch == 124) { k = TokKind.PIPE }
-        else if (ch == 94) { k = TokKind.CARET }
-        else if (ch == 33) { k = TokKind.BANG }
-        else if (ch == 61) { k = TokKind.EQ }
-        else if (ch == 60) { k = TokKind.LT }
-        else if (ch == 62) { k = TokKind.GT }
+        if (ch == '(') { k = TokKind.LPAREN }
+        else if (ch == ')') { k = TokKind.RPAREN }
+        else if (ch == '{') { k = TokKind.LBRACE }
+        else if (ch == '}') { k = TokKind.RBRACE }
+        else if (ch == '[') { k = TokKind.LBRACKET }
+        else if (ch == ']') { k = TokKind.RBRACKET }
+        else if (ch == ',') { k = TokKind.COMMA }
+        else if (ch == ':') { k = TokKind.COLON }
+        else if (ch == ';') { k = TokKind.SEMI }
+        else if (ch == '.') { k = TokKind.DOT }
+        else if (ch == '+') { k = TokKind.PLUS }
+        else if (ch == '-') { k = TokKind.MINUS }
+        else if (ch == '*') { k = TokKind.STAR }
+        else if (ch == '/') { k = TokKind.SLASH }
+        else if (ch == '%') { k = TokKind.PERCENT }
+        else if (ch == '&') { k = TokKind.AMP }
+        else if (ch == '|') { k = TokKind.PIPE }
+        else if (ch == '^') { k = TokKind.CARET }
+        else if (ch == '!') { k = TokKind.BANG }
+        else if (ch == '=') { k = TokKind.EQ }
+        else if (ch == '<') { k = TokKind.LT }
+        else if (ch == '>') { k = TokKind.GT }
 
         if (k != TokKind.EOF)
         {

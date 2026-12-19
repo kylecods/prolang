@@ -127,6 +127,32 @@ static inline INT32 prl_string_index_of(PrlString s, PrlString needle)
     return -1;
 }
 
+/*
+ * A new string holding a copy of `chars` — the string_from_chars builtin.
+ *
+ * A ProLang char is a UTF-16 code unit in a C [char] slice (PrlArray_uint16_t) but a byte in a
+ * PrlString, the same split prl_char_to_string bridges: each unit's low byte is stored, so the
+ * ASCII range round-trips exactly with charAt. One allocation and one pass, where building the
+ * same text with repeated prl_string_concat recopies the whole prefix on every append.
+ */
+static inline PrlString prl_string_from_chars(PrlArray_uint16_t chars)
+{
+    if (chars.len <= 0 || chars.data == NULL)
+    {
+        return prl_string_from_lit("");
+    }
+    char* buf = (char*)prl_alloc((UINT64)chars.len);
+    if (!buf)
+    {
+        return prl_string_from_lit("");
+    }
+    for (INT32 i = 0; i < chars.len; i++)
+    {
+        buf[i] = (char)chars.data[i];
+    }
+    return (PrlString){buf, chars.len};
+}
+
 /* ── Conversions to string ── */
 
 /*

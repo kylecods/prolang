@@ -1,0 +1,184 @@
+/*
+ * std/text tests: text/builder and text/reader
+ *
+ * The builder is checked on its growth boundary (the 16-character initial buffer, then doubling),
+ * on every append form, and on the int extremes append_int has to special-case. The reader is
+ * checked on all three line terminators, on "\r\n" split across two read() calls — the case the
+ * line counter is most likely to double-count — and on the empty-text and trailing-terminator
+ * edges where "no more lines" and "an empty line" must not be confused.
+ */
+
+import "testing"
+import "text"
+
+func test_text_builder_run() : void
+{
+    // ── Empty, growth, capacity ──────────────────────────────────────────────
+    let sb: StringBuilder = StringBuilder->new()
+    t_eq_str("new builder is empty text", sb->to_string(), "")
+    t_eq_int("new builder len", sb->len(), 0)
+    t_eq_int("new builder cap", sb->cap(), 16)
+    t_true("new builder is_empty", sb->is_empty())
+
+    sb->append("0123456789abcdef")
+    t_eq_int("exactly full: len", sb->len(), 16)
+    t_eq_int("exactly full: no growth yet", sb->cap(), 16)
+    sb->append_char('!')
+    t_eq_int("one past full: len", sb->len(), 17)
+    t_eq_int("one past full: doubled", sb->cap(), 32)
+    t_eq_str("contents survive growth", sb->to_string(), "0123456789abcdef!")
+
+    let small: StringBuilder = StringBuilder->with_capacity(3)
+    t_eq_int("with_capacity floors at 16", small->cap(), 16)
+    let roomy: StringBuilder = StringBuilder->with_capacity(100)
+    t_eq_int("with_capacity honours larger", roomy->cap(), 100)
+    roomy->reserve(150)
+    t_eq_int("reserve doubles from current", roomy->cap(), 200)
+    roomy->reserve(10)
+    t_eq_int("reserve below cap is a no-op", roomy->cap(), 200)
+
+    // ── Append forms ─────────────────────────────────────────────────────────
+    let parts: StringBuilder = StringBuilder->new()
+    parts->append("")
+    t_eq_int("appending empty text adds nothing", parts->len(), 0)
+    parts->append("key")
+    parts->append_char('=')
+    let digits: [char; 3] = ['1', '2', '3']
+    parts->append_chars(digits)
+    parts->append_repeat('.', 3)
+    parts->append_repeat('x', 0)
+    parts->append_repeat('x', 0 - 2)
+    parts->append_line("")
+    parts->append_line("next")
+    t_eq_str("mixed appends", parts->to_string(), "key=123...\nnext\n")
+    t_eq_int("mixed appends len", parts->len(), 16)
+
+    let nums: StringBuilder = StringBuilder->new()
+    nums->append_int(0)
+    nums->append_char(',')
+    nums->append_int(7)
+    nums->append_char(',')
+    nums->append_int(0 - 45)
+    nums->append_char(',')
+    nums->append_int(1000000)
+    nums->append_char(',')
+    nums->append_int(2147483647)
+    nums->append_char(',')
+    nums->append_int(0 - 2147483647 - 1)
+    t_eq_str("append_int range", nums->to_string(), "0,7,-45,1000000,2147483647,-2147483648")
+    t_eq_str("append_int matches string(int)", nums->substring(4, 7), string(0 - 45))
+
+    // ── Editing and reading back ─────────────────────────────────────────────
+    let ed: StringBuilder = StringBuilder->from_string("a,b,c,")
+    t_eq_int("from_string len", ed->len(), 6)
+    ed->truncate(5)
+    t_eq_str("truncate drops the tail", ed->to_string(), "a,b,c")
+    ed->set_char_at(2, 'B')
+    t_eq_char("set_char_at then char_at", ed->char_at(2), 'B')
+    t_eq_char("char_at first", ed->char_at(0), 'a')
+    t_eq_char("char_at last", ed->char_at(4), 'c')
+    t_eq_str("substring middle", ed->substring(1, 4), ",B,")
+    t_eq_str("substring empty range", ed->substring(3, 3), "")
+    t_eq_str("substring whole", ed->substring(0, 5), "a,B,c")
+
+    let snapshot: string = ed->to_string()
+    ed->append("!")
+    t_eq_str("to_string is a copy, not a view", snapshot, "a,B,c")
+    t_eq_str("builder keeps appending after to_string", ed->to_string(), "a,B,c!")
+
+    ed->clear()
+    t_eq_int("clear empties", ed->len(), 0)
+    t_true("clear keeps the buffer", ed->cap() >= 16)
+    ed->append("again")
+    t_eq_str("reuse after clear", ed->to_string(), "again")
+
+    // ── A long build, the case the module exists for ─────────────────────────
+    let long: StringBuilder = StringBuilder->new()
+    let i: int = 0
+    while (i < 1000)
+    {
+        long->append_int(i % 10)
+        i = i + 1
+    }
+    t_eq_int("1000 appends: len", long->len(), 1000)
+    t_eq_int("1000 appends: cap doubled to 1024", long->cap(), 1024)
+    t_eq_str("1000 appends: head", long->substring(0, 12), "012345678901")
+    t_eq_str("1000 appends: tail", long->substring(995, 1000), "56789")
+}
+
+func test_text_reader_run() : void
+{
+    // ── Lines, all three terminators ─────────────────────────────────────────
+    let r: TextReader = TextReader->from_string("first\r\nsecond\n\nfourth\rfifth")
+    t_eq_int("starts on line 1", r->line_number(), 1)
+    t_eq_str("CRLF line", r->read_line(), "first")
+    t_eq_int("CRLF counts once", r->line_number(), 2)
+    t_eq_str("LF line", r->read_line(), "second")
+    t_eq_str("empty line", r->read_line(), "")
+    t_false("empty line is not the end", r->at_end())
+    t_eq_str("CR line", r->read_line(), "fourth")
+    t_eq_int("lone CR counts", r->line_number(), 5)
+    t_eq_str("unterminated last line", r->read_line(), "fifth")
+    t_true("at end after last line", r->at_end())
+    t_eq_int("no terminator, no new line", r->line_number(), 5)
+    t_eq_str("read_line at end", r->read_line(), "")
+    t_eq_int("peek at end", r->peek(), 0 - 1)
+    t_eq_int("read at end", r->read(), 0 - 1)
+
+    let trailing: TextReader = TextReader->from_string("only\n")
+    t_eq_str("trailing LF: the line", trailing->read_line(), "only")
+    t_true("trailing LF: no phantom empty line", trailing->at_end())
+
+    let empty: TextReader = TextReader->from_string("")
+    t_true("empty text is at end at once", empty->at_end())
+    t_eq_int("empty text position", empty->position(), 0)
+
+    // ── Characters ───────────────────────────────────────────────────────────
+    let c: TextReader = TextReader->from_string("ab\r\nc")
+    t_eq_int("peek does not consume", c->peek(), 'a')
+    t_eq_int("peek twice", c->peek(), 'a')
+    t_eq_int("read a", c->read(), 'a')
+    t_eq_int("read b", c->read(), 'b')
+    t_eq_int("read CR", c->read(), 13)
+    t_eq_int("CR before LF not yet counted", c->line_number(), 1)
+    t_eq_int("read LF", c->read(), 10)
+    t_eq_int("split CRLF counts once", c->line_number(), 2)
+    t_eq_int("position after four reads", c->position(), 4)
+    t_eq_int("read c", c->read(), 'c')
+
+    let cr: TextReader = TextReader->from_string("x\r")
+    cr->read()
+    cr->read()
+    t_eq_int("CR as the last character counts", cr->line_number(), 2)
+
+    // ── Runs and whitespace ──────────────────────────────────────────────────
+    let w: TextReader = TextReader->from_string("  \t key \n\n  value")
+    w->skip_whitespace()
+    t_eq_int("skip_whitespace stops at text", w->position(), 4)
+    t_eq_str("read_chars exact", w->read_chars(3), "key")
+    w->skip_whitespace()
+    t_eq_int("skip_whitespace counts lines", w->line_number(), 3)
+    t_eq_str("read_to_end", w->read_to_end(), "value")
+    t_true("at end after read_to_end", w->at_end())
+    t_eq_str("read_chars past the end", w->read_chars(4), "")
+    t_eq_str("read_to_end at end", w->read_to_end(), "")
+
+    let rc: TextReader = TextReader->from_string("abc\ndef")
+    t_eq_str("read_chars runs short", rc->read_chars(100), "abc\ndef")
+    t_eq_int("read_chars counts lines", rc->line_number(), 2)
+
+    let zero: TextReader = TextReader->from_string("abc")
+    t_eq_str("read_chars zero", zero->read_chars(0), "")
+    t_eq_int("read_chars zero does not move", zero->position(), 0)
+
+    // ── The two classes together ─────────────────────────────────────────────
+    let src: TextReader = TextReader->from_string("alpha\nbeta\r\ngamma")
+    let out: StringBuilder = StringBuilder->new()
+    while (!src->at_end())
+    {
+        out->append_int(src->line_number())
+        out->append(": ")
+        out->append_line(src->read_line())
+    }
+    t_eq_str("number the lines", out->to_string(), "1: alpha\n2: beta\n3: gamma\n")
+}

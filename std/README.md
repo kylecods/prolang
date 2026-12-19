@@ -19,6 +19,12 @@ so an application's own modules and the library's never collide.
 | `util` | integer helpers the ~25-function builtin library does not have: `util_abs`, `util_clamp`, `util_floor_div`, `util_pad_left`, `util_parse_int` |
 | `char` | ASCII helpers for the `char` type: `char_is_digit`, `char_digit_value`, `char_is_alpha`, `char_to_upper`, `char_is_whitespace`, and friends |
 | `intstack` | an explicit stack of ints, for algorithms that cannot recurse |
+| `text` | umbrella module for `text/builder`, `text/reader` and `text/utf8` |
+| `text/builder` | growable `StringBuilder` class: `append`, `append_char`, `append_int`, `append_line`, `append_repeat`, `truncate`, `to_string` — O(n) string assembly where repeated `+` is O(n²) |
+| `text/reader` | sequential `TextReader` class over a string or a file: `peek`, `read`, `read_line` (`\n`, `\r\n` or `\r`), `read_chars`, `read_to_end`, `skip_whitespace`, `line_number` |
+| `text/utf8` | code points in and out of a string's UTF-8 bytes: `utf8_decode`, `utf8_step`, `utf8_count`, `utf8_offset`, `utf8_is_valid`, `utf8_encode`, `utf8_append`, `utf8_sanitize` — strict (no overlong forms, no surrogates), byte offsets throughout |
+| `runtime/gc` | **native x86-64 only.** The allocator, conservative garbage collector and scoped regions every `prolangc` executable is built with (`__prl_alloc`, `__prl_region_begin`, …); loaded automatically, importable to call directly |
+| `runtime/string` | **native x86-64 only.** The string runtime behind `==`, `+`, `substring`, `indexOf`, `prolang_hash` and `string(x)` (`__prl_str_eq`, `__prl_str_concat`, `__prl_str_hash`, …); loaded automatically, importable to call directly |
 | `collections` | umbrella module for generic collections (`List<T>`, `Stack<T>`, `Deque<T>`, `HashMap<K, V>`, `HashSet<T>`, `ByteBuffer`, `slice_*` helpers) |
 | `collections/slice` | generic slice helpers (`slice_copy`, `slice_fill`, `slice_reverse`, `slice_equal`, `slice_index_of`, `slice_contains`, `slice_clone`) |
 | `collections/list` | growable generic `List<T>` class backed by `mut [T]` |

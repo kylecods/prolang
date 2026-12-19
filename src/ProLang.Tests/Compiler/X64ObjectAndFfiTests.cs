@@ -206,7 +206,7 @@ namespace ProLang.Tests.Compiler
             File.WriteAllText(srcPath, source);
 
             string exePath = Path.Combine(scratch.Path, "win64_ffi6.exe");
-            RunResult build = RunExecutable(prolangcExe, ["build", srcPath, "--target", "x86_64", "-o", exePath]);
+            RunResult build = RunExecutable(prolangcExe, ["build", srcPath, "--target", "x86_64", "--std", Path.Combine(TestPaths.RepoRoot, "std"), "-o", exePath]);
             Assert.True(build.Succeeded, build.Describe());
             Assert.Contains("0 validation errors", build.StandardOutput, StringComparison.Ordinal);
 

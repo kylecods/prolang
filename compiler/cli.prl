@@ -2,8 +2,9 @@
  * Unified Self-Hosted ProLang Compiler & Toolchain Executable (`prolangc`).
  *
  * Subcommands:
- *   prolangc build <input.prl> [-o <out.o|out.bin>] [--target mips|psp|x86_64]
- *                  [--format elf|bin] [--base <HEX>] [--disasm] [--run]
+ *   prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]
+ *                  [--format elf|pe|coff|obj|bin] [--abi win64|sysv] [--base <HEX>]
+ *                  [--disasm] [--run] [--emit-ir]
  *   prolangc disasm <file.o|file.bin|HEX...> [--base <HEX>] [--validate]
  *   prolangc run <input.prl|file.o|file.bin> [--base <HEX>]
  *   prolangc version
@@ -20,16 +21,16 @@ import "x64"
 import "main.prl"
 import "loader.prl"
 import "target.prl"
-import "x64_codegen.prl"
+import "x64_backend.prl"
 import "pe_writer.prl"
 import "coff_writer.prl"
 import "elf64_writer.prl"
 
 func cli_hex_val(ch: int) : int
 {
-    if (ch >= 48 && ch <= 57) { return ch - 48 }
-    if (ch >= 65 && ch <= 70) { return ch - 65 + 10 }
-    if (ch >= 97 && ch <= 102) { return ch - 97 + 10 }
+    if (ch >= '0' && ch <= '9') { return ch - '0' }
+    if (ch >= 'A' && ch <= 'F') { return ch - 'A' + 10 }
+    if (ch >= 'a' && ch <= 'f') { return ch - 'a' + 10 }
     return 0 - 1
 }
 
@@ -37,7 +38,7 @@ func cli_parse_hex_u32(text: string) : uint32
 {
     let n: int = text.length()
     let start: int = 0
-    if (n >= 2 && text.charCode(0) == 48 && (text.charCode(1) == 120 || text.charCode(1) == 88))
+    if (n >= 2 && text.charCode(0) == '0' && (text.charCode(1) == 'x' || text.charCode(1) == 'X'))
     {
         start = 2
     }
@@ -72,10 +73,35 @@ func cli_print_help()
     print("Usage:")
     print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]")
     print("                 [--format elf|pe|coff|obj|bin] [--abi win64|sysv] [--base <HEX>] [--disasm] [--run]")
+    print("                 [--emit-ir]")
     print("  prolangc disasm <file.exe|file.obj|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
     print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
     print("  prolangc version")
     print("  prolangc help")
+}
+
+// The x86-64 output format: `--format` when given, else by target name and output extension.
+func cli_x64_format(format_explicit: bool, format_str: string, target_str: string, output_path: string) : string
+{
+    if (format_explicit)
+    {
+        return format_str
+    }
+    if (target_str == "x86_64-linux" || target_str == "x86_64-elf" || cli_ends_with(output_path, ".o"))
+    {
+        return "elf"
+    }
+    if (cli_ends_with(output_path, ".obj"))
+    {
+        return "coff"
+    }
+    return "pe"
+}
+
+// True when the x86-64 format is a relocatable object (COFF or ELF64), not an executable.
+func cli_x64_is_object(fmt: string) : bool
+{
+    return fmt == "coff" || fmt == "obj" || fmt == "elf" || fmt == "elf64"
 }
 
 func cli_cmd_build(args: [string])
@@ -90,12 +116,17 @@ func cli_cmd_build(args: [string])
     let base_pc: uint32 = 0x08900000
     let show_disasm: bool = false
     let run_vm: bool = false
+    let emit_ir: bool = false
 
     let i: int = 1
     while (i < args.len)
     {
         let arg: string = args[i]
-        if (arg == "-o" && i + 1 < args.len)
+        if (arg == "--emit-ir")
+        {
+            emit_ir = true
+        }
+        else if (arg == "-o" && i + 1 < args.len)
         {
             i = i + 1
             output_path = args[i]
@@ -157,7 +188,14 @@ func cli_cmd_build(args: [string])
         assert(false, "prolangc build: input file not found: " + input_path)
     }
 
-    let prog: ScProgram = sc_load_program(input_path, std_dir)
+    // An x86-64 executable carries the allocator, GC and string runtime from std/runtime;
+    // objects and MIPS output do not.
+    let with_runtime: bool = false
+    if (target == ScTargetArch.TARGET_X86_64)
+    {
+        with_runtime = !cli_x64_is_object(cli_x64_format(format_explicit, format_str, target_str, output_path))
+    }
+    let prog: ScProgram = sc_load_program(input_path, std_dir, with_runtime)
     if (prog.errors->len() > 0)
     {
         let ei: int = 0
@@ -172,23 +210,11 @@ func cli_cmd_build(args: [string])
     if (target == ScTargetArch.TARGET_X86_64)
     {
         // Resolve output format & ABI for x86_64
-        let eff_fmt: string = "pe"
-        if (format_explicit)
-        {
-            eff_fmt = format_str
-        }
-        else if (target_str == "x86_64-linux" || target_str == "x86_64-elf" || cli_ends_with(output_path, ".o"))
-        {
-            eff_fmt = "elf"
-        }
-        else if (cli_ends_with(output_path, ".obj"))
-        {
-            eff_fmt = "coff"
-        }
+        let eff_fmt: string = cli_x64_format(format_explicit, format_str, target_str, output_path)
 
         let is_coff: bool = (eff_fmt == "coff" || eff_fmt == "obj")
         let is_elf64: bool = (eff_fmt == "elf" || eff_fmt == "elf64")
-        let is_obj: bool = (is_coff || is_elf64)
+        let is_obj: bool = cli_x64_is_object(eff_fmt)
 
         let abi: int = ScX64Abi.ABI_WIN64
         if (abi_str == "sysv" || (abi_str == "" && (is_elf64 || target_str == "x86_64-linux" || target_str == "x86_64-elf")))
@@ -201,7 +227,19 @@ func cli_cmd_build(args: [string])
             emit_mode = ScX64EmitMode.MODE_OBJ
         }
 
-        let x64_out: ScX64Output = sc_compile_to_x64_ex(prog, abi, emit_mode)
+        if (emit_ir)
+        {
+            let ir_lines: List<string> = sc_x64_ir_dump(prog, abi, emit_mode)
+            let li: int = 0
+            while (li < ir_lines->len())
+            {
+                print(ir_lines->get(li))
+                li = li + 1
+            }
+            return
+        }
+
+        let x64_out: ScX64Output = sc_compile_to_x64(prog, abi, emit_mode)
         if (x64_out.errors->len() > 0)
         {
             let ci: int = 0
@@ -277,6 +315,18 @@ func cli_cmd_build(args: [string])
         }
 
         print("compiled " + input_path + ": " + string(x64_insts->len()) + " x86_64 instructions (" + string(x64_out.code->len()) + " bytes), " + string(x64_out.defined_funcs->len()) + " symbols, " + string(x64_out.imports->len()) + " imports, 0 validation errors")
+        return
+    }
+
+    if (emit_ir)
+    {
+        let mips_ir: List<string> = sc_mips_ir_dump(prog, base_pc)
+        let mli: int = 0
+        while (mli < mips_ir->len())
+        {
+            print(mips_ir->get(mli))
+            mli = mli + 1
+        }
         return
     }
 

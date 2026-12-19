@@ -2,13 +2,18 @@
  * Multi-File Import Loader (`compiler/loader.prl`).
  *
  * Recursively resolves ProLang `import "..."` directives:
- *   - Built-in modules ("io", "fs", "test", "math", "time") -> handled natively
+ *   - Built-in modules ("io", "fs", "test", "math", "time", "console", "memory", "string") -> handled natively
  *   - Extensionless ("collections/list", "mips", "x64") -> `<std_dir>/<mod>.prl`
  *   - Extensioned ("token.prl", "ast.prl") -> relative to the importing file's directory
  * Deduplicates files so every `.prl` file is parsed once into a single `ScProgram`.
+ *
+ * The native runtime is part of the standard library (`runtime/gc`, `runtime/string`). For an
+ * x86-64 executable the loader adds those modules itself, and always parses `runtime/` modules
+ * after everything else so their globals follow the program's (see `ScProgram.runtime_globals_from`).
  */
 
 import "fs"
+import "string"
 import "collections/list"
 import "collections/hashmap"
 import "ast.prl"
@@ -16,12 +21,12 @@ import "parser.prl"
 
 func sc_loader_is_builtin_mod(name: string) : bool
 {
-    return name == "io" || name == "fs" || name == "test" || name == "math" || name == "time" || name == "console" || name == "memory"
+    return name == "io" || name == "fs" || name == "test" || name == "math" || name == "time" || name == "console" || name == "memory" || name == "string"
 }
 
 func sc_loader_is_alpha(ch: int) : bool
 {
-    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
 }
 
 func sc_loader_ascii_lower(s: string) : string
@@ -33,7 +38,7 @@ func sc_loader_ascii_lower(s: string) : string
     while (i < n)
     {
         let ch: int = s.charCode(i)
-        if (ch >= 65 && ch <= 90)
+        if (ch >= 'A' && ch <= 'Z')
         {
             out = out + lowers.substring(ch - 65, ch - 64)
         }
@@ -61,7 +66,7 @@ func sc_loader_dir_of(path: string) : string
     while (i < n)
     {
         let ch: int = path.charCode(i)
-        if (ch == 47 || ch == 92) // '/' or '\'
+        if (ch == '/' || ch == '\\')
         {
             last_sep = i
         }
@@ -82,12 +87,12 @@ func sc_loader_normalize(path: string) : string
     {
         let c0: int = path.charCode(0)
         let c1: int = path.charCode(1)
-        if (sc_loader_is_alpha(c0) && c1 == 58)
+        if (sc_loader_is_alpha(c0) && c1 == ':')
         {
             if (n >= 3)
             {
                 let c2: int = path.charCode(2)
-                if (c2 == 47 || c2 == 92)
+                if (c2 == '/' || c2 == '\\')
                 {
                     prefix = path.substring(0, 2) + "/"
                     i = 3
@@ -104,12 +109,12 @@ func sc_loader_normalize(path: string) : string
                 i = 2
             }
         }
-        else if ((c0 == 47 || c0 == 92) && (c1 == 47 || c1 == 92))
+        else if ((c0 == '/' || c0 == '\\') && (c1 == '/' || c1 == '\\'))
         {
             prefix = "//"
             i = 2
         }
-        else if (c0 == 47 || c0 == 92)
+        else if (c0 == '/' || c0 == '\\')
         {
             prefix = "/"
             i = 1
@@ -118,7 +123,7 @@ func sc_loader_normalize(path: string) : string
     else if (n == 1)
     {
         let c0: int = path.charCode(0)
-        if (c0 == 47 || c0 == 92)
+        if (c0 == '/' || c0 == '\\')
         {
             prefix = "/"
             i = 1
@@ -131,14 +136,14 @@ func sc_loader_normalize(path: string) : string
         while (i < n)
         {
             let ch: int = path.charCode(i)
-            if (ch != 47 && ch != 92) { break }
+            if (ch != '/' && ch != '\\') { break }
             i = i + 1
         }
         let start: int = i
         while (i < n)
         {
             let ch: int = path.charCode(i)
-            if (ch == 47 || ch == 92) { break }
+            if (ch == '/' || ch == '\\') { break }
             i = i + 1
         }
         if (i > start)
@@ -196,9 +201,44 @@ func sc_loader_join(dir: string, rel: string) : string
     return sc_loader_normalize(dir + "/" + rel)
 }
 
+@[extern(lib = "kernel32.dll", symbol = "GetModuleFileNameA")]
+extern func sc_loader_os_module_file_name(module: uint64, buf: *mut uint8, size: uint32) : uint32
+
+// The directory holding the running compiler's executable, or "" when the system will not say.
+func sc_loader_exe_dir() : string
+{
+    let cap: int = 2048
+    let buf: mut [uint8] = slice_alloc<uint8>(cap)
+    let got: uint32 = sc_loader_os_module_file_name(0, &mut buf[0], 2048)
+    let n: int = got
+    // 0 is failure; a full buffer means the path was truncated and cannot be trusted
+    if (n <= 0 || n >= cap) { return "" }
+    let chars: mut [char] = slice_alloc<char>(n)
+    let zero: char = '\0'
+    let i: int = 0
+    while (i < n)
+    {
+        chars[i] = zero + buf[i]
+        i = i + 1
+    }
+    return sc_loader_dir_of(sc_loader_normalize(string_from_chars(chars[0..n])))
+}
+
+// Where the standard library is. `--std` wins. Otherwise the library that ships with this
+// compiler is preferred — `std/` beside the executable, or up to two levels above it (the
+// repository layout, `artifacts/prolangc/`) — because the `runtime/` modules must match the
+// compiler that calls into them. The working directory and the directories around the entry
+// file are the fallback.
 func sc_loader_find_std_dir(entry_path: string, explicit_std: string) : string
 {
     if (explicit_std != "") { return sc_loader_normalize(explicit_std) }
+    let exe_dir: string = sc_loader_exe_dir()
+    if (exe_dir != "")
+    {
+        if (fileExists(sc_loader_join(exe_dir, "std/collections/list.prl"))) { return sc_loader_join(exe_dir, "std") }
+        if (fileExists(sc_loader_join(exe_dir, "../std/collections/list.prl"))) { return sc_loader_join(exe_dir, "../std") }
+        if (fileExists(sc_loader_join(exe_dir, "../../std/collections/list.prl"))) { return sc_loader_join(exe_dir, "../../std") }
+    }
     if (fileExists("std/collections/list.prl")) { return "std" }
     let d1: string = sc_loader_dir_of(entry_path)
     if (fileExists(sc_loader_join(d1, "std/collections/list.prl"))) { return sc_loader_join(d1, "std") }
@@ -207,7 +247,17 @@ func sc_loader_find_std_dir(entry_path: string, explicit_std: string) : string
     return "std"
 }
 
-func sc_loader_visit(prog: ScProgram, file_path: string, std_dir: string, visited: HashMap<string, int>)
+// True for the standard library's native runtime modules, `runtime/...`.
+func sc_loader_is_runtime_mod(name: string) : bool
+{
+    if (name.length() < 8) { return false }
+    return name.substring(0, 8) == "runtime/"
+}
+
+// Parses `file_path` and everything it imports into `prog`. A `runtime/` module met while
+// `runtime_phase` is false is not loaded yet: its path is queued on `deferred`, so that the
+// runtime's globals always follow the program's however early it was imported.
+func sc_loader_visit(prog: ScProgram, file_path: string, std_dir: string, visited: HashMap<string, int>, deferred: List<string>, runtime_phase: bool)
 {
     let norm: string = sc_loader_normalize(file_path)
     let visit_key: string = sc_loader_ascii_lower(norm)
@@ -256,17 +306,57 @@ func sc_loader_visit(prog: ScProgram, file_path: string, std_dir: string, visite
             {
                 resolved = sc_loader_join(std_dir, imp_name + ".prl")
             }
-            sc_loader_visit(prog, resolved, std_dir, visited)
+            let defer: bool = false
+            if (!runtime_phase)
+            {
+                if (!sc_loader_ends_with_prl(imp_name)) { defer = sc_loader_is_runtime_mod(imp_name) }
+            }
+            if (defer)
+            {
+                deferred->push(resolved)
+            }
+            else
+            {
+                sc_loader_visit(prog, resolved, std_dir, visited, deferred, runtime_phase)
+            }
         }
         i = i + 1
     }
 }
 
-func sc_load_program(entry_path: string, explicit_std: string) : ScProgram
+// Loads the program rooted at `entry_path`. With `with_runtime`, the native runtime
+// (`runtime/gc`, `runtime/string`) is loaded as well, as every x86-64 executable needs it.
+// Runtime modules, whether asked for here or imported by the program, are parsed last.
+func sc_load_program(entry_path: string, explicit_std: string, with_runtime: bool) : ScProgram
 {
     let prog: ScProgram = ScProgram->new()
     let std_dir: string = sc_loader_find_std_dir(entry_path, explicit_std)
     let visited: HashMap<string, int> = HashMap<string, int>->new()
-    sc_loader_visit(prog, entry_path, std_dir, visited)
+    let deferred: List<string> = List<string>->new()
+    sc_loader_visit(prog, entry_path, std_dir, visited, deferred, false)
+
+    if (with_runtime)
+    {
+        let gc_path: string = sc_loader_join(std_dir, "runtime/gc.prl")
+        let str_path: string = sc_loader_join(std_dir, "runtime/string.prl")
+        if (!fileExists(gc_path) || !fileExists(str_path))
+        {
+            prog.errors->push("standard library not found: the runtime modules 'runtime/gc' and 'runtime/string' are not in '" + std_dir + "' (pass --std <dir>)")
+            return prog
+        }
+        deferred->push(gc_path)
+        deferred->push(str_path)
+    }
+
+    if (deferred->len() > 0)
+    {
+        prog.runtime_globals_from = prog.globals->len()
+        let di: int = 0
+        while (di < deferred->len())
+        {
+            sc_loader_visit(prog, deferred->get(di), std_dir, visited, deferred, true)
+            di = di + 1
+        }
+    }
     return prog
 }

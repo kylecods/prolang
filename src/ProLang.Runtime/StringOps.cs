@@ -153,6 +153,34 @@ namespace ProLang.Runtime
         }
 
         /// <summary>
+        /// Returns a new string holding a copy of the characters in <paramref name="chars"/>.
+        /// </summary>
+        /// <param name="chars">The characters to copy, in order. An empty slice yields <see cref="string.Empty"/>.</param>
+        /// <returns>A string whose code unit at every index <c>i</c> is <c>chars[i]</c>.</returns>
+        /// <example>
+        /// <code>
+        /// import "string"
+        ///
+        /// let buf: mut [char] = slice_alloc&lt;char&gt;(3)
+        /// buf[0] = 'a'
+        /// buf[1] = 'b'
+        /// buf[2] = 'c'
+        /// print(string_from_chars(buf))   // abc
+        /// </code>
+        /// </example>
+        /// <remarks>
+        /// Backs <c>string_from_chars</c>, the one primitive <c>std/text/builder</c> needs to turn
+        /// its buffer into text: a single allocation and copy, where assembling the same text with
+        /// repeated <c>+</c> recopies everything appended so far on every step. The span is read
+        /// in place, so no intermediate array is made. Characters are UTF-16 code units, the same
+        /// units <c>charAt()</c> returns, so the two are inverses.
+        /// </remarks>
+        public static string FromChars(Slice<char> chars)
+        {
+            return new string(chars.AsReadOnlySpan());
+        }
+
+        /// <summary>
         /// Returns the substring from <paramref name="start"/> up to but not including
         /// <paramref name="end"/>.
         /// </summary>

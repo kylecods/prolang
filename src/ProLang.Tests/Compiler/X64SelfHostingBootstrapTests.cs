@@ -227,7 +227,7 @@ namespace ProLang.Tests.Compiler
             string helloMips = Path.Combine(TestPaths.RepoRoot, "compiler", "samples", "hello_mips.prl");
             RunResult runMips = RunExecutable(stage3Exe, ["build", helloMips, "--target", "mips", "--run"]);
             Assert.True(runMips.Succeeded, runMips.Describe());
-            Assert.Contains("vm result: $v0=222 (2699 steps)", runMips.StandardOutput, StringComparison.Ordinal);
+            Assert.Contains("vm result: $v0=222 (1631 steps)", runMips.StandardOutput, StringComparison.Ordinal);
 
             string cInterop = Path.Combine(TestPaths.RepoRoot, "compiler", "samples", "c_interop_lib.prl");
             string coffOut = Path.Combine(scratch.Path, "c_interop_s3.obj");

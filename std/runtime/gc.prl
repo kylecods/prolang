@@ -1,0 +1,699 @@
+/*
+ * Native runtime: allocator, garbage collector and scoped regions (`runtime/gc`)
+ *
+ * The memory manager of every native x86-64 Windows executable, in ordinary prolang: a bump
+ * allocator over 4 MB chunks, 16 segregated free lists, a non-moving conservative
+ * mark-and-sweep collector that tolerates interior pointers, and the opt-in scoped regions
+ * behind `region_begin` / `region_end`.
+ *
+ * `prolangc` loads this module into every executable it builds, after the program's own
+ * modules, and compiles it with them. Nothing here is special-cased by the compiler beyond
+ * that: the code it generates calls these functions by name (`__prl_alloc`, `__prl_alloc_atomic`,
+ * `__prl_alloc_ex`, `__prl_region_begin`, ...), and a program may `import "runtime/gc"` and
+ * call them too.
+ *
+ * Three things this module relies on are not prolang and are emitted by the compiler
+ * (`compiler/x64_runtime.prl`, `compiler/x64_gc.prl`): the `__prl_gc_collect` trampoline, which
+ * spills the callee-saved registers and passes the stack pointer to `__prl_gc_collect_impl`;
+ * the runtime data block that trampoline hands over (stack base, the range of the program's
+ * globals); and the failure path behind `assert`.
+ *
+ * Rules for code in `runtime/`:
+ *   - Native x86-64 only. It uses raw pointers, 64-bit integers and kernel32 directly, so it
+ *     does not compile with the .NET compiler or for the MIPS target.
+ *   - Globals declared in a `runtime/` module are laid out after the program's and are not
+ *     scanned as roots, so the collector never mistakes its own bookkeeping for live data.
+ *     They must therefore never be the only reference to a managed object.
+ *   - Names start with `__prl_`, the prefix reserved for the runtime.
+ */
+
+@[extern(lib = "kernel32.dll", symbol = "VirtualAlloc")]
+extern func __prl_os_virtual_alloc(addr: uint64, size: uint64, alloc_type: uint32, protect: uint32) : uint64
+@[extern(lib = "kernel32.dll", symbol = "VirtualFree")]
+extern func __prl_os_virtual_free(addr: uint64, size: uint64, free_type: uint32) : int
+
+global __prl_rt_bump_cur: uint64 = 0
+global __prl_rt_bump_end: uint64 = 0
+global __prl_rt_active_chunk: uint64 = 0
+global __prl_rt_chunks_head: uint64 = 0
+global __prl_rt_heap_min: uint64 = 0
+global __prl_rt_heap_max: uint64 = 0
+global __prl_rt_gc_bytes_alloc: uint64 = 0
+global __prl_rt_gc_threshold: uint64 = 0
+global __prl_rt_gc_live_bytes: uint64 = 0
+global __prl_rt_gc_count: uint64 = 0
+global __prl_rt_gc_mark_buf: uint64 = 0
+global __prl_rt_gc_mark_cap: uint64 = 0
+global __prl_rt_gc_mark_top: uint64 = 0
+global __prl_rt_gc_mark_ovf: uint64 = 0
+global __prl_rt_region_slab: uint64 = 0
+global __prl_rt_fl_base: uint64 = 0
+
+// Raw typed memory accessors (compiled directly to single x86-64 mov loads/stores)
+func __prl_rt_r64(addr: uint64) : uint64
+{
+    let p: *mut uint64 = addr as *mut uint64
+    return p.*
+}
+
+func __prl_rt_w64(addr: uint64, val: uint64)
+{
+    let p: *mut uint64 = addr as *mut uint64
+    p.* = val
+}
+
+func __prl_rt_r32(addr: uint64) : uint32
+{
+    let p: *mut uint32 = addr as *mut uint32
+    return p.*
+}
+
+func __prl_rt_r8(addr: uint64) : uint8
+{
+    let p: *mut uint8 = addr as *mut uint8
+    return p.*
+}
+
+func __prl_rt_w8(addr: uint64, val: uint8)
+{
+    let p: *mut uint8 = addr as *mut uint8
+    p.* = val
+}
+
+// Size-class lookup (16 segregated free-list buckets)
+func __prl_gc_size_class(total: uint64) : int
+{
+    if (total <= 32) { return 0 }
+    if (total <= 48) { return 1 }
+    if (total <= 64) { return 2 }
+    if (total <= 96) { return 3 }
+    if (total <= 128) { return 4 }
+    if (total <= 192) { return 5 }
+    if (total <= 256) { return 6 }
+    if (total <= 384) { return 7 }
+    if (total <= 512) { return 8 }
+    if (total <= 1024) { return 9 }
+    if (total <= 2048) { return 10 }
+    if (total <= 4096) { return 11 }
+    if (total <= 8192) { return 12 }
+    if (total <= 16384) { return 13 }
+    if (total <= 32768) { return 14 }
+    return 15
+}
+
+// Chunk 32 KB granule start-bit bitmap helpers (1 bit per 16-byte granule)
+func __prl_gc_set_bit(chunk: uint64, hdr: uint64)
+{
+    let g: uint64 = (hdr - (chunk + 32832)) >> 4
+    let baddr: uint64 = chunk + 64 + (g >> 3)
+    let one: uint64 = 1
+    let mask: uint64 = one << (g & 7)
+    let cur: uint64 = __prl_rt_r8(baddr)
+    __prl_rt_w8(baddr, (cur | mask) as uint8)
+}
+
+func __prl_gc_clear_bit(chunk: uint64, hdr: uint64)
+{
+    let g: uint64 = (hdr - (chunk + 32832)) >> 4
+    let baddr: uint64 = chunk + 64 + (g >> 3)
+    let one: uint64 = 1
+    let mask: uint64 = one << (g & 7)
+    let keep: uint64 = 255 - mask
+    let cur: uint64 = __prl_rt_r8(baddr)
+    __prl_rt_w8(baddr, (cur & keep) as uint8)
+}
+
+// Helper: track tight [__prl_rt_heap_min, __prl_rt_heap_max) bounds
+func __prl_heap_track_range(base: uint64, sz: uint64)
+{
+    let end: uint64 = base + sz
+    if (__prl_rt_heap_min == 0 || base < __prl_rt_heap_min)
+    {
+        __prl_rt_heap_min = base
+    }
+    if (end > __prl_rt_heap_max)
+    {
+        __prl_rt_heap_max = end
+    }
+}
+
+// Helper: push a coalesced free run onto its segregated free list
+func __prl_gc_fl_push(hdr: uint64, sz: uint64, chunk: uint64)
+{
+    __prl_rt_w64(hdr + 0, sz | 2)
+    __prl_rt_w64(hdr + 16, chunk)
+    let cls: uint64 = __prl_gc_size_class(sz)
+    let slot: uint64 = __prl_rt_fl_base + (cls << 3)
+    __prl_rt_w64(hdr + 8, __prl_rt_r64(slot))
+    __prl_rt_w64(slot, hdr)
+}
+
+// Segregated free-list allocation with splitting and strict zeroing on reuse
+func __prl_gc_freelist_alloc(total: uint64, flags: uint64) : uint64
+{
+    if (__prl_rt_fl_base == 0) { return 0 }
+    let z64: uint64 = 0
+    let mask16: uint64 = z64 - 16
+    let c: int = __prl_gc_size_class(total)
+    let found: uint64 = 0
+    let blk_sz: uint64 = 0
+
+// Pass 1: check up to 16 nodes in exact class `c`
+    let cu: uint64 = c
+    let prev_addr: uint64 = __prl_rt_fl_base + (cu << 3)
+    let steps: int = 0
+    while (steps < 16)
+    {
+        let cur: uint64 = __prl_rt_r64(prev_addr)
+        if (cur == 0) { break }
+        let sz: uint64 = __prl_rt_r64(cur + 0) & mask16
+        if (sz >= total)
+        {
+            __prl_rt_w64(prev_addr, __prl_rt_r64(cur + 8))
+            found = cur
+            blk_sz = sz
+            break
+        }
+        prev_addr = cur + 8
+        steps = steps + 1
+    }
+
+// Pass 2: pop head of first non-empty larger class (c + 1 .. 15)
+    if (found == 0)
+    {
+        let ci: int = c + 1
+        while (ci < 16)
+        {
+            let ciu: uint64 = ci
+            let slot: uint64 = __prl_rt_fl_base + (ciu << 3)
+            let head: uint64 = __prl_rt_r64(slot)
+            if (head != 0)
+            {
+                __prl_rt_w64(slot, __prl_rt_r64(head + 8))
+                found = head
+                blk_sz = __prl_rt_r64(head + 0) & mask16
+                break
+            }
+            ci = ci + 1
+        }
+    }
+    if (found == 0) { return 0 }
+
+// Split remainder if >= 32 bytes; zero reused payload strictly (inline 16B stores)
+    let chunk: uint64 = __prl_rt_r64(found + 16)
+    let alloc_sz: uint64 = blk_sz
+    let rem: uint64 = blk_sz - total
+    if (rem >= 32)
+    {
+        let rem_hdr: uint64 = found + total
+        __prl_gc_set_bit(chunk, rem_hdr)
+        __prl_gc_fl_push(rem_hdr, rem, chunk)
+        alloc_sz = total
+    }
+    let ph0: *mut uint64 = found as *mut uint64
+    ph0.* = alloc_sz | flags
+    let ph1: *mut uint64 = (found + 8) as *mut uint64
+    ph1.* = 0
+    let zp: uint64 = found + 16
+    let zend: uint64 = found + alloc_sz
+    while (zp < zend)
+    {
+        let z0: *mut uint64 = zp as *mut uint64
+        z0.* = 0
+        let z1: *mut uint64 = (zp + 8) as *mut uint64
+        z1.* = 0
+        zp = zp + 16
+    }
+    __prl_rt_gc_bytes_alloc = __prl_rt_gc_bytes_alloc + alloc_sz
+    return found + 16
+}
+
+// Bump commit inside active 4 MB chunk (inlined pointer ops, zero helper calls)
+func __prl_bump_commit(total: uint64, flags: uint64) : uint64
+{
+    let hdr: uint64 = __prl_rt_bump_cur
+    let next: uint64 = hdr + total
+    let ch: uint64 = __prl_rt_active_chunk
+    __prl_rt_bump_cur = next
+    let p_be: *mut uint64 = (ch + 16) as *mut uint64
+    p_be.* = next
+    let p_h0: *mut uint64 = hdr as *mut uint64
+    p_h0.* = total | flags
+    __prl_rt_gc_bytes_alloc = __prl_rt_gc_bytes_alloc + total
+    let g: uint64 = (hdr - (ch + 32832)) >> 4
+    let p_bm: *mut uint8 = (ch + 64 + (g >> 3)) as *mut uint8
+    let one: uint64 = 1
+    let cur_b: uint64 = p_bm.*
+    p_bm.* = (cur_b | (one << (g & 7))) as uint8
+    return hdr + 16
+}
+
+// Allocate a fresh 4 MB chunk via VirtualAlloc
+func __prl_alloc_new_chunk()
+{
+    let chunk: uint64 = __prl_os_virtual_alloc(0, 4194304, 0x3000, 4)
+    if (chunk == 0) { assert(false, "memory allocation failed") }
+    let obj_start: uint64 = chunk + 32832
+    __prl_rt_w64(chunk + 0, __prl_rt_chunks_head)
+    __prl_rt_w64(chunk + 8, 4194304)
+    __prl_rt_w64(chunk + 16, obj_start)
+    __prl_rt_w64(chunk + 24, 0)
+    __prl_rt_chunks_head = chunk
+    __prl_rt_active_chunk = chunk
+    __prl_rt_bump_cur = obj_start
+    __prl_rt_bump_end = chunk + 4194304
+    __prl_heap_track_range(chunk, 4194304)
+}
+
+// Dedicated 64 KB-aligned chunk for large allocations (> 512 KB)
+func __prl_alloc_large(total: uint64, flags: uint64) : uint64
+{
+    let thresh: uint64 = __prl_rt_gc_threshold
+    if (thresh == 0) { thresh = 8388608 }
+    if (__prl_rt_chunks_head != 0 && (__prl_rt_gc_bytes_alloc + total) >= thresh)
+    {
+        gc_collect()
+    }
+    let z64: uint64 = 0
+    let mask64k: uint64 = z64 - 65536
+    let chunk_sz: uint64 = (total + 64 + 65535) & mask64k
+    let chunk: uint64 = __prl_os_virtual_alloc(0, chunk_sz, 0x3000, 4)
+    if (chunk == 0) { assert(false, "memory allocation failed") }
+    let hdr: uint64 = chunk + 64
+    __prl_rt_w64(chunk + 0, __prl_rt_chunks_head)
+    __prl_rt_w64(chunk + 8, chunk_sz)
+    __prl_rt_w64(chunk + 16, hdr + total)
+    __prl_rt_w64(chunk + 24, 1)
+    __prl_rt_chunks_head = chunk
+    __prl_heap_track_range(chunk, chunk_sz)
+    __prl_rt_w64(hdr + 0, total | flags | 4)
+    __prl_rt_w64(hdr + 8, 0)
+    __prl_rt_gc_bytes_alloc = __prl_rt_gc_bytes_alloc + total
+    return hdr + 16
+}
+
+// Public allocator entry points (__prl_alloc, __prl_alloc_atomic, __prl_alloc_ex)
+func __prl_alloc(byte_size: int64) : uint64
+{
+    return __prl_alloc_ex(byte_size, 0)
+}
+
+func __prl_alloc_atomic(byte_size: int64) : uint64
+{
+    return __prl_alloc_ex(byte_size, 8)
+}
+
+func __prl_alloc_ex(byte_size: int64, flags: uint64) : uint64
+{
+    if (byte_size < 0 || byte_size > 0x7FFF0000)
+    {
+        assert(false, "memory allocation failed")
+    }
+    let z64: uint64 = 0
+    let mask16: uint64 = z64 - 16
+    let bsz: uint64 = byte_size as uint64
+    let total: uint64 = (bsz + 31) & mask16
+    if (total < 32) { total = 32 }
+    if (total > 524288) { return __prl_alloc_large(total, flags) }
+
+// Opt-in scoped region fast path (inlined pointer ops, zero helper calls)
+    let slab: uint64 = __prl_rt_region_slab
+    if (slab != 0)
+    {
+        let p_dep: *mut uint64 = slab as *mut uint64
+        if (p_dep.* > 0)
+        {
+            let p_rcur: *mut uint64 = (slab + 8) as *mut uint64
+            let rcur: uint64 = p_rcur.*
+            let rnext: uint64 = rcur + total
+            let p_rend: *mut uint64 = (slab + 16) as *mut uint64
+            if (rnext <= p_rend.*)
+            {
+                p_rcur.* = rnext
+                let rhdr: uint64 = slab + rcur
+                let p_rh0: *mut uint64 = rhdr as *mut uint64
+                p_rh0.* = total | flags
+                return rhdr + 16
+            }
+        }
+    }
+
+// Bump fast path inside active 4 MB chunk (inlined directly — zero helper calls!)
+    let thresh: uint64 = __prl_rt_gc_threshold
+    if (thresh == 0) { thresh = 8388608 }
+    let bcur: uint64 = __prl_rt_bump_cur
+    if (__prl_rt_gc_bytes_alloc < thresh && bcur != 0)
+    {
+        let bnext: uint64 = bcur + total
+        if (bnext <= __prl_rt_bump_end)
+        {
+            let ach: uint64 = __prl_rt_active_chunk
+            __prl_rt_bump_cur = bnext
+            let p_abe: *mut uint64 = (ach + 16) as *mut uint64
+            p_abe.* = bnext
+            let p_bh0: *mut uint64 = bcur as *mut uint64
+            p_bh0.* = total | flags
+            __prl_rt_gc_bytes_alloc = __prl_rt_gc_bytes_alloc + total
+            let bg: uint64 = (bcur - (ach + 32832)) >> 4
+            let p_bbm: *mut uint8 = (ach + 64 + (bg >> 3)) as *mut uint8
+            let one1: uint64 = 1
+            let cur_bb: uint64 = p_bbm.*
+            p_bbm.* = (cur_bb | (one1 << (bg & 7))) as uint8
+            return bcur + 16
+        }
+    }
+
+// Slow path: GC collect -> free list -> bump retry -> new 4 MB chunk
+    if (__prl_rt_chunks_head != 0 && __prl_rt_gc_bytes_alloc >= thresh)
+    {
+        gc_collect()
+    }
+    let reused: uint64 = __prl_gc_freelist_alloc(total, flags)
+    if (reused != 0) { return reused }
+    if (__prl_rt_bump_cur != 0 && (__prl_rt_bump_cur + total) <= __prl_rt_bump_end)
+    {
+        return __prl_bump_commit(total, flags)
+    }
+    __prl_alloc_new_chunk()
+    return __prl_bump_commit(total, flags)
+}
+
+// GC mark pointer (interior-pointer safe via 32 KB granule bitmap + hardware bsr/clz)
+func __prl_gc_mark_ptr(cand: uint64)
+{
+    if (cand < __prl_rt_heap_min || cand >= __prl_rt_heap_max) { return }
+    let chunk: uint64 = __prl_rt_chunks_head
+    let found_chunk: uint64 = 0
+    while (chunk != 0)
+    {
+        let csz: uint64 = __prl_rt_r64(chunk + 8)
+        if (cand >= chunk && cand < (chunk + csz))
+        {
+            found_chunk = chunk
+            break
+        }
+        chunk = __prl_rt_r64(chunk + 0)
+    }
+    if (found_chunk == 0) { return }
+
+    let hdr: uint64 = 0
+    let bump_end: uint64 = __prl_rt_r64(found_chunk + 16)
+    if (__prl_rt_r64(found_chunk + 24) != 0)
+    {
+        let lhdr: uint64 = found_chunk + 64
+        if (cand < lhdr || cand >= bump_end) { return }
+        hdr = lhdr
+    }
+    else
+    {
+        let obj_start: uint64 = found_chunk + 32832
+        if (cand < obj_start || cand >= bump_end) { return }
+        let g: uint64 = (cand - obj_start) >> 4
+        let widx: int64 = (g >> 5) as int64
+        let bit_idx: uint64 = g & 31
+        let two64: uint64 = 2
+        let wmask: uint64 = (two64 << bit_idx) - 1
+        let w64: uint64 = __prl_rt_r32(found_chunk + 64 + ((widx as uint64) << 2))
+        let masked: uint32 = (w64 & wmask) as uint32
+        while (masked == 0)
+        {
+            widx = widx - 1
+            if (widx < 0) { return }
+            masked = __prl_rt_r32(found_chunk + 64 + ((widx as uint64) << 2))
+        }
+        let hi: uint64 = (31 - allegrex_clz(masked)) as uint64
+        let found_g: uint64 = ((widx as uint64) << 5) | hi
+        hdr = obj_start + (found_g << 4)
+    }
+
+    let z64: uint64 = 0
+    let mask16: uint64 = z64 - 16
+    let hv: uint64 = __prl_rt_r64(hdr + 0)
+    let blk_sz: uint64 = hv & mask16
+    if (cand >= (hdr + blk_sz)) { return }
+    if ((hv & 3) != 0) { return }
+    __prl_rt_w64(hdr + 0, hv | 1)
+    if ((hv & 8) != 0) { return }
+    if (__prl_rt_gc_mark_top < __prl_rt_gc_mark_cap)
+    {
+        __prl_rt_w64(__prl_rt_gc_mark_buf + (__prl_rt_gc_mark_top << 3), hdr)
+        __prl_rt_gc_mark_top = __prl_rt_gc_mark_top + 1
+    }
+    else
+    {
+        __prl_rt_gc_mark_ovf = 1
+    }
+}
+
+// Scan 8-byte aligned words in [start_addr, end_addr) with inline [min, max) filter & direct deref
+func __prl_gc_mark_range(start_addr: uint64, end_addr: uint64)
+{
+    let z64: uint64 = 0
+    let mask8: uint64 = z64 - 8
+    let cur: uint64 = start_addr & mask8
+    let hmin: uint64 = __prl_rt_heap_min
+    let hmax: uint64 = __prl_rt_heap_max
+    while ((cur + 8) <= end_addr)
+    {
+        let p_w: *mut uint64 = cur as *mut uint64
+        let val: uint64 = p_w.*
+        if (val >= hmin && val < hmax)
+        {
+            __prl_gc_mark_ptr(val)
+        }
+        cur = cur + 8
+    }
+}
+
+// Full mark-and-sweep collector body (invoked by the 15-instruction asm trampoline)
+func __prl_gc_collect_impl(stack_low: uint64, rt_data: uint64)
+{
+    if (__prl_rt_chunks_head == 0) { return }
+    __prl_rt_fl_base = rt_data + 128
+    if (__prl_rt_gc_mark_buf == 0)
+    {
+        let mb: uint64 = __prl_os_virtual_alloc(0, 65536, 0x3000, 4)
+        if (mb != 0)
+        {
+            __prl_rt_gc_mark_buf = mb
+            __prl_rt_gc_mark_cap = 8192
+        }
+    }
+
+// Mark roots: stack, user globals, and active scratch region
+    __prl_rt_gc_mark_top = 0
+    __prl_rt_gc_mark_ovf = 0
+    let stack_top: uint64 = __prl_rt_r64(rt_data + 48)
+    let g_start: uint64 = __prl_rt_r64(rt_data + 56)
+    let g_end: uint64 = __prl_rt_r64(rt_data + 64)
+    __prl_gc_mark_range(stack_low, stack_top)
+    __prl_gc_mark_range(g_start, g_end)
+    if (__prl_rt_region_slab != 0)
+    {
+        if (__prl_rt_r64(__prl_rt_region_slab + 0) > 0)
+        {
+            let rcur: uint64 = __prl_rt_r64(__prl_rt_region_slab + 8)
+            __prl_gc_mark_range(__prl_rt_region_slab + 4096, __prl_rt_region_slab + rcur)
+        }
+    }
+
+// Drain mark stack + overflow rescan fallback
+    let z64: uint64 = 0
+    let mask16: uint64 = z64 - 16
+    let not_mark: uint64 = z64 - 2
+    let draining: bool = true
+    while (draining)
+    {
+        while (__prl_rt_gc_mark_top > 0)
+        {
+            __prl_rt_gc_mark_top = __prl_rt_gc_mark_top - 1
+            let hdr: uint64 = __prl_rt_r64(__prl_rt_gc_mark_buf + (__prl_rt_gc_mark_top << 3))
+            let bsz: uint64 = __prl_rt_r64(hdr + 0) & mask16
+            __prl_gc_mark_range(hdr + 16, hdr + bsz)
+        }
+        if (__prl_rt_gc_mark_ovf == 0)
+        {
+            draining = false
+        }
+        else
+        {
+            __prl_rt_gc_mark_ovf = 0
+            let c: uint64 = __prl_rt_chunks_head
+            while (c != 0)
+            {
+                if (__prl_rt_r64(c + 24) != 0)
+                {
+                    let lh: uint64 = c + 64
+                    let lhv: uint64 = __prl_rt_r64(lh + 0)
+                    if ((lhv & 9) == 1)
+                    {
+                        __prl_gc_mark_range(lh + 16, lh + (lhv & mask16))
+                    }
+                }
+                else
+                {
+                    let oh: uint64 = c + 32832
+                    let oend: uint64 = __prl_rt_r64(c + 16)
+                    while (oh < oend)
+                    {
+                        let ohv: uint64 = __prl_rt_r64(oh + 0)
+                        let osz: uint64 = ohv & mask16
+                        if ((ohv & 9) == 1)
+                        {
+                            __prl_gc_mark_range(oh + 16, oh + osz)
+                        }
+                        oh = oh + osz
+                    }
+                }
+                c = __prl_rt_r64(c + 0)
+            }
+        }
+    }
+
+// Sweep: clear free lists, coalesce dead runs, VirtualFree dead large & empty normal chunks
+    let fi: uint64 = 0
+    while (fi < 16)
+    {
+        __prl_rt_w64(__prl_rt_fl_base + (fi << 3), 0)
+        fi = fi + 1
+    }
+    __prl_rt_gc_live_bytes = 0
+    let new_min: uint64 = 0
+    let new_max: uint64 = 0
+    let prev_chunk: uint64 = 0
+    let ch: uint64 = __prl_rt_chunks_head
+    while (ch != 0)
+    {
+        let next_ch: uint64 = __prl_rt_r64(ch + 0)
+        let keep_ch: bool = false
+        if (__prl_rt_r64(ch + 24) != 0)
+        {
+            let lhv: uint64 = __prl_rt_r64(ch + 64)
+            if ((lhv & 1) != 0)
+            {
+                __prl_rt_w64(ch + 64, lhv & not_mark)
+                __prl_rt_gc_live_bytes = __prl_rt_gc_live_bytes + (lhv & mask16)
+                keep_ch = true
+            }
+        }
+        else
+        {
+            let cur: uint64 = ch + 32832
+            let cend: uint64 = __prl_rt_r64(ch + 16)
+            let run_start: uint64 = 0
+            let run_sz: uint64 = 0
+            let live_cnt: uint64 = 0
+            while (cur < cend)
+            {
+                let hv: uint64 = __prl_rt_r64(cur + 0)
+                let bsz: uint64 = hv & mask16
+                if ((hv & 1) != 0)
+                {
+                    __prl_rt_w64(cur + 0, hv & not_mark)
+                    __prl_rt_gc_live_bytes = __prl_rt_gc_live_bytes + bsz
+                    live_cnt = live_cnt + 1
+                    if (run_start != 0)
+                    {
+                        __prl_gc_fl_push(run_start, run_sz, ch)
+                        run_start = 0
+                        run_sz = 0
+                    }
+                }
+                else
+                {
+                    if (run_start == 0)
+                    {
+                        run_start = cur
+                        run_sz = bsz
+                    }
+                    else
+                    {
+                        run_sz = run_sz + bsz
+                        __prl_gc_clear_bit(ch, cur)
+                    }
+                }
+                cur = cur + bsz
+            }
+            if (live_cnt > 0)
+            {
+                if (run_start != 0) { __prl_gc_fl_push(run_start, run_sz, ch) }
+                keep_ch = true
+            }
+            else if (ch == __prl_rt_active_chunk)
+            {
+                __prl_rt_active_chunk = 0
+                __prl_rt_bump_cur = 0
+                __prl_rt_bump_end = 0
+            }
+        }
+        if (keep_ch)
+        {
+            if (new_min == 0 || ch < new_min) { new_min = ch }
+            let chend: uint64 = ch + __prl_rt_r64(ch + 8)
+            if (chend > new_max) { new_max = chend }
+            prev_chunk = ch
+        }
+        else
+        {
+            if (prev_chunk == 0) { __prl_rt_chunks_head = next_ch }
+            else { __prl_rt_w64(prev_chunk + 0, next_ch) }
+            __prl_os_virtual_free(ch, 0, 0x8000)
+        }
+        ch = next_ch
+    }
+
+// Post-sweep threshold adaptation
+    __prl_rt_heap_min = new_min
+    __prl_rt_heap_max = new_max
+    __prl_rt_gc_bytes_alloc = 0
+    let next_thresh: uint64 = __prl_rt_gc_live_bytes << 1
+    if (next_thresh < 8388608) { next_thresh = 8388608 }
+    __prl_rt_gc_threshold = next_thresh
+    __prl_rt_gc_count = __prl_rt_gc_count + 1
+}
+
+// Opt-in scoped scratch regions (__prl_region_begin / __prl_region_end)
+func __prl_region_begin() : int
+{
+    let slab: uint64 = __prl_rt_region_slab
+    if (slab == 0)
+    {
+        slab = __prl_os_virtual_alloc(0, 4194304, 0x3000, 4)
+        if (slab == 0) { return 0 - 1 }
+        __prl_rt_region_slab = slab
+        __prl_rt_w64(slab + 0, 0)
+        __prl_rt_w64(slab + 8, 4096)
+        __prl_rt_w64(slab + 16, 4194304)
+    }
+    let depth: uint64 = __prl_rt_r64(slab + 0)
+    if (depth >= 500) { return 0 - 1 }
+    let cur: uint64 = __prl_rt_r64(slab + 8)
+    __prl_rt_w64(slab + 24 + (depth << 3), cur)
+    let next_d: uint64 = depth + 1
+    __prl_rt_w64(slab + 0, next_d)
+    return next_d as int
+}
+
+func __prl_region_end(mark: int)
+{
+    let slab: uint64 = __prl_rt_region_slab
+    if (slab == 0 || mark <= 0) { return }
+    let depth: uint64 = __prl_rt_r64(slab + 0)
+    let mu: uint64 = mark as uint64
+    if (mu > depth) { return }
+    let idx: uint64 = mu - 1
+    let old_cur: uint64 = __prl_rt_r64(slab + 8)
+    let new_cur: uint64 = __prl_rt_r64(slab + 24 + (idx << 3))
+    __prl_rt_w64(slab + 0, idx)
+    __prl_rt_w64(slab + 8, new_cur)
+    let zp: uint64 = slab + new_cur
+    let zend: uint64 = slab + old_cur
+    while (zp < zend)
+    {
+        let z0: *mut uint64 = zp as *mut uint64
+        z0.* = 0
+        let z1: *mut uint64 = (zp + 8) as *mut uint64
+        z1.* = 0
+        zp = zp + 16
+    }
+}

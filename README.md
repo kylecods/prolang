@@ -169,6 +169,22 @@ exit code and a message on stderr. It is what lets a test suite written in ProLa
 `print()` is buffered until `main()` returns, and `assert` flushes it before throwing so the output
 leading up to a failure survives.
 
+A string that spans lines is written as a raw literal: three quotes at the end of a line open
+it, and three quotes at the start of a later line close it.
+
+```prolang
+let usage: string = """
+    usage: tool <file>
+      -o   "output" path, C:\out\ is fine
+    """
+```
+
+Nothing inside is an escape, quotes need no doubling, and the text has no leading or trailing
+line break. The whitespace before the closing quotes is the literal's indentation and is removed
+from every line, so the text can sit indented with the code; a line that does not start with it
+is an error. Line breaks are `\n` whatever line endings the source file uses. The opening
+quotes must end their line — `""""` on one line is still the regular one-character string `"`.
+
 See [AGENTS.md](AGENTS.md) for a full language tour, and [examples/](examples/) for worked
 programs including a JSON parser, a CHIP-8 emulator, a Snake game, and a
 [pixel editor](examples/16-pixel-editor/) with a 295-check test suite.

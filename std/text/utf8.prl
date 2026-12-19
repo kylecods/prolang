@@ -1,0 +1,339 @@
+/*
+ * UTF-8
+ *
+ * A prolang string is a sequence of bytes that holds UTF-8. `length()` counts bytes,
+ * `charCode(i)` and `charAt(i)` read one byte, `substring` cuts at byte offsets, and a `char` is
+ * one byte — a UTF-8 code unit, not a character. That is all the language itself knows, and for
+ * ASCII text it is all a program needs: every ASCII character is one byte and no byte of a longer
+ * sequence can be mistaken for one, so searching for ',' or '\n', splitting on them and comparing
+ * are correct on any UTF-8 text without decoding it.
+ *
+ * This module is for the rest: reading the code points out of a string, counting them, checking
+ * that bytes from outside the program are well formed, and encoding code points back.
+ *
+ *   import "text/utf8"
+ *
+ *   let at: int = 0
+ *   while (at < s.length())
+ *   {
+ *       let cp: int = utf8_decode(s, at)      // -1 where the bytes are not UTF-8
+ *       at = at + utf8_step(s, at)            // always advances, by 1 over a bad byte
+ *   }
+ *
+ * Offsets are byte offsets throughout, the same numbers `substring` takes. Decoding is strict:
+ * overlong forms, surrogates (U+D800-U+DFFF), values past U+10FFFF and truncated sequences are
+ * malformed, and a malformed byte is reported and stepped over one byte at a time, so no input
+ * can stall a loop or hide a byte.
+ *
+ * Pure prolang over `charCode`, so it runs wherever strings do. On the .NET build a string's
+ * units are UTF-16 code units rather than bytes; there the module still reads and writes one byte
+ * per unit (a unit above 255 is simply malformed), which is what makes it testable on .NET, but
+ * a non-ASCII literal or file is UTF-16 units there, not the UTF-8 bytes it is natively.
+ */
+
+import "text/builder"
+
+// ── Bytes ────────────────────────────────────────────────────────────────────
+
+// The code point a decoder substitutes for bytes it cannot decode: U+FFFD.
+func utf8_replacement() : int
+{
+    return 0xFFFD
+}
+
+// How many bytes the sequence starting with `lead` has: 1 to 4, or 0 when `lead` cannot start
+// one — a continuation byte, the always-overlong 0xC0 and 0xC1, 0xF5 and above, or not a byte.
+func utf8_sequence_length(lead: int) : int
+{
+    if (lead < 0)
+    {
+        return 0
+    }
+    if (lead < 0x80)
+    {
+        return 1
+    }
+    if (lead < 0xC2)
+    {
+        return 0
+    }
+    if (lead < 0xE0)
+    {
+        return 2
+    }
+    if (lead < 0xF0)
+    {
+        return 3
+    }
+    if (lead < 0xF5)
+    {
+        return 4
+    }
+    return 0
+}
+
+// True when `b` is a continuation byte, 0x80 through 0xBF.
+func utf8_is_continuation(b: int) : bool
+{
+    return b >= 0x80 && b <= 0xBF
+}
+
+// How many bytes `cp` encodes to: 1 to 4, or 0 when `cp` is not a Unicode scalar value —
+// negative, a surrogate, or past U+10FFFF.
+func utf8_encoded_length(cp: int) : int
+{
+    if (cp < 0)
+    {
+        return 0
+    }
+    if (cp < 0x80)
+    {
+        return 1
+    }
+    if (cp < 0x800)
+    {
+        return 2
+    }
+    if (cp < 0x10000)
+    {
+        if (cp >= 0xD800 && cp <= 0xDFFF)
+        {
+            return 0
+        }
+        return 3
+    }
+    if (cp <= 0x10FFFF)
+    {
+        return 4
+    }
+    return 0
+}
+
+// ── Decoding ─────────────────────────────────────────────────────────────────
+
+// The code point whose encoding starts at byte offset `at`, or -1 when there is none: `at` is
+// outside the string, or the bytes there are not one well-formed sequence.
+func utf8_decode(s: string, at: int) : int
+{
+    let n: int = s.length()
+    if (at < 0 || at >= n)
+    {
+        return 0 - 1
+    }
+    let b0: int = s.charCode(at)
+    let need: int = utf8_sequence_length(b0)
+    if (need == 0)
+    {
+        return 0 - 1
+    }
+    if (need == 1)
+    {
+        return b0
+    }
+    if (n - at < need)
+    {
+        return 0 - 1
+    }
+
+    let b1: int = s.charCode(at + 1)
+    if (!utf8_is_continuation(b1))
+    {
+        return 0 - 1
+    }
+    if (need == 2)
+    {
+        return ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+    }
+
+    let b2: int = s.charCode(at + 2)
+    if (!utf8_is_continuation(b2))
+    {
+        return 0 - 1
+    }
+    if (need == 3)
+    {
+        let cp3: int = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        // Below U+0800 the two-byte form was required; the surrogate range is not text.
+        if (cp3 < 0x800)
+        {
+            return 0 - 1
+        }
+        if (cp3 >= 0xD800 && cp3 <= 0xDFFF)
+        {
+            return 0 - 1
+        }
+        return cp3
+    }
+
+    let b3: int = s.charCode(at + 3)
+    if (!utf8_is_continuation(b3))
+    {
+        return 0 - 1
+    }
+    let cp4: int = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+    if (cp4 < 0x10000 || cp4 > 0x10FFFF)
+    {
+        return 0 - 1
+    }
+    return cp4
+}
+
+// How many bytes to move from `at` to reach the next code point: the length of the well-formed
+// sequence there, 1 over a malformed byte, and 0 when `at` is outside the string.
+func utf8_step(s: string, at: int) : int
+{
+    if (at < 0 || at >= s.length())
+    {
+        return 0
+    }
+    let cp: int = utf8_decode(s, at)
+    if (cp < 0)
+    {
+        return 1
+    }
+    return utf8_encoded_length(cp)
+}
+
+// True when the whole string is well-formed UTF-8. The empty string is.
+func utf8_is_valid(s: string) : bool
+{
+    let n: int = s.length()
+    let at: int = 0
+    while (at < n)
+    {
+        let cp: int = utf8_decode(s, at)
+        if (cp < 0)
+        {
+            return false
+        }
+        at = at + utf8_encoded_length(cp)
+    }
+    return true
+}
+
+// The number of code points in `s`, each malformed byte counting as one — the number of
+// characters a decoder that substitutes U+FFFD per bad byte would produce.
+func utf8_count(s: string) : int
+{
+    let n: int = s.length()
+    let at: int = 0
+    let count: int = 0
+    while (at < n)
+    {
+        at = at + utf8_step(s, at)
+        count = count + 1
+    }
+    return count
+}
+
+// The byte offset where code point number `index` starts, counting from 0 as utf8_count does.
+// `index == utf8_count(s)` gives `s.length()`, the offset just past the last one, so a pair of
+// calls brackets a range for `substring`. Returns -1 for an index outside 0..count.
+func utf8_offset(s: string, index: int) : int
+{
+    if (index < 0)
+    {
+        return 0 - 1
+    }
+    let n: int = s.length()
+    let at: int = 0
+    let seen: int = 0
+    while (seen < index)
+    {
+        if (at >= n)
+        {
+            return 0 - 1
+        }
+        at = at + utf8_step(s, at)
+        seen = seen + 1
+    }
+    return at
+}
+
+// ── Encoding ─────────────────────────────────────────────────────────────────
+
+// One byte as a char.
+func utf8_byte(value: int) : char
+{
+    let zero: char = '\0'
+    return zero + (value & 0xFF)
+}
+
+// Appends the UTF-8 encoding of `cp` to `sb`. A value that is not a Unicode scalar value —
+// negative, a surrogate, past U+10FFFF — is appended as U+FFFD, so the result is always
+// well-formed.
+func utf8_append(sb: StringBuilder, cp: int) : void
+{
+    let v: int = cp
+    let size: int = utf8_encoded_length(v)
+    if (size == 0)
+    {
+        v = utf8_replacement()
+        size = 3
+    }
+    if (size == 1)
+    {
+        sb->append_char(utf8_byte(v))
+        return
+    }
+    if (size == 2)
+    {
+        sb->append_char(utf8_byte(0xC0 | (v >> 6)))
+        sb->append_char(utf8_byte(0x80 | (v & 0x3F)))
+        return
+    }
+    if (size == 3)
+    {
+        sb->append_char(utf8_byte(0xE0 | (v >> 12)))
+        sb->append_char(utf8_byte(0x80 | ((v >> 6) & 0x3F)))
+        sb->append_char(utf8_byte(0x80 | (v & 0x3F)))
+        return
+    }
+    sb->append_char(utf8_byte(0xF0 | (v >> 18)))
+    sb->append_char(utf8_byte(0x80 | ((v >> 12) & 0x3F)))
+    sb->append_char(utf8_byte(0x80 | ((v >> 6) & 0x3F)))
+    sb->append_char(utf8_byte(0x80 | (v & 0x3F)))
+}
+
+// The UTF-8 encoding of one code point as a string of 1 to 4 bytes (U+FFFD's three for a value
+// that is not a scalar value).
+func utf8_encode(cp: int) : string
+{
+    let sb: StringBuilder = StringBuilder->with_capacity(4)
+    utf8_append(sb, cp)
+    return sb->to_string()
+}
+
+// `s` with every malformed byte replaced by U+FFFD and everything well formed kept as it is.
+// The result is always well-formed UTF-8, and is `s` itself, uncopied, when `s` already was.
+func utf8_sanitize(s: string) : string
+{
+    if (utf8_is_valid(s))
+    {
+        return s
+    }
+    let n: int = s.length()
+    let sb: StringBuilder = StringBuilder->with_capacity(n + 8)
+    let at: int = 0
+    while (at < n)
+    {
+        let cp: int = utf8_decode(s, at)
+        if (cp < 0)
+        {
+            utf8_append(sb, utf8_replacement())
+            at = at + 1
+        }
+        else
+        {
+            let size: int = utf8_encoded_length(cp)
+            let k: int = 0
+            while (k < size)
+            {
+                sb->append_char(s.charAt(at + k))
+                k = k + 1
+            }
+            at = at + size
+        }
+    }
+    return sb->to_string()
+}

@@ -303,7 +303,15 @@ namespace ProLang.Parse
                     _position++;
                     break;
                 case '"':
-                    ReadString();
+                    if (IsRawStringStart())
+                    {
+                        ReadRawString();
+                    }
+                    else
+                    {
+                        ReadString();
+                    }
+
                     break;
                 case '\'':
                     ReadCharLiteral();
@@ -415,6 +423,33 @@ namespace ProLang.Parse
             TextSpan span = new TextSpan(_position, length);
 
             return new TextLocation(_text, span);
+        }
+
+        /// <summary>
+        /// Whether the quote at the current position opens a raw string literal: exactly three
+        /// quotes with nothing after them on the line but spaces and tabs.
+        /// </summary>
+        /// <returns><see langword="true"/> when a raw string literal starts here.</returns>
+        /// <remarks>
+        /// Requiring the line break is what keeps every regular literal meaning what it did. A
+        /// regular string may begin with a doubled quote (<c>""""</c> is the one-character string
+        /// <c>"</c>), but it cannot contain a line break, so no valid regular string starts with
+        /// three quotes at the end of a line.
+        /// </remarks>
+        private bool IsRawStringStart()
+        {
+            if (Peek(1) != '"' || Peek(2) != '"')
+            {
+                return false;
+            }
+
+            int offset = 3;
+            while (Peek(offset) is ' ' or '\t')
+            {
+                offset++;
+            }
+
+            return Peek(offset) is '\r' or '\n';
         }
 
         private static bool IsValidDigitForRadix(char c, int radix) => radix switch
@@ -630,6 +665,125 @@ namespace ProLang.Parse
             _kind = SyntaxKind.NumberToken;
         }
 
+        /// <summary>
+        /// Reads a raw string literal: text between a line ending in <c>"""</c> and a line starting
+        /// with <c>"""</c>, taken exactly as written.
+        /// </summary>
+        /// <example>
+        /// <code>
+        /// let usage: string = """
+        ///     usage: tool &lt;file&gt;
+        ///       -o   "output" path, C:\out\ is fine
+        ///     """
+        /// </code>
+        /// is the two lines <c>usage: tool &lt;file&gt;</c> and <c>  -o   "output" path, C:\out\ is fine</c>
+        /// joined by one <c>\n</c>.
+        /// </example>
+        /// <remarks>
+        /// <para>
+        /// Nothing inside is an escape: a backslash is a backslash and a quote is a quote. The
+        /// content starts on the line after the opening quotes and ends before the line break in
+        /// front of the closing line, so there is no leading or trailing newline.
+        /// </para>
+        /// <para>
+        /// The whitespace in front of the closing quotes is the literal's indentation and is removed
+        /// from every content line, which is what lets the text sit indented with the code around
+        /// it. A line holding only spaces and tabs becomes an empty line; any other line that does
+        /// not start with that whitespace is an error. Line breaks become <c>\n</c> whatever the
+        /// source file uses, so a program means the same on a CRLF and an LF checkout.
+        /// </para>
+        /// </remarks>
+        private void ReadRawString()
+        {
+            int openStart = _position;
+            int length = _text.Length;
+
+            int cursor = _position + 3;
+            while (cursor < length && _text[cursor] is ' ' or '\t')
+            {
+                cursor++;
+            }
+
+            int contentStart = SkipLineBreak(cursor);
+
+            int closeLineStart = -1;
+            int closeQuote = -1;
+            int lineStart = contentStart;
+            while (lineStart < length && closeQuote < 0)
+            {
+                cursor = lineStart;
+                while (cursor < length && _text[cursor] is ' ' or '\t')
+                {
+                    cursor++;
+                }
+
+                if (cursor + 2 < length && _text[cursor] == '"' && _text[cursor + 1] == '"' && _text[cursor + 2] == '"')
+                {
+                    closeLineStart = lineStart;
+                    closeQuote = cursor;
+                }
+                else
+                {
+                    while (cursor < length && _text[cursor] is not ('\r' or '\n'))
+                    {
+                        cursor++;
+                    }
+
+                    lineStart = cursor < length ? SkipLineBreak(cursor) : length;
+                }
+            }
+
+            _kind = SyntaxKind.StringToken;
+
+            if (closeQuote < 0)
+            {
+                _diagnostics.ReportUnterminatedRawString(new TextLocation(_text, new TextSpan(openStart, 3)));
+                _position = length;
+                _value = string.Empty;
+
+                return;
+            }
+
+            ReadOnlySpan<char> indent = _text.AsSpan(closeLineStart, closeQuote - closeLineStart);
+            _stringBuilder.Clear();
+            lineStart = contentStart;
+            while (lineStart < closeLineStart)
+            {
+                int lineEnd = lineStart;
+                while (_text[lineEnd] is not ('\r' or '\n'))
+                {
+                    lineEnd++;
+                }
+
+                if (lineStart > contentStart)
+                {
+                    _stringBuilder.Append('\n');
+                }
+
+                ReadOnlySpan<char> line = _text.AsSpan(lineStart, lineEnd - lineStart);
+                ReadOnlySpan<char> unindented = line.TrimStart(" \t");
+                if (unindented.IsEmpty)
+                {
+                    // Blank: contributes an empty line however much whitespace it holds.
+                }
+                else if (line.StartsWith(indent, StringComparison.Ordinal))
+                {
+                    _stringBuilder.Append(line[indent.Length..]);
+                }
+                else
+                {
+                    _diagnostics.ReportRawStringIndentation(
+                        new TextLocation(_text, new TextSpan(lineStart, line.Length - unindented.Length)));
+                    _stringBuilder.Append(unindented);
+                }
+
+                lineStart = SkipLineBreak(lineEnd);
+            }
+
+            _position = closeQuote + 3;
+            _value = _stringBuilder.ToString();
+        }
+
         private void ReadString()
         {
             _position++;
@@ -692,6 +846,31 @@ namespace ProLang.Parse
             _diagnostics.ReportInvalidEscapeSequence(new TextLocation(_text, new TextSpan(escapeStart, 2)), c);
 
             return c;
+        }
+
+        /// <summary>
+        /// The index just past one line break — <c>\r\n</c>, <c>\r</c> or <c>\n</c> — at
+        /// <paramref name="index"/>, or <paramref name="index"/> itself when there is none there.
+        /// </summary>
+        /// <param name="index">An index into the source text, at most its length.</param>
+        /// <returns>The index of the first character of the next line.</returns>
+        private int SkipLineBreak(int index)
+        {
+            int length = _text.Length;
+            if (index < length && _text[index] == '\r')
+            {
+                index++;
+                if (index < length && _text[index] == '\n')
+                {
+                    index++;
+                }
+            }
+            else if (index < length && _text[index] == '\n')
+            {
+                index++;
+            }
+
+            return index;
         }
 
         #endregion

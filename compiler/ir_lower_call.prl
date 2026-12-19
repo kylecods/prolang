@@ -1,0 +1,903 @@
+/*
+ * Self-hosted ProLang Compiler — AST to IR Lowering: Calls (`compiler/ir_lower_call.prl`).
+ *
+ * Calling convention as seen by the IR (backends map word arguments to their ABI):
+ *   - every argument is one word, in order; a slice is two words (pointer, length);
+ *   - value structs and fixed arrays are passed by address and copied by the callee;
+ *   - a function returning a value struct takes a hidden first argument (the result address)
+ *     and returns that address; a function returning a slice returns two words.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "token.prl"
+import "ast.prl"
+import "ir.prl"
+
+imp ScIrLower
+{
+    // ── Call emission ─────────────────────────────────────────────────────────
+
+    func emit_call_inst(self: ScIrLower, name: string, kind: int, import_idx: int, vals: List<int>, want_pair: bool) : int
+    {
+        let start: int = self.fn.args->len()
+        let i: int = 0
+        while (i < vals->len())
+        {
+            self.fn.args->push(vals->get(i))
+            i = i + 1
+        }
+        let ci: int = self.fn.calls->len()
+        self.fn.calls->push(ScIrCall { name: name, kind: kind, import_idx: import_idx, arg_start: start, arg_count: vals->len() })
+        let d: int = self->nv()
+        let d2: int = 0 - 1
+        if (want_pair) { d2 = self->nv() }
+        self.fn->emit(ScIrOp.IR_CALL, d, 0 - 1, 0 - 1, 0, ci, d2)
+        self.pair_b = d2
+        return d
+    }
+
+    // Normalizations the result of a runtime helper is known to satisfy.
+    func rt_result_mask(self: ScIrLower, name: string) : int
+    {
+        if (name == "__prl_strlen" || name == "__prl_str_hash") { return 36 }
+        if (name == "__prl_str_charcode") { return 62 }
+        if (name == "__prl_str_eq" || name == "__prl_file_exists") { return 63 }
+        return 0
+    }
+
+    func rt_call(self: ScIrLower, name: string, vals: List<int>, want_pair: bool) : int
+    {
+        let d: int = self->emit_call_inst(name, ScIrCallKind.CALL_INTERNAL, 0 - 1, vals, want_pair)
+        self.vnorm->set(d, self->rt_result_mask(name))
+        return d
+    }
+
+    func rt_call0(self: ScIrLower, name: string) : int
+    {
+        return self->rt_call(name, List<int>->new(), false)
+    }
+
+    func rt_call1(self: ScIrLower, name: string, a: int) : int
+    {
+        let vals: List<int> = List<int>->new()
+        vals->push(a)
+        return self->rt_call(name, vals, false)
+    }
+
+    func rt_call2(self: ScIrLower, name: string, a: int, b: int) : int
+    {
+        let vals: List<int> = List<int>->new()
+        vals->push(a)
+        vals->push(b)
+        return self->rt_call(name, vals, false)
+    }
+
+    func rt_call3(self: ScIrLower, name: string, a: int, b: int, c: int) : int
+    {
+        let vals: List<int> = List<int>->new()
+        vals->push(a)
+        vals->push(b)
+        vals->push(c)
+        return self->rt_call(name, vals, false)
+    }
+
+    // Keeps `v` stable while `args[from ..]` are evaluated.
+    func hold_args(self: ScIrLower, v: int, args: List<int>, from: int) : int
+    {
+        if (v < 0) { return v }
+        if (self.vlocal->get(v) == 0) { return v }
+        let i: int = from
+        while (i < args->len())
+        {
+            if (self->expr_may_assign(args->get(i)))
+            {
+                let t: int = self->nv()
+                self->e_mov(t, v)
+                self.vnorm->set(t, self.vnorm->get(v))
+                return t
+            }
+            i = i + 1
+        }
+        return v
+    }
+
+    // ── Generic instantiation ─────────────────────────────────────────────────
+
+    func enqueue_mono_and_mangle(self: ScIrLower, fidx: int, c1: int, c2: int) : string
+    {
+        let callee: ScFuncDecl = self.prog.funcs->get(fidx)
+        if (callee.type_param == "") { return callee.name }
+        let rc1: int = self->resolve_type(c1)
+        if (rc1 < 0) { rc1 = self.ty_int }
+        let mangled: string = callee.name + "$" + self->type_mangle(rc1)
+        let rc2: int = 0 - 1
+        if (callee.type_param2 != "")
+        {
+            rc2 = self->resolve_type(c2)
+            if (rc2 < 0) { rc2 = self.ty_int }
+            mangled = mangled + "$" + self->type_mangle(rc2)
+        }
+        if (!self.mono_seen->contains(mangled))
+        {
+            self.mono_seen->set(mangled, 1)
+            self.mono_queue->push(ScIrMonoReq {
+                func_idx: fidx, mangled_name: mangled,
+                tp1: callee.type_param, c1: rc1,
+                tp2: callee.type_param2, c2: rc2
+            })
+        }
+        return mangled
+    }
+
+    // ── User, method and extern calls ─────────────────────────────────────────
+
+    func invoke(self: ScIrLower, fidx: int, target_sym: string, recv_expr: int, args: List<int>, c1: int, c2: int) : int
+    {
+        // A pending result destination belongs to this call only, not to calls in its arguments
+        let hk: int = self.hint_kind
+        let hb: int = self.hint_base
+        let ho: int = self.hint_off
+        self.hint_kind = 0 - 1
+
+        let param_offset: int = 0
+        if (recv_expr >= 0) { param_offset = 1 }
+        let is_ext: bool = self.extern_idx->contains(target_sym)
+        let has_sret: bool = false
+        let returns_slice: bool = false
+        let ret_tid: int = 0 - 1
+        if (fidx >= 0)
+        {
+            let callee_chk: ScFuncDecl = self.prog.funcs->get(fidx)
+            let expected_cnt: int = callee_chk.params->len()
+            let actual_cnt: int = args->len() + param_offset
+            if (actual_cnt != expected_cnt)
+            {
+                self->report("function '" + callee_chk.name + "' expects " + string(expected_cnt) + " argument(s), got " + string(actual_cnt))
+                return self->e_const(0)
+            }
+            ret_tid = self->resolve_type(self->subst_type(callee_chk.ret_type, callee_chk.type_param, c1, callee_chk.type_param2, c2))
+            if (!is_ext)
+            {
+                has_sret = self->is_value_struct_type(ret_tid)
+                returns_slice = self->is_slice_type(ret_tid)
+            }
+        }
+
+        let vals: List<int> = List<int>->new()
+        if (has_sret) { vals->push(0 - 1) }
+        if (recv_expr >= 0)
+        {
+            vals->push(self->hold_args(self->lower_expr(recv_expr), args, 0))
+        }
+
+        let ai: int = 0
+        while (ai < args->len())
+        {
+            let param_tid: int = 0 - 1
+            let pidx: int = ai + param_offset
+            if (fidx >= 0)
+            {
+                let callee: ScFuncDecl = self.prog.funcs->get(fidx)
+                if (pidx < callee.params->len())
+                {
+                    param_tid = self->subst_type(callee.params->get(pidx).type_idx, callee.type_param, c1, callee.type_param2, c2)
+                    self->check_kind_compatible(param_tid, args->get(ai), "call to '" + callee.name + "'")
+                }
+            }
+            if (param_tid >= 0 && self->is_slice_type(param_tid))
+            {
+                let pair: ScIrPair = self->lower_slice_pair(args->get(ai))
+                vals->push(self->hold_args(pair.a, args, ai + 1))
+                vals->push(self->hold_args(pair.b, args, ai + 1))
+            }
+            else
+            {
+                let av: int = self->lower_expr(args->get(ai))
+                if (param_tid >= 0 && !self->is_aggregate_type(param_tid))
+                {
+                    av = self->coerce(av, param_tid)
+                }
+                vals->push(self->hold_args(av, args, ai + 1))
+            }
+            ai = ai + 1
+        }
+
+        if (has_sret)
+        {
+            let dest: ScIrAddr = ScIrAddr { kind: hk, base: hb, off: ho }
+            if (hk < 0)
+            {
+                dest = self->addr_frame(self.fn->new_frame_object(self->type_byte_size(ret_tid)), 0)
+            }
+            vals->set(0, self->addr_value(dest))
+        }
+
+        if (is_ext)
+        {
+            let imp_id: int = self.extern_idx->get_or(target_sym, 0)
+            let er: int = self->emit_call_inst(target_sym, ScIrCallKind.CALL_EXTERN, imp_id, vals, false)
+            if (fidx >= 0)
+            {
+                // A foreign function leaves the bits above its declared result type undefined
+                if (self->is_string_type(ret_tid))
+                {
+                    if (self.tgt.managed_strings) { return self->rt_call1("__prl_str_from_cstr", er) }
+                    return er
+                }
+                return self->coerce(er, ret_tid)
+            }
+            return er
+        }
+
+        let r: int = self->emit_call_inst(target_sym, ScIrCallKind.CALL_INTERNAL, 0 - 1, vals, returns_slice)
+        if (fidx >= 0 && !has_sret && !returns_slice)
+        {
+            // ProLang functions return values already normalized for their declared type
+            self.vnorm->set(r, sc_ir_ext_mask(self->type_ext_kind(ret_tid)))
+        }
+        if (has_sret && hk >= 0)
+        {
+            // Tells `lower_aggregate_into` the result was written straight into its destination
+            self.hint_kind = 0 - 2
+        }
+        return r
+    }
+
+    func lower_static_call(self: ScIrLower, e: ScExprNode) : int
+    {
+        let rtid: int = self->resolve_type(e.type_idx)
+        let rtn: ScTypeNode = self.prog.types->get(rtid)
+        let full_name: string = rtn.name + "__" + e.text
+        let fidx: int = self.prog->find_func(full_name)
+        if (fidx < 0)
+        {
+            self->report("undefined static method '" + rtn.name + "->" + e.text + "'")
+            return self->e_const(0)
+        }
+        let target_sym: string = self->enqueue_mono_and_mangle(fidx, rtn.type_arg, rtn.type_arg2)
+        let args: List<int> = self.prog->get_expr_list(e.list_idx)
+        return self->invoke(fidx, target_sym, 0 - 1, args, rtn.type_arg, rtn.type_arg2)
+    }
+
+    func lower_method_call(self: ScIrLower, e: ScExprNode) : int
+    {
+        let args: List<int> = self.prog->get_expr_list(e.list_idx)
+        let lhs_node: ScExprNode = self.prog.exprs->get(e.lhs)
+
+        // Non-generic static call `TypeName->method(args...)` (e.g. `ByteBuffer->new()`)
+        if (lhs_node.kind == ScExprKind.EX_IDENT && self->find_local(lhs_node.text) < 0 && self.prog->find_struct(lhs_node.text) >= 0)
+        {
+            let static_name: string = lhs_node.text + "__" + e.text
+            let sfidx: int = self.prog->find_func(static_name)
+            if (sfidx < 0)
+            {
+                self->report("undefined static method '" + lhs_node.text + "->" + e.text + "'")
+                return self->e_const(0)
+            }
+            return self->invoke(sfidx, static_name, 0 - 1, args, 0 - 1, 0 - 1)
+        }
+
+        let rtid: int = self->infer_expr_type(e.lhs)
+        let rtn: ScTypeNode = self.prog.types->get(rtid)
+        if (rtn.kind != ScTypeKind.TY_NAMED)
+        {
+            self->report("cannot call method '->" + e.text + "' on non-struct/class receiver")
+            return self->e_const(0)
+        }
+        let full_name: string = rtn.name + "__" + e.text
+        let fidx: int = self.prog->find_func(full_name)
+        if (fidx < 0)
+        {
+            self->report("undefined method '" + rtn.name + "->" + e.text + "'")
+            return self->e_const(0)
+        }
+        let target_sym: string = self->enqueue_mono_and_mangle(fidx, rtn.type_arg, rtn.type_arg2)
+        return self->invoke(fidx, target_sym, e.lhs, args, rtn.type_arg, rtn.type_arg2)
+    }
+
+    // ── Builtins ──────────────────────────────────────────────────────────────
+
+    func lower_call(self: ScIrLower, e: ScExprNode) : int
+    {
+        let args: List<int> = self.prog->get_expr_list(e.list_idx)
+        let name: string = e.text
+        let bi: int = sc_lookup_builtin(name)
+
+        if (bi != ScBuiltinKind.BI_NONE)
+        {
+            self.hint_kind = 0 - 1
+        }
+
+        // 1. print(x)
+        if (bi == ScBuiltinKind.BI_PRINT)
+        {
+            if (args->len() != 1)
+            {
+                self->report("builtin 'print' expects 1 argument, got " + string(args->len()))
+                return self->e_const(0)
+            }
+            let ak: int = self->type_kind(self->infer_expr_type(args->get(0)))
+            let pv: int = self->lower_expr(args->get(0))
+            if (self.tgt.is_mips)
+            {
+                // The MIPS runtime has no heap strings: one print helper per scalar kind
+                if (ak == ScTypeKind.TY_STRING) { return self->rt_call1("__prl_print_str", pv) }
+                if (ak == ScTypeKind.TY_BOOL) { return self->rt_call1("__prl_print_bool", pv) }
+                if (ak == ScTypeKind.TY_CHAR) { return self->rt_call1("__prl_print_char", pv) }
+                if (ak == ScTypeKind.TY_UINT32) { return self->rt_call1("__prl_print_u32", pv) }
+                return self->rt_call1("__prl_print_int", pv)
+            }
+            if (ak == ScTypeKind.TY_STRING) { return self->rt_call1("__prl_print_str", pv) }
+            if (ak == ScTypeKind.TY_BOOL) { return self->rt_call1("__prl_print_str", self->rt_call1("__prl_bool_to_str", pv)) }
+            if (ak == ScTypeKind.TY_CHAR) { return self->rt_call1("__prl_print_str", self->rt_call1("__prl_char_to_str", pv)) }
+            if (ak == ScTypeKind.TY_UINT32) { return self->rt_call1("__prl_print_str", self->rt_call1("__prl_u32_to_str", pv)) }
+            if (ak == ScTypeKind.TY_UINT64) { return self->rt_call1("__prl_print_str", self->rt_call1("__prl_u64_to_str", pv)) }
+            return self->rt_call1("__prl_print_int", pv)
+        }
+
+        // 2. string(x)
+        if (bi == ScBuiltinKind.BI_STRING)
+        {
+            if (args->len() != 1)
+            {
+                self->report("builtin 'string' expects 1 argument, got " + string(args->len()))
+                return self->e_const(0)
+            }
+            let ak: int = self->type_kind(self->infer_expr_type(args->get(0)))
+            let sv: int = self->lower_expr(args->get(0))
+            if (ak == ScTypeKind.TY_STRING) { return sv }
+            if (ak == ScTypeKind.TY_BOOL) { return self->rt_call1("__prl_bool_to_str", sv) }
+            if (ak == ScTypeKind.TY_CHAR) { return self->rt_call1("__prl_char_to_str", sv) }
+            if (ak == ScTypeKind.TY_UINT32) { return self->rt_call1("__prl_u32_to_str", sv) }
+            if (ak == ScTypeKind.TY_UINT64) { return self->rt_call1("__prl_u64_to_str", sv) }
+            return self->rt_call1("__prl_int_to_str", sv)
+        }
+
+        // 2a. string_from_chars(chars: [char]) : string — a native char is one byte, so the
+        //     slice payload is copied verbatim into a new string.
+        if (bi == ScBuiltinKind.BI_STRING_FROM_CHARS)
+        {
+            if (self.tgt.is_mips)
+            {
+                // Needs a heap string constructor the MIPS runtime does not provide
+                self->report("builtin 'string_from_chars' is not supported on the mips target")
+                return self->e_const(0)
+            }
+            if (args->len() != 1)
+            {
+                self->report("builtin 'string_from_chars' expects 1 argument, got " + string(args->len()))
+                return self->e_const(0)
+            }
+            let cty: int = self->resolve_type(self->infer_expr_type(args->get(0)))
+            let chars_ok: bool = false
+            if (cty >= 0)
+            {
+                let ctn: ScTypeNode = self.prog.types->get(cty)
+                if ((ctn.kind == ScTypeKind.TY_SLICE || ctn.kind == ScTypeKind.TY_FIXED_ARRAY) && ctn.elem_type >= 0)
+                {
+                    chars_ok = self->type_kind(ctn.elem_type) == ScTypeKind.TY_CHAR
+                }
+            }
+            if (!chars_ok)
+            {
+                self->report("builtin 'string_from_chars' expects a [char] argument, got '" + self->type_display_name(cty) + "'")
+                return self->e_const(0)
+            }
+            let cpair: ScIrPair = self->lower_slice_pair(args->get(0))
+            return self->rt_call2("__prl_str_from_bytes", cpair.a, cpair.b)
+        }
+
+        // 2b. Console and threading
+        if (bi == ScBuiltinKind.BI_CONSOLE_WRITE && args->len() == 1)
+        {
+            return self->rt_call1("__prl_console_write", self->lower_expr(args->get(0)))
+        }
+        if (bi == ScBuiltinKind.BI_CONSOLE_HIDE_CURSOR && args->len() == 0) { return self->rt_call0("__prl_console_hide_cursor") }
+        if (bi == ScBuiltinKind.BI_CONSOLE_SET_CURSOR && args->len() == 2)
+        {
+            let cx: int = self->hold(self->lower_expr(args->get(0)), args->get(1))
+            let cy: int = self->lower_expr(args->get(1))
+            return self->rt_call2("__prl_console_set_cursor", cx, cy)
+        }
+        if (bi == ScBuiltinKind.BI_CONSOLE_SET_COLOR && args->len() == 1)
+        {
+            return self->rt_call1("__prl_console_set_color", self->lower_expr(args->get(0)))
+        }
+        if (bi == ScBuiltinKind.BI_CONSOLE_RESET_COLOR && args->len() == 0) { return self->rt_call0("__prl_console_reset_color") }
+        if (bi == ScBuiltinKind.BI_CONSOLE_KEY_AVAILABLE && args->len() == 0)
+        {
+            return self->coerce(self->rt_call0("__prl_console_key_available"), self.ty_bool)
+        }
+        if (bi == ScBuiltinKind.BI_CONSOLE_READ_KEY && args->len() == 0)
+        {
+            return self->coerce(self->rt_call0("__prl_console_read_key"), self.ty_int)
+        }
+        if (bi == ScBuiltinKind.BI_THREAD_SLEEP && args->len() == 1)
+        {
+            return self->rt_call1("__prl_thread_sleep", self->lower_expr(args->get(0)))
+        }
+
+        // 2c. Memory: gc_collect, region_begin, region_end
+        if (bi == ScBuiltinKind.BI_GC_COLLECT)
+        {
+            if (args->len() != 0)
+            {
+                self->report("builtin 'gc_collect' expects 0 arguments, got " + string(args->len()))
+                return self->e_const(0)
+            }
+            return self->rt_call0("__prl_gc_collect")
+        }
+        if (bi == ScBuiltinKind.BI_REGION_BEGIN)
+        {
+            if (args->len() != 0)
+            {
+                self->report("builtin 'region_begin' expects 0 arguments, got " + string(args->len()))
+                return self->e_const(0)
+            }
+            return self->coerce(self->rt_call0("__prl_region_begin"), self.ty_int)
+        }
+        if (bi == ScBuiltinKind.BI_REGION_END)
+        {
+            if (args->len() != 1)
+            {
+                self->report("builtin 'region_end' expects 1 argument, got " + string(args->len()))
+                return self->e_const(0)
+            }
+            return self->rt_call1("__prl_region_end", self->coerce(self->lower_expr(args->get(0)), self.ty_int))
+        }
+
+        // 3. assert(cond, msg)
+        if (bi == ScBuiltinKind.BI_ASSERT && (args->len() == 1 || args->len() == 2))
+        {
+            let cond_v: int = self->lower_expr(args->get(0))
+            let msg_v: int = 0 - 1
+            if (args->len() >= 2)
+            {
+                cond_v = self->hold(cond_v, args->get(1))
+                msg_v = self->lower_expr(args->get(1))
+            }
+            else
+            {
+                msg_v = self->str_literal("assertion failed")
+            }
+            return self->rt_call2("__prl_assert", cond_v, msg_v)
+        }
+
+        // 4. slice_alloc<T>(count) : (pointer, count)
+        if (bi == ScBuiltinKind.BI_SLICE_ALLOC && args->len() == 1)
+        {
+            let etid: int = self->resolve_type(e.type_idx)
+            if (etid < 0) { etid = self.ty_int }
+            let sa_vals: List<int> = List<int>->new()
+            sa_vals->push(self->lower_expr(args->get(0)))
+            sa_vals->push(self->e_const(self->type_byte_size(etid)))
+            if (self->is_primitive_scalar_type(etid))
+            {
+                return self->rt_call("__prl_slice_alloc_atomic", sa_vals, true)
+            }
+            return self->rt_call("__prl_slice_alloc", sa_vals, true)
+        }
+
+        // 5. prolang_hash(x) and prolang_equals(a, b)
+        if (bi == ScBuiltinKind.BI_PROLANG_HASH && args->len() == 1)
+        {
+            let hty: int = self->infer_expr_type(args->get(0))
+            let hv: int = self->lower_expr(args->get(0))
+            if (self->is_string_type(hty)) { return self->rt_call1("__prl_str_hash", hv) }
+            // Integer hash: ((x ^ (x >> 16)) * 0x45D9F3B) & 0x7FFFFFFF
+            let hs: int = self->e_wide(ScIrOp.IR_SHR, hv, 0 - 1, 16, self.tgt.ptr_size)
+            let hx: int = self->e_bin(ScIrOp.IR_XOR, hv, hs)
+            let hm: int = self->e_bini(ScIrOp.IR_MUL, hx, 0x45D9F3B)
+            return self->e_bini(ScIrOp.IR_AND, hm, 0x7FFFFFFF)
+        }
+        if (bi == ScBuiltinKind.BI_PROLANG_EQUALS && args->len() == 2)
+        {
+            let qty: int = self->infer_expr_type(args->get(0))
+            let qa: int = self->hold(self->lower_expr(args->get(0)), args->get(1))
+            let qb: int = self->lower_expr(args->get(1))
+            if (self->is_string_type(qty)) { return self->rt_call2("__prl_str_eq", qa, qb) }
+            return self->e_setcc(ScIrCc.CC_EQ, qa, qb, 0)
+        }
+
+        // 6. Files: fileExists, readFile, readFileBytes, writeFileBytes
+        if (bi == ScBuiltinKind.BI_FILE_EXISTS && args->len() == 1)
+        {
+            return self->rt_call1("__prl_file_exists", self->lower_expr(args->get(0)))
+        }
+        if ((bi == ScBuiltinKind.BI_READ_FILE || bi == ScBuiltinKind.BI_READ_FILE_BYTES) && args->len() == 1)
+        {
+            let rf_vals: List<int> = List<int>->new()
+            rf_vals->push(self->lower_expr(args->get(0)))
+            return self->rt_call("__prl_read_file_bytes", rf_vals, true)
+        }
+        if (bi == ScBuiltinKind.BI_WRITE_FILE_BYTES && args->len() == 2)
+        {
+            let wpath: int = self->hold(self->lower_expr(args->get(0)), args->get(1))
+            let wpair: ScIrPair = self->lower_slice_pair(args->get(1))
+            return self->rt_call3("__prl_write_file_bytes", wpath, wpair.a, wpair.b)
+        }
+
+        // 7. Allegrex bit-manipulation intrinsics
+        if (bi >= ScBuiltinKind.BI_ALLEGREX_EXT && bi <= ScBuiltinKind.BI_ALLEGREX_MSUB && args->len() == self->intrinsic_arity(bi))
+        {
+            if (self.tgt.is_mips) { return self->lower_intrinsic_native(bi, args) }
+            return self->lower_intrinsic_generic(bi, args)
+        }
+
+        // 8. User or extern function (instantiated on demand when generic)
+        let fidx: int = self.prog->find_func(name)
+        let target_sym: string = name
+        let c1: int = 0 - 1
+        if (fidx >= 0)
+        {
+            let callee: ScFuncDecl = self.prog.funcs->get(fidx)
+            if (callee.type_param != "")
+            {
+                c1 = self->resolve_type(e.type_idx)
+                if (c1 < 0) { c1 = self.ty_int }
+                target_sym = self->enqueue_mono_and_mangle(fidx, c1, 0 - 1)
+            }
+        }
+        return self->invoke(fidx, target_sym, 0 - 1, args, c1, 0 - 1)
+    }
+
+    // ── Allegrex intrinsics ───────────────────────────────────────────────────
+
+    func intrinsic_arity(self: ScIrLower, bi: int) : int
+    {
+        if (bi == ScBuiltinKind.BI_ALLEGREX_INS) { return 4 }
+        if (bi == ScBuiltinKind.BI_ALLEGREX_EXT || bi == ScBuiltinKind.BI_ALLEGREX_MADD || bi == ScBuiltinKind.BI_ALLEGREX_MSUB) { return 3 }
+        if (bi == ScBuiltinKind.BI_ALLEGREX_ROTR || bi == ScBuiltinKind.BI_ALLEGREX_MIN || bi == ScBuiltinKind.BI_ALLEGREX_MAX) { return 2 }
+        return 1
+    }
+
+    // Targets with the Allegrex instruction set select the instruction in the backend. The
+    // first `value_count` arguments are register operands; `payload` carries the literal ones
+    // (`pos + 256 * size` for ext / ins, the amount for rotr), or -1 when there are none.
+    func emit_intrinsic_native(self: ScIrLower, bi: int, args: List<int>, value_count: int, payload: int) : int
+    {
+        let vals: List<int> = List<int>->new()
+        let i: int = 0
+        while (i < value_count)
+        {
+            vals->push(self->hold_args(self->lower_expr(args->get(i)), args, i + 1))
+            i = i + 1
+        }
+        let start: int = self.fn.args->len()
+        i = 0
+        while (i < vals->len())
+        {
+            self.fn.args->push(vals->get(i))
+            i = i + 1
+        }
+        let d: int = self->nv()
+        self.fn->emit(ScIrOp.IR_INTRIN, d, 0 - 1, payload, vals->len(), bi, start)
+        if (bi == ScBuiltinKind.BI_ALLEGREX_SEB) { self.vnorm->set(d, sc_ir_ext_mask(ScIrExt.EXT_SX8)) }
+        else if (bi == ScBuiltinKind.BI_ALLEGREX_SEH) { self.vnorm->set(d, sc_ir_ext_mask(ScIrExt.EXT_SX16)) }
+        return d
+    }
+
+    func lower_intrinsic_native(self: ScIrLower, bi: int, args: List<int>) : int
+    {
+        if (bi == ScBuiltinKind.BI_ALLEGREX_EXT || bi == ScBuiltinKind.BI_ALLEGREX_INS)
+        {
+            // The instruction encodes position and size; anything else takes the generic path
+            let value_count: int = args->len() - 2
+            let cpos: int = self->intrinsic_literal(args->get(value_count))
+            let csize: int = self->intrinsic_literal(args->get(value_count + 1))
+            let encodable: bool = false
+            if (cpos >= 0 && cpos <= 31)
+            {
+                if (csize >= 1)
+                {
+                    encodable = (cpos + csize <= 32)
+                }
+            }
+            if (!encodable)
+            {
+                return self->lower_intrinsic_generic(bi, args)
+            }
+            return self->emit_intrinsic_native(bi, args, value_count, cpos + 256 * csize)
+        }
+        if (bi == ScBuiltinKind.BI_ALLEGREX_ROTR)
+        {
+            let camt: int = self->intrinsic_literal(args->get(1))
+            if (camt >= 0)
+            {
+                return self->emit_intrinsic_native(bi, args, 1, camt & 31)
+            }
+        }
+        return self->emit_intrinsic_native(bi, args, args->len(), 0 - 1)
+    }
+
+    // `sz = min(size, 32)` in a variable, branching to `lbl_nonpositive` when `size <= 0`.
+    func intrinsic_field_size(self: ScIrLower, size_v: int, lbl_nonpositive: int) : int
+    {
+        let sz: int = self->new_raw_var()
+        self->e_mov(sz, size_v)
+        let lbl_cap: int = self.fn->new_label()
+        self->e_bri(ScIrCc.CC_LE, sz, 0, lbl_nonpositive)
+        self->e_bri(ScIrCc.CC_LE, sz, 32, lbl_cap)
+        self.fn->emit(ScIrOp.IR_CONST, sz, 0 - 1, 0 - 1, 32, 0, 0)
+        self->e_label(lbl_cap)
+        return sz
+    }
+
+    // The low `sz` bits set for a run-time `sz` in 1..32: `0xFFFFFFFF >> (32 - sz)`, a 32-bit
+    // shift by 0..31, so the same IR is right for 32- and 64-bit words.
+    func intrinsic_field_mask_value(self: ScIrLower, sz: int) : int
+    {
+        let inv: int = self->e_bin(ScIrOp.IR_SUB, self->e_const(32), sz)
+        return self->e_wide(ScIrOp.IR_SHR, self->e_const_u32(0xFFFFFFFF), inv, 0, 4)
+    }
+
+    // One step of a bit reversal: swaps adjacent groups of `shift` bits selected by `mask`.
+    func intrinsic_swap_groups(self: ScIrLower, x: int, mask: int, shift: int) : int
+    {
+        let hi: int = self->e_bini(ScIrOp.IR_AND, self->e_wide(ScIrOp.IR_SHR, x, 0 - 1, shift, 8), mask)
+        let lo: int = self->e_wide(ScIrOp.IR_SHL, self->e_bini(ScIrOp.IR_AND, x, mask), 0 - 1, shift, 8)
+        return self->e_bin(ScIrOp.IR_OR, hi, lo)
+    }
+
+    // The value of a non-negative integer literal, or -1 for any other expression.
+    func intrinsic_literal(self: ScIrLower, expr_idx: int) : int
+    {
+        let n: ScExprNode = self.prog.exprs->get(expr_idx)
+        if (n.kind != ScExprKind.EX_INT)
+        {
+            return 0 - 1
+        }
+        if (n.u32_val > 0x7FFFFFFF)
+        {
+            return 0 - 1
+        }
+        let iv: int = n.u32_val
+        return iv
+    }
+
+    // The low `size` bits set, with `size` clamped to 1..32 (callers handle `size <= 0`).
+    func intrinsic_field_mask(self: ScIrLower, size: int) : uint32
+    {
+        let all: uint32 = 0xFFFFFFFF
+        if (size >= 32)
+        {
+            return all
+        }
+        return all >> (32 - size)
+    }
+
+    // `allegrex_ext` with a literal position and size: one shift and one mask.
+    func lower_ext_const(self: ScIrLower, args: List<int>, pos: int, size: int) : int
+    {
+        let val: int = self->ext_to(self->lower_expr(args->get(0)), ScIrExt.EXT_ZX32)
+        if (size <= 0)
+        {
+            return self->e_const(0)
+        }
+        let shifted: int = val
+        if (pos > 0)
+        {
+            shifted = self->e_wide(ScIrOp.IR_SHR, val, 0 - 1, pos, 4)
+        }
+        let mask: uint32 = self->intrinsic_field_mask(size)
+        if (mask > 0x7FFFFFFF)
+        {
+            return shifted
+        }
+        let imask: int = mask
+        return self->e_bini(ScIrOp.IR_AND, shifted, imask)
+    }
+
+    // `allegrex_ins` with a literal position and size: the hole and field masks are constants.
+    func lower_ins_const(self: ScIrLower, args: List<int>, pos: int, size: int) : int
+    {
+        let dv: int = self->hold_args(self->ext_to(self->lower_expr(args->get(0)), ScIrExt.EXT_ZX32), args, 1)
+        let srcv: int = self->lower_expr(args->get(1))
+        if (size <= 0)
+        {
+            return dv
+        }
+        let all: uint32 = 0xFFFFFFFF
+        let mask: uint32 = self->intrinsic_field_mask(size)
+        let placed: uint32 = mask << pos
+        let hole: uint32 = all - placed
+        let keep: int = 0 - 1
+        if (hole > 0x7FFFFFFF)
+        {
+            keep = self->e_bin(ScIrOp.IR_AND, dv, self->e_const_u32(hole))
+            self.vnorm->set(keep, 32)
+        }
+        else
+        {
+            let ihole: int = hole
+            keep = self->e_bini(ScIrOp.IR_AND, dv, ihole)
+        }
+        let field: int = srcv
+        if (mask <= 0x7FFFFFFF)
+        {
+            let imask: int = mask
+            field = self->e_bini(ScIrOp.IR_AND, srcv, imask)
+        }
+        // A 32-bit shift discards the bits pushed past bit 31 and zero-extends the result
+        field = self->e_wide(ScIrOp.IR_SHL, field, 0 - 1, pos, 4)
+        let merged: int = self->e_bin(ScIrOp.IR_OR, keep, field)
+        self.vnorm->set(merged, 32)
+        return merged
+    }
+
+    // The same intrinsics expressed with ordinary IR for targets without Allegrex instructions.
+    func lower_intrinsic_generic(self: ScIrLower, bi: int, args: List<int>) : int
+    {
+        if (bi == ScBuiltinKind.BI_ALLEGREX_EXT)
+        {
+            let cpos: int = self->intrinsic_literal(args->get(1))
+            let csize: int = self->intrinsic_literal(args->get(2))
+            if (cpos >= 0)
+            {
+                if (csize >= 0)
+                {
+                    return self->lower_ext_const(args, cpos & 31, csize)
+                }
+            }
+            // (val >> pos) & mask(size), size clamped to 0..32
+            let val: int = self->hold_args(self->ext_to(self->lower_expr(args->get(0)), ScIrExt.EXT_ZX32), args, 1)
+            let pos: int = self->e_bini(ScIrOp.IR_AND, self->lower_expr(args->get(1)), 31)
+            let size_v: int = self->lower_expr(args->get(2))
+            let res: int = self->new_raw_var()
+            let lbl_zero: int = self.fn->new_label()
+            let lbl_done: int = self.fn->new_label()
+            let sz: int = self->intrinsic_field_size(size_v, lbl_zero)
+            let mask: int = self->intrinsic_field_mask_value(sz)
+            let shifted: int = self->e_wide(ScIrOp.IR_SHR, val, pos, 0, 4)
+            self.fn->emit(ScIrOp.IR_AND, res, shifted, mask, 0, 0, 0)
+            self->e_jmp(lbl_done)
+            self->e_label(lbl_zero)
+            self.fn->emit(ScIrOp.IR_CONST, res, 0 - 1, 0 - 1, 0, 0, 0)
+            self->e_label(lbl_done)
+            self.vnorm->set(res, 32)
+            return res
+        }
+
+        if (bi == ScBuiltinKind.BI_ALLEGREX_INS)
+        {
+            let cpos: int = self->intrinsic_literal(args->get(2))
+            let csize: int = self->intrinsic_literal(args->get(3))
+            if (cpos >= 0)
+            {
+                if (csize >= 0)
+                {
+                    return self->lower_ins_const(args, cpos & 31, csize)
+                }
+            }
+            // (dst & ~(mask << pos)) | ((src & mask) << pos), size clamped to 0..32
+            let dv: int = self->hold_args(self->ext_to(self->lower_expr(args->get(0)), ScIrExt.EXT_ZX32), args, 1)
+            let srcv: int = self->hold_args(self->lower_expr(args->get(1)), args, 2)
+            let pos: int = self->e_bini(ScIrOp.IR_AND, self->lower_expr(args->get(2)), 31)
+            let size_v: int = self->lower_expr(args->get(3))
+            let res: int = self->new_raw_var()
+            let lbl_noop: int = self.fn->new_label()
+            let lbl_done: int = self.fn->new_label()
+            let sz: int = self->intrinsic_field_size(size_v, lbl_noop)
+            let mask: int = self->intrinsic_field_mask_value(sz)
+            // 32-bit shifts drop the bits pushed past bit 31 and zero-extend the result
+            let field: int = self->e_wide(ScIrOp.IR_SHL, self->e_bin(ScIrOp.IR_AND, srcv, mask), pos, 0, 4)
+            let hole: int = self->nv()
+            self.fn->emit(ScIrOp.IR_NOT, hole, self->e_wide(ScIrOp.IR_SHL, mask, pos, 0, 4), 0 - 1, 0, 0, 0)
+            let merged: int = self->e_bin(ScIrOp.IR_OR, self->e_bin(ScIrOp.IR_AND, dv, hole), field)
+            self.fn->emit(ScIrOp.IR_EXT, res, merged, 0 - 1, 0, ScIrExt.EXT_ZX32, 0)
+            self->e_jmp(lbl_done)
+            self->e_label(lbl_noop)
+            self->e_mov(res, dv)
+            self->e_label(lbl_done)
+            self.vnorm->set(res, 32)
+            return res
+        }
+
+        if (bi == ScBuiltinKind.BI_ALLEGREX_ROTR)
+        {
+            // 32-bit shifts mask their count, so a rotation by 0 yields `v | v`
+            let rv: int = self->hold_args(self->lower_expr(args->get(0)), args, 1)
+            let rot: int = 0 - 1
+            if (self.prog.exprs->get(args->get(1)).kind == ScExprKind.EX_INT)
+            {
+                let sa: int = self.prog.exprs->get(args->get(1)).u32_val & 31
+                rot = self->e_bin(ScIrOp.IR_OR, self->e_wide(ScIrOp.IR_SHR, rv, 0 - 1, sa, 4), self->e_wide(ScIrOp.IR_SHL, rv, 0 - 1, (32 - sa) & 31, 4))
+            }
+            else
+            {
+                let amt: int = self->e_bini(ScIrOp.IR_AND, self->lower_expr(args->get(1)), 31)
+                let back: int = self->e_bin(ScIrOp.IR_SUB, self->e_const(32), amt)
+                rot = self->e_bin(ScIrOp.IR_OR, self->e_wide(ScIrOp.IR_SHR, rv, amt, 0, 4), self->e_wide(ScIrOp.IR_SHL, rv, back, 0, 4))
+            }
+            self.vnorm->set(rot, 32)
+            return rot
+        }
+
+        if (bi == ScBuiltinKind.BI_ALLEGREX_WSBW)
+        {
+            // Byte swap of the low 32 bits
+            let wv: int = self->lower_expr(args->get(0))
+            let b0: int = self->e_wide(ScIrOp.IR_SHL, wv, 0 - 1, 24, 4)
+            let b1: int = self->e_wide(ScIrOp.IR_SHL, self->e_bini(ScIrOp.IR_AND, wv, 0xFF00), 0 - 1, 8, 4)
+            let b2: int = self->e_bini(ScIrOp.IR_AND, self->e_wide(ScIrOp.IR_SHR, wv, 0 - 1, 8, 4), 0xFF00)
+            let b3: int = self->e_wide(ScIrOp.IR_SHR, wv, 0 - 1, 24, 4)
+            let swapped: int = self->e_bin(ScIrOp.IR_OR, self->e_bin(ScIrOp.IR_OR, b0, b1), self->e_bin(ScIrOp.IR_OR, b2, b3))
+            self.vnorm->set(swapped, 32)
+            return swapped
+        }
+
+        if (bi == ScBuiltinKind.BI_ALLEGREX_WSBH)
+        {
+            // Swap the bytes inside each 16-bit half
+            let hv: int = self->lower_expr(args->get(0))
+            let lo: int = self->e_wide(ScIrOp.IR_SHL, self->e_bini(ScIrOp.IR_AND, hv, 0x00FF00FF), 0 - 1, 8, 8)
+            let hi: int = self->e_wide(ScIrOp.IR_SHR, self->e_bin(ScIrOp.IR_AND, hv, self->e_const_u32(0xFF00FF00)), 0 - 1, 8, 8)
+            let halves: int = self->e_bin(ScIrOp.IR_OR, lo, hi)
+            self.vnorm->set(halves, 32)
+            return halves
+        }
+
+        if (bi == ScBuiltinKind.BI_ALLEGREX_SEB)
+        {
+            return self->ext_to(self->lower_expr(args->get(0)), ScIrExt.EXT_SX8)
+        }
+        if (bi == ScBuiltinKind.BI_ALLEGREX_SEH)
+        {
+            return self->ext_to(self->lower_expr(args->get(0)), ScIrExt.EXT_SX16)
+        }
+
+        if (bi == ScBuiltinKind.BI_ALLEGREX_MIN || bi == ScBuiltinKind.BI_ALLEGREX_MAX)
+        {
+            let ma: int = self->hold_args(self->lower_expr(args->get(0)), args, 1)
+            let mb: int = self->lower_expr(args->get(1))
+            let res: int = self->new_raw_var()
+            let lbl_keep: int = self.fn->new_label()
+            self->e_mov(res, ma)
+            if (bi == ScBuiltinKind.BI_ALLEGREX_MIN) { self->e_br(ScIrCc.CC_LE, ma, mb, lbl_keep) }
+            else { self->e_br(ScIrCc.CC_GE, ma, mb, lbl_keep) }
+            self->e_mov(res, mb)
+            self->e_label(lbl_keep)
+            return res
+        }
+
+        if (bi == ScBuiltinKind.BI_ALLEGREX_CLZ || bi == ScBuiltinKind.BI_ALLEGREX_CLO)
+        {
+            // Leading zeros of the low 32 bits (clo counts those of ~x); the backend selects the instruction
+            let cv: int = self->lower_expr(args->get(0))
+            if (bi == ScBuiltinKind.BI_ALLEGREX_CLO)
+            {
+                let inv: int = self->nv()
+                self.fn->emit(ScIrOp.IR_NOT, inv, cv, 0 - 1, 0, 0, 0)
+                cv = inv
+            }
+            cv = self->ext_to(cv, ScIrExt.EXT_ZX32)
+            let start: int = self.fn.args->len()
+            self.fn.args->push(cv)
+            let res: int = self->nv()
+            self.fn->emit(ScIrOp.IR_INTRIN, res, 0 - 1, 0 - 1, 1, ScBuiltinKind.BI_ALLEGREX_CLZ, start)
+            self.vnorm->set(res, 63)
+            return res
+        }
+
+        if (bi == ScBuiltinKind.BI_ALLEGREX_BITREV)
+        {
+            let x: int = self->ext_to(self->lower_expr(args->get(0)), ScIrExt.EXT_ZX32)
+            x = self->intrinsic_swap_groups(x, 0x55555555, 1)
+            x = self->intrinsic_swap_groups(x, 0x33333333, 2)
+            x = self->intrinsic_swap_groups(x, 0x0F0F0F0F, 4)
+            x = self->intrinsic_swap_groups(x, 0x00FF00FF, 8)
+            let rev: int = self->e_bin(ScIrOp.IR_OR, self->e_wide(ScIrOp.IR_SHR, x, 0 - 1, 16, 4), self->e_wide(ScIrOp.IR_SHL, x, 0 - 1, 16, 4))
+            self.vnorm->set(rev, 32)
+            return rev
+        }
+
+        // madd / msub: acc +/- (int)a * (int)b
+        let acc: int = self->hold_args(self->lower_expr(args->get(0)), args, 1)
+        let fa: int = self->hold_args(self->ext_to(self->lower_expr(args->get(1)), ScIrExt.EXT_SX32), args, 2)
+        let fb: int = self->ext_to(self->lower_expr(args->get(2)), ScIrExt.EXT_SX32)
+        let prod: int = self->e_bin(ScIrOp.IR_MUL, fa, fb)
+        if (bi == ScBuiltinKind.BI_ALLEGREX_MADD) { return self->e_bin(ScIrOp.IR_ADD, acc, prod) }
+        return self->e_bin(ScIrOp.IR_SUB, acc, prod)
+    }
+}

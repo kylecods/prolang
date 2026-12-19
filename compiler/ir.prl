@@ -1,0 +1,482 @@
+/*
+ * Self-hosted ProLang Compiler — Target-Independent IR (`compiler/ir.prl`).
+ *
+ * One linear, non-SSA, three-address IR over word-sized virtual registers shared by every
+ * native backend. `compiler/ir_lower.prl` produces it from the AST; `compiler/x64_backend.prl`
+ * (and the MIPS backend) consume it. See `docs/architecture/native-ir.md`.
+ *
+ * Conventions:
+ *   - A virtual register (vreg) is one machine word. `-1` means "no register".
+ *   - Arithmetic / IR_BR / IR_SETCC take `b` as a vreg, or `imm` when `b` is -1.
+ *   - Definitions precede uses in instruction order; the only backward branches are loop
+ *     back-edges. Backends rely on this for linear-scan live intervals.
+ *   - Frame objects (IR_LEA_FRAME / IR_LOADF / IR_STOREF) are addressed by object id, not vreg.
+ */
+
+import "collections/list"
+import "collections/bytebuf"
+
+enum ScIrOp
+{
+    IR_NOP = 0,
+    IR_LABEL = 1,       // aux2 = label id
+    IR_JMP = 2,         // aux2 = label id
+    IR_BR = 3,          // if (a <aux:cc> b|imm) goto aux2
+    IR_CONST = 4,       // dst = imm (aux = 0: sign-extended, aux = 1: zero-extended 32-bit)
+    IR_MOV = 5,         // dst = a
+    IR_PARAM = 6,       // dst = incoming argument slot `imm`
+    IR_LEA_FRAME = 7,   // dst = &frame[aux] + imm
+    IR_LEA_STR = 8,     // dst = address of string literal `aux` (module string table)
+    IR_LEA_DATA = 9,    // dst = &data[imm]
+    IR_ADD = 10,        // dst = a + b|imm
+    IR_SUB = 11,
+    IR_MUL = 12,
+    IR_AND = 13,
+    IR_OR = 14,
+    IR_XOR = 15,
+    IR_SHL = 16,        // aux = operand width in bytes (4 or 8); count masked to the width
+    IR_SHR = 17,        // logical
+    IR_SAR = 18,        // arithmetic
+    IR_DIVS = 19,       // aux = operand width in bytes (4 or 8)
+    IR_DIVU = 20,
+    IR_REMS = 21,
+    IR_REMU = 22,
+    IR_NEG = 23,        // dst = -a
+    IR_NOT = 24,        // dst = ~a
+    IR_EXT = 25,        // dst = extend(a), aux = ScIrExt
+    IR_SETCC = 26,      // dst = (a <aux:cc> b|imm) ? 1 : 0
+    IR_LOAD = 27,       // dst = mem[a + imm], aux = size in bytes, aux2 = 1 when sign-extending
+    IR_STORE = 28,      // mem[a + imm] = b, aux = size in bytes
+    IR_LOADF = 29,      // dst = frame[a] at offset imm, aux = size, aux2 = signed
+    IR_STOREF = 30,     // frame[a] at offset imm = b, aux = size
+    IR_COPY = 31,       // copy imm bytes from address b to address a
+    IR_ZERO = 32,       // zero imm bytes at address a
+    IR_CALL = 33,       // dst (and aux2 as second result, or -1) = call calls[aux]
+    IR_RET = 34,        // return a (and b as second result); a = -1 returns zero
+    IR_TRAP = 35,       // aux = ScIrTrap; never returns
+    IR_INTRIN = 36,     // dst = intrinsic aux (ScBuiltinKind) over the imm vregs args[aux2 ..];
+                        // b = literal operands the instruction encodes, or -1 (not a vreg)
+    IR_ASM = 37         // aux = ScIrAsm
+}
+
+enum ScIrCc
+{
+    CC_EQ = 0,
+    CC_NE = 1,
+    CC_LT = 2,
+    CC_LE = 3,
+    CC_GT = 4,
+    CC_GE = 5,
+    CC_ULT = 6,
+    CC_ULE = 7,
+    CC_UGT = 8,
+    CC_UGE = 9
+}
+
+enum ScIrExt
+{
+    EXT_SX8 = 1,
+    EXT_SX16 = 2,
+    EXT_SX32 = 3,
+    EXT_ZX8 = 4,
+    EXT_ZX16 = 5,
+    EXT_ZX32 = 6
+}
+
+enum ScIrTrap
+{
+    TRAP_BOUNDS = 1,
+    TRAP_SLICE = 2,
+    TRAP_DIV_ZERO = 3,
+    TRAP_DIV_OVERFLOW = 4,
+    TRAP_STR_INDEX = 5
+}
+
+enum ScIrAsm
+{
+    ASM_NOP = 1,
+    ASM_SYNC = 2,
+    ASM_INT3 = 3
+}
+
+enum ScIrCallKind
+{
+    CALL_INTERNAL = 0,  // a function defined in this module, or a `__prl_*` runtime helper, by name
+    CALL_EXTERN = 1     // an imported function: `import_idx` indexes ScIrModule.externs
+}
+
+struct ScIrInst
+{
+    op: int;
+    dst: int;
+    a: int;
+    b: int;
+    imm: int;
+    aux: int;
+    aux2: int;
+}
+
+struct ScIrCall
+{
+    name: string;
+    kind: int;
+    import_idx: int;
+    arg_start: int;     // index of the first argument vreg in ScIrFunc.args
+    arg_count: int;
+}
+
+struct ScIrExtern
+{
+    name: string;       // ProLang-visible function name
+    lib: string;        // `@[extern(lib = ...)]` library, or PSP module for `@[psp_import]`
+    symbol: string;     // exported symbol name
+    is_psp: bool;
+    nid: uint32;
+}
+
+class ScIrFunc
+{
+    name: string;
+    is_global: bool;
+    insts: List<ScIrInst>;
+    calls: List<ScIrCall>;
+    args: List<int>;
+    frame_sizes: List<int>;     // byte size of each frame object
+    vreg_count: int;
+    label_count: int;
+    param_slots: int;           // number of incoming argument slots
+}
+
+imp ScIrFunc
+{
+    func new(name: string, is_global: bool) : ScIrFunc
+    {
+        return ScIrFunc {
+            name: name,
+            is_global: is_global,
+            insts: List<ScIrInst>->new(),
+            calls: List<ScIrCall>->new(),
+            args: List<int>->new(),
+            frame_sizes: List<int>->new(),
+            vreg_count: 0,
+            label_count: 0,
+            param_slots: 0
+        }
+    }
+
+    func new_vreg(self: ScIrFunc) : int
+    {
+        let v: int = self.vreg_count
+        self.vreg_count = v + 1
+        return v
+    }
+
+    func new_label(self: ScIrFunc) : int
+    {
+        let l: int = self.label_count
+        self.label_count = l + 1
+        return l
+    }
+
+    // Reserves a frame object of `byte_size` bytes (rounded up to 8) and returns its id.
+    func new_frame_object(self: ScIrFunc, byte_size: int) : int
+    {
+        let sz: int = byte_size
+        if (sz < 8) { sz = 8 }
+        let rem: int = sz & 7
+        if (rem != 0) { sz = sz + (8 - rem) }
+        let id: int = self.frame_sizes->len()
+        self.frame_sizes->push(sz)
+        return id
+    }
+
+    func emit(self: ScIrFunc, op: int, dst: int, a: int, b: int, imm: int, aux: int, aux2: int)
+    {
+        self.insts->push(ScIrInst { op: op, dst: dst, a: a, b: b, imm: imm, aux: aux, aux2: aux2 })
+    }
+}
+
+class ScIrModule
+{
+    funcs: List<ScIrFunc>;
+    strings: List<string>;      // string literal table (raw source text, escapes undecoded)
+    externs: List<ScIrExtern>;
+    data_size: int;             // bytes of global data, including any reserved prefix
+    user_data_end: int;         // end offset of user globals (GC root range end)
+    has_init_globals: bool;     // module defines `__prl_init_globals`
+    main_takes_args: bool;
+    errors: List<string>;
+}
+
+imp ScIrModule
+{
+    func new() : ScIrModule
+    {
+        return ScIrModule {
+            funcs: List<ScIrFunc>->new(),
+            strings: List<string>->new(),
+            externs: List<ScIrExtern>->new(),
+            data_size: 0,
+            user_data_end: 0,
+            has_init_globals: false,
+            main_takes_args: false,
+            errors: List<string>->new()
+        }
+    }
+}
+
+// True when `op` reads `a` as a virtual register.
+func sc_ir_reads_a(op: int) : bool
+{
+    if (op == ScIrOp.IR_MOV || op == ScIrOp.IR_BR || op == ScIrOp.IR_SETCC || op == ScIrOp.IR_EXT
+        || op == ScIrOp.IR_NEG || op == ScIrOp.IR_NOT || op == ScIrOp.IR_LOAD || op == ScIrOp.IR_STORE
+        || op == ScIrOp.IR_COPY || op == ScIrOp.IR_ZERO || op == ScIrOp.IR_RET)
+    {
+        return true
+    }
+    return op >= ScIrOp.IR_ADD && op <= ScIrOp.IR_REMU
+}
+
+// True when `op` reads `b` as a virtual register (when `b` is not -1).
+func sc_ir_reads_b(op: int) : bool
+{
+    if (op == ScIrOp.IR_BR || op == ScIrOp.IR_SETCC || op == ScIrOp.IR_STORE || op == ScIrOp.IR_STOREF
+        || op == ScIrOp.IR_COPY || op == ScIrOp.IR_RET)
+    {
+        return true
+    }
+    return op >= ScIrOp.IR_ADD && op <= ScIrOp.IR_REMU
+}
+
+// ── Textual dump (`prolangc build --emit-ir`) ─────────────────────────────────
+
+func sc_ir_op_name(op: int) : string
+{
+    if (op == ScIrOp.IR_NOP) { return "nop" }
+    if (op == ScIrOp.IR_LABEL) { return "label" }
+    if (op == ScIrOp.IR_JMP) { return "jmp" }
+    if (op == ScIrOp.IR_BR) { return "br" }
+    if (op == ScIrOp.IR_CONST) { return "const" }
+    if (op == ScIrOp.IR_MOV) { return "mov" }
+    if (op == ScIrOp.IR_PARAM) { return "param" }
+    if (op == ScIrOp.IR_LEA_FRAME) { return "lea_frame" }
+    if (op == ScIrOp.IR_LEA_STR) { return "lea_str" }
+    if (op == ScIrOp.IR_LEA_DATA) { return "lea_data" }
+    if (op == ScIrOp.IR_ADD) { return "add" }
+    if (op == ScIrOp.IR_SUB) { return "sub" }
+    if (op == ScIrOp.IR_MUL) { return "mul" }
+    if (op == ScIrOp.IR_AND) { return "and" }
+    if (op == ScIrOp.IR_OR) { return "or" }
+    if (op == ScIrOp.IR_XOR) { return "xor" }
+    if (op == ScIrOp.IR_SHL) { return "shl" }
+    if (op == ScIrOp.IR_SHR) { return "shr" }
+    if (op == ScIrOp.IR_SAR) { return "sar" }
+    if (op == ScIrOp.IR_DIVS) { return "divs" }
+    if (op == ScIrOp.IR_DIVU) { return "divu" }
+    if (op == ScIrOp.IR_REMS) { return "rems" }
+    if (op == ScIrOp.IR_REMU) { return "remu" }
+    if (op == ScIrOp.IR_NEG) { return "neg" }
+    if (op == ScIrOp.IR_NOT) { return "not" }
+    if (op == ScIrOp.IR_EXT) { return "ext" }
+    if (op == ScIrOp.IR_SETCC) { return "setcc" }
+    if (op == ScIrOp.IR_LOAD) { return "load" }
+    if (op == ScIrOp.IR_STORE) { return "store" }
+    if (op == ScIrOp.IR_LOADF) { return "loadf" }
+    if (op == ScIrOp.IR_STOREF) { return "storef" }
+    if (op == ScIrOp.IR_COPY) { return "copy" }
+    if (op == ScIrOp.IR_ZERO) { return "zero" }
+    if (op == ScIrOp.IR_CALL) { return "call" }
+    if (op == ScIrOp.IR_RET) { return "ret" }
+    if (op == ScIrOp.IR_TRAP) { return "trap" }
+    if (op == ScIrOp.IR_INTRIN) { return "intrin" }
+    if (op == ScIrOp.IR_ASM) { return "asm" }
+    return "?"
+}
+
+func sc_ir_cc_name(cc: int) : string
+{
+    if (cc == ScIrCc.CC_EQ) { return "eq" }
+    if (cc == ScIrCc.CC_NE) { return "ne" }
+    if (cc == ScIrCc.CC_LT) { return "lt" }
+    if (cc == ScIrCc.CC_LE) { return "le" }
+    if (cc == ScIrCc.CC_GT) { return "gt" }
+    if (cc == ScIrCc.CC_GE) { return "ge" }
+    if (cc == ScIrCc.CC_ULT) { return "ult" }
+    if (cc == ScIrCc.CC_ULE) { return "ule" }
+    if (cc == ScIrCc.CC_UGT) { return "ugt" }
+    return "uge"
+}
+
+func sc_ir_vreg_text(v: int) : string
+{
+    if (v < 0) { return "_" }
+    return "v" + string(v)
+}
+
+func sc_ir_format_inst(fn: ScIrFunc, ins: ScIrInst) : string
+{
+    let op: int = ins.op
+    if (op == ScIrOp.IR_LABEL) { return "L" + string(ins.aux2) + ":" }
+    let s: string = "    " + sc_ir_op_name(op)
+    if (op == ScIrOp.IR_JMP) { return s + " L" + string(ins.aux2) }
+    if (op == ScIrOp.IR_BR || op == ScIrOp.IR_SETCC)
+    {
+        if (op == ScIrOp.IR_SETCC) { s = s + " " + sc_ir_vreg_text(ins.dst) + " =" }
+        s = s + " " + sc_ir_vreg_text(ins.a) + " " + sc_ir_cc_name(ins.aux) + " "
+        if (ins.b >= 0) { s = s + sc_ir_vreg_text(ins.b) }
+        else { s = s + "#" + string(ins.imm) }
+        if (op == ScIrOp.IR_BR) { s = s + " -> L" + string(ins.aux2) }
+        return s
+    }
+    if (op == ScIrOp.IR_CALL)
+    {
+        let c: ScIrCall = fn.calls->get(ins.aux)
+        s = s + " " + sc_ir_vreg_text(ins.dst)
+        if (ins.aux2 >= 0) { s = s + ", " + sc_ir_vreg_text(ins.aux2) }
+        s = s + " = " + c.name + "("
+        let i: int = 0
+        while (i < c.arg_count)
+        {
+            if (i > 0) { s = s + ", " }
+            s = s + sc_ir_vreg_text(fn.args->get(c.arg_start + i))
+            i = i + 1
+        }
+        return s + ")"
+    }
+    if (op == ScIrOp.IR_LOADF || op == ScIrOp.IR_STOREF || op == ScIrOp.IR_LEA_FRAME)
+    {
+        if (op == ScIrOp.IR_STOREF)
+        {
+            return s + " frame" + string(ins.a) + "+" + string(ins.imm) + " = " + sc_ir_vreg_text(ins.b) + " (" + string(ins.aux) + ")"
+        }
+        if (op == ScIrOp.IR_LOADF)
+        {
+            return s + " " + sc_ir_vreg_text(ins.dst) + " = frame" + string(ins.a) + "+" + string(ins.imm) + " (" + string(ins.aux) + ")"
+        }
+        return s + " " + sc_ir_vreg_text(ins.dst) + " = &frame" + string(ins.aux) + "+" + string(ins.imm)
+    }
+    if (ins.dst >= 0) { s = s + " " + sc_ir_vreg_text(ins.dst) + " =" }
+    if (ins.a >= 0) { s = s + " " + sc_ir_vreg_text(ins.a) }
+    if (ins.b >= 0) { s = s + ", " + sc_ir_vreg_text(ins.b) }
+    s = s + " #" + string(ins.imm)
+    if (ins.aux != 0 || ins.aux2 != 0) { s = s + " [" + string(ins.aux) + ", " + string(ins.aux2) + "]" }
+    return s
+}
+
+func sc_ir_dump_module(mod: ScIrModule) : List<string>
+{
+    let lines: List<string> = List<string>->new()
+    let fi: int = 0
+    while (fi < mod.funcs->len())
+    {
+        let fn: ScIrFunc = mod.funcs->get(fi)
+        lines->push("func " + fn.name + " (params " + string(fn.param_slots) + ", vregs " + string(fn.vreg_count) + ", frame objects " + string(fn.frame_sizes->len()) + ")")
+        let ii: int = 0
+        while (ii < fn.insts->len())
+        {
+            lines->push(sc_ir_format_inst(fn, fn.insts->get(ii)))
+            ii = ii + 1
+        }
+        lines->push("")
+        fi = fi + 1
+    }
+    return lines
+}
+
+// ── String literal bytes ──────────────────────────────────────────────────────
+//
+// A ProLang string is a sequence of bytes holding UTF-8, and a literal means the UTF-8 bytes of
+// its text whichever compiler stage reads it. A native stage already holds the source as bytes;
+// the Stage-0 .NET build holds UTF-16 code units and has to encode them.
+
+// True when this compiler is itself running on a host whose strings are UTF-16 code units
+// rather than UTF-8 bytes. The probe is U+00E9: one code unit there, two bytes natively.
+func sc_host_strings_are_utf16() : bool
+{
+    let probe: string = "é"
+    return probe.length() == 1
+}
+
+// Appends the UTF-8 encoding of code point `cp` (already known to be a scalar value).
+func sc_push_utf8(buf: ByteBuffer, cp: int)
+{
+    if (cp < 0x80)
+    {
+        buf->push_u8(cp)
+    }
+    else if (cp < 0x800)
+    {
+        buf->push_u8(0xC0 | (cp >> 6))
+        buf->push_u8(0x80 | (cp & 0x3F))
+    }
+    else if (cp < 0x10000)
+    {
+        buf->push_u8(0xE0 | (cp >> 12))
+        buf->push_u8(0x80 | ((cp >> 6) & 0x3F))
+        buf->push_u8(0x80 | (cp & 0x3F))
+    }
+    else
+    {
+        buf->push_u8(0xF0 | (cp >> 18))
+        buf->push_u8(0x80 | ((cp >> 12) & 0x3F))
+        buf->push_u8(0x80 | ((cp >> 6) & 0x3F))
+        buf->push_u8(0x80 | (cp & 0x3F))
+    }
+}
+
+// Appends the bytes the string literal `text` denotes: the escapes `\n`, `\r`, `\t` and `\0`
+// decoded (any other escaped character stands for itself) and everything else as UTF-8. On a
+// UTF-16 host a surrogate pair becomes its one code point and an unpaired surrogate U+FFFD.
+func sc_push_literal_bytes(buf: ByteBuffer, text: string)
+{
+    let utf16: bool = sc_host_strings_are_utf16()
+    let n: int = text.length()
+    let i: int = 0
+    while (i < n)
+    {
+        let ch: int = text.charCode(i)
+        i = i + 1
+        if (ch == '\\')
+        {
+            if (i < n)
+            {
+                ch = text.charCode(i)
+                i = i + 1
+                if (ch == 'n') { ch = '\n' }
+                else if (ch == 'r') { ch = '\r' }
+                else if (ch == 't') { ch = '\t' }
+                else if (ch == '0') { ch = '\0' }
+            }
+        }
+        if (ch < 0x80)
+        {
+            buf->push_u8(ch)
+        }
+        else if (!utf16)
+        {
+            buf->push_u8(ch & 0xFF)
+        }
+        else
+        {
+            let cp: int = ch
+            if (ch >= 0xD800 && ch <= 0xDBFF)
+            {
+                cp = 0xFFFD
+                if (i < n)
+                {
+                    let lo: int = text.charCode(i)
+                    if (lo >= 0xDC00 && lo <= 0xDFFF)
+                    {
+                        cp = 0x10000 + ((ch - 0xD800) << 10) + (lo - 0xDC00)
+                        i = i + 1
+                    }
+                }
+            }
+            else if (ch >= 0xDC00 && ch <= 0xDFFF)
+            {
+                cp = 0xFFFD
+            }
+            sc_push_utf8(buf, cp)
+        }
+    }
+}

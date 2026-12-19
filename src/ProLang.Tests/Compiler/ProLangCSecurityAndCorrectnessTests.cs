@@ -269,8 +269,8 @@ namespace ProLang.Tests.Compiler
             string expectedMipsOut = string.Join(
                 Environment.NewLine,
                 [
-                    $"compiled {mipsSrcPath}: 100 instructions (0 allegrex), 1 symbols, 0 relocs, 0 validation errors",
-                    "vm result: $v0=120 (100 steps)",
+                    $"compiled {mipsSrcPath}: 35 instructions (0 allegrex), 1 symbols, 0 relocs, 0 validation errors",
+                    "vm result: $v0=120 (35 steps)",
                 ]);
             Assert.Equal(expectedMipsOut, mipsRun.StandardOutput.Trim());
         }
@@ -601,7 +601,7 @@ namespace ProLang.Tests.Compiler
             string okSrc = Path.Combine(scratch.Path, "ok.prl");
             File.WriteAllText(okSrc, "func main() : int { return 0 }");
             string missingOut = Path.Combine(scratch.Path, "missing_dir_xyz", "out.exe");
-            RunResult buildMissing = RunExecutable(_fixture.Stage2Exe, ["build", okSrc, "--target", "x86_64", "-o", missingOut]);
+            RunResult buildMissing = RunExecutable(_fixture.Stage2Exe, ["build", okSrc, "--target", "x86_64", "--std", _fixture.StdDir, "-o", missingOut]);
             Assert.Equal(1, buildMissing.ExitCode);
             Assert.Equal($"failed to write file: {missingOut}", buildMissing.StandardError.Trim());
             Assert.False(File.Exists(missingOut));
@@ -632,12 +632,12 @@ namespace ProLang.Tests.Compiler
             string normPath = nulSrc.Replace('\\', '/');
             string expectedDiag = $"parse error: source file contains NUL byte: {normPath}";
 
-            RunResult r1 = RunExecutable(_fixture.Stage1Exe, ["build", nulSrc, "--target", "x86_64", "-o", out1]);
+            RunResult r1 = RunExecutable(_fixture.Stage1Exe, ["build", nulSrc, "--target", "x86_64", "--std", _fixture.StdDir, "-o", out1]);
             Assert.Equal(unchecked((int)0xE0434352), r1.ExitCode);
             Assert.Equal(expectedDiag, r1.StandardOutput.Trim());
             Assert.False(File.Exists(out1));
 
-            RunResult r2 = RunExecutable(_fixture.Stage2Exe, ["build", nulSrc, "--target", "x86_64", "-o", out2]);
+            RunResult r2 = RunExecutable(_fixture.Stage2Exe, ["build", nulSrc, "--target", "x86_64", "--std", _fixture.StdDir, "-o", out2]);
             Assert.Equal(1, r2.ExitCode);
             Assert.Equal(expectedDiag, r2.StandardOutput.Trim());
             Assert.Equal("prolangc build: parsing failed with 1 error(s)", r2.StandardError.Trim());
@@ -763,9 +763,9 @@ namespace ProLang.Tests.Compiler
             string exe1 = Path.Combine(scratch.Path, "pe1.exe");
             string exe2 = Path.Combine(scratch.Path, "pe2.exe");
 
-            RunResult b1 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "-o", exe1]);
+            RunResult b1 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exe1]);
             Assert.True(b1.Succeeded, b1.Describe());
-            RunResult b2 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "-o", exe2]);
+            RunResult b2 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exe2]);
             Assert.True(b2.Succeeded, b2.Describe());
 
             byte[] pe1 = File.ReadAllBytes(exe1);
@@ -853,7 +853,7 @@ namespace ProLang.Tests.Compiler
                 """);
 
             string exePath = Path.Combine(scratch.Path, "norm_dedup.exe");
-            RunResult buildOk = RunExecutable(_fixture.Stage2Exe, ["build", mainPath, "--target", "x86_64", "-o", exePath]);
+            RunResult buildOk = RunExecutable(_fixture.Stage2Exe, ["build", mainPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exePath]);
             Assert.True(buildOk.Succeeded, buildOk.Describe());
             RunResult runOk = RunExecutable(exePath, []);
             Assert.Equal(42, runOk.ExitCode);
@@ -865,9 +865,117 @@ namespace ProLang.Tests.Compiler
                 func main() : int { return 0 }
                 """);
             string expectedMissing = $"parse error: import file not found: {Path.Combine(scratch.Path, "nope_mod.prl").Replace('\\', '/')}";
-            RunResult buildBad = RunExecutable(_fixture.Stage2Exe, ["build", missingMain, "--target", "x86_64", "-o", Path.Combine(scratch.Path, "bad.exe")]);
+            RunResult buildBad = RunExecutable(_fixture.Stage2Exe, ["build", missingMain, "--target", "x86_64", "--std", _fixture.StdDir, "-o", Path.Combine(scratch.Path, "bad.exe")]);
             Assert.Equal(1, buildBad.ExitCode);
             Assert.Equal(expectedMissing, buildBad.StandardOutput.Trim());
+        }
+
+        [Fact]
+        public void Ir_MipsGlobalsAndSixtyFourBitIntegers_AreRejectedWithExactErrors()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("ir_mips_rejections");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_global", """
+                global counter: int = 0
+
+                func main() : int
+                {
+                    return counter
+                }
+                """, "codegen error: global variables are not supported on the mips target");
+
+            // Two 64-bit declarations, one diagnostic: the target is reported once, not per use.
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_wide", """
+                func main() : int
+                {
+                    let big: uint64 = 5
+                    let other: int64 = 6
+                    return 1
+                }
+                """, "codegen error: 64-bit integer types are not supported on a 32-bit target");
+        }
+
+        [Fact]
+        public void Ir_MipsRuntimeTraps_StopTheVmWithExactErrors()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("ir_mips_traps");
+
+            string divPath = Path.Combine(scratch.Path, "trap_div.prl");
+            File.WriteAllText(divPath, """
+                func divide(a: int, b: int) : int
+                {
+                    return a / b
+                }
+
+                func main() : int
+                {
+                    return divide(10, 0)
+                }
+                """);
+            RunResult divRun = RunExecutable(_fixture.Stage2Exe, ["build", divPath, "--target", "mips", "--run"]);
+            Assert.Equal(1, divRun.ExitCode);
+            Assert.Equal("prolangc run: VM error: division by zero", divRun.StandardError.Trim());
+
+            string indexPath = Path.Combine(scratch.Path, "trap_index.prl");
+            File.WriteAllText(indexPath, """
+                func pick(i: int) : int
+                {
+                    let xs: [int; 4] = [1, 2, 3, 4]
+                    return xs[i]
+                }
+
+                func main() : int
+                {
+                    return pick(4)
+                }
+                """);
+            RunResult indexRun = RunExecutable(_fixture.Stage2Exe, ["build", indexPath, "--target", "mips", "--run"]);
+            Assert.Equal(1, indexRun.ExitCode);
+            Assert.Equal("prolangc run: VM error: index out of bounds", indexRun.StandardError.Trim());
+        }
+
+        [Fact]
+        public void Ir_NonLiteralAllegrexExtAndIns_ComputeTheSameFieldsOnMipsAndX64()
+        {
+            // pos and size arrive as parameters, so neither backend can use the literal-operand
+            // instruction form and both go through the shared shift-and-mask lowering.
+            const string Source = """
+                func field(v: uint32, pos: int, size: int) : uint32
+                {
+                    return allegrex_ext(v, pos, size)
+                }
+
+                func put(v: uint32, bits: uint32, pos: int, size: int) : uint32
+                {
+                    return allegrex_ins(v, bits, pos, size)
+                }
+
+                func main() : int
+                {
+                    let a: uint32 = field(0xABCD1234, 8, 8)
+                    let b: uint32 = field(0xABCD1234, 0, 32)
+                    let c: uint32 = put(0xFFFFFFFF, 0, 4, 8)
+                    let ok: int = 0
+                    if (a == 0x12) { ok = ok + 1 }
+                    if (b == 0xABCD1234) { ok = ok + 10 }
+                    if (c == 0xFFFFF00F) { ok = ok + 100 }
+                    return ok
+                }
+                """;
+            using ScratchDirectory scratch = ScratchDirectory.Create("ir_ext_ins_dynamic");
+
+            string mipsPath = Path.Combine(scratch.Path, "ext_ins_mips.prl");
+            File.WriteAllText(mipsPath, Source);
+            RunResult mipsRun = RunExecutable(_fixture.Stage2Exe, ["build", mipsPath, "--target", "mips", "--run"]);
+            Assert.True(mipsRun.Succeeded, mipsRun.Describe());
+            string[] mipsLines = mipsRun.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim().Split('\n');
+            Assert.Equal(2, mipsLines.Length);
+            Assert.Matches(new Regex(@"^vm result: \$v0=111 \(\d+ steps\)$"), mipsLines[1]);
+
+            string exePath = CompileNative(scratch.Path, "ext_ins_x64", Source);
+            RunResult x64Run = RunExecutable(exePath, []);
+            Assert.Equal(111, x64Run.ExitCode);
+            Assert.Equal(string.Empty, x64Run.StandardError);
         }
 
         [Fact]
@@ -1222,58 +1330,15 @@ namespace ProLang.Tests.Compiler
         {
             using ScratchDirectory scratch = ScratchDirectory.Create("part_c_chkstk");
 
-            string srcPath = Path.Combine(scratch.Path, "chkstk_4096.prl");
-            string exePath = Path.Combine(scratch.Path, "chkstk_4096.exe");
-            File.WriteAllText(srcPath, """
-                func probe4096() : int
-                {
-                    let buf: [uint8; 4024] = [0; 4024]
-                    buf[0] = 17
-                    return buf[0]
-                }
+            // probe() keeps one callee-saved register (8 bytes) below the array, so a 4088-byte
+            // array makes the frame exactly one page and a 4072-byte array stops 16 bytes short.
+            (int probed4096, int unprobed4096) = BuildAndCountFramePrologues(scratch.Path, "chkstk_4096", 4088, 4096);
+            Assert.Equal(1, probed4096);
+            Assert.Equal(0, unprobed4096);
 
-                func small_fn() : int
-                {
-                    let x: int = 25
-                    return x
-                }
-
-                func main() : int
-                {
-                    return probe4096() + small_fn()
-                }
-                """);
-
-            RunResult build = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exePath, "--disasm"]);
-            Assert.True(build.Succeeded, build.Describe());
-
-            string[] lines = build.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
-            int exact4096Prologues = 0;
-            int smallNoProbePrologues = 0;
-            for (int i = 0; i < lines.Length - 3; i++)
-            {
-                if (lines[i].EndsWith("  push rbp", StringComparison.Ordinal)
-                    && lines[i + 1].EndsWith("  mov rbp, rsp", StringComparison.Ordinal))
-                {
-                    if (lines[i + 2].EndsWith("  mov rax, 4096", StringComparison.Ordinal)
-                        && lines[i + 3].Contains("  call 0x", StringComparison.Ordinal))
-                    {
-                        exact4096Prologues++;
-                    }
-                    else if (lines[i + 2].EndsWith("  sub rsp, 48", StringComparison.Ordinal)
-                        && lines[i + 3].EndsWith("  nop", StringComparison.Ordinal))
-                    {
-                        smallNoProbePrologues++;
-                    }
-                }
-            }
-
-            Assert.Equal(1, exact4096Prologues);
-            Assert.Equal(2, smallNoProbePrologues);
-
-            RunResult run = RunExecutable(exePath, []);
-            Assert.Equal(42, run.ExitCode);
-            Assert.Equal(string.Empty, run.StandardError);
+            (int probed4080, int unprobed4080) = BuildAndCountFramePrologues(scratch.Path, "chkstk_4080", 4072, 4080);
+            Assert.Equal(0, probed4080);
+            Assert.Equal(1, unprobed4080);
         }
 
         [Fact]
@@ -1520,6 +1585,74 @@ namespace ProLang.Tests.Compiler
                 """;
             AssertBuildRejectedExactSingleLine(scratch.Path, "unk_x64_field", fieldUnknown, "codegen error: unknown type 'Widget'");
             AssertMipsBuildRejectedExactSingleLine(scratch.Path, "unk_mips_field", fieldUnknown, "codegen error: unknown type 'Widget'");
+        }
+
+        [Fact]
+        public void RawString_MatchesReferenceOnLfAndCrLfSources_AndStage1EqualsStage2()
+        {
+            // The literal below is written with explicit line breaks so the same program can be
+            // saved with LF and with CRLF endings: both must mean the same text.
+            string[] lines =
+            [
+                "import \"io\"",
+                "",
+                "func main()",
+                "{",
+                "    let text: string = \"\"\"",
+                "        one \"two\" \\n C:\\dir\\",
+                "          indented",
+                "",
+                "        last",
+                "        \"\"\"",
+                "    print(text.length())",
+                "    print(text)",
+                "    let empty: string = \"\"\"",
+                "        \"\"\"",
+                "    print(empty.length())",
+                "    print(\"\"\"",
+                "        argument",
+                "        \"\"\" + \"!\")",
+                "}",
+                "",
+            ];
+            string expected = string.Join("\n", "37", "one \"two\" \\n C:\\dir\\", "  indented", "", "last", "0", "argument!");
+
+            using ScratchDirectory scratch = ScratchDirectory.Create("raw_string");
+            foreach ((string name, string newline) in new[] { ("raw_lf", "\n"), ("raw_crlf", "\r\n") })
+            {
+                string source = string.Join(newline, lines);
+
+                string refOut = CompileAndRunReference(scratch.Path, name + "_ref", source, []);
+                Assert.Equal(expected, refOut.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+
+                string srcPath = Path.Combine(scratch.Path, name + ".prl");
+                File.WriteAllText(srcPath, source);
+                string stage1Out = Path.Combine(scratch.Path, name + "_s1.exe");
+                string stage2Out = Path.Combine(scratch.Path, name + "_s2.exe");
+                RunResult build1 = RunExecutable(_fixture.Stage1Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", stage1Out]);
+                Assert.True(build1.Succeeded, build1.Describe());
+                RunResult build2 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", stage2Out]);
+                Assert.True(build2.Succeeded, build2.Describe());
+                Assert.Equal(File.ReadAllBytes(stage2Out), File.ReadAllBytes(stage1Out));
+
+                RunResult run = RunExecutable(stage2Out, []);
+                Assert.True(run.Succeeded, run.Describe());
+                Assert.Equal(expected, run.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+            }
+        }
+
+        [Fact]
+        public void RawString_UnterminatedAndMisindented_RejectedWithExactErrorInBothStages()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("raw_string_errors");
+
+            AssertBuildRejectedBothStagesExactSingleLine(scratch.Path, "raw_unterminated",
+                "global text: string = \"\"\"\n    never closed\n",
+                "parse error: line 1: unterminated raw string literal: '\"\"\"' has no closing '\"\"\"' at the start of a later line");
+
+            AssertBuildRejectedBothStagesExactSingleLine(scratch.Path, "raw_misindented",
+                "func main()\n{\n    let text: string = \"\"\"\n        ok\n      short\n        \"\"\"\n}\n",
+                "parse error: line 5: raw string line does not start with the whitespace before the closing '\"\"\"'");
         }
 
         [Fact]
@@ -2061,6 +2194,106 @@ namespace ProLang.Tests.Compiler
         }
 
         [Fact]
+        public void Runtime_ImportedExplicitlyAndFirst_IsUsableAndLeavesProgramGlobalsAsGcRoots()
+        {
+            // The program imports the runtime before it declares its own global. The loader still
+            // places the runtime's globals last, so `kept` is scanned as a root and the string it
+            // alone refers to survives the collections the churn forces.
+            const string source = """
+                import "io"
+                import "memory"
+                import "runtime/string"
+
+                global kept: string = ""
+
+                func main()
+                {
+                    kept = "kept " + string(12345)
+                    let i: int = 0
+                    let total: int = 0
+                    while (i < 200000)
+                    {
+                        let junk: string = "junk " + string(i)
+                        total = total + junk.length()
+                        i = i + 1
+                    }
+                    gc_collect()
+                    print(string(__prl_str_hash("hello" as uint64)))
+                    print(string(__prl_str_index_of("hello" as uint64, "llo" as uint64)))
+                    print(kept + " after " + string(total))
+                }
+                """;
+
+            using ScratchDirectory scratch = ScratchDirectory.Create("runtime_import");
+            string exePath = CompileNative(scratch.Path, "runtime_import", source);
+            RunResult run = RunExecutable(exePath, []);
+            Assert.True(run.Succeeded, run.Describe());
+            Assert.Equal(
+                string.Join("\n", "1335831723", "2", "kept 12345 after 2088890"),
+                run.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+        }
+
+        [Fact]
+        public void Runtime_StandardLibrary_IsRequiredForExecutablesAndFoundBesideTheCompiler()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("runtime_std_lookup");
+            string toolDir = Path.Combine(scratch.Path, "tool");
+            string workDir = Path.Combine(scratch.Path, "work");
+            Directory.CreateDirectory(toolDir);
+            Directory.CreateDirectory(workDir);
+            string compiler = Path.Combine(toolDir, "prolangc.exe");
+            File.Copy(_fixture.Stage2Exe, compiler);
+
+            string srcPath = Path.Combine(workDir, "hello.prl");
+            File.WriteAllText(srcPath, """
+                import "io"
+
+                func main()
+                {
+                    print("hello " + string(42))
+                }
+                """);
+            string exePath = Path.Combine(workDir, "hello.exe");
+
+            // No std beside the compiler, the working directory or the source: an executable cannot be built.
+            RunResult missing = RunExecutable(compiler, ["build", srcPath, "--target", "x86_64", "-o", exePath]);
+            Assert.Equal(1, missing.ExitCode);
+            Assert.Equal(
+                "parse error: standard library not found: the runtime modules 'runtime/gc' and 'runtime/string' are not in 'std' (pass --std <dir>)",
+                missing.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+            Assert.Equal("prolangc build: parsing failed with 1 error(s)", missing.StandardError.Trim());
+            Assert.False(File.Exists(exePath));
+
+            // An object file carries no runtime, so it needs no standard library.
+            string libPath = Path.Combine(workDir, "lib.prl");
+            File.WriteAllText(libPath, """
+                func add(a: int, b: int) : int
+                {
+                    return a + b
+                }
+                """);
+            string objPath = Path.Combine(workDir, "lib.obj");
+            RunResult objBuild = RunExecutable(compiler, ["build", libPath, "--target", "x86_64", "-o", objPath]);
+            Assert.True(objBuild.Succeeded, objBuild.Describe());
+            Assert.True(File.Exists(objPath));
+
+            // With std/ shipped beside the compiler, the same command finds it without --std.
+            string shippedStd = Path.Combine(toolDir, "std");
+            foreach (string file in Directory.EnumerateFiles(_fixture.StdDir, "*.prl", SearchOption.AllDirectories))
+            {
+                string target = Path.Combine(shippedStd, Path.GetRelativePath(_fixture.StdDir, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(file, target);
+            }
+
+            RunResult found = RunExecutable(compiler, ["build", srcPath, "--target", "x86_64", "-o", exePath]);
+            Assert.True(found.Succeeded, found.Describe());
+            RunResult run = RunExecutable(exePath, []);
+            Assert.True(run.Succeeded, run.Describe());
+            Assert.Equal("hello 42", run.StandardOutput.Trim());
+        }
+
+        [Fact]
         public void PrintBuiltin_WorksAcrossMipsVmX64PeCharCoffElfAndChecksArity()
         {
             using ScratchDirectory scratch = ScratchDirectory.Create("print_all_targets");
@@ -2198,6 +2431,60 @@ namespace ProLang.Tests.Compiler
             Assert.Matches(
                 new Regex($"^compiled {Regex.Escape(srcPath)}: \\d+ x86_64 instructions \\(\\d+ bytes\\), \\d+ symbols, \\d+ imports, 0 validation errors$"),
                 lines[1]);
+        }
+
+        private (int Probed, int Unprobed) BuildAndCountFramePrologues(string scratchDir, string name, int arrayBytes, int frameBytes)
+        {
+            string srcPath = Path.Combine(scratchDir, name + ".prl");
+            string exePath = Path.Combine(scratchDir, name + ".exe");
+            File.WriteAllText(srcPath, $$"""
+                func probe() : int
+                {
+                    let buf: [uint8; {{arrayBytes}}] = [0; {{arrayBytes}}]
+                    buf[0] = 17
+                    return buf[0]
+                }
+
+                func small_fn() : int
+                {
+                    let x: int = 25
+                    return x
+                }
+
+                func main() : int
+                {
+                    return probe() + small_fn()
+                }
+                """);
+
+            RunResult build = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exePath, "--disasm"]);
+            Assert.True(build.Succeeded, build.Describe());
+
+            string[] lines = build.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            int probed = 0;
+            int unprobed = 0;
+            for (int i = 0; i < lines.Length - 3; i++)
+            {
+                if (lines[i].EndsWith("  push rbp", StringComparison.Ordinal)
+                    && lines[i + 1].EndsWith("  mov rbp, rsp", StringComparison.Ordinal))
+                {
+                    if (lines[i + 2].EndsWith($"  mov rax, {frameBytes}", StringComparison.Ordinal)
+                        && lines[i + 3].Contains("  call 0x", StringComparison.Ordinal))
+                    {
+                        probed++;
+                    }
+                    else if (lines[i + 2].EndsWith($"  sub rsp, {frameBytes}", StringComparison.Ordinal))
+                    {
+                        unprobed++;
+                    }
+                }
+            }
+
+            RunResult run = RunExecutable(exePath, []);
+            Assert.Equal(42, run.ExitCode);
+            Assert.Equal(string.Empty, run.StandardError);
+
+            return (probed, unprobed);
         }
 
         private static byte[] BuildCraftedCoff64(uint rawPtr, uint rawSize)
