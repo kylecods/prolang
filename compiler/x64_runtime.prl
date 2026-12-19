@@ -7,10 +7,10 @@
  *   - _start (records stack/globals root bounds, parses Win32 command line, calls `main`)
  *   - Allocator, conservative GC & scoped regions live in ProLang inside `compiler/x64_gc.prl`
  *     (leaving only the tiny register-spill trampoline `__prl_gc_collect` in assembly)
+ *   - String equality, concatenation, substring, hashing, indexing and the `string(x)`
+ *     conversions live in ProLang inside `compiler/x64_rtlib.prl`
  *   - __prl_slice_alloc, __prl_slice_alloc_atomic, __prl_chkstk, __prl_fail*, __prl_str_alloc, __prl_memcpy
- *   - __prl_strlen (O(1) header load), __prl_cstr_len, __prl_str_from_cstr
- *   - __prl_str_eq, __prl_str_concat, __prl_str_charcode, __prl_str_substring, __prl_str_hash
- *   - __prl_int_to_str, __prl_u32_to_str, __prl_u64_to_str, __prl_bool_to_str, __prl_char_to_str
+ *   - __prl_strlen (O(1) header load), __prl_cstr_len, __prl_str_from_cstr, __prl_str_from_bytes
  *   - __prl_write_stdout, __prl_write_stderr, __prl_print_str, __prl_print_int, __prl_assert
  *   - __prl_file_exists, __prl_read_file_bytes, __prl_write_file_bytes, __prl_parse_argv
  */
@@ -200,14 +200,11 @@ struct ScX64RtIds
     imp_peek_console_input: int;
     imp_read_console_input: int;
     globals_end_off: int;
-    rdata_true_off: int;
-    rdata_false_off: int;
     rdata_nl_off: int;
     rdata_empty_off: int;
     rdata_oob_off: int;
     rdata_slice_oob_off: int;
     rdata_str_oob_off: int;
-    rdata_sub_oob_off: int;
     rdata_alloc_fail_off: int;
     rdata_div_zero_off: int;
     rdata_div_ovf_off: int;
@@ -490,6 +487,7 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     // Pseudocode:
     //   func __prl_bounds_fail()  { __prl_fail("index out of bounds") }
     //   func __prl_slice_fail()   { __prl_fail("slice bounds out of range") }
+    //   func __prl_str_index_fail() { __prl_fail("string index out of bounds") }
     //   func __prl_div_zero()     { __prl_fail("division by zero") }
     //   func __prl_div_overflow() { __prl_fail("arithmetic overflow") }
     let f_bf: int = sc_rt_begin_fn(out, "__prl_bounds_fail")
@@ -503,6 +501,12 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_end_fn(out, "__prl_slice_fail", f_sf, false)
 
     // 2g. __prl_div_zero() & __prl_div_overflow()
+    // The inline `s.charCode(i)` / `s.charAt(i)` check lands here
+    let f_sif: int = sc_rt_begin_fn(out, "__prl_str_index_fail")
+    sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_str_oob_off)
+    sc_rt_jmp_func(out, "__prl_fail")
+    sc_rt_end_fn(out, "__prl_str_index_fail", f_sif, false)
+
     let f_dz: int = sc_rt_begin_fn(out, "__prl_div_zero")
     sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_div_zero_off)
     sc_rt_jmp_func(out, "__prl_fail")
@@ -647,6 +651,37 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_ret(code)
     sc_rt_end_fn(out, "__prl_str_from_cstr", f_sfc, false)
 
+    // 3e. __prl_str_from_bytes(rcx = src bytes, rdx = byte count) : rax = new headered managed string
+    // Backs `string_from_chars(chars: [char])` — a native char is one byte, so the slice's payload
+    // is the string's payload. __prl_str_alloc fails on a negative count and always leaves the
+    // trailing NUL zeroed (bump pages are OS-zeroed and free-list reuse zeroes strictly).
+    //
+    // Pseudocode:
+    //   func __prl_str_from_bytes(src: *uint8, len: int64) : string
+    //   {
+    //       let dst = __prl_str_alloc(len)
+    //       __prl_memcpy(dst, src, len)
+    //       return dst
+    //   }
+    let f_sfb: int = sc_rt_begin_fn(out, "__prl_str_from_bytes")
+    x64_push(code, X64Reg.RBP)
+    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
+    x64_sub_ri32(code, X64Reg.RSP, 64)                // 3 locals [-8..-24] + 32 shadow, 16-aligned
+    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)   // src
+    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX)  // len
+    x64_mov_rr(code, X64Reg.RCX, X64Reg.RDX)
+    sc_rt_call(out, "__prl_str_alloc")
+    x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.RAX)  // dst
+    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
+    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
+    x64_mov_rm64(code, X64Reg.R8, X64Reg.RBP, -16)
+    sc_rt_call(out, "__prl_memcpy")
+    x64_mov_rm64(code, X64Reg.RAX, X64Reg.RBP, -24)
+    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
+    x64_pop(code, X64Reg.RBP)
+    x64_ret(code)
+    sc_rt_end_fn(out, "__prl_str_from_bytes", f_sfb, false)
+
     // 4. __prl_strlen(rcx = managed s) : rax = O(1) byte length from header (0 if NULL)
     //
     // Pseudocode:
@@ -660,339 +695,6 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     sc_rt_bind_lbl(out, labels, lbl_sl_done)
     x64_ret(code)
     sc_rt_end_fn(out, "__prl_strlen", f_sl, false)
-
-    // 5. __prl_str_eq(rcx = a, rdx = b) : rax = 1 if equal else 0 (O(1) length check + 8B compare loop)
-    //
-    // Pseudocode:
-    //   func __prl_str_eq(a: string, b: string) : bool
-    //   {
-    //       if (a == b) { return true }
-    //       if (a == null || b == null) { return false }
-    //       let n = *(int64*)(a - 8); if (n != *(int64*)(b - 8)) { return false }
-    //       while (n >= 8) { if (*(uint64*)a != *(uint64*)b) { return false }; a += 8; b += 8; n -= 8 }
-    //       while (n > 0)  { if (*a != *b) { return false }; a += 1; b += 1; n -= 1 }
-    //       return true
-    //   }
-    let f_eq: int = sc_rt_begin_fn(out, "__prl_str_eq")
-    let lbl_eq_true: int = sc_rt_new_lbl(labels)
-    let lbl_eq_false: int = sc_rt_new_lbl(labels)
-    let lbl_eq_loop8: int = sc_rt_new_lbl(labels)
-    let lbl_eq_loop1: int = sc_rt_new_lbl(labels)
-    x64_cmp_rr(code, X64Reg.RCX, X64Reg.RDX)
-    sc_rt_jcc(out, X64Cc.E, lbl_eq_true)
-    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
-    sc_rt_jcc(out, X64Cc.E, lbl_eq_false)
-    x64_test_rr(code, X64Reg.RDX, X64Reg.RDX)
-    sc_rt_jcc(out, X64Cc.E, lbl_eq_false)
-    sc_emit_str_load_len(code, X64Reg.R8, X64Reg.RCX)
-    sc_emit_str_load_len(code, X64Reg.R9, X64Reg.RDX)
-    x64_cmp_rr(code, X64Reg.R8, X64Reg.R9)
-    sc_rt_jcc(out, X64Cc.NE, lbl_eq_false)
-    sc_rt_bind_lbl(out, labels, lbl_eq_loop8)
-    x64_cmp_ri32(code, X64Reg.R8, 8)
-    sc_rt_jcc(out, X64Cc.L, lbl_eq_loop1)
-    x64_mov_rm64(code, X64Reg.R10, X64Reg.RCX, 0)
-    x64_mov_rm64(code, X64Reg.R11, X64Reg.RDX, 0)
-    x64_cmp_rr(code, X64Reg.R10, X64Reg.R11)
-    sc_rt_jcc(out, X64Cc.NE, lbl_eq_false)
-    x64_add_ri32(code, X64Reg.RCX, 8)
-    x64_add_ri32(code, X64Reg.RDX, 8)
-    x64_sub_ri32(code, X64Reg.R8, 8)
-    sc_rt_jmp(out, lbl_eq_loop8)
-    sc_rt_bind_lbl(out, labels, lbl_eq_loop1)
-    x64_cmp_ri32(code, X64Reg.R8, 0)
-    sc_rt_jcc(out, X64Cc.LE, lbl_eq_true)
-    x64_movzx_rm8(code, X64Reg.R10, X64Reg.RCX, 0)
-    x64_movzx_rm8(code, X64Reg.R11, X64Reg.RDX, 0)
-    x64_cmp_rr(code, X64Reg.R10, X64Reg.R11)
-    sc_rt_jcc(out, X64Cc.NE, lbl_eq_false)
-    x64_add_ri32(code, X64Reg.RCX, 1)
-    x64_add_ri32(code, X64Reg.RDX, 1)
-    x64_sub_ri32(code, X64Reg.R8, 1)
-    sc_rt_jmp(out, lbl_eq_loop1)
-    sc_rt_bind_lbl(out, labels, lbl_eq_true)
-    x64_mov_ri32(code, X64Reg.RAX, 1)
-    x64_ret(code)
-    sc_rt_bind_lbl(out, labels, lbl_eq_false)
-    x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
-    x64_ret(code)
-    sc_rt_end_fn(out, "__prl_str_eq", f_eq, false)
-
-    // 6. __prl_str_concat(rcx = a, rdx = b) : rax = new managed heap string (O(len_a + len_b))
-    //
-    // Pseudocode:
-    //   func __prl_str_concat(a: string, b: string) : string
-    //   {
-    //       let la = __prl_strlen(a); let lb = __prl_strlen(b)
-    //       let buf = __prl_str_alloc(la + lb)
-    //       __prl_memcpy(buf, a, la); __prl_memcpy(buf + la, b, lb)
-    //       return buf
-    //   }
-    let f_cat: int = sc_rt_begin_fn(out, "__prl_str_concat")
-    x64_push(code, X64Reg.RBP)
-    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 80) // 5 locals [-8..-40] + 32 shadow
-    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
-    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX)
-    sc_rt_call(out, "__prl_strlen")
-    x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.RAX) // len_a
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -16)
-    sc_rt_call(out, "__prl_strlen")
-    x64_mov_mr64(code, X64Reg.RBP, -32, X64Reg.RAX) // len_b
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -24)
-    x64_add_rr(code, X64Reg.RCX, X64Reg.RAX)
-    sc_rt_call(out, "__prl_str_alloc")
-    x64_mov_mr64(code, X64Reg.RBP, -40, X64Reg.RAX) // buf
-    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
-    x64_mov_rm64(code, X64Reg.R8, X64Reg.RBP, -24)
-    sc_rt_call(out, "__prl_memcpy")
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -40)
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.RBP, -24)
-    x64_add_rr(code, X64Reg.RCX, X64Reg.RAX)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -16)
-    x64_mov_rm64(code, X64Reg.R8, X64Reg.RBP, -32)
-    sc_rt_call(out, "__prl_memcpy")
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.RBP, -40)
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
-    x64_ret(code)
-    sc_rt_end_fn(out, "__prl_str_concat", f_cat, false)
-
-    // 7. __prl_str_charcode(rcx = s, rdx = index) : rax = byte value (O(1) bounds-checked, leaf fast path)
-    //
-    // Pseudocode:
-    //   func __prl_str_charcode(s: string, index: uint64) : int
-    //   {
-    //       if (s == null || index >= *(uint64*)(s - 8)) { __prl_fail("string index out of bounds") }
-    //       return s[index]
-    //   }
-    let f_cc: int = sc_rt_begin_fn(out, "__prl_str_charcode")
-    let lbl_cc_fail: int = sc_rt_new_lbl(labels)
-    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
-    sc_rt_jcc(out, X64Cc.E, lbl_cc_fail)
-    sc_emit_str_load_len(code, X64Reg.RAX, X64Reg.RCX)
-    x64_cmp_rr(code, X64Reg.RDX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.AE, lbl_cc_fail)
-    x64_add_rr(code, X64Reg.RCX, X64Reg.RDX)
-    x64_movzx_rm8(code, X64Reg.RAX, X64Reg.RCX, 0)
-    x64_ret(code)
-    sc_rt_bind_lbl(out, labels, lbl_cc_fail)
-    sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_str_oob_off)
-    sc_rt_jmp_func(out, "__prl_fail")
-    sc_rt_end_fn(out, "__prl_str_charcode", f_cc, false)
-
-    // 8. __prl_str_substring(rcx = s, rdx = start, r8 = end) : rax = new managed string (O(1) bounds check)
-    //
-    // Pseudocode:
-    //   func __prl_str_substring(s: string, start: uint64, end: uint64) : string
-    //   {
-    //       let slen = s == null ? 0 : *(uint64*)(s - 8)
-    //       if (end > slen || start > end) { __prl_fail("substring bounds out of range") }
-    //       let out = __prl_str_alloc(end - start)
-    //       __prl_memcpy(out, s + start, end - start)
-    //       return out
-    //   }
-    let f_sub: int = sc_rt_begin_fn(out, "__prl_str_substring")
-    x64_push(code, X64Reg.RBP)
-    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 64)
-    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)  // s
-    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.RDX) // start
-    x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.R8)  // end
-    x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX)
-    let lbl_sub_gotlen: int = sc_rt_new_lbl(labels)
-    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
-    sc_rt_jcc(out, X64Cc.E, lbl_sub_gotlen)
-    sc_emit_str_load_len(code, X64Reg.RAX, X64Reg.RCX)
-    sc_rt_bind_lbl(out, labels, lbl_sub_gotlen)
-    let lbl_sub_fail: int = sc_rt_new_lbl(labels)
-    x64_cmp_rr(code, X64Reg.R8, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.A, lbl_sub_fail)
-    x64_cmp_rr(code, X64Reg.RDX, X64Reg.R8)
-    sc_rt_jcc(out, X64Cc.A, lbl_sub_fail)
-    x64_add_rr(code, X64Reg.RCX, X64Reg.RDX)        // src = s + start
-    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
-    x64_sub_rr(code, X64Reg.R8, X64Reg.RDX)         // len = end - start
-    x64_mov_mr64(code, X64Reg.RBP, -16, X64Reg.R8)
-    x64_mov_rr(code, X64Reg.RCX, X64Reg.R8)
-    sc_rt_call(out, "__prl_str_alloc")
-    x64_mov_mr64(code, X64Reg.RBP, -24, X64Reg.RAX)
-    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -8)
-    x64_mov_rm64(code, X64Reg.R8, X64Reg.RBP, -16)
-    sc_rt_call(out, "__prl_memcpy")
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.RBP, -24)
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
-    x64_ret(code)
-    sc_rt_bind_lbl(out, labels, lbl_sub_fail)
-    sc_rt_lea_rdata(out, X64Reg.RCX, rt.rdata_sub_oob_off)
-    sc_rt_call(out, "__prl_fail")
-    x64_int3(code)
-    sc_rt_end_fn(out, "__prl_str_substring", f_sub, false)
-
-    // 9. __prl_str_hash(rcx = s) : rax = 31-bit non-negative FNV-1a hash (length-driven)
-    //
-    // Pseudocode:
-    //   func __prl_str_hash(s: string) : int
-    //   {
-    //       let h: uint64 = 0x811C9DC5
-    //       if (s != null) { for i in 0..*(int64*)(s - 8) { h = (h ^ s[i]) * 0x01000193 } }
-    //       return h & 0x7FFFFFFF
-    //   }
-    let f_sh: int = sc_rt_begin_fn(out, "__prl_str_hash")
-    let fnv_init: uint64 = sc_u32_to_u64(0x811C9DC5)
-    let fnv_prime: uint64 = 0x01000193
-    x64_mov_ri64(code, X64Reg.RAX, fnv_init)
-    x64_mov_ri64(code, X64Reg.R8, fnv_prime)
-    let lbl_sh_done: int = sc_rt_new_lbl(labels)
-    let lbl_sh_loop: int = sc_rt_new_lbl(labels)
-    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
-    sc_rt_jcc(out, X64Cc.E, lbl_sh_done)
-    sc_emit_str_load_len(code, X64Reg.R9, X64Reg.RCX)
-    sc_rt_bind_lbl(out, labels, lbl_sh_loop)
-    x64_cmp_ri32(code, X64Reg.R9, 0)
-    sc_rt_jcc(out, X64Cc.LE, lbl_sh_done)
-    x64_movzx_rm8(code, X64Reg.RDX, X64Reg.RCX, 0)
-    x64_xor_rr(code, X64Reg.RAX, X64Reg.RDX)
-    x64_imul_rr(code, X64Reg.RAX, X64Reg.R8)
-    x64_add_ri32(code, X64Reg.RCX, 1)
-    x64_sub_ri32(code, X64Reg.R9, 1)
-    sc_rt_jmp(out, lbl_sh_loop)
-    sc_rt_bind_lbl(out, labels, lbl_sh_done)
-    x64_and_ri32(code, X64Reg.RAX, 0x7FFFFFFF)
-    x64_ret(code)
-    sc_rt_end_fn(out, "__prl_str_hash", f_sh, false)
-
-    // 10. __prl_int_to_str(rcx = signed 64-bit integer) : rax = heap string
-    //
-    // Pseudocode:
-    //   func __prl_int_to_str(v: int64) : string
-    //   {
-    //       let neg = v < 0; let u: uint64 = neg ? -v : v
-    //       // Format digits right-to-left into a 32-byte stack buffer, prepend '-' if neg,
-    //       // allocate exact-length managed string via __prl_str_alloc and memcpy.
-    //   }
-    let f_i2s: int = sc_rt_begin_fn(out, "__prl_int_to_str")
-    x64_push(code, X64Reg.RBP)
-    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 96) // buf [rbp-32..-1], locals [-40,-48,-56] + shadow
-    x64_lea_disp(code, X64Reg.R8, X64Reg.RBP, 0) // cursor starts at rbp (writes backwards)
-    x64_mov_ri32(code, X64Reg.R9, 0)
-    x64_mov_rr(code, X64Reg.RAX, X64Reg.RCX)
-    x64_cmp_ri32(code, X64Reg.RAX, 0)
-    let lbl_i2s_nn: int = sc_rt_new_lbl(labels)
-    sc_rt_jcc(out, X64Cc.GE, lbl_i2s_nn)
-    x64_mov_ri32(code, X64Reg.R9, 1)
-    x64_neg64(code, X64Reg.RAX)
-    sc_rt_bind_lbl(out, labels, lbl_i2s_nn)
-    x64_mov_ri32(code, X64Reg.R10, 10)
-    let lbl_i2s_dig: int = sc_rt_new_lbl(labels)
-    sc_rt_bind_lbl(out, labels, lbl_i2s_dig)
-    x64_xor_rr(code, X64Reg.RDX, X64Reg.RDX)
-    x64_div64(code, X64Reg.R10)
-    x64_add_ri32(code, X64Reg.RDX, 48)
-    x64_sub_ri32(code, X64Reg.R8, 1)
-    x64_mov_mr8(code, X64Reg.R8, 0, X64Reg.RDX)
-    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.NE, lbl_i2s_dig)
-    let lbl_i2s_nm: int = sc_rt_new_lbl(labels)
-    x64_test_rr(code, X64Reg.R9, X64Reg.R9)
-    sc_rt_jcc(out, X64Cc.E, lbl_i2s_nm)
-    x64_sub_ri32(code, X64Reg.R8, 1)
-    x64_mov_ri32(code, X64Reg.RAX, 45)
-    x64_mov_mr8(code, X64Reg.R8, 0, X64Reg.RAX)
-    sc_rt_bind_lbl(out, labels, lbl_i2s_nm)
-    // len = rbp - r8
-    x64_mov_mr64(code, X64Reg.RBP, -40, X64Reg.R8)
-    x64_mov_rr(code, X64Reg.RDX, X64Reg.RBP)
-    x64_sub_rr(code, X64Reg.RDX, X64Reg.R8)
-    x64_mov_mr64(code, X64Reg.RBP, -48, X64Reg.RDX)
-    x64_mov_rr(code, X64Reg.RCX, X64Reg.RDX)
-    sc_rt_call(out, "__prl_str_alloc")
-    x64_mov_mr64(code, X64Reg.RBP, -56, X64Reg.RAX)
-    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -40)
-    x64_mov_rm64(code, X64Reg.R8, X64Reg.RBP, -48)
-    sc_rt_call(out, "__prl_memcpy")
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.RBP, -56)
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
-    x64_ret(code)
-    sc_rt_end_fn(out, "__prl_int_to_str", f_i2s, false)
-
-    // 11. __prl_u32_to_str(rcx = uint32) : rax = heap string
-    //
-    // Pseudocode:
-    //   func __prl_u32_to_str(v: uint32) : string { return __prl_u64_to_str(v & 0xFFFFFFFF) }
-    let f_u2s: int = sc_rt_begin_fn(out, "__prl_u32_to_str")
-    let u32_m: uint64 = sc_u32_to_u64(0xFFFFFFFF)
-    x64_mov_ri64(code, X64Reg.RAX, u32_m)
-    x64_and_rr(code, X64Reg.RCX, X64Reg.RAX)
-    x64_push(code, X64Reg.RBP)
-    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 32)
-    sc_rt_call(out, "__prl_u64_to_str")
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
-    x64_ret(code)
-    sc_rt_end_fn(out, "__prl_u32_to_str", f_u2s, false)
-
-    // 11b. __prl_u64_to_str(rcx = unsigned 64-bit integer) : rax = heap string
-    //
-    // Pseudocode:
-    //   func __prl_u64_to_str(u: uint64) : string
-    //   {
-    //       // Repeatedly divide by 10 into stack buffer right-to-left, then __prl_str_alloc + memcpy.
-    //   }
-    let f_u64s: int = sc_rt_begin_fn(out, "__prl_u64_to_str")
-    x64_push(code, X64Reg.RBP)
-    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 96)
-    x64_lea_disp(code, X64Reg.R8, X64Reg.RBP, 0)
-    x64_mov_rr(code, X64Reg.RAX, X64Reg.RCX)
-    x64_mov_ri32(code, X64Reg.R10, 10)
-    let lbl_u64s_dig: int = sc_rt_new_lbl(labels)
-    sc_rt_bind_lbl(out, labels, lbl_u64s_dig)
-    x64_xor_rr(code, X64Reg.RDX, X64Reg.RDX)
-    x64_div64(code, X64Reg.R10)
-    x64_add_ri32(code, X64Reg.RDX, 48)
-    x64_sub_ri32(code, X64Reg.R8, 1)
-    x64_mov_mr8(code, X64Reg.R8, 0, X64Reg.RDX)
-    x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
-    sc_rt_jcc(out, X64Cc.NE, lbl_u64s_dig)
-    x64_mov_mr64(code, X64Reg.RBP, -40, X64Reg.R8)
-    x64_mov_rr(code, X64Reg.RDX, X64Reg.RBP)
-    x64_sub_rr(code, X64Reg.RDX, X64Reg.R8)
-    x64_mov_mr64(code, X64Reg.RBP, -48, X64Reg.RDX)
-    x64_mov_rr(code, X64Reg.RCX, X64Reg.RDX)
-    sc_rt_call(out, "__prl_str_alloc")
-    x64_mov_mr64(code, X64Reg.RBP, -56, X64Reg.RAX)
-    x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
-    x64_mov_rm64(code, X64Reg.RDX, X64Reg.RBP, -40)
-    x64_mov_rm64(code, X64Reg.R8, X64Reg.RBP, -48)
-    sc_rt_call(out, "__prl_memcpy")
-    x64_mov_rm64(code, X64Reg.RAX, X64Reg.RBP, -56)
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
-    x64_ret(code)
-    sc_rt_end_fn(out, "__prl_u64_to_str", f_u64s, false)
-
-    // 12. __prl_bool_to_str(rcx = bool) : rax = "True" or "False"
-    //
-    // Pseudocode:
-    //   func __prl_bool_to_str(b: bool) : string { return b ? "True" : "False" }
-    let f_b2s: int = sc_rt_begin_fn(out, "__prl_bool_to_str")
-    let lbl_b_false: int = sc_rt_new_lbl(labels)
-    x64_test_rr(code, X64Reg.RCX, X64Reg.RCX)
-    sc_rt_jcc(out, X64Cc.E, lbl_b_false)
-    sc_rt_lea_rdata(out, X64Reg.RAX, rt.rdata_true_off)
-    x64_ret(code)
-    sc_rt_bind_lbl(out, labels, lbl_b_false)
-    sc_rt_lea_rdata(out, X64Reg.RAX, rt.rdata_false_off)
-    x64_ret(code)
-    sc_rt_end_fn(out, "__prl_bool_to_str", f_b2s, false)
 
     // 13. __prl_write_handle(rcx = std_handle_id (-11 or -12), rdx = ptr, r8 = len)
     //
@@ -1666,24 +1368,6 @@ func sc_x64_emit_win64_runtime(out: ScX64Output, labels: List<int>, rt: ScX64RtI
     x64_pop(code, X64Reg.RBP)
     x64_ret(code)
     sc_rt_end_fn(out, "__prl_parse_argv", f_av, false)
-
-    // 22. __prl_char_to_str(rcx = char byte) : rax = 1-char managed heap string
-    //
-    // Pseudocode:
-    //   func __prl_char_to_str(ch: uint8) : string { let s = __prl_str_alloc(1); s[0] = ch; return s }
-    let f_c2s: int = sc_rt_begin_fn(out, "__prl_char_to_str")
-    x64_push(code, X64Reg.RBP)
-    x64_mov_rr(code, X64Reg.RBP, X64Reg.RSP)
-    x64_sub_ri32(code, X64Reg.RSP, 48)
-    x64_mov_mr64(code, X64Reg.RBP, -8, X64Reg.RCX)
-    x64_mov_ri32(code, X64Reg.RCX, 1)
-    sc_rt_call(out, "__prl_str_alloc")
-    x64_mov_rm64(code, X64Reg.RCX, X64Reg.RBP, -8)
-    x64_mov_mr8(code, X64Reg.RAX, 0, X64Reg.RCX)
-    x64_mov_rr(code, X64Reg.RSP, X64Reg.RBP)
-    x64_pop(code, X64Reg.RBP)
-    x64_ret(code)
-    sc_rt_end_fn(out, "__prl_char_to_str", f_c2s, false)
 
     // 23. __prl_console_write(rcx = cstr) — writes string to stdout WITHOUT trailing newline
     //

@@ -164,6 +164,13 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
         return x64_make_inst(pc, (pos + 8) - start, X64OpKind.MOV_RI64, (op - 0xB8) | (rex_b << 3), 0, 0, 0, imm64, 0, 0)
     }
 
+    // mov r32, imm32 (B8+rd imm32, zero-extending)
+    if (op >= 0xB8 && op <= 0xBF && rex_w == 0 && pos + 4 <= bytes.len)
+    {
+        let imm32: int = x64_read_i32(bytes, pos)
+        return x64_make_inst(pc, (pos + 4) - start, X64OpKind.MOV_RI32Z, (op - 0xB8) | (rex_b << 3), 0, 0, 0, imm32, 0, 0)
+    }
+
     // jmp rel32 / call rel32
     if (op == 0xE9 && pos + 4 <= bytes.len)
     {
@@ -277,6 +284,16 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
                 return x64_make_inst(pc, mem.next_off - start, kind, reg, 0, mem.base, mem.disp, 0, 0, 0)
             }
         }
+        // movzx r32, r8/r16 (0F B6 / 0F B7, register form)
+        if ((op2 == 0xB6 || op2 == 0xB7) && pos < bytes.len && ((bytes[pos] >> 6) & 3) == 3)
+        {
+            let modrm: int = bytes[pos]
+            let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
+            let src: int = (modrm & 7) | (rex_b << 3)
+            let kind: int = X64OpKind.MOVZX_BR
+            if (op2 == 0xB7) { kind = X64OpKind.MOVZX_WR }
+            return x64_make_inst(pc, (pos + 1) - start, kind, dst, src, 0, 0, 0, 0, 0)
+        }
         // movzx r32, byte/word [mem] (0F B6 / 0F B7)
         if ((op2 == 0xB6 || op2 == 0xB7) && pos < bytes.len)
         {
@@ -316,8 +333,10 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
         let imm: int = x64_read_i32(bytes, pos + 1)
         let kind: int = X64OpKind.UNKNOWN
         if (subop == 0) { kind = X64OpKind.ADD_RI }
+        else if (subop == 1) { kind = X64OpKind.OR_RI }
         else if (subop == 4) { kind = X64OpKind.AND_RI }
         else if (subop == 5) { kind = X64OpKind.SUB_RI }
+        else if (subop == 6) { kind = X64OpKind.XOR_RI }
         else if (subop == 7) { kind = X64OpKind.CMP_RI }
         if (kind != X64OpKind.UNKNOWN)
         {
@@ -332,8 +351,10 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
         let imm: int = allegrex_seb(bytes[pos + 1])
         let kind: int = X64OpKind.UNKNOWN
         if (subop == 0) { kind = X64OpKind.ADD_RI }
+        else if (subop == 1) { kind = X64OpKind.OR_RI }
         else if (subop == 4) { kind = X64OpKind.AND_RI }
         else if (subop == 5) { kind = X64OpKind.SUB_RI }
+        else if (subop == 6) { kind = X64OpKind.XOR_RI }
         else if (subop == 7) { kind = X64OpKind.CMP_RI }
         if (kind != X64OpKind.UNKNOWN)
         {
@@ -348,8 +369,16 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
         let imm8: int = bytes[pos + 1]
         let kind: int = X64OpKind.UNKNOWN
         if (subop == 1) { kind = X64OpKind.ROR32_I }
-        else if (subop == 4) { kind = X64OpKind.SHL_I }
-        else if (subop == 5) { kind = X64OpKind.SHR_I }
+        else if (subop == 4)
+        {
+            if (rex_w != 0) { kind = X64OpKind.SHL_I }
+            else { kind = X64OpKind.SHL32_I }
+        }
+        else if (subop == 5)
+        {
+            if (rex_w != 0) { kind = X64OpKind.SHR_I }
+            else { kind = X64OpKind.SHR32_I }
+        }
         else if (subop == 7) { kind = X64OpKind.SAR_I }
         if (kind != X64OpKind.UNKNOWN)
         {
@@ -386,9 +415,11 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
         let subop: int = (modrm >> 3) & 7
         if (subop == 2) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.NOT64, rm_f, 0, 0, 0, 0, 0, 0) }
         if (subop == 3) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.NEG64, rm_f, 0, 0, 0, 0, 0, 0) }
-        if (subop == 6 && rex_w != 0)
+        if (subop == 6)
         {
-            return x64_make_inst(pc, (pos + 1) - start, X64OpKind.DIV64, rm_f, 0, 0, 0, 0, 0, 0)
+            let dkind: int = X64OpKind.DIV32
+            if (rex_w != 0) { dkind = X64OpKind.DIV64 }
+            return x64_make_inst(pc, (pos + 1) - start, dkind, rm_f, 0, 0, 0, 0, 0, 0)
         }
         if (subop == 7)
         {
@@ -415,7 +446,12 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
     // Register-register ALU & MOV (mod == 3)
     if (m == 3)
     {
-        if (op == 0x89) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.MOV_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
+        if (op == 0x89)
+        {
+            let mkind: int = X64OpKind.MOV_RR32
+            if (rex_w != 0) { mkind = X64OpKind.MOV_RR }
+            return x64_make_inst(pc, (pos + 1) - start, mkind, rm_f, reg_f, 0, 0, 0, 0, 0)
+        }
         if (op == 0x01) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.ADD_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
         if (op == 0x29) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.SUB_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
         if (op == 0x21) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.AND_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
@@ -485,6 +521,10 @@ func x64_format_inst(inst: X64Inst) : string
     if (k == X64OpKind.POP)    { return "pop " + x64_reg64_name(inst.dst) }
 
     if (k == X64OpKind.MOV_RR)   { return "mov " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
+    if (k == X64OpKind.MOV_RR32) { return "mov " + x64_reg32_name(inst.dst) + ", " + x64_reg32_name(inst.src) }
+    if (k == X64OpKind.MOV_RI32Z) { return "mov " + x64_reg32_name(inst.dst) + ", " + string(inst.imm) }
+    if (k == X64OpKind.MOVZX_BR) { return "movzx " + x64_reg32_name(inst.dst) + ", " + x64_reg8_name(inst.src) }
+    if (k == X64OpKind.MOVZX_WR) { return "movzx " + x64_reg32_name(inst.dst) + ", " + x64_reg16_name(inst.src) }
     if (k == X64OpKind.MOV_RI64) { return "mov " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
     if (k == X64OpKind.MOV_RI32) { return "mov " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
     if (k == X64OpKind.MOV_RM64) { return "mov " + x64_reg64_name(inst.dst) + ", qword ptr " + x64_format_mem(inst.base, inst.disp) }
@@ -512,6 +552,11 @@ func x64_format_inst(inst: X64Inst) : string
     if (k == X64OpKind.IDIV64)  { return "idiv " + x64_reg64_name(inst.dst) }
     if (k == X64OpKind.IDIV32)  { return "idiv " + x64_reg32_name(inst.dst) }
     if (k == X64OpKind.DIV64)   { return "div " + x64_reg64_name(inst.dst) }
+    if (k == X64OpKind.DIV32)   { return "div " + x64_reg32_name(inst.dst) }
+    if (k == X64OpKind.OR_RI)   { return "or " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
+    if (k == X64OpKind.XOR_RI)  { return "xor " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
+    if (k == X64OpKind.SHL32_I) { return "shl " + x64_reg32_name(inst.dst) + ", " + string(inst.imm) }
+    if (k == X64OpKind.SHR32_I) { return "shr " + x64_reg32_name(inst.dst) + ", " + string(inst.imm) }
     if (k == X64OpKind.NEG64)   { return "neg " + x64_reg64_name(inst.dst) }
     if (k == X64OpKind.NOT64)   { return "not " + x64_reg64_name(inst.dst) }
     if (k == X64OpKind.AND_RR)  { return "and " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }

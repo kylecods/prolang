@@ -47,6 +47,7 @@ namespace ProLang.CodeGen.ZeroPsp
             BuiltInFunctions.ReadFile,
             BuiltInFunctions.ReadFileBytes,
             BuiltInFunctions.ReadInput,
+            BuiltInFunctions.StringFromChars,
             BuiltInFunctions.WriteFile,
         }.ToFrozenSet();
 

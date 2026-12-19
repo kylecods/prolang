@@ -337,6 +337,20 @@ namespace ProLang.Symbols
                 "program if `index` is outside the string.",
         };
 
+        public static readonly FunctionSymbol StringFromChars = new("string_from_chars",
+            [new ParameterSymbol("chars", new SliceTypeSymbol(TypeSymbol.Char, isMutable: false), 0)],
+            TypeSymbol.String)
+        {
+            Documentation =
+                "A new string holding a copy of `chars`, in order.\n\n" +
+                "The inverse of `charAt()`: for every `i`, `string_from_chars(cs).charAt(i) == cs[i]`. " +
+                "One allocation and one copy, so text assembled in a `mut [char]` buffer becomes a " +
+                "string in O(n), where repeated `+` costs O(n²). A `mut [char]`, a `[char; N]` or a " +
+                "sub-slice `buf[0..n]` can be passed directly. An empty slice gives `\"\"`.\n\n" +
+                "Implemented on .NET, native x86-64 and `--emit-c`. Not available on the ZeroPsp or " +
+                "MIPS targets, which report an error rather than emitting an unresolved call.",
+        };
+
         public static readonly FunctionSymbol StringIndexOf = new("indexOf",
             ImmutableArray.Create(
                 new ParameterSymbol("str", TypeSymbol.String, 0),

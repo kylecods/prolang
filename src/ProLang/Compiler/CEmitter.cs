@@ -971,6 +971,13 @@ namespace ProLang.Compiler
                 EmitExpression(args[1]); _sb.Append(")");
                 return;
             }
+            if (ReferenceEquals(fn, BuiltInFunctions.StringFromChars))
+            {
+                _sb.Append("prl_string_from_chars(");
+                EmitExpression(args[0]);
+                _sb.Append(")");
+                return;
+            }
 
             // Console/thread built-ins
             if (ReferenceEquals(fn, BuiltInFunctions.ConsoleWrite)) { _sb.Append("prl_console_write("); EmitExpression(args[0]); _sb.Append(")"); return; }

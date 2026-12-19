@@ -1,0 +1,411 @@
+/*
+ * Self-hosted ProLang Compiler — Linear-Scan Register Allocation over the IR (`compiler/ir_regalloc.prl`).
+ *
+ * Target-independent: a backend describes its machine as two register pools and gets back one
+ * location (register or frame slot) for the whole life of every virtual register.
+ *
+ *   - `temp_pool`   registers a call destroys; they hold values that do not live across a call.
+ *   - `callee_pool` registers a call preserves; they hold everything else. `reg_used` reports
+ *                   which of them a function touched, so its prologue saves only those.
+ *
+ * Registers the backend uses as instruction-selection scratch or for argument passing belong
+ * to neither pool. Because of that, argument setup and parameter homing need no parallel moves.
+ *
+ * Live intervals are [first occurrence, last occurrence], extended to the end of every loop the
+ * value is live into. The IR guarantees that definitions precede uses in instruction order and
+ * that every backward branch is a loop back-edge, which makes this exact enough for linear scan.
+ * When registers run out, the value with the lower loop-weighted use count goes to the frame.
+ */
+
+import "collections/list"
+import "ir.prl"
+
+func sc_ir_fill(list: List<int>, count: int, val: int)
+{
+    list->clear()
+    let i: int = 0
+    while (i < count)
+    {
+        list->push(val)
+        i = i + 1
+    }
+}
+
+class ScIrRegAlloc
+{
+    temp_pool: List<int>;               // registers for values that do not cross a call
+    callee_pool: List<int>;             // callee-saved registers, in order of preference
+    reg_count: int;                     // number of machine register ids
+    reg_saved: List<int>;               // per register: 1 when it is in `callee_pool`
+    v_start: List<int>;
+    v_end: List<int>;
+    v_weight: List<int>;                // loop-weighted number of occurrences
+    v_uses: List<int>;                  // number of reads (0 = dead definition)
+    v_reg: List<int>;                   // register of each virtual register, or -1
+    v_slot: List<int>;                  // frame slot of each virtual register, or -1
+    reg_owner: List<int>;
+    reg_used: List<int>;                // per register: 1 when a callee-saved register was taken
+    slot_busy: List<int>;               // per spill slot: end of the last interval stored in it
+    calls_before: List<int>;            // per position: number of calls at earlier positions
+}
+
+imp ScIrRegAlloc
+{
+    func new(temp_pool: List<int>, callee_pool: List<int>, reg_count: int) : ScIrRegAlloc
+    {
+        let saved: List<int> = List<int>->new()
+        sc_ir_fill(saved, reg_count, 0)
+        let i: int = 0
+        while (i < callee_pool->len())
+        {
+            saved->set(callee_pool->get(i), 1)
+            i = i + 1
+        }
+        return ScIrRegAlloc {
+            temp_pool: temp_pool,
+            callee_pool: callee_pool,
+            reg_count: reg_count,
+            reg_saved: saved,
+            v_start: List<int>->new(),
+            v_end: List<int>->new(),
+            v_weight: List<int>->new(),
+            v_uses: List<int>->new(),
+            v_reg: List<int>->new(),
+            v_slot: List<int>->new(),
+            reg_owner: List<int>->new(),
+            reg_used: List<int>->new(),
+            slot_busy: List<int>->new(),
+            calls_before: List<int>->new()
+        }
+    }
+
+    // Assigns a location to every virtual register of `fn`.
+    func run(self: ScIrRegAlloc, fn: ScIrFunc)
+    {
+        self->analyze(fn)
+        self->allocate(fn)
+    }
+
+    // Number of 1-word spill slots the function needs.
+    func slot_count(self: ScIrRegAlloc) : int
+    {
+        return self.slot_busy->len()
+    }
+
+    func touch_use(self: ScIrRegAlloc, v: int, p: int, w: int)
+    {
+        if (v < 0)
+        {
+            return
+        }
+        if (self.v_start->get(v) < 0) { self.v_start->set(v, p) }
+        self.v_end->set(v, p)
+        self.v_weight->set(v, self.v_weight->get(v) + w)
+        self.v_uses->set(v, self.v_uses->get(v) + 1)
+    }
+
+    func touch_def(self: ScIrRegAlloc, v: int, p: int, w: int)
+    {
+        if (v < 0)
+        {
+            return
+        }
+        if (self.v_start->get(v) < 0) { self.v_start->set(v, p) }
+        self.v_end->set(v, p)
+        self.v_weight->set(v, self.v_weight->get(v) + w)
+    }
+
+    // Computes [first occurrence, last occurrence] for every virtual register, extended to the
+    // end of each loop the value is live into. Definitions precede uses in instruction order and
+    // every backward branch is a loop back-edge, so this is exact enough for linear scan.
+    func analyze(self: ScIrRegAlloc, fn: ScIrFunc)
+    {
+        let n: int = fn.insts->len()
+        let vc: int = fn.vreg_count
+        sc_ir_fill(self.v_start, vc, 0 - 1)
+        sc_ir_fill(self.v_end, vc, 0 - 1)
+        sc_ir_fill(self.v_weight, vc, 0)
+        sc_ir_fill(self.v_uses, vc, 0)
+        sc_ir_fill(self.v_reg, vc, 0 - 1)
+        sc_ir_fill(self.v_slot, vc, 0 - 1)
+        self.calls_before->clear()
+
+        let label_pos: List<int> = List<int>->new()
+        let loop_end: List<int> = List<int>->new()
+        sc_ir_fill(label_pos, fn.label_count, 0 - 1)
+        sc_ir_fill(loop_end, fn.label_count, 0 - 1)
+        let back_i: List<int> = List<int>->new()
+        let back_j: List<int> = List<int>->new()
+
+        // 1. Label positions, back-edges, call counts
+        let call_count: int = 0
+        let p: int = 0
+        while (p < n)
+        {
+            let ins: ScIrInst = fn.insts->get(p)
+            self.calls_before->push(call_count)
+            if (ins.op == ScIrOp.IR_CALL) { call_count = call_count + 1 }
+            else if (ins.op == ScIrOp.IR_LABEL) { label_pos->set(ins.aux2, p) }
+            else if (ins.op == ScIrOp.IR_JMP || ins.op == ScIrOp.IR_BR)
+            {
+                let target: int = label_pos->get(ins.aux2)
+                if (target >= 0)
+                {
+                    back_i->push(target)
+                    back_j->push(p)
+                    loop_end->set(ins.aux2, p)
+                }
+            }
+            p = p + 1
+        }
+        self.calls_before->push(call_count)
+
+        // 2. Loop depth per position
+        let depth_delta: List<int> = List<int>->new()
+        sc_ir_fill(depth_delta, n + 1, 0)
+        let li: int = 0
+        while (li < fn.label_count)
+        {
+            let le: int = loop_end->get(li)
+            if (le >= 0)
+            {
+                let lp: int = label_pos->get(li)
+                depth_delta->set(lp, depth_delta->get(lp) + 1)
+                depth_delta->set(le + 1, depth_delta->get(le + 1) - 1)
+            }
+            li = li + 1
+        }
+
+        // 3. Occurrences
+        let depth: int = 0
+        p = 0
+        while (p < n)
+        {
+            depth = depth + depth_delta->get(p)
+            let w: int = 1
+            if (depth == 1) { w = 8 }
+            else if (depth == 2) { w = 64 }
+            else if (depth >= 3) { w = 512 }
+            let ins: ScIrInst = fn.insts->get(p)
+            let op: int = ins.op
+            if (op == ScIrOp.IR_CALL)
+            {
+                let c: ScIrCall = fn.calls->get(ins.aux)
+                let k: int = 0
+                while (k < c.arg_count)
+                {
+                    self->touch_use(fn.args->get(c.arg_start + k), p, w)
+                    k = k + 1
+                }
+                self->touch_def(ins.dst, p, w)
+                self->touch_def(ins.aux2, p, w)
+            }
+            else if (op == ScIrOp.IR_INTRIN)
+            {
+                let k: int = 0
+                while (k < ins.imm)
+                {
+                    self->touch_use(fn.args->get(ins.aux2 + k), p, w)
+                    k = k + 1
+                }
+                self->touch_def(ins.dst, p, w)
+            }
+            else
+            {
+                if (sc_ir_reads_a(op)) { self->touch_use(ins.a, p, w) }
+                if (sc_ir_reads_b(op)) { self->touch_use(ins.b, p, w) }
+                self->touch_def(ins.dst, p, w)
+            }
+            p = p + 1
+        }
+
+        // 4. A value defined before a loop and used inside it stays live to the loop's end.
+        //    Back-edges are visited by increasing end, so extensions cascade outward.
+        let bi: int = 0
+        while (bi < back_i->len())
+        {
+            let head: int = back_i->get(bi)
+            let tail: int = back_j->get(bi)
+            let v: int = 0
+            while (v < vc)
+            {
+                let s: int = self.v_start->get(v)
+                if (s >= 0 && s < head)
+                {
+                    let e: int = self.v_end->get(v)
+                    if (e >= head && e < tail) { self.v_end->set(v, tail) }
+                }
+                v = v + 1
+            }
+            bi = bi + 1
+        }
+    }
+
+    func is_callee_saved(self: ScIrRegAlloc, r: int) : bool
+    {
+        return self.reg_saved->get(r) != 0
+    }
+
+    func reg_free_at(self: ScIrRegAlloc, r: int, p: int) : bool
+    {
+        let o: int = self.reg_owner->get(r)
+        if (o < 0) { return true }
+        return self.v_end->get(o) <= p
+    }
+
+    func take_reg(self: ScIrRegAlloc, r: int, v: int)
+    {
+        self.reg_owner->set(r, v)
+        self.v_reg->set(v, r)
+        if (self->is_callee_saved(r)) { self.reg_used->set(r, 1) }
+    }
+
+    func assign_slot(self: ScIrRegAlloc, v: int)
+    {
+        let s: int = self.v_start->get(v)
+        let k: int = 0
+        while (k < self.slot_busy->len())
+        {
+            if (self.slot_busy->get(k) < s)
+            {
+                self.slot_busy->set(k, self.v_end->get(v))
+                self.v_slot->set(v, k)
+                return
+            }
+            k = k + 1
+        }
+        self.v_slot->set(v, self.slot_busy->len())
+        self.slot_busy->push(self.v_end->get(v))
+    }
+
+    // Considers evicting the owner of `r` for a new interval; returns the lighter of the two.
+    func lighter_owner(self: ScIrRegAlloc, r: int, best: int, best_w: int) : int
+    {
+        let o: int = self.reg_owner->get(r)
+        if (o >= 0)
+        {
+            if (self.v_weight->get(o) < best_w) { return o }
+        }
+        return best
+    }
+
+    func alloc_vreg(self: ScIrRegAlloc, v: int, p: int, hint: int)
+    {
+        let e: int = self.v_end->get(v)
+        let crossing: bool = (self.calls_before->get(e) - self.calls_before->get(p + 1)) > 0
+
+        // Reuse the register of an operand that dies here: makes most moves disappear
+        if (hint >= 0 && hint != v)
+        {
+            let hr: int = self.v_reg->get(hint)
+            if (hr >= 0)
+            {
+                if (self.v_end->get(hint) <= p && self.reg_owner->get(hr) == hint && (!crossing || self->is_callee_saved(hr)))
+                {
+                    self->take_reg(hr, v)
+                    return
+                }
+            }
+        }
+
+        let i: int = 0
+        if (!crossing)
+        {
+            while (i < self.temp_pool->len())
+            {
+                let r: int = self.temp_pool->get(i)
+                if (self->reg_free_at(r, p))
+                {
+                    self->take_reg(r, v)
+                    return
+                }
+                i = i + 1
+            }
+        }
+        i = 0
+        while (i < self.callee_pool->len())
+        {
+            let r: int = self.callee_pool->get(i)
+            if (self->reg_free_at(r, p))
+            {
+                self->take_reg(r, v)
+                return
+            }
+            i = i + 1
+        }
+
+        // No register: keep the heavier value in a register, the lighter one in the frame
+        let victim: int = 0 - 1
+        let best_w: int = self.v_weight->get(v)
+        if (!crossing)
+        {
+            i = 0
+            while (i < self.temp_pool->len())
+            {
+                victim = self->lighter_owner(self.temp_pool->get(i), victim, best_w)
+                if (victim >= 0) { best_w = self.v_weight->get(victim) }
+                i = i + 1
+            }
+        }
+        i = 0
+        while (i < self.callee_pool->len())
+        {
+            victim = self->lighter_owner(self.callee_pool->get(i), victim, best_w)
+            if (victim >= 0) { best_w = self.v_weight->get(victim) }
+            i = i + 1
+        }
+        if (victim < 0)
+        {
+            self->assign_slot(v)
+            return
+        }
+        let vr: int = self.v_reg->get(victim)
+        self.v_reg->set(victim, 0 - 1)
+        self->assign_slot(victim)
+        self->take_reg(vr, v)
+    }
+
+    func allocate(self: ScIrRegAlloc, fn: ScIrFunc)
+    {
+        let n: int = fn.insts->len()
+        sc_ir_fill(self.reg_owner, self.reg_count, 0 - 1)
+        sc_ir_fill(self.reg_used, self.reg_count, 0)
+        self.slot_busy->clear()
+
+        let p: int = 0
+        while (p < n)
+        {
+            let ins: ScIrInst = fn.insts->get(p)
+            let d: int = ins.dst
+            if (d >= 0)
+            {
+                if (self.v_start->get(d) == p && self.v_reg->get(d) < 0 && self.v_slot->get(d) < 0)
+                {
+                    let hint: int = 0 - 1
+                    if (sc_ir_reads_a(ins.op)) { hint = ins.a }
+                    self->alloc_vreg(d, p, hint)
+                }
+            }
+            if (ins.op == ScIrOp.IR_CALL && ins.aux2 >= 0)
+            {
+                let d2: int = ins.aux2
+                if (self.v_start->get(d2) == p && self.v_reg->get(d2) < 0 && self.v_slot->get(d2) < 0)
+                {
+                    self->alloc_vreg(d2, p, 0 - 1)
+                }
+            }
+            p = p + 1
+        }
+
+        // Anything read without a definition still needs a location
+        let v: int = 0
+        while (v < fn.vreg_count)
+        {
+            if (self.v_start->get(v) >= 0 && self.v_reg->get(v) < 0 && self.v_slot->get(v) < 0)
+            {
+                self->assign_slot(v)
+            }
+            v = v + 1
+        }
+    }
+}

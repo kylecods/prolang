@@ -1,0 +1,297 @@
+/*
+ * Growable string builder (`StringBuilder`)
+ *
+ * Assembling text with `s = s + piece` copies everything appended so far on every step, so a
+ * loop that builds an n-character string that way does O(n^2) work and leaves a garbage string
+ * behind per iteration. A StringBuilder appends into one `mut [char]` buffer that doubles when
+ * it fills, and turns it into a string once, with a single copy, in `to_string()`.
+ *
+ *   import "text/builder"
+ *
+ *   let sb: StringBuilder = StringBuilder->new()
+ *   sb->append("x = ")
+ *   sb->append_int(42)
+ *   sb->append_char(';')
+ *   print(sb->to_string())        // x = 42;
+ *
+ * A `class`, not a `struct`: every append mutates `size` in place, and a struct receiver would
+ * mutate a copy the caller never sees. Pure prolang over `slice_alloc` and the
+ * `string_from_chars` builtin, so it compiles unchanged on .NET, native x86-64 (`prolangc`) and
+ * `--emit-c`; the ZeroPsp target has no `string_from_chars` and rejects it. Characters are the
+ * backend's `char` — UTF-16 code units on .NET, bytes natively — so `len()` always agrees with
+ * `to_string().length()`.
+ */
+
+import "string"
+import "test"
+
+class StringBuilder
+{
+    data: mut [char];
+    size: int;
+}
+
+imp StringBuilder
+{
+    // An empty builder with room for 16 characters before its first growth.
+    func new() : StringBuilder
+    {
+        let buf: mut [char] = slice_alloc<char>(16)
+        return StringBuilder { data: buf, size: 0 }
+    }
+
+    // An empty builder pre-sized for at least `capacity` characters (never fewer than 16), for
+    // when the final length is known or can be estimated and the regrowth copies are worth
+    // skipping.
+    func with_capacity(capacity: int) : StringBuilder
+    {
+        let cap: int = capacity
+        if (cap < 16)
+        {
+            cap = 16
+        }
+        let buf: mut [char] = slice_alloc<char>(cap)
+        return StringBuilder { data: buf, size: 0 }
+    }
+
+    // A builder that starts out holding a copy of `text`.
+    func from_string(text: string) : StringBuilder
+    {
+        let sb: StringBuilder = StringBuilder->with_capacity(text.length())
+        sb->append(text)
+        return sb
+    }
+
+    // The number of characters appended so far.
+    func len(self: StringBuilder) : int
+    {
+        return self.size
+    }
+
+    // How many characters fit before the buffer has to grow.
+    func cap(self: StringBuilder) : int
+    {
+        return self.data.len
+    }
+
+    func is_empty(self: StringBuilder) : bool
+    {
+        return self.size == 0
+    }
+
+    // Forgets the contents but keeps the buffer, so a builder reused across iterations of a loop
+    // stops allocating once it has grown to the largest text it has to hold.
+    func clear(self: StringBuilder)
+    {
+        self.size = 0
+    }
+
+    // Grows the buffer, by doubling, until at least `min_capacity` characters fit. Does nothing
+    // when they already do.
+    func reserve(self: StringBuilder, min_capacity: int)
+    {
+        if (min_capacity <= self.data.len)
+        {
+            return
+        }
+
+        let new_cap: int = self.data.len
+        if (new_cap < 16)
+        {
+            new_cap = 16
+        }
+        while (new_cap < min_capacity)
+        {
+            // Doubling past 2^30 would overflow int, so the last step goes straight to the target.
+            if (new_cap > 1073741823)
+            {
+                new_cap = min_capacity
+            }
+            else
+            {
+                new_cap = new_cap * 2
+            }
+        }
+
+        let next: mut [char] = slice_alloc<char>(new_cap)
+        let old: mut [char] = self.data
+        let n: int = self.size
+        let i: int = 0
+        while (i < n)
+        {
+            next[i] = old[i]
+            i = i + 1
+        }
+        self.data = next
+    }
+
+    // Appends every character of `text`.
+    func append(self: StringBuilder, text: string)
+    {
+        let n: int = text.length()
+        if (n == 0)
+        {
+            return
+        }
+        self->reserve(self.size + n)
+        let buf: mut [char] = self.data
+        let at: int = self.size
+        let i: int = 0
+        while (i < n)
+        {
+            buf[at + i] = text.charAt(i)
+            i = i + 1
+        }
+        self.size = at + n
+    }
+
+    // Appends one character.
+    func append_char(self: StringBuilder, c: char)
+    {
+        if (self.size >= self.data.len)
+        {
+            self->reserve(self.size + 1)
+        }
+        self.data[self.size] = c
+        self.size = self.size + 1
+    }
+
+    // Appends every character of `chars`. Takes a `mut [char]`, a `[char; N]` or a sub-slice.
+    func append_chars(self: StringBuilder, chars: [char])
+    {
+        let n: int = chars.len
+        if (n == 0)
+        {
+            return
+        }
+        self->reserve(self.size + n)
+        let buf: mut [char] = self.data
+        let at: int = self.size
+        let i: int = 0
+        while (i < n)
+        {
+            buf[at + i] = chars[i]
+            i = i + 1
+        }
+        self.size = at + n
+    }
+
+    // Appends `count` copies of `c` — indentation, padding, rules. A count of zero or less
+    // appends nothing.
+    func append_repeat(self: StringBuilder, c: char, count: int)
+    {
+        if (count <= 0)
+        {
+            return
+        }
+        self->reserve(self.size + count)
+        let buf: mut [char] = self.data
+        let at: int = self.size
+        let i: int = 0
+        while (i < count)
+        {
+            buf[at + i] = c
+            i = i + 1
+        }
+        self.size = at + count
+    }
+
+    // Appends `value` in decimal: ASCII digits with a leading '-' when negative, written straight
+    // into the buffer rather than through a temporary string. The same text `string(value)`
+    // produces, independent of the machine's culture settings.
+    func append_int(self: StringBuilder, value: int)
+    {
+        // The most negative int has no positive counterpart, so it is spelled out, not negated.
+        if (value == 0 - 2147483647 - 1)
+        {
+            self->append("-2147483648")
+            return
+        }
+
+        let v: int = value
+        let negative: bool = false
+        if (v < 0)
+        {
+            negative = true
+            v = 0 - v
+        }
+
+        let digits: int = 1
+        let probe: int = v
+        while (probe >= 10)
+        {
+            probe = probe / 10
+            digits = digits + 1
+        }
+
+        let total: int = digits
+        if (negative)
+        {
+            total = total + 1
+        }
+        self->reserve(self.size + total)
+
+        let buf: mut [char] = self.data
+        let ds: string = "0123456789"
+        let at: int = self.size + total - 1
+        let rest: int = v
+        let k: int = 0
+        while (k < digits)
+        {
+            buf[at] = ds.charAt(rest % 10)
+            rest = rest / 10
+            at = at - 1
+            k = k + 1
+        }
+        if (negative)
+        {
+            buf[self.size] = '-'
+        }
+        self.size = self.size + total
+    }
+
+    // Appends `text` followed by a '\n'. Always a bare line feed, on every platform, so output
+    // built on Windows and elsewhere is byte-identical.
+    func append_line(self: StringBuilder, text: string)
+    {
+        self->append(text)
+        self->append_char('\n')
+    }
+
+    // The character at `index`. Ends the program if `index` is outside 0 .. len() - 1.
+    func char_at(self: StringBuilder, index: int) : char
+    {
+        assert(index >= 0 && index < self.size, "StringBuilder->char_at: index out of range")
+        return self.data[index]
+    }
+
+    // Replaces the character at `index`. Ends the program if `index` is outside 0 .. len() - 1.
+    func set_char_at(self: StringBuilder, index: int, c: char)
+    {
+        assert(index >= 0 && index < self.size, "StringBuilder->set_char_at: index out of range")
+        self.data[index] = c
+    }
+
+    // Shortens the contents to the first `new_len` characters — dropping a trailing separator,
+    // say. The capacity is kept. Ends the program if `new_len` is negative or longer than len().
+    func truncate(self: StringBuilder, new_len: int)
+    {
+        assert(new_len >= 0 && new_len <= self.size, "StringBuilder->truncate: length out of range")
+        self.size = new_len
+    }
+
+    // The characters from `start` up to but not including `end`, as a new string. Ends the
+    // program if the range falls outside 0 .. len() or `end` precedes `start`.
+    func substring(self: StringBuilder, start: int, end: int) : string
+    {
+        assert(start >= 0 && start <= end && end <= self.size, "StringBuilder->substring: range out of bounds")
+        return string_from_chars(self.data[start..end])
+    }
+
+    // The contents as a new string: one allocation and one copy. The builder is left unchanged,
+    // so appending can continue afterwards.
+    func to_string(self: StringBuilder) : string
+    {
+        return string_from_chars(self.data[0..self.size])
+    }
+}

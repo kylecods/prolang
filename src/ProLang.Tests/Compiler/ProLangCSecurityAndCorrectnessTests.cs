@@ -269,8 +269,8 @@ namespace ProLang.Tests.Compiler
             string expectedMipsOut = string.Join(
                 Environment.NewLine,
                 [
-                    $"compiled {mipsSrcPath}: 100 instructions (0 allegrex), 1 symbols, 0 relocs, 0 validation errors",
-                    "vm result: $v0=120 (100 steps)",
+                    $"compiled {mipsSrcPath}: 35 instructions (0 allegrex), 1 symbols, 0 relocs, 0 validation errors",
+                    "vm result: $v0=120 (35 steps)",
                 ]);
             Assert.Equal(expectedMipsOut, mipsRun.StandardOutput.Trim());
         }
@@ -871,6 +871,114 @@ namespace ProLang.Tests.Compiler
         }
 
         [Fact]
+        public void Ir_MipsGlobalsAndSixtyFourBitIntegers_AreRejectedWithExactErrors()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("ir_mips_rejections");
+
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_global", """
+                global counter: int = 0
+
+                func main() : int
+                {
+                    return counter
+                }
+                """, "codegen error: global variables are not supported on the mips target");
+
+            // Two 64-bit declarations, one diagnostic: the target is reported once, not per use.
+            AssertMipsBuildRejectedExactSingleLine(scratch.Path, "mips_wide", """
+                func main() : int
+                {
+                    let big: uint64 = 5
+                    let other: int64 = 6
+                    return 1
+                }
+                """, "codegen error: 64-bit integer types are not supported on a 32-bit target");
+        }
+
+        [Fact]
+        public void Ir_MipsRuntimeTraps_StopTheVmWithExactErrors()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("ir_mips_traps");
+
+            string divPath = Path.Combine(scratch.Path, "trap_div.prl");
+            File.WriteAllText(divPath, """
+                func divide(a: int, b: int) : int
+                {
+                    return a / b
+                }
+
+                func main() : int
+                {
+                    return divide(10, 0)
+                }
+                """);
+            RunResult divRun = RunExecutable(_fixture.Stage2Exe, ["build", divPath, "--target", "mips", "--run"]);
+            Assert.Equal(1, divRun.ExitCode);
+            Assert.Equal("prolangc run: VM error: division by zero", divRun.StandardError.Trim());
+
+            string indexPath = Path.Combine(scratch.Path, "trap_index.prl");
+            File.WriteAllText(indexPath, """
+                func pick(i: int) : int
+                {
+                    let xs: [int; 4] = [1, 2, 3, 4]
+                    return xs[i]
+                }
+
+                func main() : int
+                {
+                    return pick(4)
+                }
+                """);
+            RunResult indexRun = RunExecutable(_fixture.Stage2Exe, ["build", indexPath, "--target", "mips", "--run"]);
+            Assert.Equal(1, indexRun.ExitCode);
+            Assert.Equal("prolangc run: VM error: index out of bounds", indexRun.StandardError.Trim());
+        }
+
+        [Fact]
+        public void Ir_NonLiteralAllegrexExtAndIns_ComputeTheSameFieldsOnMipsAndX64()
+        {
+            // pos and size arrive as parameters, so neither backend can use the literal-operand
+            // instruction form and both go through the shared shift-and-mask lowering.
+            const string Source = """
+                func field(v: uint32, pos: int, size: int) : uint32
+                {
+                    return allegrex_ext(v, pos, size)
+                }
+
+                func put(v: uint32, bits: uint32, pos: int, size: int) : uint32
+                {
+                    return allegrex_ins(v, bits, pos, size)
+                }
+
+                func main() : int
+                {
+                    let a: uint32 = field(0xABCD1234, 8, 8)
+                    let b: uint32 = field(0xABCD1234, 0, 32)
+                    let c: uint32 = put(0xFFFFFFFF, 0, 4, 8)
+                    let ok: int = 0
+                    if (a == 0x12) { ok = ok + 1 }
+                    if (b == 0xABCD1234) { ok = ok + 10 }
+                    if (c == 0xFFFFF00F) { ok = ok + 100 }
+                    return ok
+                }
+                """;
+            using ScratchDirectory scratch = ScratchDirectory.Create("ir_ext_ins_dynamic");
+
+            string mipsPath = Path.Combine(scratch.Path, "ext_ins_mips.prl");
+            File.WriteAllText(mipsPath, Source);
+            RunResult mipsRun = RunExecutable(_fixture.Stage2Exe, ["build", mipsPath, "--target", "mips", "--run"]);
+            Assert.True(mipsRun.Succeeded, mipsRun.Describe());
+            string[] mipsLines = mipsRun.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim().Split('\n');
+            Assert.Equal(2, mipsLines.Length);
+            Assert.Matches(new Regex(@"^vm result: \$v0=111 \(\d+ steps\)$"), mipsLines[1]);
+
+            string exePath = CompileNative(scratch.Path, "ext_ins_x64", Source);
+            RunResult x64Run = RunExecutable(exePath, []);
+            Assert.Equal(111, x64Run.ExitCode);
+            Assert.Equal(string.Empty, x64Run.StandardError);
+        }
+
+        [Fact]
         public void PartA_StringLengthHeader_AllProducersReportExactLengthIndexLastCharAndFailOnePast()
         {
             using ScratchDirectory scratch = ScratchDirectory.Create("part_a_strings");
@@ -1222,58 +1330,15 @@ namespace ProLang.Tests.Compiler
         {
             using ScratchDirectory scratch = ScratchDirectory.Create("part_c_chkstk");
 
-            string srcPath = Path.Combine(scratch.Path, "chkstk_4096.prl");
-            string exePath = Path.Combine(scratch.Path, "chkstk_4096.exe");
-            File.WriteAllText(srcPath, """
-                func probe4096() : int
-                {
-                    let buf: [uint8; 4024] = [0; 4024]
-                    buf[0] = 17
-                    return buf[0]
-                }
+            // probe() keeps one callee-saved register (8 bytes) below the array, so a 4088-byte
+            // array makes the frame exactly one page and a 4072-byte array stops 16 bytes short.
+            (int probed4096, int unprobed4096) = BuildAndCountFramePrologues(scratch.Path, "chkstk_4096", 4088, 4096);
+            Assert.Equal(1, probed4096);
+            Assert.Equal(0, unprobed4096);
 
-                func small_fn() : int
-                {
-                    let x: int = 25
-                    return x
-                }
-
-                func main() : int
-                {
-                    return probe4096() + small_fn()
-                }
-                """);
-
-            RunResult build = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exePath, "--disasm"]);
-            Assert.True(build.Succeeded, build.Describe());
-
-            string[] lines = build.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
-            int exact4096Prologues = 0;
-            int smallNoProbePrologues = 0;
-            for (int i = 0; i < lines.Length - 3; i++)
-            {
-                if (lines[i].EndsWith("  push rbp", StringComparison.Ordinal)
-                    && lines[i + 1].EndsWith("  mov rbp, rsp", StringComparison.Ordinal))
-                {
-                    if (lines[i + 2].EndsWith("  mov rax, 4096", StringComparison.Ordinal)
-                        && lines[i + 3].Contains("  call 0x", StringComparison.Ordinal))
-                    {
-                        exact4096Prologues++;
-                    }
-                    else if (lines[i + 2].EndsWith("  sub rsp, 48", StringComparison.Ordinal)
-                        && lines[i + 3].EndsWith("  nop", StringComparison.Ordinal))
-                    {
-                        smallNoProbePrologues++;
-                    }
-                }
-            }
-
-            Assert.Equal(1, exact4096Prologues);
-            Assert.Equal(2, smallNoProbePrologues);
-
-            RunResult run = RunExecutable(exePath, []);
-            Assert.Equal(42, run.ExitCode);
-            Assert.Equal(string.Empty, run.StandardError);
+            (int probed4080, int unprobed4080) = BuildAndCountFramePrologues(scratch.Path, "chkstk_4080", 4072, 4080);
+            Assert.Equal(0, probed4080);
+            Assert.Equal(1, unprobed4080);
         }
 
         [Fact]
@@ -2198,6 +2263,60 @@ namespace ProLang.Tests.Compiler
             Assert.Matches(
                 new Regex($"^compiled {Regex.Escape(srcPath)}: \\d+ x86_64 instructions \\(\\d+ bytes\\), \\d+ symbols, \\d+ imports, 0 validation errors$"),
                 lines[1]);
+        }
+
+        private (int Probed, int Unprobed) BuildAndCountFramePrologues(string scratchDir, string name, int arrayBytes, int frameBytes)
+        {
+            string srcPath = Path.Combine(scratchDir, name + ".prl");
+            string exePath = Path.Combine(scratchDir, name + ".exe");
+            File.WriteAllText(srcPath, $$"""
+                func probe() : int
+                {
+                    let buf: [uint8; {{arrayBytes}}] = [0; {{arrayBytes}}]
+                    buf[0] = 17
+                    return buf[0]
+                }
+
+                func small_fn() : int
+                {
+                    let x: int = 25
+                    return x
+                }
+
+                func main() : int
+                {
+                    return probe() + small_fn()
+                }
+                """);
+
+            RunResult build = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exePath, "--disasm"]);
+            Assert.True(build.Succeeded, build.Describe());
+
+            string[] lines = build.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            int probed = 0;
+            int unprobed = 0;
+            for (int i = 0; i < lines.Length - 3; i++)
+            {
+                if (lines[i].EndsWith("  push rbp", StringComparison.Ordinal)
+                    && lines[i + 1].EndsWith("  mov rbp, rsp", StringComparison.Ordinal))
+                {
+                    if (lines[i + 2].EndsWith($"  mov rax, {frameBytes}", StringComparison.Ordinal)
+                        && lines[i + 3].Contains("  call 0x", StringComparison.Ordinal))
+                    {
+                        probed++;
+                    }
+                    else if (lines[i + 2].EndsWith($"  sub rsp, {frameBytes}", StringComparison.Ordinal))
+                    {
+                        unprobed++;
+                    }
+                }
+            }
+
+            RunResult run = RunExecutable(exePath, []);
+            Assert.Equal(42, run.ExitCode);
+            Assert.Equal(string.Empty, run.StandardError);
+
+            return (probed, unprobed);
         }
 
         private static byte[] BuildCraftedCoff64(uint rawPtr, uint rawSize)

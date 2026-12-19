@@ -56,6 +56,7 @@ namespace ProLang.Symbols.Modules
             Register(new ArrayModule());
             Register(new ConsoleModule());
             Register(new PspModule());
+            Register(new StringModule());
             Register(new TestModule());
         }
 
