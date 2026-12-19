@@ -171,6 +171,10 @@ runtime and the code the compiler generates call into each other and must match.
 standard library is found the build stops with `standard library not found: the runtime modules
 'runtime/gc' and 'runtime/string' are not in '<dir>' (pass --std <dir>)`.
 
+A package build can pin the standard library instead: a `prolang.json` that lists
+`"std": { "path": ... }` among its dependencies names the directory, and optionally the versions
+it accepts. See [the package build system](build-system.md).
+
 ## Known limits
 
 - Console output and file paths are passed to Windows as bytes: non-ASCII text prints correctly

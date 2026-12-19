@@ -44,16 +44,19 @@ $prolangcExe = Join-Path $OutputDir ("prolangc" + $exeExt)
 $disasmExe = Join-Path $OutputDir ("mips-disasm" + $exeExt)
 $nativeExe = Join-Path $OutputDir ("prolangc-native" + $exeExt)
 
-Write-Host "[4/4] Bootstrapping 100% native x86-64 Stage-2 compiler (prolangc-native.exe)..."
-$cliPath = Join-Path $repoRoot "compiler\cli.prl"
-$stdPath = Join-Path $repoRoot "std"
-& $prolangcExe build $cliPath --target x86_64 --std $stdPath -o $nativeExe
+# From here on the compiler is built as a package: compiler\prolang.json names the entry module,
+# the target, the standard library it is built against (..\std, with a version constraint) and
+# the native library it binds. Stage-1 resolves that manifest to build Stage-2, and Stage-2
+# resolves it again to build Stage-3.
+Write-Host "[4/4] Bootstrapping 100% native x86-64 Stage-2 compiler (prolangc-native.exe) from compiler\prolang.json..."
+$compilerPackage = Join-Path $repoRoot "compiler"
+& $prolangcExe build $compilerPackage -o $nativeExe
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to bootstrap native Stage-2 prolangc-native.exe (exit code $LASTEXITCODE)."
 }
 
 $stage3Tmp = Join-Path $OutputDir ("prolangc-stage3-verify" + $exeExt)
-& $nativeExe build $cliPath --target x86_64 --std $stdPath -o $stage3Tmp
+& $nativeExe build $compilerPackage -o $stage3Tmp
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to bootstrap Stage-3 verification binary (exit code $LASTEXITCODE)."
 }

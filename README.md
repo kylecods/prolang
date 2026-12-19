@@ -205,6 +205,35 @@ throw: they disable the owner window and never return, so the program looks froz
 pumping messages. `MessageBox` and an ordinary `Form.ShowDialog()` are unaffected, which makes the
 symptom look specific to the file commands rather than to the apartment.
 
+## Packages
+
+The self-hosted compiler, `prolangc`, builds packages: a directory with a `prolang.json` that
+names it, gives its version, and lists its dependencies — other ProLang packages by path, and
+native libraries.
+
+```json
+{
+  "name": "editor",
+  "version": "1.4.0",
+  "entry": "main.prl",
+  "dependencies": {
+    "textkit": { "path": "../textkit", "version": "^2.1.0" },
+    "sqlite3": { "native": "sqlite3.dll", "path": "vendor/sqlite3.dll" }
+  }
+}
+```
+
+```bash
+prolangc build editor        # resolve the graph, compile, place sqlite3.dll beside the output
+prolangc deps editor         # print what was resolved
+```
+
+A file of `editor` reaches the dependency with `import "textkit/wrap"`, and an
+`@[extern(lib = "sqlite3", ...)]` function is bound to the library the manifest declares. The
+build system is written in ProLang (`std/json`, `std/semver`, `std/pkg/`), and the compiler is
+built with it from `compiler/prolang.json`. See
+[the package build system](docs/architecture/build-system.md).
+
 ## Backends
 
 | Target | Flag | Runtime |
@@ -263,6 +292,7 @@ PROLANG_UPDATE_SNAPSHOTS=1 dotnet test src/ProLang.Tests/ProLang.Tests.csproj -c
 - [Boxing in the .NET backend](docs/architecture/boxing.md) — where it comes from and how to remove it
 - [.NET interop](docs/architecture/dotnet-interop.md) — referencing assemblies and calling into .NET
 - [The language server](docs/architecture/language-server.md) — how the editor asks the compiler
+- [The package build system](docs/architecture/build-system.md) — `prolang.json`, dependencies, native libraries
 - [Adding a builtin](docs/contributing/adding-a-builtin.md)
 - [Performance baseline](docs/perf/baseline-2026-08-15.md)
 - [C# IL runtime](runtime/mips-cs/README.md) — on-device PSP MIPS JIT, desktop NativeAOT reference, cube profiling and instruction listings

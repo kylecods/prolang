@@ -1,0 +1,449 @@
+/*
+ * Package manifests (`import "pkg/manifest"`)
+ *
+ * A package is a directory with a `prolang.json` in it:
+ *
+ *   {
+ *     "name": "editor",
+ *     "version": "1.4.0",
+ *     "description": "A small text editor",
+ *     "entry": "main.prl",
+ *     "source": "src",
+ *     "target": "x86_64",
+ *     "output": "bin/editor.exe",
+ *     "dependencies": {
+ *       "textkit": { "path": "../textkit", "version": "^2.1.0" },
+ *       "sqlite3": { "native": "sqlite3.dll", "path": "vendor/sqlite3.dll" },
+ *       "user32":  { "native": "user32.dll" }
+ *     }
+ *   }
+ *
+ * `name` and `version` are required; everything else is optional.
+ *
+ *   name          lowercase letters, digits, '-' and '_', starting with a letter. It is the first
+ *                 segment of every import that reaches into the package: `import "textkit/wrap"`.
+ *   version       a semantic version, MAJOR.MINOR.PATCH (see `semver`).
+ *   description   free text.
+ *   source        the directory, inside the package, that holds its modules. Default: the
+ *                 package directory itself.
+ *   entry         a module under `source`. For a program it is the file with `main`; for a
+ *                 library it is what a bare `import "textkit"` loads.
+ *   target        what `prolangc build` compiles for when `--target` is not given.
+ *   format        the output format when `--format` is not given.
+ *   output        where the build result goes, relative to the package directory.
+ *   dependencies  what the package uses, by name. Each is one of two things:
+ *
+ *     a ProLang package   { "path": DIR, "version": CONSTRAINT }
+ *                         `path` is its directory (or its manifest file), relative to this
+ *                         manifest. `version` is optional; when present, the package found there
+ *                         must satisfy it. The key must be that package's own name.
+ *
+ *     a native library    { "native": FILE, "path": FILE-TO-SHIP }
+ *                         `native` is the file name the program binds to at run time, such as
+ *                         "user32.dll". `path` is optional: a copy of the library inside the
+ *                         package, which the build places beside the output. A library that is
+ *                         part of the operating system has no `path`.
+ *
+ * This module reads and validates one manifest; it does not look at the packages a manifest
+ * points to — `pkg/graph` does. Validation is complete rather than first-error: every problem
+ * in the file is reported, each with its line and column, in the order it appears. An unknown
+ * field is an error, so a misspelt `dependancies` cannot be silently ignored.
+ */
+
+import "fs"
+import "string"
+import "collections/list"
+import "json"
+import "path"
+import "semver"
+
+// One entry of `dependencies`.
+struct PkgDep
+{
+    name: string;
+    is_native: bool;
+    path: string;      // a package's directory or manifest; a native library's file to ship, or ""
+    version: string;   // the version constraint on a package, or "" for any version
+    library: string;   // the file name a native library is bound by, or "" for a package
+    line: int;
+    column: int;
+}
+
+class PkgManifest
+{
+    file: string;      // the manifest's own path, normalized
+    dir: string;       // the package directory: where the manifest is
+    name: string;
+    version: string;
+    description: string;
+    entry: string;
+    source: string;
+    target: string;
+    format: string;
+    output: string;
+    deps: List<PkgDep>;
+    dep_packages: List<int>;   // per dependency, the package `pkg/graph` resolved it to, or -1
+    errors: List<string>;
+}
+
+// The file name a package's manifest has.
+func pkg_manifest_file_name() : string
+{
+    return "prolang.json"
+}
+
+// The manifest a command-line argument refers to: the argument itself when it names a `.json`
+// file, otherwise the `prolang.json` in the directory it names.
+func pkg_manifest_locate(arg: string) : string
+{
+    if (path_has_extension(arg, ".json")) { return path_normalize(arg) }
+    return path_join(arg, pkg_manifest_file_name())
+}
+
+// True for the names of the modules built into the compilers, which an import can never reach a
+// package through.
+func pkg_is_reserved_name(name: string) : bool
+{
+    return name == "io" || name == "fs" || name == "test" || name == "math" || name == "time" || name == "console" || name == "memory" || name == "string" || name == "array" || name == "psp"
+}
+
+// The longest a package name may be.
+func pkg_max_name_length() : int
+{
+    return 64
+}
+
+// What is wrong with `name` as a package or dependency name, or "" when nothing is.
+func pkg_name_error(name: string) : string
+{
+    let n: int = name.length()
+    let rule: string = "use lowercase letters, digits, '-' and '_', starting with a letter"
+    if (n == 0) { return "the name is empty" }
+    if (n > pkg_max_name_length()) { return "the name is longer than " + string(pkg_max_name_length()) + " characters" }
+    let first: int = name.charCode(0)
+    if (first < 'a' || first > 'z') { return rule }
+    let i: int = 1
+    while (i < n)
+    {
+        let ch: int = name.charCode(i)
+        let ok: bool = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+        if (!ok) { return rule }
+        i = i + 1
+    }
+    if (pkg_is_reserved_name(name)) { return "'" + name + "' is the name of a built-in module" }
+    return ""
+}
+
+// True when `value` is a relative path that stays inside the directory it is resolved against.
+func pkg_is_inner_path(value: string) : bool
+{
+    if (value == "") { return false }
+    if (path_root_length(value) != 0) { return false }
+    return path_is_within(value, ".")
+}
+
+// A native library's file name in the form names are compared in: lowercase, with ".dll" added
+// when it has no extension of its own.
+func pkg_library_key(name: string) : string
+{
+    let lower: string = path_ascii_lower(name)
+    if (path_extension(lower) == "") { return lower + ".dll" }
+    return lower
+}
+
+imp PkgManifest
+{
+    func new(file: string) : PkgManifest
+    {
+        let norm: string = path_normalize(file)
+        return PkgManifest {
+            file: norm, dir: path_dir_of(norm), name: "", version: "", description: "", entry: "", source: "",
+            target: "", format: "", output: "", deps: List<PkgDep>->new(), dep_packages: List<int>->new(),
+            errors: List<string>->new()
+        }
+    }
+
+    // True when the manifest was read and nothing is wrong with it.
+    func ok(self: PkgManifest) : bool
+    {
+        return self.errors->len() == 0
+    }
+
+    // The directory the package's modules are in.
+    func source_dir(self: PkgManifest) : string
+    {
+        if (self.source == "") { return self.dir }
+        return path_join(self.dir, self.source)
+    }
+
+    // The entry module's path, or "" when the manifest names none.
+    func entry_file(self: PkgManifest) : string
+    {
+        if (self.entry == "") { return "" }
+        return path_join(self->source_dir(), self.entry)
+    }
+
+    // The index in `deps` of the dependency called `name`, or -1.
+    func find_dep(self: PkgManifest, name: string) : int
+    {
+        let i: int = 0
+        while (i < self.deps->len())
+        {
+            let dep: PkgDep = self.deps->get(i)
+            if (dep.name == name) { return i }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    // The index in `deps` of the native library that `library` refers to, or -1 when the package
+    // declares none. `library` is what source code wrote in `@[extern(lib = ...)]`: it matches a
+    // native dependency by its key ("sqlite3") or by its file name, with or without ".dll" and in
+    // any case ("SQLite3.DLL").
+    func find_native(self: PkgManifest, library: string) : int
+    {
+        let lower: string = path_ascii_lower(library)
+        let key: string = pkg_library_key(library)
+        let i: int = 0
+        while (i < self.deps->len())
+        {
+            let dep: PkgDep = self.deps->get(i)
+            if (dep.is_native)
+            {
+                if (dep.name == lower) { return i }
+                if (pkg_library_key(dep.library) == key) { return i }
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    func fail(self: PkgManifest, message: string)
+    {
+        self.errors->push(self.file + ": " + message)
+    }
+
+    func fail_at(self: PkgManifest, doc: JsonDoc, node: int, message: string)
+    {
+        self.errors->push(self.file + ": " + doc->location(node) + ": " + message)
+    }
+
+    // The string field `key` of object `obj`, or "" when it is absent. Anything but a string is
+    // an error, as is an empty string: no field of a manifest means anything when empty.
+    func read_string(self: PkgManifest, doc: JsonDoc, obj: int, key: string, label: string) : string
+    {
+        let node: int = doc->member(obj, key)
+        if (node < 0) { return "" }
+        if (doc->kind(node) != JsonKind.JSON_STRING)
+        {
+            self->fail_at(doc, node, label + " must be a string, not " + json_kind_name(doc->kind(node)))
+            return ""
+        }
+        if (doc->text(node) == "")
+        {
+            self->fail_at(doc, node, label + " must not be empty")
+            return ""
+        }
+        return doc->text(node)
+    }
+
+    func read_dependency(self: PkgManifest, doc: JsonDoc, node: int)
+    {
+        let name: string = doc->key(node)
+        let name_error: string = pkg_name_error(name)
+        if (name_error != "")
+        {
+            self->fail_at(doc, node, "invalid dependency name '" + name + "': " + name_error)
+            return
+        }
+        if (doc->kind(node) != JsonKind.JSON_OBJECT)
+        {
+            self->fail_at(doc, node, "dependency '" + name + "' must be an object, not " + json_kind_name(doc->kind(node)))
+            return
+        }
+
+        let before: int = self.errors->len()
+        let field: int = doc->first(node)
+        while (field >= 0)
+        {
+            let key: string = doc->key(field)
+            if (key != "path" && key != "version" && key != "native")
+            {
+                self->fail_at(doc, field, "unknown field '" + key + "' in dependency '" + name + "'")
+            }
+            field = doc->next(field)
+        }
+
+        let label: string = " of dependency '" + name + "'"
+        let dep_path: string = self->read_string(doc, node, "path", "'path'" + label)
+        let version: string = self->read_string(doc, node, "version", "'version'" + label)
+        let library: string = self->read_string(doc, node, "native", "'native'" + label)
+        if (self.errors->len() != before)
+        {
+            return
+        }
+
+        let is_native: bool = doc->member(node, "native") >= 0
+        if (is_native)
+        {
+            if (path_file_name(library) != library || path_root_length(library) != 0)
+            {
+                self->fail_at(doc, doc->member(node, "native"), "'native'" + label + " must be a file name without a directory, such as 'sqlite3.dll'; the file to ship goes in 'path'")
+                return
+            }
+            if (version != "")
+            {
+                self->fail_at(doc, doc->member(node, "version"), "native dependency '" + name + "' cannot have a 'version'")
+                return
+            }
+        }
+        else
+        {
+            if (dep_path == "")
+            {
+                self->fail_at(doc, node, "dependency '" + name + "' needs 'path' (a ProLang package) or 'native' (a native library)")
+                return
+            }
+            if (name == self.name)
+            {
+                self->fail_at(doc, node, "package '" + name + "' cannot depend on itself")
+                return
+            }
+            if (version != "")
+            {
+                let constraint_error: string = semver_constraint_error(version)
+                if (constraint_error != "")
+                {
+                    self->fail_at(doc, doc->member(node, "version"), "'version'" + label + ": " + constraint_error)
+                    return
+                }
+            }
+        }
+
+        self.deps->push(PkgDep {
+            name: name, is_native: is_native, path: dep_path, version: version, library: library,
+            line: doc->line(node), column: doc->column(node)
+        })
+        self.dep_packages->push(0 - 1)
+    }
+
+    func read(self: PkgManifest, doc: JsonDoc)
+    {
+        let root: int = doc.root
+        if (doc->kind(root) != JsonKind.JSON_OBJECT)
+        {
+            self->fail_at(doc, root, "a manifest must be an object, not " + json_kind_name(doc->kind(root)))
+            return
+        }
+
+        let field: int = doc->first(root)
+        while (field >= 0)
+        {
+            let key: string = doc->key(field)
+            let known: bool = (key == "name") || (key == "version") || (key == "description") || (key == "entry") || (key == "source") || (key == "target") || (key == "format") || (key == "output") || (key == "dependencies")
+            if (!known)
+            {
+                self->fail_at(doc, field, "unknown field '" + key + "'")
+            }
+            field = doc->next(field)
+        }
+
+        if (doc->member(root, "name") < 0) { self->fail("missing required field 'name'") }
+        if (doc->member(root, "version") < 0) { self->fail("missing required field 'version'") }
+
+        self.name = self->read_string(doc, root, "name", "'name'")
+        if (self.name != "")
+        {
+            let name_error: string = pkg_name_error(self.name)
+            if (name_error != "")
+            {
+                self->fail_at(doc, doc->member(root, "name"), "invalid package name '" + self.name + "': " + name_error)
+            }
+        }
+
+        self.version = self->read_string(doc, root, "version", "'version'")
+        if (self.version != "")
+        {
+            if (!semver_is_valid(self.version))
+            {
+                self->fail_at(doc, doc->member(root, "version"), "invalid version '" + self.version + "' (expected MAJOR.MINOR.PATCH)")
+            }
+        }
+
+        self.description = self->read_string(doc, root, "description", "'description'")
+
+        self.source = self->read_string(doc, root, "source", "'source'")
+        if (self.source != "")
+        {
+            if (!pkg_is_inner_path(self.source))
+            {
+                self->fail_at(doc, doc->member(root, "source"), "'source' must be a relative path inside the package, not '" + self.source + "'")
+            }
+        }
+
+        self.entry = self->read_string(doc, root, "entry", "'entry'")
+        if (self.entry != "")
+        {
+            if (!pkg_is_inner_path(self.entry))
+            {
+                self->fail_at(doc, doc->member(root, "entry"), "'entry' must be a relative path inside the package's source directory, not '" + self.entry + "'")
+            }
+            else if (!path_has_extension(self.entry, ".prl"))
+            {
+                self->fail_at(doc, doc->member(root, "entry"), "'entry' must name a .prl file, not '" + self.entry + "'")
+            }
+        }
+
+        self.target = self->read_string(doc, root, "target", "'target'")
+        self.format = self->read_string(doc, root, "format", "'format'")
+        self.output = self->read_string(doc, root, "output", "'output'")
+
+        let deps: int = doc->member(root, "dependencies")
+        if (deps >= 0)
+        {
+            if (doc->kind(deps) != JsonKind.JSON_OBJECT)
+            {
+                self->fail_at(doc, deps, "'dependencies' must be an object, not " + json_kind_name(doc->kind(deps)))
+            }
+            else
+            {
+                let dep: int = doc->first(deps)
+                while (dep >= 0)
+                {
+                    self->read_dependency(doc, dep)
+                    dep = doc->next(dep)
+                }
+            }
+        }
+    }
+}
+
+// The manifest written in `text`. `file` is the path it came from: it prefixes every error and
+// is what the package's relative paths are resolved against. Check `ok()` before using the
+// result; `errors` lists everything wrong with it.
+func pkg_manifest_parse(text: string, file: string) : PkgManifest
+{
+    let manifest: PkgManifest = PkgManifest->new(file)
+    let doc: JsonDoc = json_parse(text)
+    if (!doc->ok())
+    {
+        manifest->fail(doc.error)
+        return manifest
+    }
+    manifest->read(doc)
+    return manifest
+}
+
+// The manifest in the file at `file`. A file that does not exist is reported in `errors`, like
+// anything else wrong with it.
+func pkg_manifest_load(file: string) : PkgManifest
+{
+    let norm: string = path_normalize(file)
+    if (!fileExists(norm))
+    {
+        let manifest: PkgManifest = PkgManifest->new(norm)
+        manifest.errors->push("manifest not found: " + norm)
+        return manifest
+    }
+    return pkg_manifest_parse(readFile(norm), norm)
+}
