@@ -601,7 +601,7 @@ namespace ProLang.Tests.Compiler
             string okSrc = Path.Combine(scratch.Path, "ok.prl");
             File.WriteAllText(okSrc, "func main() : int { return 0 }");
             string missingOut = Path.Combine(scratch.Path, "missing_dir_xyz", "out.exe");
-            RunResult buildMissing = RunExecutable(_fixture.Stage2Exe, ["build", okSrc, "--target", "x86_64", "-o", missingOut]);
+            RunResult buildMissing = RunExecutable(_fixture.Stage2Exe, ["build", okSrc, "--target", "x86_64", "--std", _fixture.StdDir, "-o", missingOut]);
             Assert.Equal(1, buildMissing.ExitCode);
             Assert.Equal($"failed to write file: {missingOut}", buildMissing.StandardError.Trim());
             Assert.False(File.Exists(missingOut));
@@ -632,12 +632,12 @@ namespace ProLang.Tests.Compiler
             string normPath = nulSrc.Replace('\\', '/');
             string expectedDiag = $"parse error: source file contains NUL byte: {normPath}";
 
-            RunResult r1 = RunExecutable(_fixture.Stage1Exe, ["build", nulSrc, "--target", "x86_64", "-o", out1]);
+            RunResult r1 = RunExecutable(_fixture.Stage1Exe, ["build", nulSrc, "--target", "x86_64", "--std", _fixture.StdDir, "-o", out1]);
             Assert.Equal(unchecked((int)0xE0434352), r1.ExitCode);
             Assert.Equal(expectedDiag, r1.StandardOutput.Trim());
             Assert.False(File.Exists(out1));
 
-            RunResult r2 = RunExecutable(_fixture.Stage2Exe, ["build", nulSrc, "--target", "x86_64", "-o", out2]);
+            RunResult r2 = RunExecutable(_fixture.Stage2Exe, ["build", nulSrc, "--target", "x86_64", "--std", _fixture.StdDir, "-o", out2]);
             Assert.Equal(1, r2.ExitCode);
             Assert.Equal(expectedDiag, r2.StandardOutput.Trim());
             Assert.Equal("prolangc build: parsing failed with 1 error(s)", r2.StandardError.Trim());
@@ -763,9 +763,9 @@ namespace ProLang.Tests.Compiler
             string exe1 = Path.Combine(scratch.Path, "pe1.exe");
             string exe2 = Path.Combine(scratch.Path, "pe2.exe");
 
-            RunResult b1 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "-o", exe1]);
+            RunResult b1 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exe1]);
             Assert.True(b1.Succeeded, b1.Describe());
-            RunResult b2 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "-o", exe2]);
+            RunResult b2 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exe2]);
             Assert.True(b2.Succeeded, b2.Describe());
 
             byte[] pe1 = File.ReadAllBytes(exe1);
@@ -853,7 +853,7 @@ namespace ProLang.Tests.Compiler
                 """);
 
             string exePath = Path.Combine(scratch.Path, "norm_dedup.exe");
-            RunResult buildOk = RunExecutable(_fixture.Stage2Exe, ["build", mainPath, "--target", "x86_64", "-o", exePath]);
+            RunResult buildOk = RunExecutable(_fixture.Stage2Exe, ["build", mainPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", exePath]);
             Assert.True(buildOk.Succeeded, buildOk.Describe());
             RunResult runOk = RunExecutable(exePath, []);
             Assert.Equal(42, runOk.ExitCode);
@@ -865,7 +865,7 @@ namespace ProLang.Tests.Compiler
                 func main() : int { return 0 }
                 """);
             string expectedMissing = $"parse error: import file not found: {Path.Combine(scratch.Path, "nope_mod.prl").Replace('\\', '/')}";
-            RunResult buildBad = RunExecutable(_fixture.Stage2Exe, ["build", missingMain, "--target", "x86_64", "-o", Path.Combine(scratch.Path, "bad.exe")]);
+            RunResult buildBad = RunExecutable(_fixture.Stage2Exe, ["build", missingMain, "--target", "x86_64", "--std", _fixture.StdDir, "-o", Path.Combine(scratch.Path, "bad.exe")]);
             Assert.Equal(1, buildBad.ExitCode);
             Assert.Equal(expectedMissing, buildBad.StandardOutput.Trim());
         }
@@ -1588,6 +1588,74 @@ namespace ProLang.Tests.Compiler
         }
 
         [Fact]
+        public void RawString_MatchesReferenceOnLfAndCrLfSources_AndStage1EqualsStage2()
+        {
+            // The literal below is written with explicit line breaks so the same program can be
+            // saved with LF and with CRLF endings: both must mean the same text.
+            string[] lines =
+            [
+                "import \"io\"",
+                "",
+                "func main()",
+                "{",
+                "    let text: string = \"\"\"",
+                "        one \"two\" \\n C:\\dir\\",
+                "          indented",
+                "",
+                "        last",
+                "        \"\"\"",
+                "    print(text.length())",
+                "    print(text)",
+                "    let empty: string = \"\"\"",
+                "        \"\"\"",
+                "    print(empty.length())",
+                "    print(\"\"\"",
+                "        argument",
+                "        \"\"\" + \"!\")",
+                "}",
+                "",
+            ];
+            string expected = string.Join("\n", "37", "one \"two\" \\n C:\\dir\\", "  indented", "", "last", "0", "argument!");
+
+            using ScratchDirectory scratch = ScratchDirectory.Create("raw_string");
+            foreach ((string name, string newline) in new[] { ("raw_lf", "\n"), ("raw_crlf", "\r\n") })
+            {
+                string source = string.Join(newline, lines);
+
+                string refOut = CompileAndRunReference(scratch.Path, name + "_ref", source, []);
+                Assert.Equal(expected, refOut.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+
+                string srcPath = Path.Combine(scratch.Path, name + ".prl");
+                File.WriteAllText(srcPath, source);
+                string stage1Out = Path.Combine(scratch.Path, name + "_s1.exe");
+                string stage2Out = Path.Combine(scratch.Path, name + "_s2.exe");
+                RunResult build1 = RunExecutable(_fixture.Stage1Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", stage1Out]);
+                Assert.True(build1.Succeeded, build1.Describe());
+                RunResult build2 = RunExecutable(_fixture.Stage2Exe, ["build", srcPath, "--target", "x86_64", "--std", _fixture.StdDir, "-o", stage2Out]);
+                Assert.True(build2.Succeeded, build2.Describe());
+                Assert.Equal(File.ReadAllBytes(stage2Out), File.ReadAllBytes(stage1Out));
+
+                RunResult run = RunExecutable(stage2Out, []);
+                Assert.True(run.Succeeded, run.Describe());
+                Assert.Equal(expected, run.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+            }
+        }
+
+        [Fact]
+        public void RawString_UnterminatedAndMisindented_RejectedWithExactErrorInBothStages()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("raw_string_errors");
+
+            AssertBuildRejectedBothStagesExactSingleLine(scratch.Path, "raw_unterminated",
+                "global text: string = \"\"\"\n    never closed\n",
+                "parse error: line 1: unterminated raw string literal: '\"\"\"' has no closing '\"\"\"' at the start of a later line");
+
+            AssertBuildRejectedBothStagesExactSingleLine(scratch.Path, "raw_misindented",
+                "func main()\n{\n    let text: string = \"\"\"\n        ok\n      short\n        \"\"\"\n}\n",
+                "parse error: line 5: raw string line does not start with the whitespace before the closing '\"\"\"'");
+        }
+
+        [Fact]
         public void Round3_B1_UnsignedArithmeticAndComparisons_MatchReferenceOnX64AndWorkOnMips()
         {
             using ScratchDirectory scratch = ScratchDirectory.Create("round3_b1_unsigned");
@@ -2123,6 +2191,106 @@ namespace ProLang.Tests.Compiler
             Assert.Equal("40000", largeRun.StandardOutput.Trim());
             Assert.Equal(string.Empty, largeRun.StandardError.Trim());
             Assert.True(largePeakWs < 32L * 1024L * 1024L, $"Large-chunk GC peak working set exceeded 32 MB: {largePeakWs} bytes.");
+        }
+
+        [Fact]
+        public void Runtime_ImportedExplicitlyAndFirst_IsUsableAndLeavesProgramGlobalsAsGcRoots()
+        {
+            // The program imports the runtime before it declares its own global. The loader still
+            // places the runtime's globals last, so `kept` is scanned as a root and the string it
+            // alone refers to survives the collections the churn forces.
+            const string source = """
+                import "io"
+                import "memory"
+                import "runtime/string"
+
+                global kept: string = ""
+
+                func main()
+                {
+                    kept = "kept " + string(12345)
+                    let i: int = 0
+                    let total: int = 0
+                    while (i < 200000)
+                    {
+                        let junk: string = "junk " + string(i)
+                        total = total + junk.length()
+                        i = i + 1
+                    }
+                    gc_collect()
+                    print(string(__prl_str_hash("hello" as uint64)))
+                    print(string(__prl_str_index_of("hello" as uint64, "llo" as uint64)))
+                    print(kept + " after " + string(total))
+                }
+                """;
+
+            using ScratchDirectory scratch = ScratchDirectory.Create("runtime_import");
+            string exePath = CompileNative(scratch.Path, "runtime_import", source);
+            RunResult run = RunExecutable(exePath, []);
+            Assert.True(run.Succeeded, run.Describe());
+            Assert.Equal(
+                string.Join("\n", "1335831723", "2", "kept 12345 after 2088890"),
+                run.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+        }
+
+        [Fact]
+        public void Runtime_StandardLibrary_IsRequiredForExecutablesAndFoundBesideTheCompiler()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("runtime_std_lookup");
+            string toolDir = Path.Combine(scratch.Path, "tool");
+            string workDir = Path.Combine(scratch.Path, "work");
+            Directory.CreateDirectory(toolDir);
+            Directory.CreateDirectory(workDir);
+            string compiler = Path.Combine(toolDir, "prolangc.exe");
+            File.Copy(_fixture.Stage2Exe, compiler);
+
+            string srcPath = Path.Combine(workDir, "hello.prl");
+            File.WriteAllText(srcPath, """
+                import "io"
+
+                func main()
+                {
+                    print("hello " + string(42))
+                }
+                """);
+            string exePath = Path.Combine(workDir, "hello.exe");
+
+            // No std beside the compiler, the working directory or the source: an executable cannot be built.
+            RunResult missing = RunExecutable(compiler, ["build", srcPath, "--target", "x86_64", "-o", exePath]);
+            Assert.Equal(1, missing.ExitCode);
+            Assert.Equal(
+                "parse error: standard library not found: the runtime modules 'runtime/gc' and 'runtime/string' are not in 'std' (pass --std <dir>)",
+                missing.StandardOutput.Replace("\r\n", "\n", StringComparison.Ordinal).Trim());
+            Assert.Equal("prolangc build: parsing failed with 1 error(s)", missing.StandardError.Trim());
+            Assert.False(File.Exists(exePath));
+
+            // An object file carries no runtime, so it needs no standard library.
+            string libPath = Path.Combine(workDir, "lib.prl");
+            File.WriteAllText(libPath, """
+                func add(a: int, b: int) : int
+                {
+                    return a + b
+                }
+                """);
+            string objPath = Path.Combine(workDir, "lib.obj");
+            RunResult objBuild = RunExecutable(compiler, ["build", libPath, "--target", "x86_64", "-o", objPath]);
+            Assert.True(objBuild.Succeeded, objBuild.Describe());
+            Assert.True(File.Exists(objPath));
+
+            // With std/ shipped beside the compiler, the same command finds it without --std.
+            string shippedStd = Path.Combine(toolDir, "std");
+            foreach (string file in Directory.EnumerateFiles(_fixture.StdDir, "*.prl", SearchOption.AllDirectories))
+            {
+                string target = Path.Combine(shippedStd, Path.GetRelativePath(_fixture.StdDir, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(file, target);
+            }
+
+            RunResult found = RunExecutable(compiler, ["build", srcPath, "--target", "x86_64", "-o", exePath]);
+            Assert.True(found.Succeeded, found.Describe());
+            RunResult run = RunExecutable(exePath, []);
+            Assert.True(run.Succeeded, run.Describe());
+            Assert.Equal("hello 42", run.StandardOutput.Trim());
         }
 
         [Fact]

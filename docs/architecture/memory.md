@@ -78,7 +78,7 @@ may allocate indefinitely.
 
 ### Native x86-64 (`prolangc --target x86_64`)
 
-The native x86-64 runtime ([compiler/x64_gc.prl](../../compiler/x64_gc.prl) and [compiler/x64_runtime.prl](../../compiler/x64_runtime.prl)) combines three layers. The allocator, conservative mark-and-sweep GC, segregated free lists, and opt-in scoped regions are written in ProLang (`sc_x64_gc_runtime_source()`) and compiled into every PE32+ executable, leaving only a tiny register-spill trampoline (`__prl_gc_collect`) and low-level Win32/entry stubs in assembly:
+The native x86-64 runtime ([std/runtime/gc.prl](../../std/runtime/gc.prl), [compiler/x64_gc.prl](../../compiler/x64_gc.prl) and [compiler/x64_runtime.prl](../../compiler/x64_runtime.prl)) combines three layers. The allocator, conservative mark-and-sweep GC, segregated free lists, and opt-in scoped regions are written in ProLang in the standard library (`runtime/gc`) and compiled into every PE32+ executable, leaving only a tiny register-spill trampoline (`__prl_gc_collect`) and low-level Win32/entry stubs in assembly:
 
 1. **Allocate less by default.** Value `struct` literals stay on the stack (with hidden `sret`
    returns and inline small copies), and primitive-element slices and strings are flagged `ATOMIC`

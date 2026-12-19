@@ -630,6 +630,20 @@ namespace ProLang.Parse
         /// which emitted nothing and said nothing: the type simply vanished from the generated C and the
         /// failure surfaced as a compiler or linker error against machine-written code.
         /// </remarks>
+        /// <summary>
+        /// A line of a raw string literal that does not start with the literal's indentation.
+        /// </summary>
+        /// <param name="location">The whitespace the line does start with.</param>
+        /// <remarks>
+        /// The whitespace before the closing <c>"""</c> is removed from every content line. A line
+        /// indented less than that, or with tabs where the closing line has spaces, has nothing to
+        /// remove it from, and guessing would silently change the text.
+        /// </remarks>
+        public void ReportRawStringIndentation(TextLocation location)
+        {
+            Report(location, "Raw string line does not start with the whitespace before the closing '\"\"\"'");
+        }
+
         public void ReportReferenceTypeNotSupportedByBackend(string name, string backend)
         {
             string message =
@@ -828,6 +842,19 @@ namespace ProLang.Parse
         public void ReportUnterminatedBlockComment(TextLocation location)
         {
             Report(location, "Unterminated block comment: '/*' has no matching '*/'");
+        }
+
+        /// <summary>
+        /// A raw string literal whose closing line was never found.
+        /// </summary>
+        /// <param name="location">The opening <c>"""</c>.</param>
+        /// <remarks>
+        /// Reported at the opening quotes because a raw string swallows the rest of the file when
+        /// its closing <c>"""</c> is missing or is not the first thing on its line.
+        /// </remarks>
+        public void ReportUnterminatedRawString(TextLocation location)
+        {
+            Report(location, "Unterminated raw string literal: '\"\"\"' has no closing '\"\"\"' at the start of a later line");
         }
 
         public void ReportUnterminatedString(TextLocation location)

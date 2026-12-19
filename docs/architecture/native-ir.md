@@ -143,17 +143,33 @@ A ProLang string is an immutable sequence of bytes that holds UTF-8. `length()` 
   before it and a NUL after the payload. `.length()`, `.charCode()` and `.charAt()` are inlined
   by the lowering as a load from that header and a checked byte load.
 
-The runtime an executable carries is ProLang source wherever it can be, embedded in the compiler
-as text, parsed into every PE program and compiled through the IR like user code:
+The runtime an executable carries is ProLang source wherever it can be, and that source is part
+of the standard library:
 
-| Source | What | 
+| Source | What |
 |---|---|
-| `x64_gc.prl` | allocator, conservative mark-and-sweep GC, scoped regions |
-| `x64_rtlib.prl` | strings: equality, concatenation, `substring`, `indexOf`, hashing, and the `string(x)` conversions for `int`, `uint32`, `uint64`, `bool` and `char` |
-| `x64_runtime.prl` (machine code) | the entry point, operating-system calls (console, files, arguments, sleep), the failure path and trap thunks, the stack probe, and the helpers that assembly itself calls (`__prl_memcpy`, `__prl_str_alloc`, `__prl_strlen`, the C-string and byte-slice string constructors) |
+| [`std/runtime/gc.prl`](../../std/runtime/gc.prl) | allocator, conservative mark-and-sweep GC, scoped regions |
+| [`std/runtime/string.prl`](../../std/runtime/string.prl) | strings: equality, concatenation, `substring`, `indexOf`, hashing, and the `string(x)` conversions for `int`, `uint32`, `uint64`, `bool` and `char` |
+| `compiler/x64_runtime.prl`, `compiler/x64_gc.prl` (machine code) | the entry point, operating-system calls (console, files, arguments, sleep), the failure path and trap thunks, the stack probe, the `__prl_gc_collect` register-spill trampoline, and the helpers that assembly itself calls (`__prl_memcpy`, `__prl_str_alloc`, `__prl_strlen`, the C-string and byte-slice string constructors) |
 
-The sources are embedded rather than read from `std/` because `prolangc` must build a program
-without being told where the standard library is.
+For an x86-64 executable the loader (`compiler/loader.prl`) adds `runtime/gc` and
+`runtime/string` to the program as if it had imported them, and the backend compiles them
+through the IR like user code. A program may import them itself and call the `__prl_*`
+functions directly. Two rules make that safe:
+
+- `runtime/` modules are always parsed after everything else, however early they are imported,
+  and `ScProgram.runtime_globals_from` records where their globals start. Globals from there on
+  are laid out after the program's and are not scanned as GC roots, so the collector never
+  mistakes its own bookkeeping for live data.
+- An object file (COFF, ELF64) and MIPS output carry no runtime, so nothing is added for them.
+
+Because the runtime is in `std/`, `prolangc` has to find the standard library to build any
+executable. `--std <dir>` names it; otherwise the compiler looks for `std/` beside its own
+executable and up to two directories above it (the repository layout), then in the working
+directory and around the entry file. The copy next to the compiler is preferred because the
+runtime and the code the compiler generates call into each other and must match. When no
+standard library is found the build stops with `standard library not found: the runtime modules
+'runtime/gc' and 'runtime/string' are not in '<dir>' (pass --std <dir>)`.
 
 ## Known limits
 

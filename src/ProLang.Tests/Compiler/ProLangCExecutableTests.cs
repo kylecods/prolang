@@ -131,7 +131,7 @@ namespace ProLang.Tests.Compiler
 
             // 8. Verify `--target x86_64` emits a standalone native Windows PE32+ .exe that exits with 276 (matching MIPS VM!)
             string nativeExePath = Path.Combine(scratch.Path, "sample_x64.exe");
-            RunResult buildX64 = RunExecutable(prolangcExe!, ["build", guestPath, "--target", "x86_64", "-o", nativeExePath]);
+            RunResult buildX64 = RunExecutable(prolangcExe!, ["build", guestPath, "--target", "x86_64", "--std", Path.Combine(TestPaths.RepoRoot, "std"), "-o", nativeExePath]);
             Assert.True(buildX64.Succeeded, buildX64.Describe());
             Assert.True(File.Exists(nativeExePath));
             Assert.Contains("0 validation errors", buildX64.StandardOutput, StringComparison.Ordinal);
