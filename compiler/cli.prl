@@ -5,6 +5,8 @@
  *   prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]
  *                  [--format elf|pe|coff|obj|bin] [--abi win64|sysv] [--base <HEX>]
  *                  [--disasm] [--run] [--emit-ir]
+ *   prolangc build [<package-dir>|<manifest.json>] [the same options]
+ *   prolangc deps [<package-dir>|<manifest.json>] [--std <dir>]
  *   prolangc disasm <file.o|file.bin|HEX...> [--base <HEX>] [--validate]
  *   prolangc run <input.prl|file.o|file.bin> [--base <HEX>]
  *   prolangc version
@@ -16,6 +18,8 @@ import "fs"
 import "test"
 import "collections/list"
 import "collections/bytebuf"
+import "path"
+import "pkg/graph"
 import "mips"
 import "x64"
 import "main.prl"
@@ -73,11 +77,17 @@ func cli_print_help()
     print("Usage:")
     print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]")
     print("                 [--format elf|pe|coff|obj|bin] [--abi win64|sysv] [--base <HEX>] [--disasm] [--run]")
-    print("                 [--emit-ir]")
+    print("                 [--emit-ir] [--std <dir>]")
+    print("  prolangc build [<package-dir>|<manifest.json>] [the same options]")
+    print("  prolangc deps [<package-dir>|<manifest.json>] [--std <dir>]")
     print("  prolangc disasm <file.exe|file.obj|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
     print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
     print("  prolangc version")
     print("  prolangc help")
+    print("")
+    print("A package is a directory with a prolang.json naming it, its version, its entry module and")
+    print("its dependencies (ProLang packages and native libraries). With no input, build and deps")
+    print("use the package in the current directory.")
 }
 
 // The x86-64 output format: `--format` when given, else by target name and output extension.
@@ -104,11 +114,180 @@ func cli_x64_is_object(fmt: string) : bool
     return fmt == "coff" || fmt == "obj" || fmt == "elf" || fmt == "elf64"
 }
 
+// The manifest a build or deps argument refers to, or "" when it is not a package: an argument
+// that names a `.json` file is a manifest, and one that is not a `.prl` file is a package
+// directory when it holds a `prolang.json`. No argument means the current directory.
+func cli_package_manifest(input_path: string) : string
+{
+    if (input_path == "")
+    {
+        if (fileExists(pkg_manifest_file_name())) { return pkg_manifest_file_name() }
+        return ""
+    }
+    if (path_has_extension(input_path, ".json")) { return pkg_manifest_locate(input_path) }
+    if (path_has_extension(input_path, ".prl")) { return "" }
+    let candidate: string = pkg_manifest_locate(input_path)
+    if (fileExists(candidate)) { return candidate }
+    return ""
+}
+
+// Resolves the package at `manifest_file` together with the standard library it builds against,
+// whose directory is left in `std_dir_out[0]`. Ends the program, after printing every error, when
+// the graph cannot be resolved; `command` names the subcommand in that message.
+func cli_resolve_package(manifest_file: string, std_dir: string, command: string, std_dir_out: List<string>) : PkgGraph
+{
+    let graph: PkgGraph = pkg_graph_resolve(manifest_file, std_dir)
+    if (graph->ok())
+    {
+        std_dir_out->push(sc_loader_attach_std(graph, std_dir))
+    }
+    if (!graph->ok())
+    {
+        let ei: int = 0
+        while (ei < graph.errors->len())
+        {
+            print("manifest error: " + graph.errors->get(ei))
+            ei = ei + 1
+        }
+        assert(false, "prolangc " + command + ": the package could not be resolved (" + string(graph.errors->len()) + " error(s))")
+    }
+    return graph
+}
+
+// The file extension a build result has when the manifest names no output.
+func cli_default_extension(is_x64: bool, x64_format: string, mips_format: string) : string
+{
+    if (is_x64)
+    {
+        if (x64_format == "coff" || x64_format == "obj") { return ".obj" }
+        if (x64_format == "elf" || x64_format == "elf64") { return ".o" }
+        if (x64_format == "bin") { return ".bin" }
+        return ".exe"
+    }
+    if (mips_format == "bin") { return ".bin" }
+    return ".o"
+}
+
+@[extern(lib = "kernel32.dll", symbol = "CreateDirectoryA")]
+extern func cli_os_create_directory(path: *mut uint8, security: uint64) : uint32
+
+// Creates the directory `dir`, and every directory above it that is missing. A directory that
+// is already there is left alone; one that cannot be created shows up when the file meant for it
+// fails to be written.
+func cli_make_dirs(dir: string)
+{
+    let norm: string = path_normalize(dir)
+    let n: int = norm.length()
+    let buf: mut [uint8] = slice_alloc<uint8>(n + 1)
+    let i: int = path_root_length(norm)
+    let k: int = 0
+    while (k < i)
+    {
+        buf[k] = norm.charCode(k)
+        k = k + 1
+    }
+    while (i <= n)
+    {
+        let at_end: bool = i == n
+        let at_sep: bool = false
+        if (!at_end) { at_sep = norm.charCode(i) == '/' }
+        if (at_end || at_sep)
+        {
+            // the path so far, NUL-terminated: one more level each time round
+            buf[i] = 0
+            if (i > path_root_length(norm))
+            {
+                cli_os_create_directory(&mut buf[0], 0)
+            }
+        }
+        if (!at_end)
+        {
+            buf[i] = norm.charCode(i)
+        }
+        i = i + 1
+    }
+}
+
+// Places every native library the packages of `graph` ship beside the executable at
+// `output_path`, under the file name the program binds it by.
+func cli_ship_natives(graph: PkgGraph, output_path: string)
+{
+    let out_dir: string = path_dir_of(path_normalize(output_path))
+    let shipped: List<string> = List<string>->new()
+    let pi: int = 0
+    while (pi < graph.packages->len())
+    {
+        let manifest: PkgManifest = graph.packages->get(pi)
+        let di: int = 0
+        while (di < manifest.deps->len())
+        {
+            let dep: PkgDep = manifest.deps->get(di)
+            if (dep.is_native && dep.path != "")
+            {
+                let source: string = path_join(manifest.dir, dep.path)
+                let dest: string = path_join(out_dir, dep.library)
+                let dest_key: string = path_ascii_lower(dest)
+                // already in place, or already copied for another package that ships the same file
+                if (path_ascii_lower(source) != dest_key && !shipped->contains(dest_key))
+                {
+                    shipped->push(dest_key)
+                    writeFileBytes(dest, readFileBytes(source))
+                    print("copied " + dep.library + " -> " + dest)
+                }
+            }
+            di = di + 1
+        }
+        pi = pi + 1
+    }
+}
+
+func cli_cmd_deps(args: [string])
+{
+    let input_path: string = ""
+    let std_dir: string = ""
+    let i: int = 1
+    while (i < args.len)
+    {
+        let arg: string = args[i]
+        if (arg == "--std" && i + 1 < args.len)
+        {
+            i = i + 1
+            std_dir = args[i]
+        }
+        else if (input_path == "")
+        {
+            input_path = arg
+        }
+        i = i + 1
+    }
+
+    let manifest_file: string = cli_package_manifest(input_path)
+    if (manifest_file == "")
+    {
+        if (input_path == "")
+        {
+            assert(false, "prolangc deps: no prolang.json in the current directory")
+        }
+        assert(false, "prolangc deps: no package at '" + input_path + "' (expected a directory with a prolang.json, or a manifest file)")
+    }
+
+    let std_dir_out: List<string> = List<string>->new()
+    let graph: PkgGraph = cli_resolve_package(manifest_file, std_dir, "deps", std_dir_out)
+    let lines: List<string> = graph->describe()
+    let li: int = 0
+    while (li < lines->len())
+    {
+        print(lines->get(li))
+        li = li + 1
+    }
+}
+
 func cli_cmd_build(args: [string])
 {
     let input_path: string = ""
     let output_path: string = ""
     let target_str: string = "mips"
+    let target_explicit: bool = false
     let format_str: string = "elf"
     let format_explicit: bool = false
     let abi_str: string = ""
@@ -135,6 +314,7 @@ func cli_cmd_build(args: [string])
         {
             i = i + 1
             target_str = args[i]
+            target_explicit = true
         }
         else if (arg == "--format" && i + 1 < args.len)
         {
@@ -172,9 +352,53 @@ func cli_cmd_build(args: [string])
         i = i + 1
     }
 
+    // A package build takes what the command line leaves unsaid from the manifest: the entry
+    // module, the target (x86_64 when the manifest names none either), the format and the output.
+    let manifest_file: string = cli_package_manifest(input_path)
+    let is_package: bool = manifest_file != ""
+    let graph: PkgGraph = PkgGraph->new("")
+    let package_std: string = ""
+    let built_name: string = input_path
+    if (is_package)
+    {
+        let std_dir_out: List<string> = List<string>->new()
+        graph = cli_resolve_package(manifest_file, std_dir, "build", std_dir_out)
+        package_std = std_dir_out->get(0)
+        let root: PkgManifest = graph.packages->get(0)
+        if (root.entry == "")
+        {
+            assert(false, "prolangc build: package '" + root.name + "' has no 'entry' module to build (" + root.file + ")")
+        }
+        input_path = root->entry_file()
+        built_name = root.name + " " + root.version
+        if (!target_explicit)
+        {
+            target_str = "x86_64"
+            if (root.target != "") { target_str = root.target }
+        }
+        if (!format_explicit && root.format != "")
+        {
+            format_str = root.format
+            format_explicit = true
+        }
+        if (output_path == "")
+        {
+            if (root.output != "")
+            {
+                output_path = path_join(root.dir, root.output)
+            }
+            else
+            {
+                let is_x64: bool = sc_parse_target(target_str) == ScTargetArch.TARGET_X86_64
+                let ext: string = cli_default_extension(is_x64, cli_x64_format(format_explicit, format_str, target_str, ""), format_str)
+                output_path = path_join(root.dir, root.name + ext)
+            }
+        }
+    }
+
     if (input_path == "")
     {
-        assert(false, "prolangc build: missing input .prl file")
+        assert(false, "prolangc build: missing input .prl file (or a package: a directory with a prolang.json)")
     }
 
     let target: int = sc_parse_target(target_str)
@@ -195,7 +419,16 @@ func cli_cmd_build(args: [string])
     {
         with_runtime = !cli_x64_is_object(cli_x64_format(format_explicit, format_str, target_str, output_path))
     }
-    let prog: ScProgram = sc_load_program(input_path, std_dir, with_runtime)
+    let prog: ScProgram = ScProgram->new()
+    if (is_package)
+    {
+        // Native libraries are bound where they are linked: in an executable's import table.
+        prog = sc_load_package(graph, package_std, with_runtime, with_runtime)
+    }
+    else
+    {
+        prog = sc_load_program(input_path, std_dir, with_runtime)
+    }
     if (prog.errors->len() > 0)
     {
         let ei: int = 0
@@ -302,6 +535,7 @@ func cli_cmd_build(args: [string])
 
         if (output_path != "")
         {
+            if (is_package) { cli_make_dirs(path_dir_of(path_normalize(output_path))) }
             if (eff_fmt == "bin")
             {
                 writeFileBytes(output_path, x64_out.code->as_slice())
@@ -312,9 +546,13 @@ func cli_cmd_build(args: [string])
                 writeFileBytes(output_path, container->as_slice())
                 print("wrote " + string(container->len()) + " bytes (" + kind_label + ") -> " + output_path)
             }
+            if (is_package && with_runtime)
+            {
+                cli_ship_natives(graph, output_path)
+            }
         }
 
-        print("compiled " + input_path + ": " + string(x64_insts->len()) + " x86_64 instructions (" + string(x64_out.code->len()) + " bytes), " + string(x64_out.defined_funcs->len()) + " symbols, " + string(x64_out.imports->len()) + " imports, 0 validation errors")
+        print("compiled " + built_name + ": " + string(x64_insts->len()) + " x86_64 instructions (" + string(x64_out.code->len()) + " bytes), " + string(x64_out.defined_funcs->len()) + " symbols, " + string(x64_out.imports->len()) + " imports, 0 validation errors")
         return
     }
 
@@ -374,6 +612,7 @@ func cli_cmd_build(args: [string])
 
     if (output_path != "")
     {
+        if (is_package) { cli_make_dirs(path_dir_of(path_normalize(output_path))) }
         if (format_str == "bin")
         {
             writeFileBytes(output_path, mips_out.code->as_slice())
@@ -387,7 +626,7 @@ func cli_cmd_build(args: [string])
         }
     }
 
-    print("compiled " + input_path + ": " + string(insts->len()) + " instructions (" + string(allegrex_count) + " allegrex), " + string(mips_out.symbols->len()) + " symbols, " + string(mips_out.relocs->len()) + " relocs, 0 validation errors")
+    print("compiled " + built_name + ": " + string(insts->len()) + " instructions (" + string(allegrex_count) + " allegrex), " + string(mips_out.symbols->len()) + " symbols, " + string(mips_out.relocs->len()) + " relocs, 0 validation errors")
 
     if (run_vm)
     {
@@ -650,6 +889,11 @@ func main(args: [string])
     if (cmd == "build")
     {
         cli_cmd_build(args)
+        return
+    }
+    if (cmd == "deps")
+    {
+        cli_cmd_deps(args)
         return
     }
     if (cmd == "disasm")
