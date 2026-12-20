@@ -14,6 +14,7 @@ import "edit/editor"
 import "edit/syntax"
 import "gui/theme"
 import "gui/icons"
+import "gui/menu"
 import "gui/widget"
 import "gui/paint"
 import "gui/codeview"
@@ -64,13 +65,41 @@ class GuiForm
     cur_custom: GuiWidget;
     geom_buf: mut [int];
     code_metrics_buf: mut [int];
+    ident_buf: mut [int];
     code_toks_buf: List<EditTok>;
 
     cur_arrow: uint64;
     cur_ibeam: uint64;
     cur_size_we: uint64;
     cur_size_ns: uint64;
+    cur_hand: uint64;
     hicon: uint64;
+    hicon_big: uint64;
+
+    // Pointer, clock, menu bar
+    mouse_x: int;
+    mouse_y: int;
+    mouse_in: bool;
+    test_clock_ms: uint64;
+    menubar_id: int;
+
+    // Tooltip (GuiWidget.tooltip) after a dwell
+    tip_owner: int;
+    tip_since_ms: uint64;
+    tip_pending: bool;
+    tip_visible: bool;
+    tip_text: string;
+    tip_x: int;
+    tip_y: int;
+    tip_w: int;
+    tip_h: int;
+
+    // CODE widget showing the hover card or Ctrl link
+    hover_code_id: int;
+    // Set when the menu bar consumed a KEY_DOWN: the CHAR that Windows sends for it is dropped.
+    menu_ate_key: bool;
+    // False after a mouse click moved focus: buttons, checkboxes and tabs then hide their focus ring.
+    focus_visible: bool;
 }
 
 imp GuiForm
@@ -121,12 +150,32 @@ imp GuiForm
             cur_custom: root,
             geom_buf: slice_alloc<int>(2),
             code_metrics_buf: slice_alloc<int>(10),
+            ident_buf: slice_alloc<int>(3),
             code_toks_buf: List<EditTok>->new(),
             cur_arrow: win32_load_cursor(0, win32_IDC_ARROW),
             cur_ibeam: win32_load_cursor(0, win32_IDC_IBEAM),
             cur_size_we: win32_load_cursor(0, win32_IDC_SIZEWE),
             cur_size_ns: win32_load_cursor(0, win32_IDC_SIZENS),
-            hicon: 0
+            cur_hand: win32_load_cursor(0, win32_IDC_HAND),
+            hicon: 0,
+            hicon_big: 0,
+            mouse_x: 0 - 1,
+            mouse_y: 0 - 1,
+            mouse_in: false,
+            test_clock_ms: 0,
+            menubar_id: 0,
+            tip_owner: 0,
+            tip_since_ms: 0,
+            tip_pending: false,
+            tip_visible: false,
+            tip_text: "",
+            tip_x: 0,
+            tip_y: 0,
+            tip_w: 0,
+            tip_h: 0,
+            hover_code_id: 0,
+            menu_ate_key: false,
+            focus_visible: true
         }
         form->run_layout()
         return form
@@ -226,6 +275,232 @@ imp GuiForm
         if (self.wake_deadline_ms == 0 || target < self.wake_deadline_ms)
         {
             self.wake_deadline_ms = target
+        }
+    }
+
+    // Milliseconds from the form's clock: the test clock when set, else `GetTickCount64`.
+    func now_ms(self: GuiForm) : uint64
+    {
+        if (self.test_clock_ms != 0)
+        {
+            return self.test_clock_ms
+        }
+        return win32_get_tick_count64()
+    }
+
+    // Replaces the clock with a fixed value (tests); 0 restores the system clock.
+    func set_test_clock(self: GuiForm, ms: uint64)
+    {
+        self.test_clock_ms = ms
+    }
+
+    // Adds the form's menu bar (one per form), docked at the top of `parent`.
+    func add_menubar(self: GuiForm, parent: GuiWidget) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.MENUBAR, GuiDock.TOP)
+        w.menubar = GuiMenuBar->new()
+        w.surface = GuiSurface.CHROME
+        w.h = w->preferred_height(self.theme_obj)
+        self.menubar_id = w.id
+        return w
+    }
+
+    // The form's menu bar, or null.
+    func menubar(self: GuiForm) : GuiMenuBar
+    {
+        let w: GuiWidget = self->find_widget(self.menubar_id)
+        if (w == null)
+        {
+            return null
+        }
+        return w.menubar
+    }
+
+    // True while a menu is open or the menu bar has keyboard focus.
+    func menu_active(self: GuiForm) : bool
+    {
+        let bar: GuiMenuBar = self->menubar()
+        return bar != null && bar->is_active()
+    }
+
+    // Closes every open menu.
+    func close_menus(self: GuiForm)
+    {
+        let bar: GuiMenuBar = self->menubar()
+        if (bar != null && bar->is_active())
+        {
+            bar->close_all()
+            self.dirty = true
+        }
+    }
+
+    // ── Tooltips ────────────────────────────────────────────────────────────
+
+    func tooltip_visible(self: GuiForm) : bool
+    {
+        return self.tip_visible
+    }
+
+    func tooltip_text(self: GuiForm) : string
+    {
+        return self.tip_text
+    }
+
+    func tip_hide(self: GuiForm)
+    {
+        if (self.tip_visible)
+        {
+            self.dirty = true
+        }
+        self.tip_visible = false
+        self.tip_pending = false
+    }
+
+    // Starts the tooltip dwell for widget `id` (0 or a widget without a tooltip cancels it).
+    func tip_track(self: GuiForm, id: int)
+    {
+        if (id == self.tip_owner && (self.tip_pending || self.tip_visible))
+        {
+            return
+        }
+        self->tip_hide()
+        self.tip_owner = id
+        let w: GuiWidget = self->find_widget(id)
+        if (w == null || w.tooltip.length() == 0 || self.captured_id != 0 || self->menu_active())
+        {
+            self.tip_owner = 0
+            return
+        }
+        self.tip_since_ms = self->now_ms()
+        self.tip_pending = true
+        self->wake_in(gui_tooltip_delay_ms())
+    }
+
+    func tip_show(self: GuiForm)
+    {
+        let w: GuiWidget = self->find_widget(self.tip_owner)
+        self.tip_pending = false
+        if (w == null || !w.visible || w.tooltip.length() == 0)
+        {
+            return
+        }
+        let t: GuiTheme = self.theme_obj
+        self.tip_text = w.tooltip
+        self.tip_w = t.ui_font->measure(w.tooltip) + gfx_scale(10, t.dpi) * 2
+        self.tip_h = t.ui_font->line_height() + gfx_scale(6, t.dpi) * 2
+        let cw: int = self.win->client_width()
+        let ch: int = self.win->client_height()
+        let margin: int = gfx_scale(4, t.dpi)
+        // Below the widget, horizontally at the pointer; above when there is no room.
+        let x: int = self.mouse_x - self.tip_w / 2
+        let y: int = w.abs_y + w.abs_h + gfx_scale(6, t.dpi)
+        if (y + self.tip_h > ch - margin)
+        {
+            y = w.abs_y - self.tip_h - gfx_scale(6, t.dpi)
+        }
+        if (x + self.tip_w > cw - margin) { x = cw - margin - self.tip_w }
+        if (x < margin) { x = margin }
+        if (y < margin) { y = margin }
+        self.tip_x = x
+        self.tip_y = y
+        self.tip_visible = true
+        self.dirty = true
+    }
+
+    // ── Hover card (CODE widgets) ───────────────────────────────────────────
+
+    // Shows `lines` as the hover card of `w` for the token reported by the last `HOVER` event.
+    func show_hover_card(self: GuiForm, w: GuiWidget, lines: List<GuiCardLine>)
+    {
+        if (w == null || w.kind != GuiKind.CODE || lines->len() == 0 || w.hover_line < 0)
+        {
+            return
+        }
+        if (self->menu_active() || w.popup_visible || self.captured_id != 0)
+        {
+            return
+        }
+        gui_code_card_set_lines(w, self.theme_obj, lines, self.win->client_width())
+        w.card_visible = true
+        w.card_line = w.hover_line
+        w.card_c0 = w.hover_c0
+        w.card_c1 = w.hover_c1
+        gui_code_card_place(w, self.theme_obj, self.code_metrics_buf, self.win->client_width(), self.win->client_height())
+        self.hover_code_id = w.id
+        self.dirty = true
+    }
+
+    func hide_hover_card(self: GuiForm)
+    {
+        let w: GuiWidget = self->find_widget(self.hover_code_id)
+        if (w == null)
+        {
+            return
+        }
+        if (w.card_visible)
+        {
+            w.card_visible = false
+            w.card_lines->clear()
+            self.dirty = true
+        }
+        w.hover_pending = false
+    }
+
+    // Hides the card and forgets the hovered token, so the next rest starts a new dwell.
+    func reset_hover(self: GuiForm)
+    {
+        self->hide_hover_card()
+        let w: GuiWidget = self->find_widget(self.hover_code_id)
+        if (w != null)
+        {
+            w.hover_line = 0 - 1
+            w.hover_fired = false
+        }
+    }
+
+    func hover_card_visible(self: GuiForm) : bool
+    {
+        let w: GuiWidget = self->find_widget(self.hover_code_id)
+        return w != null && w.card_visible
+    }
+
+    // Processes timers: tooltip and hover-card dwell. Called by `update`; tests call it directly.
+    func tick(self: GuiForm)
+    {
+        let now: uint64 = self->now_ms()
+        if (self.tip_pending)
+        {
+            let el: uint64 = now - self.tip_since_ms
+            if (el >= gui_tooltip_delay_ms() as uint64)
+            {
+                self->tip_show()
+            }
+            else
+            {
+                self->wake_in((gui_tooltip_delay_ms() as uint64 - el) as int)
+            }
+        }
+        let w: GuiWidget = self->find_widget(self.hover_code_id)
+        if (w != null && w.hover_pending)
+        {
+            if (self->menu_active() || w.popup_visible || self.captured_id != 0 || !w.visible)
+            {
+                w.hover_pending = false
+            }
+            else
+            {
+                let el2: uint64 = now - w.hover_since_ms
+                if (el2 >= gui_hover_delay_ms() as uint64)
+                {
+                    w.hover_pending = false
+                    w.hover_fired = true
+                    self->push_event(GuiEventKind.HOVER, w.id, w.hover_c0, w.hover_line, w.hover_c1, 0, 0)
+                }
+                else
+                {
+                    self->wake_in((gui_hover_delay_ms() as uint64 - el2) as int)
+                }
+            }
         }
     }
 
@@ -584,6 +859,16 @@ imp GuiForm
     {
         gui_layout_widget(self.root_widget, 0, 0, self.win->client_width(), self.win->client_height())
         self.layout_dirty = false
+        let mb: GuiWidget = self->find_widget(self.menubar_id)
+        if (mb != null && mb.menubar != null)
+        {
+            mb.menubar->layout(self.theme_obj, mb.abs_x, mb.abs_y, mb.abs_w, mb.abs_h, self.win->client_width(), self.win->client_height())
+        }
+        let hc: GuiWidget = self->find_widget(self.hover_code_id)
+        if (hc != null && hc.card_visible)
+        {
+            gui_code_card_place(hc, self.theme_obj, self.code_metrics_buf, self.win->client_width(), self.win->client_height())
+        }
     }
 
     func hit_test_node(self: GuiForm, w: GuiWidget, px: int, py: int) : GuiWidget
@@ -792,6 +1077,7 @@ imp GuiForm
             }
         }
         self->update_no_wait()
+        self->tick()
     }
 
     func build_paint_plan(self: GuiForm, w: GuiWidget)
@@ -840,7 +1126,7 @@ imp GuiForm
 
             if (op == GuiPaintOp.PAINT)
             {
-                gui_paint_widget(self.canvas_obj, self.theme_obj, w, self.hovered_id, self.pressed_id, self.focused_id, self.geom_buf, self.code_metrics_buf, self.code_toks_buf)
+                gui_paint_widget(self.canvas_obj, self.theme_obj, w, self.hovered_id, self.pressed_id, self.focused_id, self.focus_visible, self.geom_buf, self.code_metrics_buf, self.code_toks_buf)
             }
             elif (op == GuiPaintOp.PUSH_CLIP)
             {
@@ -902,7 +1188,35 @@ imp GuiForm
             return
         }
         self->step_paint_ops(false)
+        self->paint_overlays()
         self.canvas_obj->end()
+    }
+
+    // Paints transient layers above every widget: completion list and hover card of the
+    // focused/hovered editor, open menus, then the tooltip.
+    func paint_overlays(self: GuiForm)
+    {
+        let c: GfxCanvas = self.canvas_obj
+        let t: GuiTheme = self.theme_obj
+        let foc: GuiWidget = self->find_widget(self.focused_id)
+        if (foc != null && foc.kind == GuiKind.CODE && foc.visible)
+        {
+            gui_code_paint_completion(c, t, foc, self.code_metrics_buf, self.win->client_width(), self.win->client_height())
+        }
+        let hc: GuiWidget = self->find_widget(self.hover_code_id)
+        if (hc != null && hc.card_visible && hc.visible)
+        {
+            gui_code_paint_card(c, t, hc, self.code_toks_buf)
+        }
+        let bar: GuiMenuBar = self->menubar()
+        if (bar != null)
+        {
+            gui_menu_paint_overlay(c, t, bar)
+        }
+        if (self.tip_visible)
+        {
+            gui_paint_tooltip(c, t, self.tip_x, self.tip_y, self.tip_w, self.tip_h, self.tip_text)
+        }
     }
 
     func end_paint(self: GuiForm)
@@ -920,12 +1234,25 @@ imp GuiForm
     // destroys it on `close()` or when another icon replaces it.
     func set_icon(self: GuiForm, hicon: uint64)
     {
-        let old_icon: uint64 = self.hicon
-        self.hicon = hicon
-        gui_set_window_icon(self.win->hwnd(), hicon)
-        if (old_icon != 0 && old_icon != hicon)
+        self->set_icons(hicon, hicon)
+    }
+
+    // Sets the window's small (title bar, taskbar small) and big (Alt+Tab) icons. The form owns
+    // both from now on and destroys them on `close()` or when other icons replace them.
+    func set_icons(self: GuiForm, small_icon: uint64, big_icon: uint64)
+    {
+        let old_small: uint64 = self.hicon
+        let old_big: uint64 = self.hicon_big
+        self.hicon = small_icon
+        self.hicon_big = big_icon
+        gui_set_window_icons(self.win->hwnd(), small_icon, big_icon)
+        if (old_small != 0 && old_small != small_icon && old_small != big_icon)
         {
-            win32_destroy_icon(old_icon)
+            win32_destroy_icon(old_small)
+        }
+        if (old_big != 0 && old_big != old_small && old_big != small_icon && old_big != big_icon)
+        {
+            win32_destroy_icon(old_big)
         }
     }
 
@@ -937,7 +1264,12 @@ imp GuiForm
         if (self.hicon != 0)
         {
             win32_destroy_icon(self.hicon)
-            self.hicon = 0
         }
+        if (self.hicon_big != 0 && self.hicon_big != self.hicon)
+        {
+            win32_destroy_icon(self.hicon_big)
+        }
+        self.hicon = 0
+        self.hicon_big = 0
     }
 }

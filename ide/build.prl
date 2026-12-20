@@ -25,6 +25,8 @@ import "gui/icons"
 import "gui/widget"
 import "gui/codeview"
 import "gui/form"
+import "gfx/font"
+import "commands.prl"
 import "lsp/protocol"
 import "lsp/index"
 import "lsp/service"
@@ -40,6 +42,23 @@ class IdeDoc
     syntax: EditSyntax;
     scroll_x: int;
     scroll_y: int;
+}
+
+// Severity of a status-bar message; picks the icon beside it (`ide_status_icon`).
+enum IdeStatusKind
+{
+    OK = 0,
+    INFO = 1,
+    WARN = 2,
+    ERROR = 3,
+    RUNNING = 4
+}
+
+// A status-bar message and its severity.
+class IdeStatus
+{
+    kind: int;
+    text: string;
 }
 
 class IdeApp
@@ -88,9 +107,34 @@ class IdeApp
     output_list: GuiWidget;
     problems_list: GuiWidget;
     refs_list: GuiWidget;
-    info_lbl: GuiWidget;
     status_lbl: GuiWidget;
     last_mod: bool;
+
+    // Milestone 8 chrome
+    cmds: List<IdeCmdDef>;
+    menubar: GuiWidget;
+    btn_save: GuiWidget;
+    btn_save_all: GuiWidget;
+    side_panel: GuiWidget;
+    side_splitter: GuiWidget;
+    bottom_panel: GuiWidget;
+    bottom_splitter: GuiWidget;
+    status_icon: GuiWidget;
+    status_sig: GuiWidget;
+    status_err: GuiWidget;
+    status_warn: GuiWidget;
+    status_pos: GuiWidget;
+    status_eol: GuiWidget;
+    status_enc: GuiWidget;
+    title_font: GfxFont;
+    welcome_hover: int;
+    welcome_row_x: int;
+    welcome_row_y: int;
+    welcome_row_w: int;
+    welcome_row_h: int;
+    welcome_rows: int;
+    problem_cursor: int;
+    quit_requested: bool;
 }
 
 // Writes `text` (UTF-8 bytes) to `file_path`. Returns false when the file cannot be written
@@ -195,9 +239,185 @@ func ide_format_status(ed: EditEditor, note: string) : string
     return base
 }
 
-func ide_set_status(app: IdeApp, note: string)
+// Counts diagnostics with `severity` ("error", "warning").
+func ide_count_severity(diags: List<IdeDiagnostic>, severity: string) : int
 {
-    app.form->set_text(app.status_lbl, ide_format_status(app.code_view.editor, note))
+    let n: int = 0
+    let i: int = 0
+    while (i < diags->len())
+    {
+        if (diags->get(i).severity == severity)
+        {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// Sets a status-bar label's text and resizes it to fit.
+func ide_status_text(app: IdeApp, w: GuiWidget, text: string)
+{
+    if (w.text != text)
+    {
+        app.form->set_text(w, text)
+        w.w = w->preferred_width(app.form->theme())
+        app.form->invalidate_layout()
+    }
+}
+
+// `count` followed by `noun`, pluralised with `s` unless `count` is 1 ("1 problem", "2 problems").
+func ide_plural(count: int, noun: string) : string
+{
+    if (count == 1)
+    {
+        return "1 " + noun
+    }
+    return string(count) + " " + noun + "s"
+}
+
+// Status-bar icon for an `IdeStatusKind`: green check for OK, error/warning/info marks for the
+// others, spinner while a program runs.
+func ide_status_icon(kind: int) : int
+{
+    if (kind == IdeStatusKind.ERROR)
+    {
+        return GuiIcon.DIAG_ERR
+    }
+    if (kind == IdeStatusKind.WARN)
+    {
+        return GuiIcon.DIAG_WARN
+    }
+    if (kind == IdeStatusKind.INFO)
+    {
+        return GuiIcon.DIAG_INFO
+    }
+    if (kind == IdeStatusKind.RUNNING)
+    {
+        return GuiIcon.RUNNING
+    }
+    return GuiIcon.SUCCESS
+}
+
+// Fills an empty note with the idle state: `Running <project>` while a program runs, otherwise
+// `Ready` (OK when there are no errors, INFO when errors are still listed). A non-empty note keeps
+// the kind its caller gave it.
+func ide_status_resolve(kind: int, note: string, running: bool, error_count: int, project_name: string) : IdeStatus
+{
+    if (note.length() > 0)
+    {
+        return IdeStatus { kind: kind, text: note }
+    }
+    if (running)
+    {
+        return IdeStatus { kind: IdeStatusKind.RUNNING, text: "Running " + project_name }
+    }
+    if (error_count > 0)
+    {
+        return IdeStatus { kind: IdeStatusKind.INFO, text: "Ready" }
+    }
+    return IdeStatus { kind: IdeStatusKind.OK, text: "Ready" }
+}
+
+// Status after a build that ran the compiler: failed with `diag_count` problems, failed with a
+// non-zero exit code, or succeeded (`Library '<name>' verified` for libraries).
+func ide_build_status(diag_count: int, exit_code: int, is_library: bool, name: string) : IdeStatus
+{
+    if (diag_count > 0)
+    {
+        return IdeStatus { kind: IdeStatusKind.ERROR, text: "Build failed (" + ide_plural(diag_count, "problem") + ")" }
+    }
+    if (exit_code != 0)
+    {
+        return IdeStatus { kind: IdeStatusKind.ERROR, text: "Build failed (exit " + string(exit_code) + ")" }
+    }
+    if (is_library)
+    {
+        return IdeStatus { kind: IdeStatusKind.OK, text: "Library '" + name + "' verified" }
+    }
+    return IdeStatus { kind: IdeStatusKind.OK, text: "Build succeeded" }
+}
+
+// Status after a failed save of `file_path`.
+func ide_save_failed_status(file_path: string) : IdeStatus
+{
+    return IdeStatus { kind: IdeStatusKind.ERROR, text: "Save failed: " + file_path }
+}
+
+// Status after switching to theme `theme_name`.
+func ide_theme_status(theme_name: string) : IdeStatus
+{
+    return IdeStatus { kind: IdeStatusKind.INFO, text: "Theme: " + theme_name }
+}
+
+// Status after starting program `exe_name`.
+func ide_running_status(exe_name: string) : IdeStatus
+{
+    return IdeStatus { kind: IdeStatusKind.RUNNING, text: "Running " + exe_name + " (Shift+F5 stops it)" }
+}
+
+// Status after the running program exited with `code`: OK for 0, WARN otherwise.
+func ide_run_finished_status(code: int) : IdeStatus
+{
+    let kind: int = IdeStatusKind.OK
+    if (code != 0)
+    {
+        kind = IdeStatusKind.WARN
+    }
+    return IdeStatus { kind: kind, text: "Run finished (exit " + string(code) + ")" }
+}
+
+// Status kind for a diagnostic severity string ("error", "warning", anything else is INFO).
+func ide_status_kind_for_severity(severity: string) : int
+{
+    if (severity == "error")
+    {
+        return IdeStatusKind.ERROR
+    }
+    if (severity == "warning")
+    {
+        return IdeStatusKind.WARN
+    }
+    return IdeStatusKind.INFO
+}
+
+// Shows `st` in the status bar (see `ide_set_status`).
+func ide_show_status(app: IdeApp, st: IdeStatus)
+{
+    ide_set_status(app, st.kind, st.text)
+}
+
+// Updates the status bar: state icon and text on the left (`note` with severity `kind`, or the
+// idle Ready/Running state when `note` is empty), problem counts, caret position, line ending and
+// encoding on the right.
+func ide_set_status(app: IdeApp, kind: int, note: string)
+{
+    let st: IdeStatus = ide_status_resolve(kind, note, ide_is_running(app), ide_count_severity(app.diagnostics, "error"), app.project.name)
+    let text: string = st.text
+    let icon: int = ide_status_icon(st.kind)
+    if (app.status_icon.icon != icon)
+    {
+        app.status_icon.icon = icon
+        app.form->invalidate()
+    }
+    ide_status_text(app, app.status_lbl, text)
+    let ed: EditEditor = app.code_view.editor
+    if (ed != null && app.active_doc >= 0)
+    {
+        let ln: int = ed.caret.line + 1
+        let col: int = ed.buf->column_to_cells(ed.caret.line, ed.caret.col) + 1
+        ide_status_text(app, app.status_pos, "Ln " + string(ln) + ", Col " + string(col))
+        ide_status_text(app, app.status_eol, ed.buf->line_ending_name())
+        ide_status_text(app, app.status_enc, "UTF-8")
+    }
+    else
+    {
+        ide_status_text(app, app.status_pos, "")
+        ide_status_text(app, app.status_eol, "")
+        ide_status_text(app, app.status_enc, "")
+    }
+    ide_status_text(app, app.status_err, string(ide_count_severity(app.diagnostics, "error")))
+    ide_status_text(app, app.status_warn, string(ide_count_severity(app.diagnostics, "warning")))
 }
 
 // The Problems-list icon for a diagnostic severity.
@@ -229,9 +449,21 @@ func ide_symbol_icon(kind: int) : int
     {
         return GuiIcon.SYM_STRUCT
     }
-    if (kind == LspSymbolKind.ENUM || kind == LspSymbolKind.ENUM_MEMBER)
+    if (kind == LspSymbolKind.ENUM)
     {
         return GuiIcon.SYM_ENUM
+    }
+    if (kind == LspSymbolKind.ENUM_MEMBER || kind == LspSymbolKind.FIELD)
+    {
+        return GuiIcon.SYM_MEMBER
+    }
+    if (kind == LspSymbolKind.LOCAL || kind == LspSymbolKind.PARAM || kind == LspSymbolKind.GLOBAL)
+    {
+        return GuiIcon.SYM_LOCAL
+    }
+    if (kind == LspSymbolKind.IMPORT)
+    {
+        return GuiIcon.FILE_PROLANG
     }
     return GuiIcon.NONE
 }
@@ -377,8 +609,10 @@ func ide_set_diagnostics(app: IdeApp, diags: List<IdeDiagnostic>, from_build: bo
         app.problems_list.item_icons->push(ide_diag_icon(d.severity))
         i = i + 1
     }
-    app.bottom_tabs.items->set(1, "Problems (" + string(diags->len()) + ")")
+    app.bottom_tabs->tabs_set_badge(1, diags->len())
     ide_refresh_diag_markers(app)
+    ide_status_text(app, app.status_err, string(ide_count_severity(diags, "error")))
+    ide_status_text(app, app.status_warn, string(ide_count_severity(diags, "warning")))
 }
 
 func ide_refresh_outline(app: IdeApp)
@@ -418,48 +652,32 @@ func ide_refresh_outline(app: IdeApp)
     }
 }
 
+// Shows signature help for the call around the caret in the status bar (empty when none).
 func ide_refresh_info_bar(app: IdeApp)
 {
     let fpath: string = ide_active_lsp_path(app)
-    if (fpath.length() == 0 || app.ws == null || app.code_view.editor == null)
+    if (fpath.length() == 0 || app.ws == null || app.code_view.editor == null || app.active_doc < 0)
     {
-        app.form->set_text(app.info_lbl, "")
+        app.status_sig.icon = GuiIcon.NONE
+        ide_status_text(app, app.status_sig, "")
         return
     }
     let caret: EditPos = app.code_view.editor.caret
-    let em_dash: string = utf8_encode(0x2014)
-
     let sh: LspSignatureHelp = lsp_signature_help(app.ws, fpath, caret.line, caret.col)
     if (sh.found)
     {
         let text: string = sh.label
         if (sh.param_count > 0)
         {
-            text = text + "  [arg " + string(sh.active_param + 1) + "/" + string(sh.param_count) + "]"
+            text = text + "   arg " + string(sh.active_param + 1) + "/" + string(sh.param_count)
         }
-        if (sh.doc.length() > 0)
-        {
-            text = text + "  " + em_dash + "  " + ide_first_line(sh.doc)
-        }
-        app.form->set_text(app.info_lbl, text)
+        app.status_sig.icon = GuiIcon.SYM_FUNC
+        ide_status_text(app, app.status_sig, text)
         return
     }
-
-    let hv: LspHover = lsp_hover(app.ws, fpath, caret.line, caret.col)
-    if (hv.found)
-    {
-        let text: string = hv.title
-        if (hv.doc.length() > 0)
-        {
-            text = text + "  " + em_dash + "  " + ide_first_line(hv.doc)
-        }
-        app.form->set_text(app.info_lbl, text)
-        return
-    }
-
-    app.form->set_text(app.info_lbl, "")
+    app.status_sig.icon = GuiIcon.NONE
+    ide_status_text(app, app.status_sig, "")
 }
-
 func ide_sync_lsp_active(app: IdeApp)
 {
     let fpath: string = ide_active_lsp_path(app)
@@ -503,6 +721,7 @@ func ide_hide_popup(app: IdeApp)
         app.code_view.popup_visible = false
         app.code_view.popup_labels->clear()
         app.code_view.popup_details->clear()
+        app.code_view.popup_icons->clear()
         app.completion_items->clear()
         app.form->invalidate()
     }
@@ -520,12 +739,15 @@ func ide_trigger_complete(app: IdeApp)
     app.completion_items = items
     app.code_view.popup_labels->clear()
     app.code_view.popup_details->clear()
+    app.code_view.popup_icons->clear()
+    app.form->reset_hover()
     let i: int = 0
     while (i < items->len())
     {
         let it: LspCompletionItem = items->get(i)
         app.code_view.popup_labels->push(it.label)
         app.code_view.popup_details->push(lsp_symbol_kind_name(it.kind))
+        app.code_view.popup_icons->push(ide_symbol_icon(it.kind))
         i = i + 1
     }
     app.code_view.popup_selected = 0
@@ -571,6 +793,7 @@ func ide_accept_completion(app: IdeApp, idx: int)
 func ide_switch_tab(app: IdeApp, index: int)
 {
     ide_hide_popup(app)
+    app.form->reset_hover()
     if (app.active_doc >= 0 && app.active_doc < app.docs->len())
     {
         let prev: IdeDoc = app.docs->get(app.active_doc)
@@ -590,10 +813,10 @@ func ide_switch_tab(app: IdeApp, index: int)
         app.outline_syms->clear()
         app.outline_list.items->clear()
         app.outline_list.item_icons->clear()
-        app.form->set_text(app.info_lbl, "")
+        ide_status_text(app, app.status_sig, "")
         ide_refresh_welcome(app)
         ide_update_title(app)
-        ide_set_status(app, "No open files")
+        ide_set_status(app, IdeStatusKind.INFO, "No open files")
         app.form->invalidate()
         return
     }
@@ -603,13 +826,15 @@ func ide_switch_tab(app: IdeApp, index: int)
     let doc: IdeDoc = app.docs->get(index)
     app.code_view.editor = doc.editor
     app.code_view.syntax = doc.syntax
+    // ProLang and JSON get syntax colours; About, Keyboard Shortcuts and other text stay plain.
+    app.code_view.plain_text = !(path_has_extension(doc.name, ".prl") || path_has_extension(doc.name, ".json"))
     app.code_view.scroll_x = doc.scroll_x
     app.code_view.scroll_y = doc.scroll_y
     ide_refresh_diag_markers(app)
     ide_refresh_welcome(app)
     ide_update_title(app)
     ide_sync_lsp_active(app)
-    ide_set_status(app, doc.name)
+    ide_set_status(app, IdeStatusKind.INFO, doc.name)
     app.form->invalidate()
 }
 
@@ -735,13 +960,14 @@ func ide_save_doc(app: IdeApp, idx: int) : bool
     }
     if (!ide_doc_write(doc))
     {
-        let msg: string = "Save failed: " + doc.path
+        let st: IdeStatus = ide_save_failed_status(doc.path)
+        let msg: string = st.text
         app.output_list.items->push(msg)
         ide_output_trim(app, ide_output_max_lines())
         app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
         ide_select_bottom_tab(app, 0)
         app.editor_tabs->tabs_set_modified(idx, true)
-        ide_set_status(app, msg)
+        ide_show_status(app, st)
         app.form->invalidate()
         return false
     }
@@ -823,13 +1049,13 @@ func ide_do_build(app: IdeApp) : bool
 {
     if (ide_is_running(app) && app.project.kind != IdePackageKind.LIBRARY)
     {
-        ide_set_status(app, "Stop the running program (Shift+F5) before building")
+        ide_set_status(app, IdeStatusKind.WARN, "Stop the running program (Shift+F5) before building")
         return false
     }
     if (!ide_save_all_modified(app))
     {
         // Keep the "Save failed" lines in Output; building would compile stale sources.
-        ide_set_status(app, "Build cancelled: a modified file could not be saved")
+        ide_set_status(app, IdeStatusKind.ERROR, "Build cancelled: a modified file could not be saved")
         return false
     }
     app.output_list.items->clear()
@@ -842,7 +1068,7 @@ func ide_do_build(app: IdeApp) : bool
         app.output_list.items->push("error: prolangc-native.exe not found")
         ide_set_diagnostics(app, List<IdeDiagnostic>->new(), true)
         ide_select_bottom_tab(app, 0)
-        ide_set_status(app, "Build failed: compiler not found")
+        ide_set_status(app, IdeStatusKind.ERROR, "Build failed: compiler not found")
         return false
     }
 
@@ -877,7 +1103,7 @@ func ide_do_build(app: IdeApp) : bool
         {
             app.output_list.items->push("error: no file path to compile")
             ide_select_bottom_tab(app, 0)
-            ide_set_status(app, "Build failed: no file")
+            ide_set_status(app, IdeStatusKind.ERROR, "Build failed: no file")
             return false
         }
         ide_ensure_dir_chain(path_dir_of(app.project.output_path))
@@ -902,7 +1128,7 @@ func ide_do_build(app: IdeApp) : bool
         app.output_list.items->push(res.error)
         ide_set_diagnostics(app, List<IdeDiagnostic>->new(), true)
         ide_select_bottom_tab(app, 0)
-        ide_set_status(app, "Build failed: " + res.error)
+        ide_set_status(app, IdeStatusKind.ERROR, "Build failed: " + res.error)
         return false
     }
 
@@ -926,27 +1152,12 @@ func ide_do_build(app: IdeApp) : bool
     if (diags->len() > 0)
     {
         ide_select_bottom_tab(app, 1)
-        ide_set_status(app, "Build failed (" + string(diags->len()) + " problem(s))")
     }
     else
     {
         ide_select_bottom_tab(app, 0)
-        if (res.exit_code == 0)
-        {
-            if (app.project.kind == IdePackageKind.LIBRARY)
-            {
-                ide_set_status(app, "Library '" + app.project.name + "' verified")
-            }
-            else
-            {
-                ide_set_status(app, "Build succeeded")
-            }
-        }
-        else
-        {
-            ide_set_status(app, "Build failed (exit " + string(res.exit_code) + ")")
-        }
     }
+    ide_show_status(app, ide_build_status(diags->len(), res.exit_code, app.project.kind == IdePackageKind.LIBRARY, app.project.name))
     app.form->invalidate()
     return res.exit_code == 0
 }
@@ -957,12 +1168,12 @@ func ide_do_run(app: IdeApp)
 {
     if (app.project.kind == IdePackageKind.LIBRARY)
     {
-        ide_set_status(app, "Library packages cannot be run directly")
+        ide_set_status(app, IdeStatusKind.WARN, "Library packages cannot be run directly")
         return
     }
     if (ide_is_running(app))
     {
-        ide_set_status(app, "A program is already running (Shift+F5 stops it)")
+        ide_set_status(app, IdeStatusKind.WARN, "A program is already running (Shift+F5 stops it)")
         return
     }
     if (!ide_do_build(app))
@@ -972,7 +1183,7 @@ func ide_do_run(app: IdeApp)
     if (!os_fs_exists(app.project.output_path))
     {
         app.output_list.items->push("error: built executable missing: " + app.project.output_path)
-        ide_set_status(app, "Run failed: executable missing")
+        ide_set_status(app, IdeStatusKind.ERROR, "Run failed: executable missing")
         app.form->invalidate()
         return
     }
@@ -984,12 +1195,12 @@ func ide_do_run(app: IdeApp)
     if (!proc.ok)
     {
         app.output_list.items->push(proc.error)
-        ide_set_status(app, "Run failed: " + proc.error)
+        ide_set_status(app, IdeStatusKind.ERROR, "Run failed: " + proc.error)
     }
     else
     {
         app.running_proc = proc
-        ide_set_status(app, "Running " + path_file_name(app.project.output_path) + " (Shift+F5 stops it)")
+        ide_show_status(app, ide_running_status(path_file_name(app.project.output_path)))
     }
     ide_update_run_buttons(app)
     ide_select_bottom_tab(app, 0)
@@ -1031,7 +1242,7 @@ func ide_poll_running(app: IdeApp) : bool
         app.output_list.items->push("exit code: " + string(code))
         app.running_proc = null
         ide_update_run_buttons(app)
-        ide_set_status(app, "Run finished (exit " + string(code) + ")")
+        ide_show_status(app, ide_run_finished_status(code))
         changed = true
     }
     if (changed)
@@ -1051,7 +1262,7 @@ func ide_do_stop(app: IdeApp)
 {
     if (!ide_is_running(app))
     {
-        ide_set_status(app, "No program is running")
+        ide_set_status(app, IdeStatusKind.INFO, "No program is running")
         return
     }
     ide_poll_running(app)
@@ -1061,7 +1272,7 @@ func ide_do_stop(app: IdeApp)
         app.running_proc = null
         app.output_list.items->push("[process stopped by user]")
         ide_output_trim(app, ide_output_max_lines())
-        ide_set_status(app, "Process stopped")
+        ide_set_status(app, IdeStatusKind.INFO, "Process stopped")
     }
     ide_update_run_buttons(app)
     ide_select_bottom_tab(app, 0)
@@ -1072,7 +1283,7 @@ func ide_do_stop(app: IdeApp)
     app.form->invalidate()
 }
 
-func ide_jump_to_pos(app: IdeApp, file_path: string, line0: int, col0: int, note: string)
+func ide_jump_to_pos(app: IdeApp, file_path: string, line0: int, col0: int, kind: int, note: string)
 {
     if (file_path.length() > 0 && !ide_paths_match(file_path, ide_active_lsp_path(app)))
     {
@@ -1089,7 +1300,7 @@ func ide_jump_to_pos(app: IdeApp, file_path: string, line0: int, col0: int, note
         app.form->set_focus(app.code_view)
         ide_refresh_info_bar(app)
         app.form->invalidate()
-        ide_set_status(app, note)
+        ide_set_status(app, kind, note)
     }
 }
 
@@ -1104,7 +1315,7 @@ func ide_jump_to_diagnostic(app: IdeApp, idx: int)
     if (d.line > 0) { ln0 = d.line - 1 }
     let col0: int = 0
     if (d.col > 0) { col0 = d.col - 1 }
-    ide_jump_to_pos(app, d.file, ln0, col0, d.message)
+    ide_jump_to_pos(app, d.file, ln0, col0, ide_status_kind_for_severity(d.severity), d.message)
 }
 
 func ide_jump_to_outline(app: IdeApp, idx: int)
@@ -1114,7 +1325,7 @@ func ide_jump_to_outline(app: IdeApp, idx: int)
         return
     }
     let sym: LspSymbol = app.outline_syms->get(idx)
-    ide_jump_to_pos(app, sym.file, sym.line, sym.col, sym.signature)
+    ide_jump_to_pos(app, sym.file, sym.line, sym.col, IdeStatusKind.INFO, sym.signature)
 }
 
 func ide_jump_to_reference(app: IdeApp, idx: int)
@@ -1124,7 +1335,7 @@ func ide_jump_to_reference(app: IdeApp, idx: int)
         return
     }
     let loc: LspLocation = app.references->get(idx)
-    ide_jump_to_pos(app, loc.file, loc.line, loc.col, path_file_name(loc.file) + ":" + string(loc.line + 1))
+    ide_jump_to_pos(app, loc.file, loc.line, loc.col, IdeStatusKind.INFO, path_file_name(loc.file) + ":" + string(loc.line + 1))
 }
 
 func ide_goto_definition(app: IdeApp, line: int, col: int)
@@ -1137,10 +1348,10 @@ func ide_goto_definition(app: IdeApp, line: int, col: int)
     let loc: LspLocation = lsp_definition(app.ws, fpath, line, col)
     if (loc.file.length() == 0)
     {
-        ide_set_status(app, "No definition found")
+        ide_set_status(app, IdeStatusKind.INFO, "No definition found")
         return
     }
-    ide_jump_to_pos(app, loc.file, loc.line, loc.col, "Definition: " + path_file_name(loc.file) + ":" + string(loc.line + 1))
+    ide_jump_to_pos(app, loc.file, loc.line, loc.col, IdeStatusKind.INFO, "Definition: " + path_file_name(loc.file) + ":" + string(loc.line + 1))
 }
 
 func ide_find_references(app: IdeApp)
@@ -1180,9 +1391,9 @@ func ide_find_references(app: IdeApp)
         app.refs_list.items->push(row)
         i = i + 1
     }
-    app.bottom_tabs.items->set(2, "References (" + string(refs->len()) + ")")
+    app.bottom_tabs->tabs_set_badge(2, refs->len())
     ide_select_bottom_tab(app, 2)
-    ide_set_status(app, string(refs->len()) + " reference(s)")
+    ide_set_status(app, IdeStatusKind.INFO, ide_plural(refs->len(), "reference"))
 }
 
 func ide_format_strip_trailing_eol(formatted: string, has_trailing_nl: bool) : string
@@ -1214,7 +1425,7 @@ func ide_format_active_doc(app: IdeApp)
     let formatted: string = lsp_format_document(old_text)
     if (formatted == old_text)
     {
-        ide_set_status(app, "Already formatted")
+        ide_set_status(app, IdeStatusKind.INFO, "Already formatted")
         return
     }
     let last_ln: int = ed.buf->line_count() - 1
@@ -1237,7 +1448,7 @@ func ide_format_active_doc(app: IdeApp)
     }
     app.has_build_diags = false
     ide_sync_lsp_active(app)
-    ide_set_status(app, "Formatted document")
+    ide_set_status(app, IdeStatusKind.OK, "Formatted document")
     app.form->invalidate()
 }
 
@@ -1258,10 +1469,10 @@ func ide_do_find_next(app: IdeApp)
         app.form->set_focus(app.code_view)
         ide_refresh_info_bar(app)
         app.form->invalidate()
-        ide_set_status(app, "Found '" + needle + "'")
+        ide_set_status(app, IdeStatusKind.INFO, "Found '" + needle + "'")
     }
     else
     {
-        ide_set_status(app, "Not found: '" + needle + "'")
+        ide_set_status(app, IdeStatusKind.WARN, "Not found: '" + needle + "'")
     }
 }

@@ -27,6 +27,9 @@ import "project.prl"
 import "solution.prl"
 import "diagnostics.prl"
 import "build.prl"
+import "commands.prl"
+import "titlebar.prl"
+import "welcome.prl"
 import "dialogs.prl"
 
 func ide_format_pkg_badge(proj: IdeProject) : string
@@ -139,7 +142,7 @@ func ide_confirm_unsaved(app: IdeApp) : bool
     {
         return true
     }
-    ide_set_status(app, "Cancelled: unsaved changes kept")
+    ide_set_status(app, IdeStatusKind.INFO, "Cancelled: unsaved changes kept")
     return false
 }
 
@@ -221,7 +224,7 @@ func ide_activate_project(app: IdeApp, index: int, open_hint: string)
         app.form->set_focus(app.code_view)
     }
     ide_update_title(app)
-    ide_set_status(app, "Project: " + ide_format_pkg_badge(app.project))
+    ide_set_status(app, IdeStatusKind.INFO, "Project: " + ide_format_pkg_badge(app.project))
 }
 
 // Replaces the workspace with the solution, package or file at `target`. With `prompt`, asks
@@ -247,10 +250,10 @@ func ide_open_workspace(app: IdeApp, target: string, prompt: bool) : bool
     app.references->clear()
     app.refs_list.items->clear()
     app.refs_list.selected_index = 0 - 1
-    app.bottom_tabs.items->set(2, "References (0)")
+    app.bottom_tabs->tabs_set_badge(2, 0)
     if (sol.has_sln_file)
     {
-        app.output_list.items->push("Opened solution " + sol.sln_path + " (" + string(sol.projects->len()) + " project(s))")
+        app.output_list.items->push("Opened solution " + sol.sln_path + " (" + ide_plural(sol.projects->len(), "project") + ")")
     }
     else
     {
@@ -278,7 +281,7 @@ func ide_do_open_dialog(app: IdeApp)
     let chosen: string = ide_dialog_open_solution(app.win->hwnd(), app.solution.root_dir)
     if (chosen.length() == 0)
     {
-        ide_set_status(app, "Open cancelled")
+        ide_set_status(app, IdeStatusKind.INFO, "Open cancelled")
         return
     }
     ide_open_workspace(app, chosen, true)
@@ -294,23 +297,41 @@ func ide_cycle_project(app: IdeApp)
     }
     if (ide_is_running(app))
     {
-        ide_set_status(app, "Stop the running program (Shift+F5) before switching projects")
+        ide_set_status(app, IdeStatusKind.WARN, "Stop the running program (Shift+F5) before switching projects")
         return
     }
     ide_activate_project(app, (app.solution.active_project + 1) % n, "")
 }
 
-// Switches to the next of the six built-in themes.
-func ide_cycle_theme(app: IdeApp)
+// Switches to built-in theme `idx` (0-5): widgets, native title bar and the View > Theme check.
+func ide_set_theme(app: IdeApp, idx: int)
 {
-    app.theme_idx = (app.theme_idx + 1) % gui_theme_count()
+    let n: int = gui_theme_count()
+    app.theme_idx = ((idx % n) + n) % n
     app.form->set_theme(gui_theme_by_index(app.theme_idx, app.win->dpi()))
     let theme: GuiTheme = app.form->theme()
     app.form->set_text(app.btn_theme, theme.name)
     app.btn_theme.w = app.btn_theme->preferred_width(theme)
     app.pkg_lbl.w = app.pkg_lbl->preferred_width(theme) + gfx_scale(12, theme.dpi)
+    ide_titlebar_apply(app.win->hwnd(), theme)
+    let bar: GuiMenuBar = app.form->menubar()
+    if (bar != null)
+    {
+        let i: int = 0
+        while (i < n)
+        {
+            bar->set_checked(IdeCmd.THEME_0 + i, i == app.theme_idx)
+            i = i + 1
+        }
+    }
     app.form->invalidate_layout()
-    ide_set_status(app, "Theme: " + theme.name)
+    ide_show_status(app, ide_theme_status(theme.name))
+}
+
+// Switches to the next of the six built-in themes.
+func ide_cycle_theme(app: IdeApp)
+{
+    ide_set_theme(app, app.theme_idx + 1)
 }
 
 // Shows or hides the New Solution bar; showing it fills in a default parent folder.
@@ -324,7 +345,7 @@ func ide_show_new_bar(app: IdeApp, show: bool)
             ide_textbox_set(app, app.new_parent_box, path_dir_of(app.solution.root_dir))
         }
         app.form->set_focus(app.new_name_box)
-        ide_set_status(app, "New solution: enter a name and a parent folder, then Create")
+        ide_set_status(app, IdeStatusKind.INFO, "New solution: enter a name and a parent folder, then Create")
     }
     else
     {
@@ -360,7 +381,7 @@ func ide_do_create_solution(app: IdeApp)
     {
         app.output_list.items->push("New solution: " + err)
         ide_select_bottom_tab(app, 0)
-        ide_set_status(app, "New solution: " + err)
+        ide_set_status(app, IdeStatusKind.ERROR, "New solution: " + err)
         return
     }
     if (!ide_confirm_unsaved(app))
@@ -372,14 +393,14 @@ func ide_do_create_solution(app: IdeApp)
     {
         app.output_list.items->push("New solution: could not write the files under " + path_join(parent, name))
         ide_select_bottom_tab(app, 0)
-        ide_set_status(app, "New solution failed")
+        ide_set_status(app, IdeStatusKind.ERROR, "New solution failed")
         return
     }
     ide_textbox_set(app, app.new_name_box, "")
     ide_show_new_bar(app, false)
     ide_open_workspace(app, sln, false)
     app.output_list.items->push("Created " + ide_package_kind_name(kind) + " solution " + sln)
-    ide_set_status(app, "Created " + name)
+    ide_set_status(app, IdeStatusKind.OK, "Created " + name)
 }
 
 func ide_draw_text_centered(canvas: GfxCanvas, font: GfxFont, cx: int, y: int, text: string, color: uint32)
@@ -387,65 +408,119 @@ func ide_draw_text_centered(canvas: GfxCanvas, font: GfxFont, cx: int, y: int, t
     canvas->draw_text(font, cx - font->measure(text) / 2, y, text, color)
 }
 
-// Paints the Welcome view into the custom widget `w`.
+// The Welcome action row under widget-relative point `(x, y)`, or -1. Only rows that were drawn
+// (`welcome_rows`) can be hit.
+func ide_welcome_row_at(app: IdeApp, w: GuiWidget, x: int, y: int) : int
+{
+    return ide_welcome_hit(app.welcome_row_x, app.welcome_row_y, app.welcome_row_w, app.welcome_row_h, app.welcome_rows, w.abs_x + x, w.abs_y + y)
+}
+
+// Paints the Welcome view into the custom widget `w`: logo and product name, the clickable
+// Open/New Solution rows, and the main keyboard shortcuts.
 func ide_paint_welcome(app: IdeApp, w: GuiWidget)
 {
     let canvas: GfxCanvas = app.form->canvas()
     let theme: GuiTheme = app.form->theme()
-    canvas->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.bg_window)
+    canvas->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.bg_editor)
 
     let keys: List<string> = List<string>->new()
     let labels: List<string> = List<string>->new()
-    keys->push("Ctrl+O")
-    labels->push("Open Solution")
-    keys->push("Ctrl+N")
-    labels->push("New Solution")
-    keys->push("F7")
+    keys->push("Ctrl+B")
     labels->push("Build")
     keys->push("F5")
     labels->push("Run")
     keys->push("Shift+F5")
     labels->push("Stop")
+    keys->push("F12")
+    labels->push("Go to Definition")
+    keys->push("F1")
+    labels->push("Keyboard Shortcuts")
 
-    let logo: int = gfx_scale(64, theme.dpi)
+    let d: int = theme.dpi
+    let logo: int = gfx_scale(88, d)
     let lh: int = theme.ui_font->line_height()
-    let row: int = lh + gfx_scale(6, theme.dpi)
-    let gap: int = gfx_scale(14, theme.dpi)
-    let total_h: int = logo + gap + lh + gfx_scale(4, theme.dpi) + lh + gap * 2 + row * keys->len()
+    let th: int = app.title_font->line_height()
+    let act_h: int = gfx_scale(36, d)
+    let row: int = lh + gfx_scale(8, d)
+    let gap: int = gfx_scale(16, d)
     let cx: int = w.abs_x + w.abs_w / 2
-    let y: int = w.abs_y + (w.abs_h - total_h) / 2
-    if (y < w.abs_y + gap) { y = w.abs_y + gap }
+    let lay: IdeWelcomeLayout = ide_welcome_layout(w.abs_y, w.abs_h, logo, th, lh, act_h, row, gap, keys->len())
 
-    gui_draw_icon(canvas, GuiIcon.LOGO, cx - logo / 2, y, logo, theme, true)
-    y = y + logo + gap
-    ide_draw_text_centered(canvas, theme.ui_bold, cx, y, "ProLang IDE", theme.text)
-    y = y + lh + gfx_scale(4, theme.dpi)
-    let sub: string = "No solution open"
-    if (app.solution != null)
+    // Action rows (only the drawn ones are clickable).
+    let act_w: int = gfx_scale(300, d)
+    let ax: int = cx - act_w / 2
+    app.welcome_row_x = ax
+    app.welcome_row_y = lay.act_y
+    app.welcome_row_w = act_w
+    app.welcome_row_h = act_h
+    app.welcome_rows = lay.act_rows
+    if (app.welcome_hover >= lay.act_rows)
     {
-        sub = "Solution: " + app.solution.name + "  " + utf8_encode(0x2014) + "  " + ide_format_pkg_badge(app.project)
+        app.welcome_hover = 0 - 1
     }
-    ide_draw_text_centered(canvas, theme.ui_font, cx, y, sub, theme.text_dim)
-    y = y + lh + gap * 2
+
+    if (lay.logo_y >= 0)
+    {
+        gui_draw_logo(canvas, cx - logo / 2, lay.logo_y, logo, theme, true)
+    }
+    if (lay.title_y >= 0)
+    {
+        ide_draw_text_centered(canvas, app.title_font, cx, lay.title_y, "ProLang IDE", theme.text)
+    }
+    if (lay.sub_y >= 0)
+    {
+        let sub: string = "Native x86-64 " + utf8_encode(0x00B7) + " no solution open"
+        if (app.solution != null)
+        {
+            sub = app.solution.name + "  " + utf8_encode(0x00B7) + "  " + ide_format_pkg_badge(app.project)
+        }
+        ide_draw_text_centered(canvas, theme.ui_font, cx, lay.sub_y, sub, theme.text_dim)
+    }
+
+    let y: int = lay.act_y
+    let isz: int = gfx_scale(18, d)
+    let a: int = 0
+    while (a < lay.act_rows)
+    {
+        let ry: int = y + a * act_h
+        if (app.welcome_hover == a)
+        {
+            canvas->fill_round_rect(ax, ry + 2, act_w, act_h - 4, theme.radius, theme.bg_hover)
+        }
+        let icon: int = GuiIcon.OPEN
+        let label: string = "Open Solution" + ide_ellipsis()
+        let key: string = "Ctrl+O"
+        if (a == 1)
+        {
+            icon = GuiIcon.NEW_SLN
+            label = "New Solution" + ide_ellipsis()
+            key = "Ctrl+N"
+        }
+        gui_draw_icon_tinted(canvas, icon, ax + gfx_scale(12, d), ry + (act_h - isz) / 2, isz, theme.accent)
+        canvas->draw_text(theme.ui_font, ax + gfx_scale(12, d) + isz + gfx_scale(12, d), ry + (act_h - lh) / 2, label, theme.accent)
+        canvas->draw_text(theme.ui_font, ax + act_w - gfx_scale(12, d) - theme.ui_font->measure(key), ry + (act_h - lh) / 2, key, theme.text_dim)
+        a = a + 1
+    }
+    y = lay.keys_y
 
     let key_w: int = 0
     let label_w: int = 0
     let i: int = 0
     while (i < keys->len())
     {
-        let kw: int = theme.ui_bold->measure(keys->get(i))
+        let kw: int = theme.ui_font->measure(keys->get(i))
         if (kw > key_w) { key_w = kw }
         let lw: int = theme.ui_font->measure(labels->get(i))
         if (lw > label_w) { label_w = lw }
         i = i + 1
     }
-    let col_gap: int = gfx_scale(24, theme.dpi)
+    let col_gap: int = gfx_scale(24, d)
     let left: int = cx - (key_w + col_gap + label_w) / 2
     i = 0
-    while (i < keys->len())
+    while (i < lay.key_rows)
     {
         let key: string = keys->get(i)
-        canvas->draw_text(theme.ui_bold, left + key_w - theme.ui_bold->measure(key), y, key, theme.accent)
+        canvas->draw_text(theme.ui_font, left + key_w - theme.ui_font->measure(key), y, key, theme.text_dim)
         canvas->draw_text(theme.ui_font, left + key_w + col_gap, y, labels->get(i), theme.text)
         y = y + row
         i = i + 1

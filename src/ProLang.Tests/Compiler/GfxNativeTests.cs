@@ -40,8 +40,9 @@ namespace ProLang.Tests.Compiler
 
         /// <summary>
         /// Builds the <c>ide</c> package with the Stage-2 compiler and verifies that the
-        /// resulting PE32+ executable imports the exact expected Win32 (including the
-        /// <c>comdlg32</c>, <c>shell32</c>, and <c>ole32</c> dialog libraries) and OpenGL DLL set.
+        /// resulting PE32+ executable imports the exact expected Win32 and OpenGL DLL set,
+        /// including the <c>comdlg32</c>, <c>shell32</c>, and <c>ole32</c> dialog libraries and
+        /// <c>dwmapi</c> for the themed title bar.
         /// </summary>
         [Fact]
         public void Build_IdePackage_ProducesPeImportingExpectedLibraries()
@@ -59,7 +60,7 @@ namespace ProLang.Tests.Compiler
             Array.Sort(imported, StringComparer.OrdinalIgnoreCase);
 
             Assert.Equal(
-                (string[])["comdlg32.dll", "gdi32.dll", "kernel32.dll", "ole32.dll", "opengl32.dll", "shell32.dll", "user32.dll"],
+                (string[])["comdlg32.dll", "dwmapi.dll", "gdi32.dll", "kernel32.dll", "ole32.dll", "opengl32.dll", "shell32.dll", "user32.dll"],
                 imported);
         }
 
@@ -123,8 +124,10 @@ namespace ProLang.Tests.Compiler
                     "    45 ok   gfx/canvas",
                     "    42 ok   gfx/text",
                     "    50 ok   gfx/events",
+                    "    57 ok   gfx/vector",
+                    "    33 ok   gfx/shapes",
                     "",
-                    "passed 196 of 196"),
+                    "passed 286 of 286"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 
@@ -150,21 +153,26 @@ namespace ProLang.Tests.Compiler
             Assert.Equal(
                 string.Join(
                     "\n",
-                    "    51 ok   gui/layout",
+                    "    65 ok   gui/layout",
                     "    18 ok   gui/routing",
                     "    11 ok   gui/focus",
                     "    31 ok   gui/widgets",
-                    "    25 ok   gui/paint",
-                    "    34 ok   gui/icons",
+                    "    37 ok   gui/paint",
+                    "    60 ok   gui/icons",
                     "    24 ok   gui/themes",
+                    "   102 ok   gui/menu",
+                    "    18 ok   gui/tooltips",
+                    "    50 ok   gui/hover",
+                    "    38 ok   gui/icon-cache",
+                    "    62 ok   gui/theme-fields",
                     "     4 ok   os/clipboard",
-                    "    44 ok   gui/code",
+                    "    51 ok   gui/code",
                     "    22 ok   gui/tabs",
-                    "    23 ok   gui/tree",
+                    "    24 ok   gui/tree",
                     "    38 ok   os/fs",
                     "    65 ok   os/process",
                     "",
-                    "passed 390 of 390"),
+                    "passed 720 of 720"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 
@@ -197,8 +205,11 @@ namespace ProLang.Tests.Compiler
                     "    18 ok   ide/diagnostics",
                     "    65 ok   ide/solution",
                     "    15 ok   ide/save",
+                    "    62 ok   ide/commands",
+                    "    33 ok   ide/status",
+                    "    24 ok   ide/welcome",
                     "",
-                    "passed 141 of 141"),
+                    "passed 260 of 260"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 
@@ -229,8 +240,9 @@ namespace ProLang.Tests.Compiler
                     "    17 ok   lsp/nav",
                     "    10 ok   lsp/complete",
                     "     4 ok   lsp/format",
+                    "    57 ok   lsp/hover",
                     "",
-                    "passed 56 of 56"),
+                    "passed 113 of 113"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 

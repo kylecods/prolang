@@ -15,6 +15,8 @@ import "gfx/f32"
 import "gfx/window"
 import "gfx/font"
 import "gfx/canvas"
+import "gfx/vector"
+import "gui/lucide"
 
 func gfx_test_eq_u32(name: string, actual: uint32, expected: uint32)
 {
@@ -798,6 +800,224 @@ func test_events()
     win->close()
 }
 
+// Lucide `square` geometry in hundredths of the 24-unit box: an 18x18 rect at (3, 3) with rx 2
+// (cubic corners, kappa 0.55).
+func gfx_test_square_path() : string
+{
+    return "M500 300L1900 300C2010 300 2100 390 2100 500L2100 1900C2100 2010 2010 2100 1900 2100L500 2100C390 2100 300 2010 300 1900L300 500C300 390 390 300 500 300Z"
+}
+
+func gfx_test_mask_at(mask: mut [uint8], w: int, x: int, y: int) : int
+{
+    return mask[y * w + x] as int
+}
+
+// Square of the vector rasteriser: exact coverage where the geometry fixes it.
+func test_vector()
+{
+    t_eq_int("sqrt 4 bits", f32_to_bits(gfx_vec_sqrt(4.0f)) as int, 0x40000000)
+    t_eq_int("sqrt 9 bits", f32_to_bits(gfx_vec_sqrt(9.0f)) as int, 0x40400000)
+    t_eq_int("sqrt 2.25 bits", f32_to_bits(gfx_vec_sqrt(2.25f)) as int, 0x3FC00000)
+    t_eq_int("sqrt 0", f32_to_bits(gfx_vec_sqrt(0.0f)) as int, 0)
+    t_eq_int("sqrt negative is 0", f32_to_bits(gfx_vec_sqrt(0.0f - 1.0f)) as int, 0)
+    t_eq_int("floor 1.5", gfx_vec_floor(1.5f), 1)
+    t_eq_int("floor -0.5", gfx_vec_floor(0.0f - 0.5f), 0 - 1)
+    t_eq_int("floor -2", gfx_vec_floor(0.0f - 2.0f), 0 - 2)
+
+    // Lucide `square` geometry: an 18x18 rect at (3, 3) with rx 2, stroke width 2 (half width 1 at 24 px).
+    let sq: mut [uint8] = gfx_vec_render_stroke(gfx_test_square_path(), 2400, 24, 200.0f, 1.25f)
+    t_eq_int("square 24 mask length", sq.len, 576)
+    t_eq_int("square top centre line above", gfx_test_mask_at(sq, 24, 12, 2), 255)
+    t_eq_int("square top centre line below", gfx_test_mask_at(sq, 24, 12, 3), 255)
+    t_eq_int("square left centre line", gfx_test_mask_at(sq, 24, 2, 12), 255)
+    t_eq_int("square right centre line", gfx_test_mask_at(sq, 24, 21, 12), 255)
+    t_eq_int("square bottom centre line", gfx_test_mask_at(sq, 24, 12, 20), 255)
+    t_eq_int("square outside above", gfx_test_mask_at(sq, 24, 12, 1), 0)
+    t_eq_int("square outside top row", gfx_test_mask_at(sq, 24, 12, 0), 0)
+    t_eq_int("square inside next to stroke", gfx_test_mask_at(sq, 24, 12, 4), 0)
+    t_eq_int("square middle", gfx_test_mask_at(sq, 24, 12, 12), 0)
+    t_eq_int("square outside corner", gfx_test_mask_at(sq, 24, 0, 0), 0)
+
+    // At 16 px the stroke is 2 * 16 / 24 = 1.333 px wide: smooth 8-bit edges, not 1-bit.
+    let sq16: mut [uint8] = gfx_vec_render_stroke(gfx_test_square_path(), 2400, 16, 200.0f, 1.25f)
+    // The edge lies at y = 3 * 16 / 24 = 2.0, so rows 1 and 2 are each 0.5 px from it: 2/3 covered.
+    t_eq_int("square 16 edge row above (2/3)", gfx_test_mask_at(sq16, 16, 8, 1), 170)
+    t_eq_int("square 16 edge row below (2/3)", gfx_test_mask_at(sq16, 16, 8, 2), 170)
+    t_eq_int("square 16 outside", gfx_test_mask_at(sq16, 16, 8, 0), 0)
+    t_eq_int("square 16 middle empty", gfx_test_mask_at(sq16, 16, 8, 8), 0)
+
+    // The minimum stroke width: at 14 px 2 * 14 / 24 = 1.17 is raised to 1.25 px.
+    let thin: mut [uint8] = gfx_vec_render_stroke("M0 1200L2400 1200", 2400, 14, 200.0f, 1.25f)
+    // Line at y = 7.0: rows 6 and 7 are 0.5 px from it, coverage 0.625 + 0.5 - 0.5 = 0.625.
+    t_eq_int("min width row 6", gfx_test_mask_at(thin, 14, 7, 6), 159)
+    t_eq_int("min width row 7", gfx_test_mask_at(thin, 14, 7, 7), 159)
+    t_eq_int("min width row 5", gfx_test_mask_at(thin, 14, 7, 5), 0)
+
+    // Mirror symmetry of symmetric icons at several sizes.
+    let sizes: mut [int] = slice_alloc<int>(4)
+    sizes[0] = 14
+    sizes[1] = 16
+    sizes[2] = 24
+    sizes[3] = 32
+    let si: int = 0
+    while (si < 4)
+    {
+        let n: int = sizes[si]
+        let xm: mut [uint8] = gfx_vec_render_stroke(gui_lucide_path(GuiIcon.CLOSE), 2400, n, 200.0f, 1.25f)
+        let mirror_x: int = 0
+        let mirror_y: int = 0
+        let ink: int = 0
+        let y: int = 0
+        while (y < n)
+        {
+            let x: int = 0
+            while (x < n)
+            {
+                let v: int = gfx_test_mask_at(xm, n, x, y)
+                if (v != gfx_test_mask_at(xm, n, n - 1 - x, y)) { mirror_x = mirror_x + 1 }
+                if (v != gfx_test_mask_at(xm, n, x, n - 1 - y)) { mirror_y = mirror_y + 1 }
+                if (v > 0) { ink = ink + 1 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        t_eq_int("x icon " + string(n) + " horizontal mirror mismatches", mirror_x, 0)
+        t_eq_int("x icon " + string(n) + " vertical mirror mismatches", mirror_y, 0)
+        t_true("x icon " + string(n) + " has ink", ink > 0)
+        si = si + 1
+    }
+
+    // Nonzero fill: the top-left 12x12 quadrant, then a half-covered column.
+    let quad: mut [uint8] = gfx_vec_render_fill("M0 0L1200 0L1200 1200L0 1200Z", 2400, 24)
+    t_eq_int("fill inside", gfx_test_mask_at(quad, 24, 5, 5), 255)
+    t_eq_int("fill last inside", gfx_test_mask_at(quad, 24, 11, 11), 255)
+    t_eq_int("fill outside right", gfx_test_mask_at(quad, 24, 12, 5), 0)
+    t_eq_int("fill outside below", gfx_test_mask_at(quad, 24, 5, 12), 0)
+    let half: mut [uint8] = gfx_vec_render_fill("M0 0L1250 0L1250 2400L0 2400Z", 2400, 24)
+    t_eq_int("fill half column", gfx_test_mask_at(half, 24, 12, 3), 128)
+    // Open subpaths are closed for filling; a reversed (clockwise vs counter) square still fills.
+    let rev: mut [uint8] = gfx_vec_render_fill("M0 0L0 1200L1200 1200L1200 0", 2400, 24)
+    t_eq_int("fill reversed open contour", gfx_test_mask_at(rev, 24, 5, 5), 255)
+
+    // Rounded-rectangle corner mask, radius 8: empty outside the arc, full inside, partial on it.
+    let cm: mut [uint8] = gfx_vec_corner_mask(8, 0)
+    t_eq_int("corner mask outside arc", gfx_test_mask_at(cm, 8, 0, 0), 0)
+    t_eq_int("corner mask inside", gfx_test_mask_at(cm, 8, 7, 7), 255)
+    // Pixel (7, 0) is 8.5 - sqrt(0.5^2 + 7.5^2) = 0.983 covered.
+    t_eq_int("corner mask arc end pixel", gfx_test_mask_at(cm, 8, 7, 0), 251)
+    t_eq_int("corner mask next row full", gfx_test_mask_at(cm, 8, 7, 1), 255)
+    let edge_v: int = gfx_test_mask_at(cm, 8, 3, 1)
+    t_true("corner mask partial on the arc", edge_v > 0 && edge_v < 255)
+    let asym: int = 0
+    let cy: int = 0
+    while (cy < 8)
+    {
+        let cx: int = 0
+        while (cx < 8)
+        {
+            if (gfx_test_mask_at(cm, 8, cx, cy) != gfx_test_mask_at(cm, 8, cy, cx)) { asym = asym + 1 }
+            cx = cx + 1
+        }
+        cy = cy + 1
+    }
+    t_eq_int("corner mask diagonal symmetry mismatches", asym, 0)
+    let ring: mut [uint8] = gfx_vec_corner_mask(8, 1)
+    t_eq_int("ring corner hollow inside", gfx_test_mask_at(ring, 8, 7, 7), 0)
+    t_eq_int("ring corner arc end pixel", gfx_test_mask_at(ring, 8, 7, 0), 251)
+
+    // Alpha blend of a known colour over a known background.
+    t_eq_int("blend over computed", gfx_blend_over(0x80DC6428, 0xFF1428C8) as int, 0xFF784678 as int)
+    t_eq_int("blend opaque src", gfx_blend_over(0xFF102030, 0xFFFFFFFF) as int, 0xFF102030 as int)
+    t_eq_int("blend transparent src", gfx_blend_over(0x00102030, 0xFF405060) as int, 0xFF405060 as int)
+    t_eq_int("with_alpha", gfx_with_alpha(0xFF112233, 0x40) as int, 0x40112233)
+    t_true("mask keys differ by kind", gfx_mask_key(1, 8, 0, 0) != gfx_mask_key(2, 8, 0, 0))
+}
+
+func test_canvas_shapes()
+{
+    let win: GfxWindow = GfxWindow->create("ProLang Gfx Shapes", 200, 120, false)
+    t_true("shapes window open", win->is_open())
+    let canvas: GfxCanvas = GfxCanvas->new()
+    canvas->begin(200, 120)
+    let bg: uint32 = 0xFF102030
+    let fg: uint32 = 0xFFE0C080
+    canvas->clear(bg)
+
+    // Rounded rectangle (10, 10, 60, 40) with radius 8.
+    canvas->fill_round_rect(10, 10, 60, 40, 8, fg)
+    gfx_test_eq_rgb("round rect corner pixel outside arc", canvas->read_pixel(10, 10), bg)
+    gfx_test_eq_rgb("round rect corner pixel BR outside arc", canvas->read_pixel(69, 49), bg)
+    gfx_test_eq_rgb("round rect inside corner box", canvas->read_pixel(17, 17), fg)
+    gfx_test_eq_rgb("round rect straight top edge", canvas->read_pixel(40, 10), fg)
+    gfx_test_eq_rgb("round rect centre", canvas->read_pixel(40, 30), fg)
+    gfx_test_eq_rgb("round rect outside left", canvas->read_pixel(9, 30), bg)
+    let partial: uint32 = canvas->read_pixel(13, 11)
+    t_true("round rect arc pixel partial", (partial & 0x00FFFFFF) != (bg & 0x00FFFFFF) && (partial & 0x00FFFFFF) != (fg & 0x00FFFFFF))
+    t_eq_int("corner mask cached once", canvas->mask_count(), 1)
+    canvas->fill_round_rect(80, 10, 60, 40, 8, fg)
+    t_eq_int("same radius reuses the cached corner", canvas->mask_count(), 1)
+
+    // Stroked rounded rectangle and hairlines.
+    canvas->stroke_round_rect(10, 60, 60, 40, 8, 1, fg)
+    gfx_test_eq_rgb("stroke round rect top edge", canvas->read_pixel(40, 60), fg)
+    gfx_test_eq_rgb("stroke round rect hollow", canvas->read_pixel(40, 61), bg)
+    gfx_test_eq_rgb("stroke round rect left edge", canvas->read_pixel(10, 80), fg)
+    canvas->hline(80, 70, 20, fg)
+    canvas->vline(110, 60, 20, fg)
+    gfx_test_eq_rgb("hline pixel", canvas->read_pixel(90, 70), fg)
+    gfx_test_eq_rgb("hline 1px tall", canvas->read_pixel(90, 71), bg)
+    gfx_test_eq_rgb("vline pixel", canvas->read_pixel(110, 70), fg)
+    gfx_test_eq_rgb("vline 1px wide", canvas->read_pixel(111, 70), bg)
+
+    // Alpha-blended fill over a known background (GL rounding may differ by 1 per channel).
+    canvas->fill_rect(150, 60, 20, 20, 0xFF1428C8)
+    canvas->fill_rect(150, 60, 20, 20, 0x80DC6428)
+    let blended: uint32 = canvas->read_pixel(160, 70)
+    let want: uint32 = gfx_blend_over(0x80DC6428, 0xFF1428C8)
+    gfx_test_near_channel("alpha fill R", ((blended >> 16) & 0xFF) as int, ((want >> 16) & 0xFF) as int)
+    gfx_test_near_channel("alpha fill G", ((blended >> 8) & 0xFF) as int, ((want >> 8) & 0xFF) as int)
+    gfx_test_near_channel("alpha fill B", (blended & 0xFF) as int, (want & 0xFF) as int)
+
+    // Soft shadow: full colour under the shape, nothing beyond the blur, fading in between.
+    canvas->clear(bg)
+    canvas->draw_shadow(60, 30, 80, 50, 8, 12, 0xFF000000)
+    gfx_test_eq_rgb("shadow under shape", canvas->read_pixel(100, 55), 0xFF000000)
+    gfx_test_eq_rgb("shadow beyond blur", canvas->read_pixel(100, 30 - 13), bg)
+    let fade: uint32 = canvas->read_pixel(100, 30 - 6)
+    t_true("shadow fades in the blur band", (fade & 0x00FFFFFF) != (bg & 0x00FFFFFF) && (fade & 0x00FFFFFF) != 0)
+
+    // Clips still apply to masks.
+    canvas->clear(bg)
+    canvas->push_clip(0, 0, 40, 120)
+    canvas->fill_round_rect(20, 20, 60, 40, 6, fg)
+    canvas->pop_clip()
+    gfx_test_eq_rgb("round rect clipped inside", canvas->read_pixel(35, 40), fg)
+    gfx_test_eq_rgb("round rect clipped away", canvas->read_pixel(45, 40), bg)
+
+    // Icons: cached per (icon, size); an atlas reset clears the cache and redraws identically.
+    canvas->clear(bg)
+    let before_masks: int = canvas->mask_count()
+    let e1: GfxGlyphEntry = canvas->mask_put(gfx_mask_key(16, 4, 24, 0), 24, 24, gfx_vec_render_stroke(gfx_test_square_path(), 2400, 24, 200.0f, 1.25f))
+    canvas->draw_mask(e1, 100, 40, fg)
+    t_eq_int("icon mask cached", canvas->mask_count(), before_masks + 1)
+    let px_before: uint32 = canvas->read_pixel(112, 42)
+    let px_mid: uint32 = canvas->read_pixel(112, 52)
+    gfx_test_eq_rgb("icon stroke pixel", px_before, fg)
+    gfx_test_eq_rgb("icon interior pixel", px_mid, bg)
+    canvas->reset_atlas()
+    t_eq_int("atlas reset clears masks", canvas->mask_count(), 0)
+    t_eq_int("atlas reset counted", canvas->atlas_reset_count(), 1)
+    t_true("cleared key misses", canvas->mask_get(gfx_mask_key(16, 4, 24, 0)).u < 0)
+    canvas->clear(bg)
+    let e2: GfxGlyphEntry = canvas->mask_put(gfx_mask_key(16, 4, 24, 0), 24, 24, gfx_vec_render_stroke(gfx_test_square_path(), 2400, 24, 200.0f, 1.25f))
+    canvas->draw_mask(e2, 100, 40, fg)
+    gfx_test_eq_rgb("icon after reset stroke pixel", canvas->read_pixel(112, 42), px_before)
+    gfx_test_eq_rgb("icon after reset interior", canvas->read_pixel(112, 52), px_mid)
+    // A glyph drawn after the reset still renders (the glyph cache was cleared with it).
+    canvas->end()
+    win->close()
+}
+
 func main()
 {
     t_reset()
@@ -817,6 +1037,14 @@ func main()
     t_begin_module()
     test_events()
     t_end_module("gfx/events")
+
+    t_begin_module()
+    test_vector()
+    t_end_module("gfx/vector")
+
+    t_begin_module()
+    test_canvas_shapes()
+    t_end_module("gfx/shapes")
 
     t_report()
 }

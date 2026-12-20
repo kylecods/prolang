@@ -23,6 +23,8 @@ import "gui/icons"
 import "gui/widget"
 import "gui/codeview"
 import "gui/form"
+import "gui/menu"
+import "gui/lucide"
 
 func gui_test_eq_rgb(name: string, actual: uint32, expected: uint32)
 {
@@ -215,6 +217,116 @@ func test_gui_layout_gap()
     form->close()
 }
 
+func test_gui_layout_shrink()
+{
+    let form: GuiForm = GuiForm->create_hidden("Shrink Test", 400, 300)
+    let root: GuiWidget = form->root()
+
+    let bar: GuiWidget = form->add_panel(root, GuiDock.TOP)
+    bar.h = 30
+    bar.gap = 4
+    let l1: GuiWidget = form->add_panel(bar, GuiDock.LEFT)
+    l1.w = 100
+    let s: GuiWidget = form->add_panel(bar, GuiDock.LEFT)
+    s.w = 200
+    s.min_w = 60
+    s.shrink = true
+    let l2: GuiWidget = form->add_panel(bar, GuiDock.LEFT)
+    l2.w = 80
+    let r1: GuiWidget = form->add_panel(bar, GuiDock.RIGHT)
+    r1.w = 50
+    let hidden: GuiWidget = form->add_panel(bar, GuiDock.RIGHT)
+    hidden.w = 30
+    hidden.visible = false
+
+    // 400 wide: 100 + 4 + s + 4 + 80 + 50 must fit, so s gives up 38 px and the later siblings keep theirs.
+    form->run_layout()
+    t_eq_int("shrink s x", s.abs_x, 104)
+    t_eq_int("shrink s w", s.abs_w, 162)
+    t_eq_int("shrink l2 x", l2.abs_x, 270)
+    t_eq_int("shrink l2 w", l2.abs_w, 80)
+    t_eq_int("shrink r1 x", r1.abs_x, 350)
+    t_eq_int("shrink r1 w", r1.abs_w, 50)
+
+    // Enough room: s keeps its own width.
+    l1.w = 20
+    form->run_layout()
+    t_eq_int("shrink roomy s w", s.abs_w, 200)
+    t_eq_int("shrink roomy r1 w", r1.abs_w, 50)
+
+    // Never below min_w; later siblings are squeezed instead.
+    l1.w = 300
+    form->run_layout()
+    t_eq_int("shrink min s w", s.abs_w, 60)
+    t_eq_int("shrink min l2 w", l2.abs_w, 32)
+    t_eq_int("shrink min r1 w", r1.abs_w, 0)
+
+    // Without the flag the old packing applies: the later siblings lose the space.
+    l1.w = 100
+    s.shrink = false
+    form->run_layout()
+    t_eq_int("no shrink s w", s.abs_w, 200)
+    t_eq_int("no shrink l2 w", l2.abs_w, 80)
+    t_eq_int("no shrink r1 w", r1.abs_w, 12)
+
+    form->close()
+}
+
+// A text-only primary button sized to its preferred width has the button padding on both sides:
+// the padding columns are pure accent, the label lies between them.
+func test_gui_button_padding()
+{
+    let form: GuiForm = GuiForm->create_hidden("Button Test", 300, 120)
+    let root: GuiWidget = form->root()
+    let theme: GuiTheme = form->theme()
+    let btn: GuiWidget = form->add_button(root, "Create", GuiDock.NONE)
+    btn.primary = true
+    let pad: int = gui_button_pad_x(theme)
+    let tw: int = theme.ui_font->measure("Create")
+    t_eq_int("text button preferred width", btn->preferred_width(theme), tw + pad * 2)
+    btn->set_bounds(20, 20, btn->preferred_width(theme), theme.control_height)
+    form->run_layout()
+    t_true("button paint begins", form->begin_paint())
+    form->flush_paint()
+    let canvas: GfxCanvas = form->canvas()
+
+    let r: int = theme.radius
+    let left_ink: int = 0
+    let right_ink: int = 0
+    let label_ink: int = 0
+    let y: int = btn.abs_y + r
+    while (y < btn.abs_y + btn.abs_h - r)
+    {
+        let x: int = btn.abs_x + 1
+        while (x < btn.abs_x + btn.abs_w - 1)
+        {
+            let ink: bool = (canvas->read_pixel(x, y) & 0x00FFFFFF) != (theme.accent & 0x00FFFFFF)
+            if (ink)
+            {
+                if (x < btn.abs_x + pad - 1)
+                {
+                    left_ink = left_ink + 1
+                }
+                elif (x >= btn.abs_x + btn.abs_w - pad + 1)
+                {
+                    right_ink = right_ink + 1
+                }
+                else
+                {
+                    label_ink = label_ink + 1
+                }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    form->end_paint()
+    t_eq_int("left padding is pure accent", left_ink, 0)
+    t_eq_int("right padding is pure accent", right_ink, 0)
+    t_true("label drawn between the paddings", label_ink > 20)
+    form->close()
+}
+
 func gui_test_count_non_bg(canvas: GfxCanvas, x: int, y: int, size: int, bg: uint32) : int
 {
     let n: int = 0
@@ -235,13 +347,46 @@ func gui_test_count_non_bg(canvas: GfxCanvas, x: int, y: int, size: int, bg: uin
     return n
 }
 
+// Checks icon `icon` drawn at `(x, y, size)`: pixels with full coverage are exactly `color`,
+// pixels with no coverage are exactly `bg`; also requires at least 8 of each.
+func gui_test_icon_pixels(canvas: GfxCanvas, name: string, icon: int, x: int, y: int, size: int, color: uint32, bg: uint32)
+{
+    let cov: mut [uint8] = gui_icon_render(icon, size)
+    let full: int = 0
+    let empty: int = 0
+    let bad_full: int = 0
+    let bad_empty: int = 0
+    let i: int = 0
+    while (i < size * size)
+    {
+        let px: uint32 = canvas->read_pixel(x + i % size, y + i / size) & 0x00FFFFFF
+        if (cov[i] == 255)
+        {
+            full = full + 1
+            if (px != (color & 0x00FFFFFF)) { bad_full = bad_full + 1 }
+        }
+        elif (cov[i] == 0)
+        {
+            empty = empty + 1
+            if (px != (bg & 0x00FFFFFF)) { bad_empty = bad_empty + 1 }
+        }
+        i = i + 1
+    }
+    t_true(name + " has solid pixels", full >= 8)
+    t_true(name + " has empty pixels", empty >= 8)
+    t_eq_int(name + " solid pixels in colour", bad_full, 0)
+    t_eq_int(name + " empty pixels untouched", bad_empty, 0)
+}
+
 func test_gui_icons()
 {
     t_eq_int("icon for .prl", gui_icon_for_file("main.prl"), GuiIcon.FILE_PROLANG)
     t_eq_int("icon for prolang.json", gui_icon_for_file("prolang.json"), GuiIcon.FILE_MANIFEST)
     t_eq_int("icon for .sln.json", gui_icon_for_file("prolang.sln.json"), GuiIcon.FILE_MANIFEST)
-    t_eq_int("icon for .json", gui_icon_for_file("data.json"), GuiIcon.FILE_MANIFEST)
-    t_eq_int("icon for .md", gui_icon_for_file("README.md"), GuiIcon.FILE_GENERIC)
+    t_eq_int("icon for .json", gui_icon_for_file("data.json"), GuiIcon.FILE_JSON)
+    t_eq_int("icon for .md", gui_icon_for_file("README.md"), GuiIcon.FILE_TEXT)
+    t_eq_int("icon for .txt", gui_icon_for_file("notes.txt"), GuiIcon.FILE_TEXT)
+    t_eq_int("icon for .ps1", gui_icon_for_file("build.ps1"), GuiIcon.FILE_GENERIC)
     t_eq_int("icon for bare prl", gui_icon_for_file("prl"), GuiIcon.FILE_GENERIC)
 
     let form: GuiForm = GuiForm->create_hidden("Icon Test", 400, 200)
@@ -252,7 +397,7 @@ func test_gui_icons()
 
     let btn: GuiWidget = form->add_button(root, "", GuiDock.NONE)
     btn->set_bounds(10, 120, 40, 30)
-    btn.icon = GuiIcon.STOP
+    btn.icon = GuiIcon.RUN
     let tbtn: GuiWidget = form->add_button(root, "Run", GuiDock.NONE)
     tbtn->set_bounds(60, 120, 100, 30)
     tbtn.icon = GuiIcon.RUN
@@ -283,35 +428,38 @@ func test_gui_icons()
     t_true("FILE_PROLANG pixels", gui_test_count_non_bg(canvas, 210, 10, 32, bg) > 50)
     t_eq_int("NONE draws nothing", gui_test_count_non_bg(canvas, 290, 10, 32, bg), 0)
 
+    // Logo: badge, editor-coloured "P", warm spark (24-unit box scaled to 32 px).
     gui_test_eq_rgb("LOGO badge", canvas->read_pixel(13, 26), theme.accent)
-    gui_test_eq_rgb("LOGO P stem", canvas->read_pixel(21, 30), theme.bg_window)
-    gui_test_eq_rgb("LOGO spark", canvas->read_pixel(34, 17), theme.icon_folder)
+    gui_test_eq_rgb("LOGO P stem", canvas->read_pixel(21, 30), theme.bg_editor)
+    gui_test_eq_rgb("LOGO spark", canvas->read_pixel(35, 16), theme.icon_folder)
     gui_test_eq_rgb("LOGO clipped corner", canvas->read_pixel(10, 10), theme.bg_window)
-    gui_test_eq_rgb("BUILD head", canvas->read_pixel(66, 18), theme.icon_build)
-    gui_test_eq_rgb("RUN centre", canvas->read_pixel(106, 26), theme.icon_run)
-    gui_test_eq_rgb("STOP centre", canvas->read_pixel(146, 26), theme.icon_stop)
-    gui_test_eq_rgb("FOLDER_CLOSED body", canvas->read_pixel(186, 26), theme.icon_folder)
-    gui_test_eq_rgb("FILE_PROLANG badge", canvas->read_pixel(216, 16), theme.icon_lang)
-    gui_test_eq_rgb("FILE_PROLANG P stem", canvas->read_pixel(221, 26), theme.bg_window)
-    gui_test_eq_rgb("RUN disabled", canvas->read_pixel(266, 26), theme.text_disabled)
 
-    // Icon-only button centres its icon; icon + text button draws the icon before the label.
-    let isz: int = gfx_scale(15, theme.dpi)
+    // Lucide icons: every fully covered pixel of the cached coverage is the exact role colour,
+    // every uncovered pixel stays background.
+    gui_test_icon_pixels(canvas, "BUILD", GuiIcon.BUILD, 50, 10, 32, theme.icon_build, bg)
+    gui_test_icon_pixels(canvas, "RUN", GuiIcon.RUN, 90, 10, 32, theme.icon_run, bg)
+    gui_test_icon_pixels(canvas, "STOP", GuiIcon.STOP, 130, 10, 32, theme.icon_stop, bg)
+    gui_test_icon_pixels(canvas, "FOLDER_CLOSED", GuiIcon.FOLDER_CLOSED, 170, 10, 32, theme.icon_folder, bg)
+    gui_test_icon_pixels(canvas, "FILE_PROLANG", GuiIcon.FILE_PROLANG, 210, 10, 32, theme.icon_lang, bg)
+    gui_test_icon_pixels(canvas, "RUN disabled", GuiIcon.RUN, 250, 10, 32, theme.text_disabled, bg)
+
+    // Icon-only button centres its 16 px icon; icon + text button draws the icon before the label.
+    let isz: int = gfx_scale(16, theme.dpi)
     let bix: int = btn.abs_x + (btn.abs_w - isz) / 2
     let biy: int = btn.abs_y + (btn.abs_h - isz) / 2
-    gui_test_eq_rgb("button icon centre", canvas->read_pixel(bix + isz / 2, biy + isz / 2), theme.icon_stop)
+    let btn_bg: uint32 = canvas->read_pixel(btn.abs_x + btn.abs_w / 2, btn.abs_y + 2)
+    gui_test_icon_pixels(canvas, "button icon", GuiIcon.RUN, bix, biy, isz, theme.icon_run, btn_bg)
     let tw: int = theme.ui_font->measure("Run")
-    let gap: int = gfx_scale(5, theme.dpi)
+    let gap: int = gfx_scale(6, theme.dpi)
     let tix: int = tbtn.abs_x + (tbtn.abs_w - (isz + gap + tw)) / 2
     let tiy: int = tbtn.abs_y + (tbtn.abs_h - isz) / 2
-    let run_pad: int = isz / 6
-    let run_mid_row: int = tiy + run_pad + (isz - run_pad * 2) / 2
-    gui_test_eq_rgb("text button icon", canvas->read_pixel(tix + run_pad + isz / 12 + 1, run_mid_row), theme.icon_run)
+    let tbtn_bg: uint32 = canvas->read_pixel(tbtn.abs_x + 4, tbtn.abs_y + tbtn.abs_h / 2)
+    gui_test_icon_pixels(canvas, "text button icon", GuiIcon.RUN, tix, tiy, isz, theme.icon_run, tbtn_bg)
     form->end_paint()
 
-    let isz16: int = gfx_scale(16, theme.dpi)
-    t_eq_int("icon button preferred width", btn->preferred_width(theme), isz16 + theme.item_pad_x * 2)
-    t_eq_int("icon+text button preferred width", tbtn->preferred_width(theme), isz16 + gap + tw + theme.item_pad_x * 2 + gfx_scale(4, theme.dpi))
+    t_eq_int("icon button preferred width", btn->preferred_width(theme), isz + theme.item_pad_x * 2)
+    t_eq_int("button padding constant", gui_button_pad_x(theme), theme.item_pad_x + gfx_scale(2, theme.dpi))
+    t_eq_int("icon+text button preferred width", tbtn->preferred_width(theme), isz + gfx_scale(6, theme.dpi) + tw + gui_button_pad_x(theme) * 2)
 
     // Real Win32 HICON for the window and taskbar.
     let hicon: uint64 = gui_create_logo_hicon(32)
@@ -660,12 +808,19 @@ func test_gui_paint_and_dirty()
     form->flush_paint()
 
     // Check normal button, unchecked box, selected listbox row, parent clipping, custom z-order
-    gui_test_eq_rgb("button normal bg", form->canvas()->read_pixel(40, 25), theme.bg_control)
+    // Default buttons: translucent state fill over the window, hairline border.
+    gui_test_eq_rgb("button normal bg", form->canvas()->read_pixel(40, 25), gfx_blend_over(theme.bg_hover, theme.bg_window))
+    gui_test_eq_rgb("button hairline", form->canvas()->read_pixel(40, btn.abs_y), gfx_blend_over(theme.separator, gfx_blend_over(theme.bg_hover, theme.bg_window)))
     let bx: int = chk.abs_x + theme.item_pad_x + theme.checkbox_size / 2
     let by: int = chk.abs_y + chk.abs_h / 2
-    gui_test_eq_rgb("checkbox unchecked center", form->canvas()->read_pixel(bx, by), theme.bg_control)
-    gui_test_eq_rgb("listbox selected row", form->canvas()->read_pixel(lb.abs_x + 20, lb.abs_y + theme.border_width + 4), theme.selection)
-    gui_test_eq_rgb("clipped child inside parent", form->canvas()->read_pixel(30, 80), theme.bg_control)
+    let bx0: int = chk.abs_x + theme.item_pad_x
+    let by0: int = chk.abs_y + (chk.abs_h - theme.checkbox_size) / 2
+    gui_test_eq_rgb("checkbox unchecked center", form->canvas()->read_pixel(bx, by), theme.bg_editor)
+    // Unfocused selection: a rounded bg_active pill inset 4 px on the panel surface.
+    gui_test_eq_rgb("listbox selected row", form->canvas()->read_pixel(lb.abs_x + 20, lb.abs_y + theme.border_width + theme.row_height / 2), gfx_blend_over(theme.bg_active, theme.bg_panel))
+    gui_test_eq_rgb("listbox selected row inset", form->canvas()->read_pixel(lb.abs_x + theme.border_width + 1, lb.abs_y + theme.border_width + theme.row_height / 2), theme.bg_panel)
+    gui_test_eq_rgb("listbox unselected row", form->canvas()->read_pixel(lb.abs_x + 20, lb.abs_y + theme.border_width + theme.row_height + theme.row_height / 2), theme.bg_panel)
+    gui_test_eq_rgb("clipped child inside parent", form->canvas()->read_pixel(30, 80), gfx_blend_over(theme.bg_hover, theme.bg_panel))
     gui_test_eq_rgb("clipped child outside parent", form->canvas()->read_pixel(70, 80), theme.bg_window)
     gui_test_eq_rgb("z-order before custom", form->canvas()->read_pixel(185, 125), theme.bg_panel)
     gui_test_eq_rgb("z-order custom over before", form->canvas()->read_pixel(200, 140), col_custom)
@@ -680,16 +835,22 @@ func test_gui_paint_and_dirty()
     form->set_checked(chk, true)
     t_true("begin_paint true after state change", form->begin_paint())
     form->flush_paint()
-    gui_test_eq_rgb("button hover bg", form->canvas()->read_pixel(40, 25), theme.bg_hover)
-    gui_test_eq_rgb("button focus ring", form->canvas()->read_pixel(btn.abs_x + 2, btn.abs_y + 2), theme.focus_ring)
-    gui_test_eq_rgb("checkbox checked center", form->canvas()->read_pixel(bx, by), theme.accent)
+    gui_test_eq_rgb("button hover bg", form->canvas()->read_pixel(40, 25), gfx_blend_over(theme.bg_active, theme.bg_window))
+    gui_test_eq_rgb("button focus ring", form->canvas()->read_pixel(btn.abs_x + btn.abs_w / 2, btn.abs_y), theme.focus_ring)
+    gui_test_eq_rgb("checkbox checked fill", form->canvas()->read_pixel(bx0 + 3, by0 + 3), theme.accent)
     form->end_paint()
 
     // Pressed button
     form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, 40, 25, gfx_MOUSE_LEFT, 0, 0))
     t_true("begin_paint true on press", form->begin_paint())
     form->flush_paint()
-    gui_test_eq_rgb("button pressed bg", form->canvas()->read_pixel(40, 25), theme.bg_pressed)
+    gui_test_eq_rgb("button pressed bg", form->canvas()->read_pixel(40, 25), gfx_blend_over(theme.bg_pressed, theme.bg_window))
+    t_false("click focus hides ring", form.focus_visible)
+    t_true("click focuses button", form->focused_id_value() == btn.id)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_TAB, 0, 0))
+    t_true("Tab shows the focus ring again", form.focus_visible)
+    form->set_focus(btn)
+    gui_test_eq_rgb("no focus ring after click", form->canvas()->read_pixel(btn.abs_x + btn.abs_w / 2, btn.abs_y), gfx_blend_over(theme.separator, gfx_blend_over(theme.bg_pressed, theme.bg_window)))
     form->end_paint()
     form->inject(gui_ev(GfxEventKind.MOUSE_UP, 40, 25, gfx_MOUSE_LEFT, 0, 0))
 
@@ -862,15 +1023,15 @@ func test_gui_code_and_textbox()
     form->invalidate()
     t_true("code paint begin", form->begin_paint())
     form->flush_paint()
-    // Pixel on line 1 inside selection vs past line text (current-line highlight)
-    gui_test_eq_rgb("code selection pixel", form->canvas()->read_pixel(base_x + 2 * cw, text_y + theme.padding + lh + 2), theme.selection)
-    gui_test_eq_rgb("code current-line highlight pixel", form->canvas()->read_pixel(base_x + 25 * cw, text_y + theme.padding + lh + 2), theme.line_highlight)
+    // Soft selection over the editor background; no current-line highlight while selecting.
+    gui_test_eq_rgb("code selection pixel", form->canvas()->read_pixel(base_x + 2 * cw, text_y + theme.padding + lh + 2), gfx_blend_over(theme.selection, theme.bg_editor))
+    gui_test_eq_rgb("code no line highlight while selecting", form->canvas()->read_pixel(base_x + 25 * cw, text_y + theme.padding + lh + 2), theme.bg_editor)
 
     // Verify backtick (`) at cell 0 and backslash (\) at cell 1 on line 2 painted non-background pixels
     let l2_y0: int = text_y + theme.padding + 2 * lh
     let bt_nonbg: int = 0
     let bs_nonbg: int = 0
-    let bg_rgb: uint32 = theme.bg_window & 0x00FFFFFF
+    let bg_rgb: uint32 = theme.bg_editor & 0x00FFFFFF
     let py_i: int = 0
     while (py_i < lh)
     {
@@ -893,6 +1054,14 @@ func test_gui_code_and_textbox()
     t_true("code backslash painted pixels", bs_nonbg > 0)
     form->end_paint()
 
+    // Collapsed caret: the caret line gets the current-line highlight across gutter and text.
+    code.editor->move_to(edit_pos(1, 5), false)
+    form->invalidate()
+    t_true("code line highlight paint begin", form->begin_paint())
+    form->flush_paint()
+    gui_test_eq_rgb("code current-line highlight pixel", form->canvas()->read_pixel(base_x + 25 * cw, text_y + theme.padding + lh + 2), gfx_blend_over(theme.line_highlight, theme.bg_editor))
+    gui_test_eq_rgb("code other line no highlight", form->canvas()->read_pixel(base_x + 25 * cw, text_y + theme.padding + 2), theme.bg_editor)
+    form->end_paint()
     // 100,000-line buffer: only visible lines painted & tokenized, and scroll-into-view works
     let big_lines: List<string> = List<string>->with_capacity(100000)
     let bi: int = 0
@@ -967,7 +1136,14 @@ func test_gui_code_and_textbox()
     gui_code_layout_metrics(code, theme, form.code_metrics_buf)
     let pop_x: int = form.code_metrics_buf[0] + theme.item_pad_x - code.scroll_x
     let pop_y: int = form.code_metrics_buf[1] + theme.padding + form.code_metrics_buf[9] + 2
-    gui_test_eq_rgb("popup border pixel", form->canvas()->read_pixel(pop_x + 4, pop_y), theme.focus_ring)
+    // Elevated rounded list with a hairline edge and the selected row as an accent pill.
+    let pop_geom: mut [int] = slice_alloc<int>(5)
+    t_true("popup geometry", gui_code_completion_geom(code, theme, form.code_metrics_buf, form->window()->client_width(), form->window()->client_height(), pop_geom))
+    t_true("popup under caret line", pop_geom[1] >= pop_y - 2)
+    gui_test_eq_rgb("popup hairline pixel", form->canvas()->read_pixel(pop_geom[0] + pop_geom[2] / 2, pop_geom[1]), gfx_blend_over(theme.separator, theme.bg_elevated))
+    gui_test_eq_rgb("popup elevated pixel", form->canvas()->read_pixel(pop_geom[0] + pop_geom[2] / 2, pop_geom[1] + pop_geom[3] - 2), theme.bg_elevated)
+    let pop_pad: int = gfx_scale(4, theme.dpi)
+    gui_test_eq_rgb("popup selected pill pixel", form->canvas()->read_pixel(pop_geom[0] + pop_pad + 2, pop_geom[1] + pop_pad + theme.row_height / 2), gfx_blend_over(theme.accent_soft, theme.bg_elevated))
     form->end_paint()
     code.popup_visible = false
 
@@ -1150,10 +1326,13 @@ func test_gui_tree()
     // Paint check: selected row pixel
     tree.scroll_y = 0
     tree.selected_index = 0
+    form->set_focus(tree)
     form->invalidate()
     t_true("tree paint begin", form->begin_paint())
     form->flush_paint()
-    gui_test_eq_rgb("tree selected row pixel", form->canvas()->read_pixel(ix + 2, iy + 2), theme.selection)
+    // Focused selection: accent pill inset 4 px from the row edge.
+    gui_test_eq_rgb("tree selected row pixel", form->canvas()->read_pixel(ix + gfx_scale(4, theme.dpi) + 2, iy + theme.row_height / 2), gfx_blend_over(theme.accent_soft, theme.bg_panel))
+    gui_test_eq_rgb("tree selected row inset", form->canvas()->read_pixel(ix + 1, iy + theme.row_height / 2), theme.bg_panel)
     form->end_paint()
 
     form->close()
@@ -1513,6 +1692,777 @@ func test_os_child_process()
     t_false("missing child kill false", p4->kill())
 }
 
+func gui_test_count_kind(form: GuiForm, kind: int, out_last: mut [int]) : int
+{
+    let n: int = 0
+    while (form->has_event())
+    {
+        let e: GuiEvent = form->take_event()
+        if (e.kind == kind)
+        {
+            n = n + 1
+            out_last[0] = e.widget
+            out_last[1] = e.value
+            out_last[2] = e.x
+            out_last[3] = e.y
+            out_last[4] = e.key
+        }
+    }
+    return n
+}
+
+func test_gui_menu()
+{
+    let lab: mut [int] = slice_alloc<int>(2)
+    t_eq_str("menu label strip", gui_menu_parse_label("Save &All", lab), "Save All")
+    t_eq_int("menu label mnemonic index", lab[0], 5)
+    t_eq_int("menu label mnemonic key", lab[1], 65)
+    t_eq_str("menu label literal amp", gui_menu_parse_label("R&&D", lab), "R&D")
+    t_eq_int("menu label literal no mnemonic", lab[0], 0 - 1)
+    t_eq_str("menu label lower mnemonic", gui_menu_parse_label("e&xit", lab), "exit")
+    t_eq_int("menu label lower key upper-cased", lab[1], 88)
+
+    let form: GuiForm = GuiForm->create_hidden("Menu Test", 640, 400)
+    let root: GuiWidget = form->root()
+    let mbw: GuiWidget = form->add_menubar(root)
+    let bar: GuiMenuBar = form->menubar()
+    t_true("form menubar", bar != null && form.menubar_id == mbw.id)
+    let m_file: int = bar->add_menu("&File")
+    bar->add_item(m_file, "&New", "Ctrl+N", 101, GuiIcon.FILE_NEW)
+    bar->add_item(m_file, "&Open...", "Ctrl+O", 102, GuiIcon.OPEN)
+    bar->add_separator(m_file)
+    bar->add_item(m_file, "E&xit", "Alt+F4", 103, GuiIcon.EXIT)
+    let m_edit: int = bar->add_menu("&Edit")
+    bar->add_item(m_edit, "&Undo", "Ctrl+Z", 201, GuiIcon.UNDO)
+    bar->add_item(m_edit, "&Redo", "Ctrl+Y", 202, GuiIcon.REDO)
+    let sub: int = bar->add_submenu(m_edit, "&Theme", GuiIcon.THEME)
+    bar->add_item(sub, "&Dark", "", 301, GuiIcon.NONE)
+    bar->add_item(sub, "&Light", "", 302, GuiIcon.NONE)
+    let m_help: int = bar->add_menu("&Help")
+    bar->add_item(m_help, "&About", "", 401, GuiIcon.ABOUT)
+    t_eq_int("menu top count", bar->menu_count(), 3)
+    t_eq_str("menu title stripped", bar->menu_at(1).title, "Edit")
+    t_eq_int("menu title mnemonic", bar->menu_at(1).mnemonic, 69)
+    t_true("set_enabled reports a change", bar->set_enabled(202, false))
+    t_false("set_enabled same value reports no change", bar->set_enabled(202, false))
+    t_false("set_enabled unknown command", bar->set_enabled(999, false))
+    t_true("set_checked known", bar->set_checked(301, true))
+    t_true("item checked", bar->find_item(301).checked)
+    t_false("item unchecked", bar->find_item(302).checked)
+    t_eq_str("item shortcut", bar->find_item(101).shortcut, "Ctrl+N")
+    t_true("unknown item null", bar->find_item(999) == null)
+
+    // A button under the File popup: clicks there must not reach it while the menu is open.
+    let under: GuiWidget = form->add_button(root, "Under", GuiDock.NONE)
+    under->set_bounds(400, 200, 120, 40)
+    let ed: GuiWidget = form->add_code(root, "", GuiDock.NONE)
+    ed->set_bounds(400, 300, 200, 80)
+    form->run_layout()
+    t_eq_int("menubar height", mbw.abs_h, form->theme().menubar_height)
+    t_eq_int("menubar bar y", bar.bar_y, mbw.abs_y)
+    let ty: int = mbw.abs_y + mbw.abs_h / 2
+    let fx: int = bar.title_x->get(0) + bar.title_w->get(0) / 2
+    let ex: int = bar.title_x->get(1) + bar.title_w->get(1) / 2
+    let hx: int = bar.title_x->get(2) + bar.title_w->get(2) / 2
+    t_true("titles left to right", fx < ex && ex < hx)
+    t_eq_int("title hit File", bar->title_at(fx, ty), 0)
+    t_eq_int("title miss below bar", bar->title_at(fx, mbw.abs_y + mbw.abs_h + 2), 0 - 1)
+    let last: mut [int] = slice_alloc<int>(5)
+    gui_drain_events(form)
+
+    // Mouse: click opens, moving across the bar switches, click on an item activates once.
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, fx, ty, 0, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, fx, ty, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, fx, ty, gfx_MOUSE_LEFT, 0, 0))
+    t_eq_int("click opens File", bar.open_top, 0)
+    t_true("menu active", form->menu_active())
+    t_eq_int("open emits no MENU", gui_test_count_kind(form, GuiEventKind.MENU, last), 0)
+    t_eq_int("popup under title", bar.pop_y, mbw.abs_y + mbw.abs_h + gfx_scale(2, form->theme().dpi))
+    t_eq_int("popup at title x", bar.pop_x, bar.title_x->get(0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, ex, ty, 0, 0, 0))
+    t_eq_int("move switches to Edit", bar.open_top, 1)
+    let undo_y: int = bar->item_y(m_edit, bar.pop_y, 0) + form->theme().menu_row_height / 2
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, bar.pop_x + 20, undo_y, 0, 0, 0))
+    t_eq_int("hover highlights Undo", bar.hot_item, 0)
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, bar.pop_x + 20, undo_y, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, bar.pop_x + 20, undo_y, gfx_MOUSE_LEFT, 0, 0))
+    t_eq_int("Undo click emits one MENU", gui_test_count_kind(form, GuiEventKind.MENU, last), 1)
+    t_eq_int("MENU widget", last[0], mbw.id)
+    t_eq_int("MENU command id", last[1], 201)
+    t_false("menu closed after activate", form->menu_active())
+
+    // Disabled item: click does nothing and the menu stays open.
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, ex, ty, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, ex, ty, gfx_MOUSE_LEFT, 0, 0))
+    let redo_y: int = bar->item_y(m_edit, bar.pop_y, 1) + form->theme().menu_row_height / 2
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, bar.pop_x + 20, redo_y, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, bar.pop_x + 20, redo_y, gfx_MOUSE_LEFT, 0, 0))
+    t_eq_int("disabled click emits nothing", gui_test_count_kind(form, GuiEventKind.MENU, last), 0)
+    t_eq_int("disabled click keeps menu open", bar.open_top, 1)
+
+    // Submenu by hover, activation inside it.
+    let theme_y: int = bar->item_y(m_edit, bar.pop_y, 2) + form->theme().menu_row_height / 2
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, bar.pop_x + 20, theme_y, 0, 0, 0))
+    t_eq_int("hover opens submenu", bar.sub_menu, sub)
+    t_true("submenu right of popup", bar.sub_x >= bar.pop_x + bar.pop_w - 8)
+    let light_y: int = bar->item_y(sub, bar.sub_y, 1) + form->theme().menu_row_height / 2
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, bar.sub_x + 20, light_y, 0, 0, 0))
+    t_eq_int("submenu hover", bar.sub_hot, 1)
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, bar.sub_x + 20, light_y, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, bar.sub_x + 20, light_y, gfx_MOUSE_LEFT, 0, 0))
+    t_eq_int("submenu click emits one MENU", gui_test_count_kind(form, GuiEventKind.MENU, last), 1)
+    t_eq_int("submenu command id", last[1], 302)
+    t_false("submenu activation closes all", form->menu_active())
+
+    // Click outside closes the menu and is consumed (the button underneath gets no CLICK).
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, fx, ty, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, fx, ty, gfx_MOUSE_LEFT, 0, 0))
+    t_eq_int("reopen File", bar.open_top, 0)
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, 460, 220, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, 460, 220, gfx_MOUSE_LEFT, 0, 0))
+    t_false("click outside closes", form->menu_active())
+    t_eq_int("click outside not delivered", gui_test_count_kind(form, GuiEventKind.CLICK, last), 0)
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, 460, 220, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, 460, 220, gfx_MOUSE_LEFT, 0, 0))
+    t_eq_int("next click reaches button", gui_test_count_kind(form, GuiEventKind.CLICK, last), 1)
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, hx, ty, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, hx, ty, gfx_MOUSE_LEFT, 0, 0))
+    t_eq_int("click opens Help", bar.open_top, 2)
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, hx, ty, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, hx, ty, gfx_MOUSE_LEFT, 0, 0))
+    t_false("second title click closes", form->menu_active())
+    gui_drain_events(form)
+
+    // Keyboard: Alt tap focuses the bar, arrows move, Down opens, disabled items are skipped,
+    // Right opens a submenu.
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_MENU, gfx_MOD_ALT, 0))
+    t_false("Alt down alone does not activate", form->menu_active())
+    form->inject(gui_ev(GfxEventKind.KEY_UP, 0, 0, win32_VK_MENU, 0, 0))
+    t_true("Alt tap focuses bar", bar.kb_active && bar.open_top < 0)
+    t_eq_int("Alt tap hot File", bar.bar_hot, 0)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_RIGHT, 0, 0))
+    t_eq_int("Right moves to Edit", bar.bar_hot, 1)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_LEFT, 0, 0))
+    t_eq_int("Left wraps to Help", bar.bar_hot, 2)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_RIGHT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_RIGHT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_DOWN, 0, 0))
+    t_eq_int("Down opens Edit", bar.open_top, 1)
+    t_eq_int("first item hot", bar.hot_item, 0)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_DOWN, 0, 0))
+    t_eq_int("Down reaches disabled Redo (Win32 style)", bar.hot_item, 1)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_RETURN, 0, 0))
+    t_eq_int("Enter on disabled item does nothing", gui_test_count_kind(form, GuiEventKind.MENU, last), 0)
+    t_eq_int("Enter on disabled keeps menu", bar.open_top, 1)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_DOWN, 0, 0))
+    t_eq_int("Down to Theme", bar.hot_item, 2)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_RIGHT, 0, 0))
+    t_eq_int("Right opens submenu", bar.sub_menu, sub)
+    t_eq_int("submenu first hot", bar.sub_hot, 0)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_DOWN, 0, 0))
+    t_eq_int("submenu Down", bar.sub_hot, 1)
+
+    // Esc closes one level at a time.
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_ESCAPE, 0, 0))
+    t_true("Esc closes submenu only", bar.sub_menu < 0 && bar.open_top == 1)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_ESCAPE, 0, 0))
+    t_true("Esc closes menu, bar keeps focus", bar.open_top < 0 && bar.kb_active)
+    t_eq_int("Esc leaves bar hot on Edit", bar.bar_hot, 1)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_ESCAPE, 0, 0))
+    t_false("Esc leaves the bar", form->menu_active())
+    t_eq_int("menus consume their Esc", gui_test_count_kind(form, GuiEventKind.KEY, last), 0)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_ESCAPE, 0, 0))
+    t_eq_int("Esc with no menu reaches the app", gui_test_count_kind(form, GuiEventKind.KEY, last), 1)
+
+    // Alt+mnemonic opens a menu; a mnemonic inside it activates; Enter activates the hot item.
+    // The characters Windows sends for those keys never reach the focused editor.
+    form->set_focus(ed)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_MENU, gfx_MOD_ALT, 0))
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 70, gfx_MOD_ALT, 0))
+    t_eq_int("Alt+F opens File", bar.open_top, 0)
+    form->inject(gui_ev(GfxEventKind.KEY_UP, 0, 0, win32_VK_MENU, 0, 0))
+    t_eq_int("Alt release keeps File open", bar.open_top, 0)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 88, 0, 0))
+    form->inject(gui_ev(GfxEventKind.CHAR, 0, 0, 120, 0, 0))
+    t_eq_int("mnemonic X emits one MENU", gui_test_count_kind(form, GuiEventKind.MENU, last), 1)
+    t_eq_int("mnemonic X command id", last[1], 103)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 72, gfx_MOD_ALT, 0))
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_RETURN, 0, 0))
+    form->inject(gui_ev(GfxEventKind.CHAR, 0, 0, 13, 0, 0))
+    t_eq_int("Enter emits one MENU", gui_test_count_kind(form, GuiEventKind.MENU, last), 1)
+    t_eq_int("Enter command id", last[1], 401)
+    t_eq_int("menu keys typed nothing", ed.editor.buf->line_count(), 1)
+    t_eq_str("menu keys typed no text", ed.editor.buf->line(0), "")
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 88, 0, 0))
+    form->inject(gui_ev(GfxEventKind.CHAR, 0, 0, 120, 0, 0))
+    t_eq_str("plain typing still reaches the editor", ed.editor.buf->line(0), "x")
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_F10, 0, 0))
+    t_true("F10 focuses bar", bar.kb_active)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_F10, 0, 0))
+    t_false("F10 again leaves bar", form->menu_active())
+
+    // Alt+F4 and AltGr are not taken by the bar.
+    t_false("Alt+F4 not consumed by idle bar", bar->key(win32_VK_F4, gfx_MOD_ALT))
+    gui_drain_events(form)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_MENU, gfx_MOD_ALT | gfx_MOD_CTRL, 0))
+    form->inject(gui_ev(GfxEventKind.KEY_UP, 0, 0, win32_VK_MENU, 0, 0))
+    t_false("AltGr does not focus the bar", form->menu_active())
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 69, gfx_MOD_ALT | gfx_MOD_CTRL, 0))
+    t_false("AltGr+E does not open Edit", form->menu_active())
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 90, gfx_MOD_ALT, 0))
+    t_false("Alt+unknown mnemonic opens nothing", form->menu_active())
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 69, gfx_MOD_ALT, 0))
+    t_eq_int("Alt+E opens Edit", bar.open_top, 1)
+    gui_drain_events(form)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_F4, gfx_MOD_ALT, 0))
+    t_false("Alt+F4 closes the open menu", form->menu_active())
+    t_eq_int("Alt+F4 still reaches the app", gui_test_count_kind(form, GuiEventKind.KEY, last), 1)
+    t_eq_int("Alt+F4 key", last[4], win32_VK_F4)
+
+    // Focus loss closes menus.
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 69, gfx_MOD_ALT, 0))
+    form->inject(gui_ev(GfxEventKind.FOCUS_LOST, 0, 0, 0, 0, 0))
+    t_false("focus loss closes menu", form->menu_active())
+
+    // Pointer parked on Help, Edit opened from the keyboard: only the open title is highlighted.
+    gui_drain_events(form)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, hx, ty, 0, 0, 0))
+    t_eq_int("hovered Help highlighted with no menu open", bar->title_state(2, true), GuiMenuTitleState.HOVER)
+    t_eq_int("hover ignored on a disabled bar", bar->title_state(2, false), GuiMenuTitleState.NONE)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 69, gfx_MOD_ALT, 0))
+    t_eq_int("Alt+E opens Edit under the parked pointer", bar.open_top, 1)
+    t_eq_int("open Edit title state", bar->title_state(1, true), GuiMenuTitleState.OPEN)
+    t_eq_int("parked Help not highlighted while Edit is open", bar->title_state(2, true), GuiMenuTitleState.NONE)
+    t_eq_int("File not highlighted while Edit is open", bar->title_state(0, true), GuiMenuTitleState.NONE)
+    form->invalidate()
+    t_true("title paint begin", form->begin_paint())
+    form->flush_paint()
+    let mid_y: int = bar.bar_y + bar.bar_h / 2
+    let bare: uint32 = form->canvas()->read_pixel(bar.title_x->get(2) + bar.title_w->get(2) + 6, mid_y)
+    gui_test_eq_rgb("parked Help title painted as bare bar", form->canvas()->read_pixel(bar.title_x->get(2) + 3, mid_y), bare)
+    gui_test_eq_rgb("File title painted as bare bar", form->canvas()->read_pixel(bar.title_x->get(0) + 3, mid_y), bare)
+    gui_test_eq_rgb("open Edit title painted active", form->canvas()->read_pixel(bar.title_x->get(1) + 3, mid_y), gfx_blend_over(form->theme().bg_active, bare))
+    form->end_paint()
+    form->inject(gui_ev(GfxEventKind.FOCUS_LOST, 0, 0, 0, 0, 0))
+    t_false("focus loss closes Edit", form->menu_active())
+
+    // Menus paint above every widget.
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, fx, ty, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, fx, ty, gfx_MOUSE_LEFT, 0, 0))
+    under->set_bounds(bar.pop_x, bar.pop_y, bar.pop_w, bar.pop_h)
+    form->run_layout()
+    form->invalidate()
+    t_true("menu paint begin", form->begin_paint())
+    form->flush_paint()
+    gui_test_eq_rgb("popup over widget", form->canvas()->read_pixel(bar.pop_x + bar.pop_w - 6, bar.pop_y + bar.pop_h / 2), form->theme().bg_elevated)
+    form->end_paint()
+    form->close()
+}
+
+func test_gui_tooltips()
+{
+    let form: GuiForm = GuiForm->create_hidden("Tooltip Test", 480, 300)
+    let root: GuiWidget = form->root()
+    let mbw: GuiWidget = form->add_menubar(root)
+    let bar: GuiMenuBar = mbw.menubar
+    let mf: int = bar->add_menu("&File")
+    bar->add_item(mf, "&Open", "", 1, GuiIcon.OPEN)
+    let open: GuiWidget = form->add_button(root, "", GuiDock.NONE)
+    open->set_bounds(20, 60, 32, 28)
+    open.icon = GuiIcon.OPEN
+    open.tooltip = "Open (Ctrl+O)"
+    let plain: GuiWidget = form->add_button(root, "Plain", GuiDock.NONE)
+    plain->set_bounds(120, 60, 80, 28)
+    form->run_layout()
+    t_eq_int("tooltip delay", gui_tooltip_delay_ms(), 500)
+
+    form->set_test_clock(10000)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, 30, 70, 0, 0, 0))
+    form->tick()
+    t_false("no tooltip before dwell", form->tooltip_visible())
+    form->set_test_clock(10300)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, 34, 72, 0, 0, 0))
+    form->set_test_clock(10499)
+    form->tick()
+    t_false("no tooltip at 499 ms", form->tooltip_visible())
+    form->set_test_clock(10500)
+    form->tick()
+    t_true("tooltip after 500 ms dwell", form->tooltip_visible())
+    t_eq_str("tooltip text with shortcut", form->tooltip_text(), "Open (Ctrl+O)")
+    t_eq_int("tooltip below widget", form.tip_y, open.abs_y + open.abs_h + gfx_scale(6, form->theme().dpi))
+    t_true("tooltip clamped in window", form.tip_x >= gfx_scale(4, form->theme().dpi))
+
+    form->invalidate()
+    t_true("tooltip paint begin", form->begin_paint())
+    form->flush_paint()
+    gui_test_eq_rgb("tooltip painted elevated", form->canvas()->read_pixel(form.tip_x + form.tip_w / 2, form.tip_y + form.tip_h - 3), form->theme().bg_elevated)
+    form->end_paint()
+
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, 300, 200, 0, 0, 0))
+    t_false("leaving hides tooltip", form->tooltip_visible())
+    form->set_test_clock(20000)
+    form->tick()
+    t_false("no tooltip over nothing", form->tooltip_visible())
+
+    form->set_test_clock(30000)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, 130, 70, 0, 0, 0))
+    form->set_test_clock(31000)
+    form->tick()
+    t_false("no tooltip without text", form->tooltip_visible())
+
+    form->set_test_clock(40000)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, 30, 70, 0, 0, 0))
+    form->set_test_clock(40600)
+    form->tick()
+    t_true("tooltip again", form->tooltip_visible())
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, 30, 70, gfx_MOUSE_LEFT, 0, 0))
+    t_false("press hides tooltip", form->tooltip_visible())
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, 30, 70, gfx_MOUSE_LEFT, 0, 0))
+
+    form->set_test_clock(50000)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, 300, 200, 0, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, 30, 70, 0, 0, 0))
+    form->set_test_clock(50600)
+    form->tick()
+    t_true("tooltip before key", form->tooltip_visible())
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 65, 0, 0))
+    t_false("key hides tooltip", form->tooltip_visible())
+
+    // No tooltip while a menu is open.
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, 300, 200, 0, 0, 0))
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 70, gfx_MOD_ALT, 0))
+    t_true("menu open", form->menu_active())
+    form->set_test_clock(60000)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, 30, 70, 0, 0, 0))
+    form->set_test_clock(61000)
+    form->tick()
+    t_false("no tooltip while menu open", form->tooltip_visible())
+    form->close()
+}
+
+func gui_test_card_lines() : List<GuiCardLine>
+{
+    let lines: List<GuiCardLine> = List<GuiCardLine>->new()
+    lines->push(GuiCardLine { kind: GuiCardKind.CODE, text: "func add(a: int, b: int) : int" })
+    lines->push(GuiCardLine { kind: GuiCardKind.PROSE, text: "Adds two numbers." })
+    return lines
+}
+
+// Paints `code` (plain or not) and counts pixels of exactly `color` in the first `w` pixels of line 0.
+func gui_test_count_rgb(form: GuiForm, code: GuiWidget, theme: GuiTheme, x0: int, w: int, plain: bool, color: uint32) : int
+{
+    code.plain_text = plain
+    form->invalidate()
+    form->begin_paint()
+    form->flush_paint()
+    gui_code_layout_metrics(code, theme, form.code_metrics_buf)
+    let y0: int = form.code_metrics_buf[1] + theme.padding
+    let lh: int = form.code_metrics_buf[9]
+    let n: int = 0
+    let yy: int = y0
+    while (yy < y0 + lh)
+    {
+        let xx: int = x0
+        while (xx < x0 + w)
+        {
+            if ((form->canvas()->read_pixel(xx, yy) & 0x00FFFFFF) == (color & 0x00FFFFFF))
+            {
+                n = n + 1
+            }
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+    form->end_paint()
+    code.plain_text = false
+    return n
+}
+
+func test_gui_hover_card()
+{
+    let form: GuiForm = GuiForm->create_hidden("Hover Test", 640, 420)
+    let root: GuiWidget = form->root()
+    let mbw: GuiWidget = form->add_menubar(root)
+    let mf: int = mbw.menubar->add_menu("&File")
+    mbw.menubar->add_item(mf, "&Open", "", 1, GuiIcon.OPEN)
+    let code: GuiWidget = form->add_code(root, "let total: int = add(1, 2)\nprint(total)\n\n\n\n\n\n\n", GuiDock.FILL)
+    form->run_layout()
+    form->set_focus(code)
+    let theme: GuiTheme = form->theme()
+    t_eq_int("hover delay", gui_hover_delay_ms(), 400)
+    gui_code_layout_metrics(code, theme, form.code_metrics_buf)
+    let base_x: int = form.code_metrics_buf[0] + theme.item_pad_x - code.scroll_x
+    let lh: int = form.code_metrics_buf[9]
+    let row0: int = form.code_metrics_buf[1] + theme.padding + lh / 2
+    let cw: int = gui_code_cell_width(theme)
+    let add_x: int = base_x + 18 * cw + cw / 2
+    let total_x: int = base_x + 5 * cw + cw / 2
+    let space_x: int = base_x + 3 * cw + cw / 2
+    let last: mut [int] = slice_alloc<int>(5)
+    gui_drain_events(form)
+
+    // Identifier lookup: columns of `add`, nothing on spaces or past the text.
+    let id: mut [int] = slice_alloc<int>(3)
+    t_true("ident at add", gui_code_ident_at(code, theme, add_x, row0, form.code_metrics_buf, id))
+    t_eq_int("ident add line", id[0], 0)
+    t_eq_int("ident add c0", id[1], 17)
+    t_eq_int("ident add c1", id[2], 20)
+    t_false("no ident on space", gui_code_ident_at(code, theme, space_x, row0, form.code_metrics_buf, id))
+    t_false("no ident past line end", gui_code_ident_at(code, theme, base_x + 40 * cw, row0, form.code_metrics_buf, id))
+
+    // Dwell: one HOVER after 400 ms of rest on the same token.
+    form->set_test_clock(1000)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, add_x, row0, 0, 0, 0))
+    form->set_test_clock(1250)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, add_x + cw, row0, 0, 0, 0))
+    form->set_test_clock(1399)
+    form->tick()
+    t_eq_int("no HOVER before 400 ms", gui_test_count_kind(form, GuiEventKind.HOVER, last), 0)
+    form->set_test_clock(1400)
+    form->tick()
+    t_eq_int("one HOVER at 400 ms", gui_test_count_kind(form, GuiEventKind.HOVER, last), 1)
+    t_eq_int("HOVER widget", last[0], code.id)
+    t_eq_int("HOVER line", last[3], 0)
+    t_eq_int("HOVER c0", last[2], 17)
+    t_eq_int("HOVER c1", last[4], 20)
+    form->set_test_clock(3000)
+    form->tick()
+    t_eq_int("HOVER fires once per rest", gui_test_count_kind(form, GuiEventKind.HOVER, last), 0)
+    form->show_hover_card(code, gui_test_card_lines())
+    t_true("card visible", form->hover_card_visible())
+    t_eq_int("card lines", code.card_lines->len(), 2)
+    t_eq_int("card under token", code.card_y, form.code_metrics_buf[1] + theme.padding + lh + gfx_scale(2, theme.dpi))
+    t_eq_int("card at token x", code.card_x, base_x + 17 * cw - gui_card_pad(theme))
+    t_eq_int("card keeps focus", form->focused_id_value(), code.id)
+
+    // Moving onto the card keeps it; leaving the token hides it.
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, code.card_x + 20, code.card_y + 10, 0, 0, 0))
+    t_true("pointer on card keeps it", form->hover_card_visible())
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, space_x, row0, 0, 0, 0))
+    t_false("leaving token hides card", form->hover_card_visible())
+
+    // Each of typing, scrolling, clicking, Esc, focus loss and a tab switch hides it.
+    let reasons: List<string> = List<string>->new()
+    reasons->push("typing")
+    reasons->push("scrolling")
+    reasons->push("click")
+    reasons->push("Esc")
+    reasons->push("focus loss")
+    reasons->push("tab switch")
+    let r: int = 0
+    let clock: uint64 = 5000
+    while (r < reasons->len())
+    {
+        clock = clock + 10000
+        form->set_test_clock(clock)
+        form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, space_x, row0, 0, 0, 0))
+        form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, total_x, row0, 0, 0, 0))
+        form->set_test_clock(clock + 400)
+        form->tick()
+        gui_drain_events(form)
+        form->show_hover_card(code, gui_test_card_lines())
+        t_true("card shown before " + reasons->get(r), form->hover_card_visible())
+        if (r == 0)
+        {
+            form->inject(gui_ev(GfxEventKind.CHAR, 0, 0, 120, 0, 0))
+            t_false("card hidden by typing before undo", form->hover_card_visible())
+            form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_BACK, 0, 0))
+            t_eq_str("typed char removed", code.editor.buf->line(0), "let total: int = add(1, 2)")
+        }
+        elif (r == 1)
+        {
+            form->inject(gui_ev(GfxEventKind.WHEEL, total_x, row0, 0, 0, 0 - 120))
+            code.scroll_y = 0
+        }
+        elif (r == 2)
+        {
+            form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, total_x, row0, gfx_MOUSE_LEFT, 0, 0))
+            form->inject(gui_ev(GfxEventKind.MOUSE_UP, total_x, row0, gfx_MOUSE_LEFT, 0, 0))
+        }
+        elif (r == 3)
+        {
+            form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_ESCAPE, 0, 0))
+            t_eq_int("Esc on card consumed", gui_test_count_kind(form, GuiEventKind.KEY, last), 0)
+        }
+        elif (r == 4)
+        {
+            form->inject(gui_ev(GfxEventKind.FOCUS_LOST, 0, 0, 0, 0, 0))
+            form->set_focus(code)
+        }
+        else
+        {
+            form->reset_hover()
+        }
+        t_false("card hidden by " + reasons->get(r), form->hover_card_visible())
+        r = r + 1
+    }
+
+    // No card while a menu or completion is open.
+    form->set_test_clock(200000)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, space_x, row0, 0, 0, 0))
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, 70, gfx_MOD_ALT, 0))
+    t_true("menu open for hover", form->menu_active())
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, total_x, row0, 0, 0, 0))
+    form->set_test_clock(201000)
+    form->tick()
+    t_eq_int("no HOVER while menu open", gui_test_count_kind(form, GuiEventKind.HOVER, last), 0)
+    form->show_hover_card(code, gui_test_card_lines())
+    t_false("show refused while menu open", form->hover_card_visible())
+    form->close_menus()
+    code.popup_visible = true
+    code.popup_labels->push("total")
+    form->set_test_clock(300000)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, space_x, row0, 0, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, add_x, row0, 0, 0, 0))
+    form->set_test_clock(301000)
+    form->tick()
+    t_eq_int("no HOVER while completion open", gui_test_count_kind(form, GuiEventKind.HOVER, last), 0)
+    code.popup_visible = false
+    code.popup_labels->clear()
+
+    // Ctrl over an identifier underlines it as a link; releasing Ctrl clears it.
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, space_x, row0, 0, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, add_x, row0, 0, gfx_MOD_CTRL, 0))
+    t_eq_int("Ctrl link line", code.link_line, 0)
+    t_eq_int("Ctrl link c0", code.link_c0, 17)
+    t_eq_int("Ctrl link c1", code.link_c1, 20)
+    form->invalidate()
+    t_true("link paint begin", form->begin_paint())
+    form->flush_paint()
+    let uy: int = form.code_metrics_buf[1] + theme.padding + gui_code_text_dy(theme) + theme.code_font->line_height() - gfx_scale(1, theme.dpi)
+    gui_test_eq_rgb("link underline pixel", form->canvas()->read_pixel(base_x + 17 * cw + 1, uy), theme.accent)
+    form->end_paint()
+    form->inject(gui_ev(GfxEventKind.KEY_UP, 0, 0, win32_VK_CONTROL, 0, 0))
+    t_eq_int("Ctrl up clears link", code.link_line, 0 - 1)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, total_x, row0, 0, gfx_MOD_CTRL, 0))
+    t_eq_int("Ctrl link moves to total", code.link_c0, 4)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, space_x, row0, 0, gfx_MOD_CTRL, 0))
+    t_eq_int("Ctrl off identifier clears link", code.link_line, 0 - 1)
+
+    // Plain-text mode paints `let` in the text colour; normal mode in the keyword colour.
+    let kw_plain: int = gui_test_count_rgb(form, code, theme, base_x, 3 * cw, true, theme.syn_keyword)
+    let kw_syntax: int = gui_test_count_rgb(form, code, theme, base_x, 3 * cw, false, theme.syn_keyword)
+    t_eq_int("plain text has no keyword colour", kw_plain, 0)
+    t_true("syntax mode has keyword colour", kw_syntax > 0)
+    form->close()
+}
+
+func test_gui_icon_cache()
+{
+    let form: GuiForm = GuiForm->create_hidden("Icon Cache Test", 300, 200)
+    let root: GuiWidget = form->root()
+    let theme: GuiTheme = form->theme()
+    form->run_layout()
+    let sizes: List<int> = List<int>->new()
+    sizes->push(14)
+    sizes->push(16)
+    sizes->push(18)
+    sizes->push(20)
+    sizes->push(24)
+    sizes->push(32)
+    sizes->push(64)
+    form->invalidate()
+    t_true("cache paint begin", form->begin_paint())
+    form->flush_paint()
+    let cv: GfxCanvas = form->canvas()
+    let before: int = cv->mask_count()
+    let i: int = 0
+    while (i < sizes->len())
+    {
+        gui_draw_icon(cv, GuiIcon.SAVE, 4, 4, sizes->get(i), theme, true)
+        i = i + 1
+    }
+    t_eq_int("one cached mask per size", cv->mask_count() - before, 7)
+    gui_draw_icon(cv, GuiIcon.SAVE, 100, 4, 32, theme, true)
+    gui_draw_icon(cv, GuiIcon.SAVE, 140, 4, 32, theme, false)
+    t_eq_int("redraw and recolour reuse the mask", cv->mask_count() - before, 7)
+    let e1: GfxGlyphEntry = gui_icon_entry(cv, GuiIcon.SAVE, 32)
+    let e2: GfxGlyphEntry = gui_icon_entry(cv, GuiIcon.SAVE, 32)
+    t_true("same entry", e1.u == e2.u && e1.v == e2.v && e1.w == 32 && e1.h == 32)
+    form->end_paint()
+
+    // Coverage is crisp at every size: solid pixels exist and edges are anti-aliased.
+    i = 0
+    while (i < sizes->len())
+    {
+        let sz: int = sizes->get(i)
+        let cov: mut [uint8] = gui_icon_render(GuiIcon.SEARCH, sz)
+        let solid: int = 0
+        let partial: int = 0
+        let k: int = 0
+        while (k < sz * sz)
+        {
+            if (cov[k] >= 224)
+            {
+                solid = solid + 1
+            }
+            elif (cov[k] > 0)
+            {
+                partial = partial + 1
+            }
+            k = k + 1
+        }
+        t_true("search " + string(sz) + " px solid", solid >= sz / 2)
+        t_true("search " + string(sz) + " px anti-aliased", partial > 0)
+        i = i + 1
+    }
+    let a: mut [uint8] = gui_icon_render(GuiIcon.SEARCH, 24)
+    let b: mut [uint8] = gui_icon_render(GuiIcon.SEARCH, 24)
+    let same: int = 0
+    let k2: int = 0
+    while (k2 < 24 * 24)
+    {
+        if (a[k2] == b[k2])
+        {
+            same = same + 1
+        }
+        k2 = k2 + 1
+    }
+    t_eq_int("rasteriser deterministic", same, 576)
+
+    // An atlas reset drops cached masks; redrawn icons are re-rasterised, not corrupted.
+    form->invalidate()
+    t_true("reset paint begin", form->begin_paint())
+    form->flush_paint()
+    cv = form->canvas()
+    let resets: int = cv->atlas_reset_count()
+    cv->reset_atlas()
+    t_eq_int("reset counted", cv->atlas_reset_count(), resets + 1)
+    t_eq_int("reset empties mask cache", cv->mask_count(), 0)
+    cv->fill_rect(0, 0, 300, 200, theme.bg_window)
+    gui_draw_icon(cv, GuiIcon.FOLDER_CLOSED, 40, 40, 32, theme, true)
+    cv->flush()
+    gui_test_icon_pixels(cv, "after atlas reset", GuiIcon.FOLDER_CLOSED, 40, 40, 32, theme.icon_folder, theme.bg_window)
+    form->end_paint()
+
+    // Logo renders at 16..128 and the window icon sizes follow the DPI.
+    let ls: List<int> = List<int>->new()
+    ls->push(16)
+    ls->push(32)
+    ls->push(48)
+    ls->push(128)
+    i = 0
+    while (i < ls->len())
+    {
+        let lsz: int = ls->get(i)
+        let px: mut [uint8] = gui_logo_bgra(lsz)
+        let opaque: int = 0
+        let partial2: int = 0
+        let k3: int = 0
+        while (k3 < lsz * lsz)
+        {
+            let al: int = px[k3 * 4 + 3] as int
+            if (al == 255)
+            {
+                opaque = opaque + 1
+            }
+            elif (al > 0)
+            {
+                partial2 = partial2 + 1
+            }
+            k3 = k3 + 1
+        }
+        t_true("logo " + string(lsz) + " mostly opaque", opaque * 2 > lsz * lsz)
+        t_true("logo " + string(lsz) + " smooth edge", partial2 > 0)
+        i = i + 1
+    }
+    t_eq_int("small window icon at 96 dpi", gui_window_icon_size(false, 96), 16)
+    t_eq_int("big window icon at 96 dpi", gui_window_icon_size(true, 96), 32)
+    t_eq_int("small window icon at 144 dpi", gui_window_icon_size(false, 144), 24)
+    t_eq_int("big window icon at 144 dpi", gui_window_icon_size(true, 144), 48)
+    form->close()
+}
+
+func test_gui_theme_fields()
+{
+    let i: int = 0
+    while (i < gui_theme_count())
+    {
+        let th: GuiTheme = gui_theme_by_index(i, 96)
+        let nm: string = th.name
+        let s: List<uint32> = List<uint32>->new()
+        s->push(th.bg_chrome)
+        s->push(th.bg_panel)
+        s->push(th.bg_editor)
+        s->push(th.bg_elevated)
+        s->push(th.separator)
+        s->push(th.accent)
+        s->push(th.accent_soft)
+        s->push(th.selection)
+        s->push(th.line_highlight)
+        s->push(th.bg_hover)
+        s->push(th.bg_active)
+        s->push(th.scrollbar_thumb)
+        s->push(th.scrollbar_thumb_hover)
+        s->push(th.text)
+        s->push(th.text_dim)
+        s->push(th.text_disabled)
+        let unset: int = 0
+        let dup: int = 0
+        let dup_names: string = ""
+        let names: List<string> = List<string>->new()
+        names->push("bg_chrome")
+        names->push("bg_panel")
+        names->push("bg_editor")
+        names->push("bg_elevated")
+        names->push("separator")
+        names->push("accent")
+        names->push("accent_soft")
+        names->push("selection")
+        names->push("line_highlight")
+        names->push("bg_hover")
+        names->push("bg_active")
+        names->push("scrollbar_thumb")
+        names->push("scrollbar_thumb_hover")
+        names->push("text")
+        names->push("text_dim")
+        names->push("text_disabled")
+        let a: int = 0
+        while (a < s->len())
+        {
+            if ((s->get(a) >> 24) == 0)
+            {
+                unset = unset + 1
+            }
+            let b: int = a + 1
+            while (b < s->len())
+            {
+                if (s->get(a) == s->get(b))
+                {
+                    dup = dup + 1
+                    dup_names = dup_names + " " + names->get(a) + "=" + names->get(b)
+                }
+                b = b + 1
+            }
+            a = a + 1
+        }
+        t_eq_int(nm + " new fields set", unset, 0)
+        t_eq_str(nm + " new fields distinct", dup_names, "")
+        t_true(nm + " shadow translucent", (th.shadow >> 24) > 0 && (th.shadow >> 24) < 255)
+        t_true(nm + " accent_soft translucent", (th.accent_soft >> 24) > 0 && (th.accent_soft >> 24) < 255)
+        t_eq_int(nm + " radius", th.radius, 6)
+        t_eq_int(nm + " popup radius", th.popup_radius, 8)
+        let want_row: int = th.ui_font->line_height() + 6
+        if (want_row < 24)
+        {
+            want_row = 24
+        }
+        t_eq_int(nm + " row height", th.row_height, want_row)
+        t_eq_int(nm + " menu row height", th.menu_row_height, 28)
+        t_eq_int(nm + " scrollbar", th.scrollbar_thickness, 10)
+        t_true(nm + " light flag", gui_theme_is_light(th) == (i == 1))
+        th->destroy()
+        i = i + 1
+    }
+    let code_face: string = gui_theme_code_face()
+    t_true("code face from fallback chain", code_face == "Cascadia Code" || code_face == "Cascadia Mono" || code_face == "Consolas")
+    let th0: GuiTheme = gui_theme_by_index(0, 96)
+    let ratio: int = gui_code_line_height(th0) * 100 / th0.code_font->line_height()
+    t_true("editor line spacing 1.35-1.45x", ratio >= 135 && ratio <= 145)
+    th0->destroy()
+}
+
 func main()
 {
     t_reset()
@@ -1520,6 +2470,7 @@ func main()
     t_begin_module()
     test_gui_layout()
     test_gui_layout_gap()
+    test_gui_layout_shrink()
     t_end_module("gui/layout")
 
     t_begin_module()
@@ -1536,6 +2487,7 @@ func main()
 
     t_begin_module()
     test_gui_paint_and_dirty()
+    test_gui_button_padding()
     t_end_module("gui/paint")
 
     t_begin_module()
@@ -1545,6 +2497,26 @@ func main()
     t_begin_module()
     test_gui_themes()
     t_end_module("gui/themes")
+
+    t_begin_module()
+    test_gui_menu()
+    t_end_module("gui/menu")
+
+    t_begin_module()
+    test_gui_tooltips()
+    t_end_module("gui/tooltips")
+
+    t_begin_module()
+    test_gui_hover_card()
+    t_end_module("gui/hover")
+
+    t_begin_module()
+    test_gui_icon_cache()
+    t_end_module("gui/icon-cache")
+
+    t_begin_module()
+    test_gui_theme_fields()
+    t_end_module("gui/theme-fields")
 
     t_begin_module()
     test_gui_clipboard()

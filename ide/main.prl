@@ -4,17 +4,20 @@
  * Usage: `ide.exe [path]`
  * Opens a solution (`*.sln.json` or a directory with `prolang.sln.json`), a package directory,
  * `prolang.json`, or `.prl` file (or the current directory's `prolang.json` / an embedded
- * sample when omitted). Toolbar: Open (`Ctrl+O`, native dialog), New solution bar (`Ctrl+N`),
- * Build (`Ctrl+B`/`F7`), Run (`F5`, disabled for libraries and while running), Stop
- * (`Shift+F5`, kills the program's whole process tree), project switcher for multi-project
- * solutions, Find (`Ctrl+F`/`F3`), and a Theme button cycling six themes. Run is non-blocking:
- * output streams into Output while the IDE stays responsive. Explorer/Outline sidebar with
- * file and symbol icons, closable editor tabs, syntax-highlighted `CODE` editor with
- * diagnostic markers, live `std/lsp` hover & signature help, `F12` / `Ctrl+Click` Go to
- * Definition, `Shift+F12` Find References, `Ctrl+Space` & `.`/`->` autocomplete, and
- * `Shift+Alt+F` Allman formatting. Closing the window with unsaved changes asks to save
- * (Yes / No / Cancel); a running program is always killed on exit. A Welcome view replaces
- * the editor while no file is open.
+ * sample when omitted).
+ *
+ * Chrome: a menu bar (File, Edit, View, Go, Build, Help; Alt/F10 and Alt+mnemonic from the
+ * keyboard) above a quick-action toolbar (Open, New Solution, Save, Save All, Build, Run, Stop,
+ * project badge and switcher, Find box, theme switcher). Every action is an `IdeCmd`
+ * (`ide/commands`) reachable from a menu, and from the keyboard where a shortcut is listed.
+ * Run is non-blocking: output streams into Output while the IDE stays responsive; Stop kills
+ * the program's whole process tree. Explorer/Outline sidebar, closable editor tabs, a
+ * syntax-highlighted editor with diagnostic markers, an LSP hover card (signature, docs,
+ * definition preview) after resting on an identifier, Ctrl+hover link underline, F12 /
+ * Ctrl+Click Go to Definition, Shift+F12 Find References, completion, and Allman formatting.
+ * Esc only dismisses transient UI. Exiting (File > Exit, Alt+F4, the close button) asks to save
+ * unsaved changes (Yes / No / Cancel); a running program is always killed on exit. A Welcome
+ * view replaces the editor while no file is open.
  */
 
 import "io"
@@ -25,11 +28,13 @@ import "os/win32"
 import "os/fs"
 import "os/process"
 import "gfx/window"
+import "gfx/font"
 import "edit/buffer"
 import "edit/editor"
 import "gui/theme"
 import "gui/icons"
 import "gui/widget"
+import "gui/menu"
 import "gui/form"
 import "lsp/protocol"
 import "lsp/index"
@@ -39,6 +44,9 @@ import "diagnostics.prl"
 import "build.prl"
 import "dialogs.prl"
 import "workbench.prl"
+import "commands.prl"
+import "actions.prl"
+import "titlebar.prl"
 
 func ide_sample_source() : string
 {
@@ -114,10 +122,50 @@ func ide_compute_initial_size(req_w: int, req_h: int, out_wh: mut [int])
     out_wh[1] = ch
 }
 
-func ide_add_tool_button(form: GuiForm, parent: GuiWidget, text: string, icon: int, theme: GuiTheme) : GuiWidget
+func ide_tool_button(form: GuiForm, parent: GuiWidget, cmds: List<IdeCmdDef>, cmd: int, text: string, icon: int, theme: GuiTheme) : GuiWidget
 {
     let b: GuiWidget = form->add_button(parent, text, GuiDock.LEFT)
     b.icon = icon
+    b.ghost = true
+    b.tag = cmd
+    b.tooltip = ide_cmd_tooltip(cmds, cmd)
+    b.w = b->preferred_width(theme)
+    if (text.length() == 0)
+    {
+        b.w = theme.control_height
+    }
+    b.h = theme.control_height
+    return b
+}
+
+// A thin vertical separator between toolbar groups.
+func ide_tool_separator(form: GuiForm, parent: GuiWidget, dpi: int) : GuiWidget
+{
+    let s: GuiWidget = form->add_panel(parent, GuiDock.LEFT)
+    s.surface = GuiSurface.NONE
+    s.w = gfx_scale(9, dpi)
+    s.pad_top = gfx_scale(6, dpi)
+    s.pad_bottom = gfx_scale(6, dpi)
+    let line: GuiWidget = form->add_panel(s, GuiDock.LEFT)
+    line.surface = GuiSurface.NONE
+    line.separators = GuiSep.RIGHT
+    line.w = gfx_scale(5, dpi)
+    return s
+}
+
+func ide_status_label(form: GuiForm, parent: GuiWidget, dock: int) : GuiWidget
+{
+    let l: GuiWidget = form->add_label(parent, "", dock)
+    l.dim = true
+    return l
+}
+
+func ide_status_count(form: GuiForm, parent: GuiWidget, icon: int, tip: string, theme: GuiTheme) : GuiWidget
+{
+    let b: GuiWidget = form->add_button(parent, "0", GuiDock.RIGHT)
+    b.icon = icon
+    b.ghost = true
+    b.tooltip = tip
     b.w = b->preferred_width(theme)
     return b
 }
@@ -183,137 +231,194 @@ func main(args: [string])
         print("accelerated: no")
     }
 
-    // Window and taskbar icon: the ProLang logo, owned and destroyed by the form.
-    let hicon: uint64 = gui_create_logo_hicon(32)
-    if (hicon != 0)
-    {
-        form->set_icon(hicon)
-    }
-
     let dpi: int = win->dpi()
     let theme: GuiTheme = form->theme()
     let root: GuiWidget = form->root()
 
-    // Application-level shortcuts delivered before focused widgets consume them.
-    form->register_shortcut(win32_VK_ESCAPE, 0)
-    form->register_shortcut('S', gfx_MOD_CTRL)
-    form->register_shortcut('W', gfx_MOD_CTRL)
-    form->register_shortcut('F', gfx_MOD_CTRL)
-    form->register_shortcut('F', gfx_MOD_SHIFT | gfx_MOD_ALT)
-    form->register_shortcut('B', gfx_MOD_CTRL)
-    form->register_shortcut('K', gfx_MOD_CTRL)
-    form->register_shortcut('O', gfx_MOD_CTRL)
-    form->register_shortcut('N', gfx_MOD_CTRL)
-    form->register_shortcut(win32_VK_SPACE, gfx_MOD_CTRL)
-    form->register_shortcut(win32_VK_F3, 0)
-    form->register_shortcut(win32_VK_F5, 0)
-    form->register_shortcut(win32_VK_F5, gfx_MOD_SHIFT)
-    form->register_shortcut(win32_VK_F7, 0)
-    form->register_shortcut(win32_VK_F12, 0)
-    form->register_shortcut(win32_VK_F12, gfx_MOD_SHIFT)
+    // Window icons: the ProLang logo rendered at the system small and large icon sizes for this
+    // DPI (16/32 at 96 DPI), owned and destroyed by the form.
+    let small_icon: uint64 = gui_create_logo_hicon(gui_window_icon_size(false, dpi))
+    let big_icon: uint64 = gui_create_logo_hicon(gui_window_icon_size(true, dpi))
+    if (small_icon != 0 && big_icon != 0)
+    {
+        form->set_icons(small_icon, big_icon)
+    }
+    ide_titlebar_apply(win->hwnd(), theme)
 
-    // Top toolbar
+    // Commands: every non-native binding is delivered before focused widgets consume it.
+    let cmds: List<IdeCmdDef> = ide_cmd_table()
+    let ci: int = 0
+    while (ci < cmds->len())
+    {
+        let d: IdeCmdDef = cmds->get(ci)
+        if (!d.native && d.key != 0)
+        {
+            form->register_shortcut(d.key, d.mods)
+        }
+        if (!d.native && d.key2 != 0)
+        {
+            form->register_shortcut(d.key2, d.mods2)
+        }
+        ci = ci + 1
+    }
+
+    // Menu bar
+    let menubar: GuiWidget = form->add_menubar(root)
+    ide_build_menus(menubar.menubar, cmds)
+    menubar.menubar->set_checked(IdeCmd.THEME_0, true)
+
+    // Quick-action toolbar
     let toolbar: GuiWidget = form->add_panel(root, GuiDock.TOP)
-    toolbar.h = gfx_scale(40, dpi)
-    toolbar.draw_border = true
-    toolbar->set_padding(gfx_scale(6, dpi))
-    toolbar.gap = gfx_scale(6, dpi)
+    toolbar.surface = GuiSurface.CHROME
+    toolbar.separators = GuiSep.BOTTOM
+    toolbar.h = theme.control_height + gfx_scale(12, dpi)
+    toolbar.pad_left = gfx_scale(8, dpi)
+    toolbar.pad_right = gfx_scale(8, dpi)
+    toolbar.pad_top = gfx_scale(6, dpi)
+    toolbar.pad_bottom = gfx_scale(6, dpi)
+    toolbar.gap = gfx_scale(2, dpi)
 
     // Docked RIGHT first so it keeps its width when the left-docked controls run out of room.
     let btn_theme: GuiWidget = form->add_button(toolbar, theme.name, GuiDock.RIGHT)
     btn_theme.icon = GuiIcon.THEME
+    btn_theme.ghost = true
+    btn_theme.tooltip = "Next theme (View > Theme)"
     btn_theme.w = btn_theme->preferred_width(theme)
 
     let logo_lbl: GuiWidget = form->add_label(toolbar, "", GuiDock.LEFT)
     logo_lbl.icon = GuiIcon.LOGO
-    logo_lbl.w = gfx_scale(28, dpi)
+    logo_lbl.w = gfx_scale(30, dpi)
+    logo_lbl.tooltip = "ProLang IDE"
 
-    let btn_open: GuiWidget = ide_add_tool_button(form, toolbar, "Open", GuiIcon.OPEN, theme)
-    let btn_new: GuiWidget = ide_add_tool_button(form, toolbar, "New", GuiIcon.NEW_SLN, theme)
-    let btn_build: GuiWidget = ide_add_tool_button(form, toolbar, "Build", GuiIcon.BUILD, theme)
-    let btn_run: GuiWidget = ide_add_tool_button(form, toolbar, "Run", GuiIcon.RUN, theme)
-    let btn_stop: GuiWidget = ide_add_tool_button(form, toolbar, "Stop", GuiIcon.STOP, theme)
+    let btn_open: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.OPEN, "", GuiIcon.OPEN, theme)
+    let btn_new: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.NEW_SOLUTION, "", GuiIcon.NEW_SLN, theme)
+    let btn_save: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.SAVE, "", GuiIcon.SAVE, theme)
+    let btn_save_all: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.SAVE_ALL, "", GuiIcon.SAVE_ALL, theme)
+    ide_tool_separator(form, toolbar, dpi)
+    let btn_build: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.BUILD, "Build", GuiIcon.BUILD, theme)
+    let btn_run: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.RUN, "Run", GuiIcon.RUN, theme)
+    let btn_stop: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.STOP, "Stop", GuiIcon.STOP, theme)
     form->set_enabled(btn_stop, false)
+    ide_tool_separator(form, toolbar, dpi)
 
     let pkg_lbl: GuiWidget = form->add_label(toolbar, "", GuiDock.LEFT)
-    pkg_lbl.bold = true
+    pkg_lbl.pill = true
+    pkg_lbl.dim = true
+    pkg_lbl.tooltip = "Active project"
 
-    let btn_next_proj: GuiWidget = form->add_button(toolbar, "Next Project", GuiDock.LEFT)
-    btn_next_proj.w = btn_next_proj->preferred_width(theme)
+    let btn_next_proj: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.NEXT_PROJECT, "", GuiIcon.NEXT_PROJECT, theme)
     form->set_visible(btn_next_proj, false)
 
-    let find_box: GuiWidget = form->add_textbox(toolbar, "Find (Enter)...", GuiDock.LEFT)
-    find_box.w = gfx_scale(220, dpi)
+    let find_gap: GuiWidget = form->add_panel(toolbar, GuiDock.LEFT)
+    find_gap.surface = GuiSurface.NONE
+    find_gap.w = gfx_scale(8, dpi)
+    let find_box: GuiWidget = form->add_textbox(toolbar, "Find  (Ctrl+F, Enter for next)", GuiDock.LEFT)
+    find_box.icon = GuiIcon.SEARCH
+    find_box.w = gfx_scale(260, dpi)
+    find_box.tooltip = "Find in the current file (Ctrl+F)"
 
     // New Solution bar (hidden until Ctrl+N / New)
     let new_bar: GuiWidget = form->add_panel(root, GuiDock.TOP)
-    new_bar.h = gfx_scale(40, dpi)
-    new_bar.draw_border = true
-    new_bar->set_padding(gfx_scale(6, dpi))
-    new_bar.gap = gfx_scale(6, dpi)
+    new_bar.surface = GuiSurface.PANEL
+    new_bar.separators = GuiSep.BOTTOM
+    new_bar.h = theme.control_height + gfx_scale(16, dpi)
+    new_bar.pad_left = gfx_scale(12, dpi)
+    new_bar.pad_right = gfx_scale(12, dpi)
+    new_bar.pad_top = gfx_scale(8, dpi)
+    new_bar.pad_bottom = gfx_scale(8, dpi)
+    new_bar.gap = gfx_scale(8, dpi)
     let new_title: GuiWidget = form->add_label(new_bar, "New solution", GuiDock.LEFT)
     new_title.icon = GuiIcon.NEW_SLN
     new_title.bold = true
     new_title.w = new_title->preferred_width(theme)
     let new_name_box: GuiWidget = form->add_textbox(new_bar, "name (lowercase, e.g. my_app)", GuiDock.LEFT)
-    new_name_box.w = gfx_scale(200, dpi)
+    new_name_box.w = gfx_scale(220, dpi)
     let new_in_lbl: GuiWidget = form->add_label(new_bar, "in", GuiDock.LEFT)
+    new_in_lbl.dim = true
     new_in_lbl.w = new_in_lbl->preferred_width(theme)
     let new_parent_box: GuiWidget = form->add_textbox(new_bar, "parent folder", GuiDock.LEFT)
+    new_parent_box.icon = GuiIcon.FOLDER_CLOSED
     new_parent_box.w = gfx_scale(320, dpi)
-    let new_browse_btn: GuiWidget = ide_add_tool_button(form, new_bar, "Browse...", GuiIcon.OPEN, theme)
+    // Gives up width first when the window is narrow, so Browse, Library, Create and Cancel keep theirs.
+    new_parent_box.shrink = true
+    new_parent_box.min_w = gfx_scale(140, dpi)
+    let new_browse_btn: GuiWidget = form->add_button(new_bar, "Browse" + ide_ellipsis(), GuiDock.LEFT)
+    new_browse_btn.ghost = true
+    new_browse_btn.icon = GuiIcon.OPEN
+    new_browse_btn.w = new_browse_btn->preferred_width(theme)
     let new_chk_lib: GuiWidget = form->add_checkbox(new_bar, "Library (unchecked: Executable)", GuiDock.LEFT)
     new_chk_lib.w = new_chk_lib->preferred_width(theme) + gfx_scale(8, dpi)
     let new_cancel_btn: GuiWidget = form->add_button(new_bar, "Cancel", GuiDock.RIGHT)
+    new_cancel_btn.ghost = true
     new_cancel_btn.w = new_cancel_btn->preferred_width(theme)
     let new_create_btn: GuiWidget = form->add_button(new_bar, "Create", GuiDock.RIGHT)
+    new_create_btn.primary = true
     new_create_btn.w = new_create_btn->preferred_width(theme)
     form->set_visible(new_bar, false)
 
-    // Bottom status bar + live hover/signature-help info bar directly above it
+    // Slim status bar: state on the left, counts / position / line ending / encoding on the right.
     let status_bar: GuiWidget = form->add_panel(root, GuiDock.BOTTOM)
+    status_bar.surface = GuiSurface.CHROME
+    status_bar.separators = GuiSep.TOP
     status_bar.h = gfx_scale(26, dpi)
-    status_bar.draw_border = true
-    let status_lbl: GuiWidget = form->add_label(status_bar, "", GuiDock.FILL)
+    status_bar.pad_left = gfx_scale(6, dpi)
+    status_bar.pad_right = gfx_scale(6, dpi)
+    status_bar.pad_top = gfx_scale(1, dpi)
+    status_bar.gap = gfx_scale(2, dpi)
+    let status_enc: GuiWidget = ide_status_label(form, status_bar, GuiDock.RIGHT)
+    let status_eol: GuiWidget = ide_status_label(form, status_bar, GuiDock.RIGHT)
+    let status_pos: GuiWidget = ide_status_label(form, status_bar, GuiDock.RIGHT)
+    let status_warn: GuiWidget = ide_status_count(form, status_bar, GuiIcon.DIAG_WARN, "Warnings (open Problems)", theme)
+    let status_err: GuiWidget = ide_status_count(form, status_bar, GuiIcon.DIAG_ERR, "Errors (open Problems)", theme)
+    let status_icon: GuiWidget = form->add_label(status_bar, "", GuiDock.LEFT)
+    status_icon.icon = GuiIcon.SUCCESS
+    status_icon.w = gfx_scale(22, dpi)
+    let status_lbl: GuiWidget = ide_status_label(form, status_bar, GuiDock.LEFT)
+    let status_sig: GuiWidget = ide_status_label(form, status_bar, GuiDock.LEFT)
 
-    let info_bar: GuiWidget = form->add_panel(root, GuiDock.BOTTOM)
-    info_bar.h = theme.control_height
-    info_bar.draw_border = true
-    let info_lbl: GuiWidget = form->add_label(info_bar, "", GuiDock.FILL)
-
-    // Left sidebar: Explorer / Outline tabs + vertical splitter
+    // Left sidebar: Explorer / Outline + vertical splitter
     let side_panel: GuiWidget = form->add_panel(root, GuiDock.LEFT)
-    side_panel.w = gfx_scale(240, dpi)
+    side_panel.surface = GuiSurface.PANEL
+    side_panel.w = gfx_scale(260, dpi)
     side_panel->set_min_size(gfx_scale(140, dpi), 0)
-    side_panel->set_padding(gfx_scale(4, dpi))
+    side_panel.pad_top = gfx_scale(2, dpi)
 
     let side_tabs: GuiWidget = form->add_tabs(side_panel, GuiDock.TOP)
-    side_tabs->tabs_add("Explorer", false)
-    side_tabs->tabs_add("Outline", false)
+    side_tabs.tab_style = GuiTabStyle.PANEL
+    side_tabs.pad_left = gfx_scale(6, dpi)
+    side_tabs->tabs_add("EXPLORER", false)
+    side_tabs->tabs_add("OUTLINE", false)
 
     let tree: GuiWidget = form->add_tree(side_panel, GuiDock.FILL)
+    tree.draw_border = false
+    tree.indent_guides = true
     let tree_paths: List<string> = List<string>->new()
     ide_project_scan_tree(sol.root_dir, tree.tree_nodes, tree_paths)
 
     let outline_list: GuiWidget = form->add_listbox(side_panel, GuiDock.FILL)
+    outline_list.draw_border = false
     form->set_visible(outline_list, false)
 
     let side_splitter: GuiWidget = form->add_splitter(root, GuiDock.LEFT)
 
     // Bottom Output / Problems / References panel + horizontal splitter
     let bottom_panel: GuiWidget = form->add_panel(root, GuiDock.BOTTOM)
-    bottom_panel.h = gfx_scale(180, dpi)
+    bottom_panel.surface = GuiSurface.PANEL
+    bottom_panel.h = gfx_scale(190, dpi)
     bottom_panel->set_min_size(0, gfx_scale(80, dpi))
-    bottom_panel.draw_border = true
 
     let bottom_tabs: GuiWidget = form->add_tabs(bottom_panel, GuiDock.TOP)
-    bottom_tabs->tabs_add("Output", false)
-    bottom_tabs->tabs_add("Problems (0)", false)
-    bottom_tabs->tabs_add("References (0)", false)
+    bottom_tabs.tab_style = GuiTabStyle.PANEL
+    bottom_tabs->tabs_add_icon("Output", false, GuiIcon.TERMINAL)
+    bottom_tabs->tabs_add_icon("Problems", false, GuiIcon.PROBLEMS)
+    bottom_tabs->tabs_add_icon("References", false, GuiIcon.REFERENCES)
 
     let output_list: GuiWidget = form->add_listbox(bottom_panel, GuiDock.FILL)
     let problems_list: GuiWidget = form->add_listbox(bottom_panel, GuiDock.FILL)
     let refs_list: GuiWidget = form->add_listbox(bottom_panel, GuiDock.FILL)
+    output_list.draw_border = false
+    problems_list.draw_border = false
+    refs_list.draw_border = false
     form->set_visible(problems_list, false)
     form->set_visible(refs_list, false)
 
@@ -321,9 +426,11 @@ func main(args: [string])
 
     // Center editor area: multi-file tab strip + CODE view, or the Welcome view
     let center_panel: GuiWidget = form->add_panel(root, GuiDock.FILL)
-    center_panel.draw_bg = false
+    center_panel.surface = GuiSurface.EDITOR
     let editor_tabs: GuiWidget = form->add_tabs(center_panel, GuiDock.TOP)
+    editor_tabs.tab_style = GuiTabStyle.EDITOR
     let code_view: GuiWidget = form->add_code(center_panel, "", GuiDock.FILL)
+    code_view.draw_border = false
     let welcome: GuiWidget = form->add_custom(center_panel, GuiDock.FILL)
     form->set_visible(welcome, false)
 
@@ -371,9 +478,32 @@ func main(args: [string])
         output_list: output_list,
         problems_list: problems_list,
         refs_list: refs_list,
-        info_lbl: info_lbl,
         status_lbl: status_lbl,
-        last_mod: false
+        last_mod: false,
+        cmds: cmds,
+        menubar: menubar,
+        btn_save: btn_save,
+        btn_save_all: btn_save_all,
+        side_panel: side_panel,
+        side_splitter: side_splitter,
+        bottom_panel: bottom_panel,
+        bottom_splitter: bottom_splitter,
+        status_icon: status_icon,
+        status_sig: status_sig,
+        status_err: status_err,
+        status_warn: status_warn,
+        status_pos: status_pos,
+        status_eol: status_eol,
+        status_enc: status_enc,
+        title_font: GfxFont->create(gui_theme_ui_face(), gfx_scale(28, dpi), true, false),
+        welcome_hover: 0 - 1,
+        welcome_row_x: 0,
+        welcome_row_y: 0,
+        welcome_row_w: 0,
+        welcome_row_h: 0,
+        welcome_rows: 0,
+        problem_cursor: 0 - 1,
+        quit_requested: false
     }
     ide_refresh_project_ui(app)
 
@@ -417,10 +547,10 @@ func main(args: [string])
 
     form->set_focus(code_view)
     form->run_layout()
-    ide_set_status(app, "Ready")
+    ide_set_status(app, IdeStatusKind.OK, "")
+    ide_refresh_commands(app)
 
-    let running: bool = true
-    while (running && form->is_open())
+    while (!app.quit_requested && form->is_open())
     {
         // While a program runs, wake every 30 ms to stream its output even without input.
         if (app.running_proc != null)
@@ -433,102 +563,32 @@ func main(args: [string])
             ide_poll_running(app)
         }
 
-        while (running && form->has_event())
+        while (!app.quit_requested && form->has_event())
         {
             let ev: GuiEvent = form->take_event()
             if (ev.kind == GuiEventKind.CLOSE)
             {
-                if (!form->is_open() || ide_confirm_unsaved(app))
+                ide_request_exit(app)
+            }
+            elif (ev.kind == GuiEventKind.KEY)
+            {
+                let cmd: int = ide_cmd_for_key(cmds, ev.key, ev.mods)
+                if (cmd != 0)
                 {
-                    running = false
+                    ide_exec(app, cmd)
                 }
             }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_ESCAPE)
+            elif (ev.kind == GuiEventKind.MENU)
             {
-                if (code_view.popup_visible)
-                {
-                    ide_hide_popup(app)
-                }
-                elif (new_bar.visible)
-                {
-                    ide_show_new_bar(app, false)
-                }
-                elif (form->focused_id_value() == find_box.id)
-                {
-                    form->set_focus(code_view)
-                }
-                elif (ide_confirm_unsaved(app))
-                {
-                    running = false
-                }
+                ide_exec(app, ev.value)
             }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == 'S' && (ev.mods & gfx_MOD_CTRL) != 0)
+            elif (ev.kind == GuiEventKind.HOVER)
             {
-                if (ide_save_doc(app, app.active_doc))
-                {
-                    ide_set_status(app, "Saved " + app.docs->get(app.active_doc).name)
-                }
-                elif (app.active_doc >= 0 && app.docs->get(app.active_doc).path.length() == 0)
-                {
-                    ide_set_status(app, "No file path")
-                }
+                ide_show_hover(app, ev)
             }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == 'W' && (ev.mods & gfx_MOD_CTRL) != 0)
+            elif (ev.kind == GuiEventKind.FOCUS_LOST)
             {
-                if (app.active_doc >= 0) { ide_close_tab(app, app.active_doc) }
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == 'O' && (ev.mods & gfx_MOD_CTRL) != 0)
-            {
-                ide_do_open_dialog(app)
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == 'N' && (ev.mods & gfx_MOD_CTRL) != 0)
-            {
-                ide_show_new_bar(app, !new_bar.visible)
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == 'F' && (ev.mods & gfx_MOD_CTRL) != 0)
-            {
-                form->set_focus(find_box)
-                find_box.editor->select_all()
-                form->invalidate()
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == 'F' && (ev.mods & gfx_MOD_SHIFT) != 0 && (ev.mods & gfx_MOD_ALT) != 0)
-            {
-                ide_format_active_doc(app)
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_F3)
-            {
-                ide_do_find_next(app)
-            }
-            elif (ev.kind == GuiEventKind.KEY && ((ev.key == 'B' && (ev.mods & gfx_MOD_CTRL) != 0) || ev.key == win32_VK_F7))
-            {
-                ide_do_build(app)
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_F5 && (ev.mods & gfx_MOD_SHIFT) != 0)
-            {
-                ide_do_stop(app)
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_F5)
-            {
-                if (btn_run.enabled) { ide_do_run(app) }
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_F12 && (ev.mods & gfx_MOD_SHIFT) != 0)
-            {
-                ide_find_references(app)
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_F12)
-            {
-                if (code_view.editor != null && app.active_doc >= 0)
-                {
-                    ide_goto_definition(app, code_view.editor.caret.line, code_view.editor.caret.col)
-                }
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == 'K' && (ev.mods & gfx_MOD_CTRL) != 0)
-            {
-                ide_refresh_info_bar(app)
-            }
-            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_SPACE && (ev.mods & gfx_MOD_CTRL) != 0)
-            {
-                if (app.active_doc >= 0) { ide_trigger_complete(app) }
+                ide_hide_popup(app)
             }
             elif (ev.kind == GuiEventKind.SUBMIT && ev.widget == find_box.id)
             {
@@ -544,31 +604,12 @@ func main(args: [string])
             }
             elif (ev.kind == GuiEventKind.ACTIVATE && ev.widget == code_view.id)
             {
+                form->reset_hover()
                 ide_goto_definition(app, ev.y, ev.x)
             }
-            elif (ev.kind == GuiEventKind.CLICK && ev.widget == btn_open.id)
+            elif (ev.kind == GuiEventKind.CLICK && (ev.widget == status_err.id || ev.widget == status_warn.id))
             {
-                ide_do_open_dialog(app)
-            }
-            elif (ev.kind == GuiEventKind.CLICK && ev.widget == btn_new.id)
-            {
-                ide_show_new_bar(app, !new_bar.visible)
-            }
-            elif (ev.kind == GuiEventKind.CLICK && ev.widget == btn_build.id)
-            {
-                ide_do_build(app)
-            }
-            elif (ev.kind == GuiEventKind.CLICK && ev.widget == btn_run.id)
-            {
-                ide_do_run(app)
-            }
-            elif (ev.kind == GuiEventKind.CLICK && ev.widget == btn_stop.id)
-            {
-                ide_do_stop(app)
-            }
-            elif (ev.kind == GuiEventKind.CLICK && ev.widget == btn_next_proj.id)
-            {
-                ide_cycle_project(app)
+                ide_exec(app, IdeCmd.VIEW_PROBLEMS)
             }
             elif (ev.kind == GuiEventKind.CLICK && ev.widget == btn_theme.id)
             {
@@ -585,6 +626,39 @@ func main(args: [string])
             elif (ev.kind == GuiEventKind.CLICK && ev.widget == new_cancel_btn.id)
             {
                 ide_show_new_bar(app, false)
+            }
+            elif (ev.kind == GuiEventKind.CLICK)
+            {
+                // Toolbar buttons carry their command id in `tag`.
+                let bw: GuiWidget = form->find_widget(ev.widget)
+                if (bw != null && bw.tag != 0)
+                {
+                    ide_exec(app, bw.tag)
+                }
+            }
+            elif (ev.kind == GuiEventKind.MOUSE && ev.widget == welcome.id)
+            {
+                let row: int = ide_welcome_row_at(app, welcome, ev.x, ev.y)
+                if (ev.value == GuiMouseAction.LEAVE)
+                {
+                    row = 0 - 1
+                }
+                if (row != app.welcome_hover)
+                {
+                    app.welcome_hover = row
+                    form->invalidate()
+                }
+                if (ev.value == GuiMouseAction.UP && ev.key == gfx_MOUSE_LEFT && row >= 0)
+                {
+                    if (row == 0)
+                    {
+                        ide_exec(app, IdeCmd.OPEN)
+                    }
+                    else
+                    {
+                        ide_exec(app, IdeCmd.NEW_SOLUTION)
+                    }
+                }
             }
             elif (ev.kind == GuiEventKind.SELECT && ev.widget == side_tabs.id)
             {
@@ -623,6 +697,7 @@ func main(args: [string])
             }
             elif ((ev.kind == GuiEventKind.SELECT || ev.kind == GuiEventKind.ACTIVATE) && ev.widget == problems_list.id)
             {
+                app.problem_cursor = ev.value
                 ide_jump_to_diagnostic(app, ev.value)
             }
             elif ((ev.kind == GuiEventKind.SELECT || ev.kind == GuiEventKind.ACTIVATE) && ev.widget == refs_list.id)
@@ -648,24 +723,29 @@ func main(args: [string])
                         ide_trigger_complete(app)
                     }
                 }
-                ide_set_status(app, "")
+                ide_set_status(app, IdeStatusKind.OK, "")
             }
             elif (ev.kind == GuiEventKind.CARET && ev.widget == code_view.id)
             {
                 ide_refresh_info_bar(app)
-                ide_set_status(app, "")
+                ide_set_status(app, IdeStatusKind.OK, "")
             }
             elif (ev.kind == GuiEventKind.SPLIT && ev.widget == side_splitter.id)
             {
-                ide_set_status(app, "Sidebar: " + string(ev.value) + "px")
+                ide_set_status(app, IdeStatusKind.INFO, "Sidebar: " + string(ev.value) + "px")
             }
             elif (ev.kind == GuiEventKind.SPLIT && ev.widget == bottom_splitter.id)
             {
-                ide_set_status(app, "Panel: " + string(ev.value) + "px")
+                ide_set_status(app, IdeStatusKind.INFO, "Panel: " + string(ev.value) + "px")
             }
         }
 
-        if (running && form->is_open() && form->begin_paint())
+        if (!app.quit_requested)
+        {
+            ide_refresh_commands(app)
+        }
+
+        if (!app.quit_requested && form->is_open() && form->begin_paint())
         {
             while (form->next_custom())
             {
@@ -681,5 +761,6 @@ func main(args: [string])
 
     // Never leave the program (or anything it started) running after the IDE exits.
     ide_kill_running(app)
+    app.title_font->destroy()
     form->close()
 }

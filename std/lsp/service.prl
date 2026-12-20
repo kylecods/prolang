@@ -407,6 +407,170 @@ func lsp_hover(ws: LspWorkspace, file_path: string, line: int, col: int) : LspHo
     return LspHover { found: false, title: "", doc: "", file: "", line: 0 }
 }
 
+// Expands tabs to 4 spaces (hover-card source lines are drawn with a proportional offset).
+func lsp_expand_tabs(s: string) : string
+{
+    let has_tab: bool = false
+    let i: int = 0
+    while (i < s.length())
+    {
+        if (s.charCode(i) == 9)
+        {
+            has_tab = true
+            break
+        }
+        i = i + 1
+    }
+    if (!has_tab)
+    {
+        return s
+    }
+    let sb: StringBuilder = StringBuilder->new()
+    let cells: int = 0
+    i = 0
+    while (i < s.length())
+    {
+        let ch: int = s.charCode(i)
+        if (ch == 9)
+        {
+            let pad: int = 4 - (cells % 4)
+            let k: int = 0
+            while (k < pad)
+            {
+                sb->append(" ")
+                k = k + 1
+            }
+            cells = cells + pad
+        }
+        else
+        {
+            sb->append(s.substring(i, i + 1))
+            cells = cells + 1
+        }
+        i = i + 1
+    }
+    return sb->to_string()
+}
+
+func lsp_leading_spaces(s: string) : int
+{
+    let n: int = 0
+    while (n < s.length() && s.charCode(n) == 32)
+    {
+        n = n + 1
+    }
+    return n
+}
+
+// Appends to `out` up to `max_lines` source lines following the declaration of `sym` through the
+// end of its scope (struct/class/enum members, function body), with the common indentation of
+// the declaration removed and trailing blank lines dropped. Returns true when lines were cut.
+// Symbols without a body (locals, parameters, fields, globals, enum members) add nothing.
+func lsp_definition_excerpt(ws: LspWorkspace, sym: LspSymbol, max_lines: int, out: List<string>) : bool
+{
+    let k: int = sym.kind
+    if (k != LspSymbolKind.FUNC && k != LspSymbolKind.METHOD && k != LspSymbolKind.STRUCT && k != LspSymbolKind.CLASS && k != LspSymbolKind.ENUM)
+    {
+        return false
+    }
+    let doc: LspDocIndex = ws->get_doc(sym.file)
+    if (doc == null)
+    {
+        return false
+    }
+    let buf: EditBuffer = EditBuffer->from_text(doc.source)
+    if (sym.line < 0 || sym.line >= buf->line_count())
+    {
+        return false
+    }
+    let last: int = sym.scope_end_line
+    if (last >= buf->line_count()) { last = buf->line_count() - 1 }
+    let indent: int = lsp_leading_spaces(lsp_expand_tabs(buf->line(sym.line)))
+    let ln: int = sym.line + 1
+    let more: bool = false
+    while (ln <= last)
+    {
+        if (out->len() >= max_lines)
+        {
+            more = true
+            break
+        }
+        let s: string = lsp_expand_tabs(buf->line(ln))
+        let lead: int = lsp_leading_spaces(s)
+        if (lead > indent) { lead = indent }
+        out->push(s.substring(lead, s.length()))
+        ln = ln + 1
+    }
+    while (out->len() > 0 && lsp_trim_ws(out->get(out->len() - 1)).length() == 0)
+    {
+        out->pop()
+    }
+    return more
+}
+
+// Hover-card information for the identifier at `(line, col)` of `file_path` (see `LspHoverInfo`).
+// `found` is false when the position is not on an identifier or nothing is known about it.
+func lsp_hover_info(ws: LspWorkspace, file_path: string, line: int, col: int, max_preview: int) : LspHoverInfo
+{
+    let info: LspHoverInfo = LspHoverInfo {
+        found: false,
+        name: "",
+        kind: 0,
+        signature: "",
+        doc: "",
+        file: "",
+        line: 0,
+        start_col: 0,
+        end_col: 0,
+        preview: List<string>->new(),
+        preview_more: false
+    }
+    let doc: LspDocIndex = ws->get_doc(file_path)
+    if (doc == null)
+    {
+        return info
+    }
+    let buf: EditBuffer = EditBuffer->from_text(doc.source)
+    if (line < 0 || line >= buf->line_count())
+    {
+        return info
+    }
+    let line_s: string = buf->line(line)
+    if (col < 0 || col >= line_s.length() || !lsp_is_ident_char(line_s.charCode(col)))
+    {
+        return info
+    }
+    let span: mut [int] = slice_alloc<int>(4)
+    let name: string = lsp_ident_context_at(line_s, col, span)
+    if (name.length() == 0)
+    {
+        return info
+    }
+    info.name = name
+    info.start_col = span[0]
+    info.end_col = span[1]
+
+    let sym: LspSymbol = lsp_resolve_symbol_at(ws, file_path, line, col)
+    if (sym != null)
+    {
+        info.found = true
+        info.kind = sym.kind
+        info.signature = sym.signature
+        info.doc = sym.doc
+        info.file = sym.file
+        info.line = sym.line
+        info.preview_more = lsp_definition_excerpt(ws, sym, max_preview, info.preview)
+        return info
+    }
+    let bh: LspHover = lsp_builtin_hover(name)
+    if (bh.found)
+    {
+        info.found = true
+        info.signature = bh.title
+        info.doc = bh.doc
+    }
+    return info
+}
 func lsp_definition(ws: LspWorkspace, file_path: string, line: int, col: int) : LspLocation
 {
     let doc: LspDocIndex = ws->get_doc(file_path)

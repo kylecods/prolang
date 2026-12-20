@@ -12,6 +12,7 @@ import "gfx/window"
 import "edit/editor"
 import "edit/syntax"
 import "gui/theme"
+import "gui/menu"
 
 enum GuiKind
 {
@@ -27,7 +28,8 @@ enum GuiKind
     CODE = 9,
     TEXTBOX = 10,
     TABS = 11,
-    TREE = 12
+    TREE = 12,
+    MENUBAR = 13
 }
 
 enum GuiDock
@@ -56,7 +58,10 @@ enum GuiEventKind
     CHANGE = 12,
     CARET = 13,
     SUBMIT = 14,
-    TAB_CLOSE = 15
+    TAB_CLOSE = 15,
+    MENU = 16,
+    HOVER = 17,
+    FOCUS_LOST = 18
 }
 
 enum GuiMouseAction
@@ -79,6 +84,49 @@ enum GuiDragMode
     CODE_HSB = 6,
     TEXTBOX_SELECT = 7,
     TREE_SB = 8
+}
+
+// Background level of a panel (see gui/theme).
+enum GuiSurface
+{
+    PANEL = 0,
+    CHROME = 1,
+    EDITOR = 2,
+    ELEVATED = 3,
+    NONE = 4
+}
+
+// Hairline separators a panel draws on its edges (bit mask).
+enum GuiSep
+{
+    TOP = 1,
+    BOTTOM = 2,
+    LEFT = 4,
+    RIGHT = 8
+}
+
+// TABS appearance: editor strip (file tabs) or panel headers (text with accent underline).
+enum GuiTabStyle
+{
+    EDITOR = 0,
+    PANEL = 1
+}
+
+// One line of a hover card (GuiWidget.card_lines).
+enum GuiCardKind
+{
+    PROSE = 0,
+    CODE = 1,
+    RULE = 2,
+    FOOTER = 3,
+    ERROR = 4,
+    WARNING = 5
+}
+
+struct GuiCardLine
+{
+    kind: int;
+    text: string;
 }
 
 enum GuiPaintOp
@@ -142,6 +190,8 @@ class GuiWidget
 
     min_w: int;
     min_h: int;
+    // LEFT/RIGHT-docked: give up width (down to `min_w`) so later LEFT/RIGHT siblings keep theirs.
+    shrink: bool;
 
     // Appearance & widget-specific state
     draw_bg: bool;
@@ -179,6 +229,46 @@ class GuiWidget
     popup_labels: List<string>;
     popup_details: List<string>;
     popup_selected: int;
+    popup_icons: List<int>;
+
+    // Milestone 8 appearance
+    tooltip: string;
+    ghost: bool;
+    primary: bool;
+    dim: bool;
+    pill: bool;
+    surface: int;
+    separators: int;
+    tab_style: int;
+    tab_badges: List<int>;
+    hover_row: int;
+    indent_guides: bool;
+    sb_hover: int;
+
+    // Menu bar (MENUBAR)
+    menubar: GuiMenuBar;
+
+    // Hover card and Ctrl link (CODE)
+    hover_line: int;
+    hover_c0: int;
+    hover_c1: int;
+    hover_since_ms: uint64;
+    hover_pending: bool;
+    hover_fired: bool;
+    card_visible: bool;
+    card_line: int;
+    card_c0: int;
+    card_c1: int;
+    card_lines: List<GuiCardLine>;
+    card_x: int;
+    card_y: int;
+    card_w: int;
+    card_h: int;
+    link_line: int;
+    link_c0: int;
+    link_c1: int;
+    // CODE: paint every line as plain text (no syntax colours).
+    plain_text: bool;
 }
 
 imp GuiWidget
@@ -209,6 +299,7 @@ imp GuiWidget
             gap: 0,
             min_w: 0,
             min_h: 0,
+            shrink: false,
             draw_bg: true,
             draw_border: false,
             bold: false,
@@ -243,7 +334,40 @@ imp GuiWidget
             popup_visible: false,
             popup_labels: List<string>->new(),
             popup_details: List<string>->new(),
-            popup_selected: 0
+            popup_selected: 0,
+            popup_icons: List<int>->new(),
+            tooltip: "",
+            ghost: false,
+            primary: false,
+            dim: false,
+            pill: false,
+            surface: GuiSurface.PANEL,
+            separators: 0,
+            tab_style: GuiTabStyle.EDITOR,
+            tab_badges: List<int>->new(),
+            hover_row: 0 - 1,
+            indent_guides: false,
+            sb_hover: 0,
+            menubar: null,
+            hover_line: 0 - 1,
+            hover_c0: 0,
+            hover_c1: 0,
+            hover_since_ms: 0,
+            hover_pending: false,
+            hover_fired: false,
+            card_visible: false,
+            card_line: 0 - 1,
+            card_c0: 0,
+            card_c1: 0,
+            card_lines: List<GuiCardLine>->new(),
+            card_x: 0,
+            card_y: 0,
+            card_w: 0,
+            card_h: 0,
+            link_line: 0 - 1,
+            link_c0: 0,
+            link_c1: 0,
+            plain_text: false
         }
     }
 
@@ -259,6 +383,7 @@ imp GuiWidget
         self.tab_modified->push(false)
         self.tab_closable->push(closable)
         self.tab_icons->push(icon)
+        self.tab_badges->push(0)
         if (self.selected_index < 0)
         {
             self.selected_index = 0
@@ -271,6 +396,15 @@ imp GuiWidget
         if (index >= 0 && index < self.tab_icons->len())
         {
             self.tab_icons->set(index, icon)
+        }
+    }
+
+    // Sets the count badge shown after a panel-style tab label (0 hides it).
+    func tabs_set_badge(self: GuiWidget, index: int, count: int)
+    {
+        if (index >= 0 && index < self.tab_badges->len())
+        {
+            self.tab_badges->set(index, count)
         }
     }
 
@@ -297,12 +431,17 @@ imp GuiWidget
             {
                 self.tab_icons->set(i, self.tab_icons->get(i + 1))
             }
+            if (i + 1 < self.tab_badges->len())
+            {
+                self.tab_badges->set(i, self.tab_badges->get(i + 1))
+            }
             i = i + 1
         }
         self.items->pop()
         if (self.tab_modified->len() > self.items->len()) { self.tab_modified->pop() }
         if (self.tab_closable->len() > self.items->len()) { self.tab_closable->pop() }
         if (self.tab_icons->len() > self.items->len()) { self.tab_icons->pop() }
+        if (self.tab_badges->len() > self.items->len()) { self.tab_badges->pop() }
         let rem: int = self.items->len()
         if (rem == 0)
         {
@@ -333,6 +472,7 @@ imp GuiWidget
         self.tab_modified->clear()
         self.tab_closable->clear()
         self.tab_icons->clear()
+        self.tab_badges->clear()
         self.selected_index = 0 - 1
         self.scroll_x = 0
         self.tab_hover_idx = 0 - 1
@@ -459,15 +599,16 @@ imp GuiWidget
         if (self.kind == GuiKind.BUTTON)
         {
             let tw: int = theme.ui_font->measure(self.text)
+            let pad: int = gui_button_pad_x(theme)
             if (self.icon != 0)
             {
                 if (self.text.length() == 0)
                 {
                     return icon_sz + theme.item_pad_x * 2
                 }
-                return icon_sz + icon_gap + tw + theme.item_pad_x * 2 + gfx_scale(4, theme.dpi)
+                return icon_sz + gui_button_icon_gap(theme) + tw + pad * 2
             }
-            return tw + theme.item_pad_x * 3
+            return tw + pad * 2
         }
         if (self.kind == GuiKind.CHECKBOX)
         {
@@ -487,9 +628,17 @@ imp GuiWidget
 
     func preferred_height(self: GuiWidget, theme: GuiTheme) : int
     {
-        if (self.kind == GuiKind.LABEL || self.kind == GuiKind.BUTTON || self.kind == GuiKind.CHECKBOX || self.kind == GuiKind.TEXTBOX || self.kind == GuiKind.TABS)
+        if (self.kind == GuiKind.LABEL || self.kind == GuiKind.BUTTON || self.kind == GuiKind.CHECKBOX || self.kind == GuiKind.TEXTBOX)
         {
             return theme.control_height
+        }
+        if (self.kind == GuiKind.TABS)
+        {
+            return theme.control_height + gfx_scale(4, theme.dpi)
+        }
+        if (self.kind == GuiKind.MENUBAR)
+        {
+            return theme.menubar_height
         }
         if (self.kind == GuiKind.SCROLLBAR && self.horizontal)
         {
@@ -501,6 +650,18 @@ imp GuiWidget
         }
         return self.h
     }
+}
+
+// Horizontal padding on each side of a button's content (text, or icon and text).
+func gui_button_pad_x(theme: GuiTheme) : int
+{
+    return theme.item_pad_x + gfx_scale(2, theme.dpi)
+}
+
+// Space between a button's icon and its text.
+func gui_button_icon_gap(theme: GuiTheme) : int
+{
+    return gfx_scale(6, theme.dpi)
 }
 
 func gui_clamp_int(v: int, lo: int, hi: int) : int
@@ -643,26 +804,46 @@ func gui_tree_first_child(nodes: List<GuiTreeNode>, node_idx: int) : int
 
 func gui_tabs_close_width(theme: GuiTheme) : int
 {
-    return gfx_scale(18, theme.dpi)
+    return gfx_scale(20, theme.dpi)
+}
+
+// Width of the count pill drawn after a panel tab label.
+func gui_tabs_badge_width(theme: GuiTheme, count: int) : int
+{
+    let tw: int = theme.ui_font->measure(string(count)) + gfx_scale(12, theme.dpi)
+    let min_w: int = gfx_scale(20, theme.dpi)
+    if (tw < min_w)
+    {
+        return min_w
+    }
+    return tw
 }
 
 func gui_tabs_tab_width(w: GuiWidget, theme: GuiTheme, idx: int) : int
 {
     let label: string = w.items->get(idx)
-    if (idx < w.tab_modified->len() && w.tab_modified->get(idx))
+    let pad: int = theme.item_pad_x + gfx_scale(4, theme.dpi)
+    if (w.tab_style == GuiTabStyle.PANEL)
     {
-        label = "* " + label
+        pad = theme.item_pad_x
     }
-    let tw: int = theme.ui_font->measure(label) + theme.item_pad_x * 2
+    let tw: int = theme.ui_font->measure(label) + pad * 2
     if (idx < w.tab_icons->len() && w.tab_icons->get(idx) != 0)
     {
-        tw = tw + gfx_scale(14, theme.dpi) + gfx_scale(5, theme.dpi)
+        tw = tw + gfx_scale(14, theme.dpi) + gfx_scale(6, theme.dpi)
     }
-    if (idx < w.tab_closable->len() && w.tab_closable->get(idx))
+    if (w.tab_style == GuiTabStyle.PANEL)
+    {
+        if (idx < w.tab_badges->len() && w.tab_badges->get(idx) > 0)
+        {
+            tw = tw + gui_tabs_badge_width(theme, w.tab_badges->get(idx)) + gfx_scale(6, theme.dpi)
+        }
+    }
+    elif ((idx < w.tab_closable->len() && w.tab_closable->get(idx)) || (idx < w.tab_modified->len() && w.tab_modified->get(idx)))
     {
         tw = tw + gui_tabs_close_width(theme)
     }
-    let min_w: int = gfx_scale(56, theme.dpi)
+    let min_w: int = gfx_scale(40, theme.dpi)
     if (tw < min_w) { tw = min_w }
     return tw
 }
@@ -698,7 +879,7 @@ func gui_tabs_hit(w: GuiWidget, theme: GuiTheme, px: int, py: int, out_hit: mut 
         if (px >= tx && px < tx + tw)
         {
             out_hit[0] = i
-            if (i < w.tab_closable->len() && w.tab_closable->get(i) && px >= tx + tw - close_w)
+            if (w.tab_style == GuiTabStyle.EDITOR && i < w.tab_closable->len() && w.tab_closable->get(i) && px >= tx + tw - close_w - gfx_scale(4, theme.dpi))
             {
                 out_hit[1] = 1
             }
@@ -832,6 +1013,45 @@ func gui_clear_hidden_bounds(w: GuiWidget)
 }
 
 // Runs WinForms-style docking layout recursively from `w`.
+// Width for the `shrink` child at index `idx` of `parent` when `rw` pixels remain on its row:
+// its own `w`, reduced so that every later visible LEFT/RIGHT sibling (and the gaps the layout
+// puts before them) still fits, but never below its `min_w`. `had_left`/`had_right` are the
+// layout's side flags before the child is placed.
+func gui_shrink_width(parent: GuiWidget, idx: int, rw: int, had_left: bool, had_right: bool) : int
+{
+    let child: GuiWidget = parent.children->get(idx)
+    let g: int = parent.gap
+    if (g < 0) { g = 0 }
+    let left: bool = had_left || child.dock == GuiDock.LEFT
+    let right: bool = had_right || child.dock == GuiDock.RIGHT
+    let reserve: int = 0
+    let j: int = idx + 1
+    while (j < parent.children->len())
+    {
+        let sib: GuiWidget = parent.children->get(j)
+        if (sib.visible && sib.dock == GuiDock.LEFT)
+        {
+            if (left) { reserve = reserve + g }
+            if (sib.w > 0) { reserve = reserve + sib.w }
+            left = true
+        }
+        elif (sib.visible && sib.dock == GuiDock.RIGHT)
+        {
+            if (right) { reserve = reserve + g }
+            if (sib.w > 0) { reserve = reserve + sib.w }
+            right = true
+        }
+        j = j + 1
+    }
+    let avail: int = rw - reserve
+    if (avail < child.min_w) { avail = child.min_w }
+    if (avail < child.w)
+    {
+        return avail
+    }
+    return child.w
+}
+
 func gui_layout_widget(w: GuiWidget, abs_x: int, abs_y: int, abs_w: int, abs_h: int)
 {
     let cw: int = abs_w
@@ -900,7 +1120,12 @@ func gui_layout_widget(w: GuiWidget, abs_x: int, abs_y: int, abs_w: int, abs_h: 
                 rx = rx + step
                 rw = rw - step
             }
-            let take_w: int = gui_clamp_int(child.w, 0, rw)
+            let want_w: int = child.w
+            if (child.shrink)
+            {
+                want_w = gui_shrink_width(w, i, rw, had_left, had_right)
+            }
+            let take_w: int = gui_clamp_int(want_w, 0, rw)
             gui_layout_widget(child, rx, ry, take_w, rh)
             rx = rx + take_w
             rw = rw - take_w
@@ -913,7 +1138,12 @@ func gui_layout_widget(w: GuiWidget, abs_x: int, abs_y: int, abs_w: int, abs_h: 
                 let step: int = gui_clamp_int(g, 0, rw)
                 rw = rw - step
             }
-            let take_w: int = gui_clamp_int(child.w, 0, rw)
+            let want_w: int = child.w
+            if (child.shrink)
+            {
+                want_w = gui_shrink_width(w, i, rw, had_left, had_right)
+            }
+            let take_w: int = gui_clamp_int(want_w, 0, rw)
             gui_layout_widget(child, rx + rw - take_w, ry, take_w, rh)
             rw = rw - take_w
             had_right = true

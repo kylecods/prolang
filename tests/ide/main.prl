@@ -18,6 +18,11 @@ import "ide/project"
 import "ide/diagnostics"
 import "ide/solution"
 import "ide/build"
+import "ide/commands"
+import "ide/welcome"
+import "gui/menu"
+import "gfx/window"
+import "os/win32"
 import "edit/editor"
 import "edit/syntax"
 
@@ -396,6 +401,321 @@ func test_ide_save()
     t_true("save cleanup", test_ide_remove_tree(base))
 }
 
+// The items of menu `m` as `label[shortcut]` joined by `|` (`-` for separators, `>` before a submenu).
+func ide_test_menu_text(bar: GuiMenuBar, m: GuiMenu) : string
+{
+    let s: string = ""
+    let i: int = 0
+    while (i < m.items->len())
+    {
+        let it: GuiMenuItem = m.items->get(i)
+        if (i > 0)
+        {
+            s = s + "|"
+        }
+        if (it.separator)
+        {
+            s = s + "-"
+        }
+        elif (it.submenu >= 0)
+        {
+            s = s + ">" + it.label
+        }
+        else
+        {
+            s = s + it.label
+            if (it.shortcut.length() > 0)
+            {
+                s = s + "[" + it.shortcut + "]"
+            }
+        }
+        i = i + 1
+    }
+    return s
+}
+
+func ide_test_state() : IdeCmdState
+{
+    return IdeCmdState {
+        has_doc: true,
+        doc_modified: false,
+        any_modified: false,
+        doc_is_prl: true,
+        is_library: false,
+        running: false,
+        problem_count: 0,
+        multi_project: false,
+        can_undo: false,
+        can_redo: false,
+        has_selection: false,
+        focus_is_text: true
+    }
+}
+
+func test_ide_commands()
+{
+    let table: List<IdeCmdDef> = ide_cmd_table()
+
+    // Unique ids and unique key bindings (primary and secondary) across the whole table.
+    let dup_ids: int = 0
+    let dup_keys: string = ""
+    let i: int = 0
+    while (i < table->len())
+    {
+        let a: IdeCmdDef = table->get(i)
+        let j: int = i + 1
+        while (j < table->len())
+        {
+            let b: IdeCmdDef = table->get(j)
+            if (a.id == b.id)
+            {
+                dup_ids = dup_ids + 1
+            }
+            let clash: bool = false
+            if (a.key != 0 && ((a.key == b.key && a.mods == b.mods) || (a.key == b.key2 && b.key2 != 0 && a.mods == b.mods2)))
+            {
+                clash = true
+            }
+            if (a.key2 != 0 && ((a.key2 == b.key && a.mods2 == b.mods) || (a.key2 == b.key2 && a.mods2 == b.mods2)))
+            {
+                clash = true
+            }
+            if (clash)
+            {
+                dup_keys = dup_keys + " " + a.shortcut + "=" + b.shortcut
+            }
+            j = j + 1
+        }
+        if ((a.key != 0) != (a.shortcut.length() > 0))
+        {
+            dup_keys = dup_keys + " unbound:" + a.label
+        }
+        i = i + 1
+    }
+    t_eq_int("command ids unique", dup_ids, 0)
+    t_eq_str("key bindings unique and shown", dup_keys, "")
+
+    // Menus: exact titles, items, shortcuts and order.
+    let bar: GuiMenuBar = GuiMenuBar->new()
+    ide_build_menus(bar, table)
+    t_eq_int("menu count", bar->menu_count(), 6)
+    let titles: string = ""
+    let k: int = 0
+    while (k < bar->menu_count())
+    {
+        titles = titles + bar->menu_at(k).title + ";"
+        k = k + 1
+    }
+    t_eq_str("menu titles", titles, "File;Edit;View;Go;Build;Help;")
+    t_eq_str("File menu", ide_test_menu_text(bar, bar->menu_at(0)), "New Solution...[Ctrl+N]|Open...[Ctrl+O]|-|Save[Ctrl+S]|Save All[Ctrl+Shift+S]|-|Close Tab[Ctrl+W]|-|Exit[Alt+F4]")
+    t_eq_str("Edit menu", ide_test_menu_text(bar, bar->menu_at(1)), "Undo[Ctrl+Z]|Redo[Ctrl+Y]|-|Cut[Ctrl+X]|Copy[Ctrl+C]|Paste[Ctrl+V]|Select All[Ctrl+A]|-|Find[Ctrl+F]|Find Next[F3]|-|Format Document[Shift+Alt+F]")
+    t_eq_str("View menu", ide_test_menu_text(bar, bar->menu_at(2)), "Explorer[Ctrl+Shift+E]|Outline|-|Output[Ctrl+Shift+U]|Problems[Ctrl+Shift+M]|References|-|Toggle Sidebar[Ctrl+Alt+B]|Toggle Bottom Panel[Ctrl+J]|-|>Theme")
+    t_eq_str("Go menu", ide_test_menu_text(bar, bar->menu_at(3)), "Go to Definition[F12]|Find References[Shift+F12]|-|Next Problem[F8]|Previous Problem[Shift+F8]")
+    t_eq_str("Build menu", ide_test_menu_text(bar, bar->menu_at(4)), "Build[Ctrl+B]|Run[F5]|Stop[Shift+F5]|-|Next Project")
+    t_eq_str("Help menu", ide_test_menu_text(bar, bar->menu_at(5)), "Keyboard Shortcuts[F1]|-|About ProLang IDE")
+    let view: GuiMenu = bar->menu_at(2)
+    let theme_sub: GuiMenu = bar.menus->get(view.items->get(view.items->len() - 1).submenu)
+    t_eq_str("Theme submenu", ide_test_menu_text(bar, theme_sub), "Catppuccin Mocha|Light|Nord|Monokai|Gruvbox|Tokyo Night")
+    t_true("theme check set", bar->set_checked(IdeCmd.THEME_2, true))
+    t_true("theme check shown", theme_sub.items->get(2).checked)
+
+    // Every menu item maps to exactly one table action.
+    let missing: string = ""
+    let mi: int = 0
+    while (mi < bar.menus->len())
+    {
+        let m: GuiMenu = bar.menus->get(mi)
+        let ii: int = 0
+        while (ii < m.items->len())
+        {
+            let it: GuiMenuItem = m.items->get(ii)
+            if (!it.separator && it.submenu < 0 && ide_cmd_find(table, it.command) == null)
+            {
+                missing = missing + " " + it.label
+            }
+            ii = ii + 1
+        }
+        mi = mi + 1
+    }
+    t_eq_str("menu items map to actions", missing, "")
+
+    // Key lookup.
+    t_eq_int("Ctrl+O", ide_cmd_for_key(table, 'O', gfx_MOD_CTRL), IdeCmd.OPEN)
+    t_eq_int("Ctrl+S", ide_cmd_for_key(table, 'S', gfx_MOD_CTRL), IdeCmd.SAVE)
+    t_eq_int("Ctrl+Shift+S", ide_cmd_for_key(table, 'S', gfx_MOD_CTRL | gfx_MOD_SHIFT), IdeCmd.SAVE_ALL)
+    t_eq_int("Ctrl+Alt+B", ide_cmd_for_key(table, 'B', gfx_MOD_CTRL | gfx_MOD_ALT), IdeCmd.TOGGLE_SIDEBAR)
+    t_eq_int("Ctrl+B", ide_cmd_for_key(table, 'B', gfx_MOD_CTRL), IdeCmd.BUILD)
+    t_eq_int("F7", ide_cmd_for_key(table, win32_VK_F7, 0), IdeCmd.BUILD)
+    t_eq_int("F5", ide_cmd_for_key(table, win32_VK_F5, 0), IdeCmd.RUN)
+    t_eq_int("Shift+F5", ide_cmd_for_key(table, win32_VK_F5, gfx_MOD_SHIFT), IdeCmd.STOP)
+    t_eq_int("Ctrl+J", ide_cmd_for_key(table, 'J', gfx_MOD_CTRL), IdeCmd.TOGGLE_PANEL)
+    t_eq_int("Esc", ide_cmd_for_key(table, win32_VK_ESCAPE, 0), IdeCmd.ESCAPE)
+    t_eq_int("unbound key", ide_cmd_for_key(table, 'Q', gfx_MOD_CTRL), 0)
+    t_eq_int("no key", ide_cmd_for_key(table, 0, 0), 0)
+
+    // Tooltips: label without mnemonic and ellipsis, plus the shortcut.
+    t_eq_str("tooltip Open", ide_cmd_tooltip(table, IdeCmd.OPEN), "Open (Ctrl+O)")
+    t_eq_str("tooltip New Solution", ide_cmd_tooltip(table, IdeCmd.NEW_SOLUTION), "New Solution (Ctrl+N)")
+    t_eq_str("tooltip Save All", ide_cmd_tooltip(table, IdeCmd.SAVE_ALL), "Save All (Ctrl+Shift+S)")
+    t_eq_str("tooltip Next Project", ide_cmd_tooltip(table, IdeCmd.NEXT_PROJECT), "Next Project")
+    t_eq_str("tooltip unknown", ide_cmd_tooltip(table, 999), "")
+
+    // Enable rules.
+    let st: IdeCmdState = ide_test_state()
+    t_true("Run enabled for an idle executable", ide_cmd_enabled(IdeCmd.RUN, st))
+    t_false("Stop disabled while idle", ide_cmd_enabled(IdeCmd.STOP, st))
+    t_true("Build enabled while idle", ide_cmd_enabled(IdeCmd.BUILD, st))
+    t_false("Save disabled when unmodified", ide_cmd_enabled(IdeCmd.SAVE, st))
+    t_false("Save All disabled when nothing modified", ide_cmd_enabled(IdeCmd.SAVE_ALL, st))
+    t_false("Next Problem disabled with no problems", ide_cmd_enabled(IdeCmd.NEXT_PROBLEM, st))
+    t_false("Next Project disabled for one project", ide_cmd_enabled(IdeCmd.NEXT_PROJECT, st))
+    t_true("Exit always enabled", ide_cmd_enabled(IdeCmd.EXIT, st))
+    t_true("About always enabled", ide_cmd_enabled(IdeCmd.ABOUT, st))
+    st.is_library = true
+    t_false("Run disabled for a library", ide_cmd_enabled(IdeCmd.RUN, st))
+    t_true("Build enabled for a library", ide_cmd_enabled(IdeCmd.BUILD, st))
+    st.is_library = false
+    st.running = true
+    t_false("Run disabled while running", ide_cmd_enabled(IdeCmd.RUN, st))
+    t_true("Stop enabled while running", ide_cmd_enabled(IdeCmd.STOP, st))
+    t_false("Build disabled while running", ide_cmd_enabled(IdeCmd.BUILD, st))
+    st.running = false
+    st.doc_modified = true
+    st.any_modified = true
+    t_true("Save enabled when modified", ide_cmd_enabled(IdeCmd.SAVE, st))
+    t_true("Save All enabled when modified", ide_cmd_enabled(IdeCmd.SAVE_ALL, st))
+    st.has_doc = false
+    t_false("Save disabled without a document", ide_cmd_enabled(IdeCmd.SAVE, st))
+    t_false("Go to Definition disabled without a document", ide_cmd_enabled(IdeCmd.GOTO_DEF, st))
+    t_false("Close Tab disabled without a document", ide_cmd_enabled(IdeCmd.CLOSE_TAB, st))
+    st.has_doc = true
+    st.doc_is_prl = false
+    t_false("Format disabled for non-ProLang files", ide_cmd_enabled(IdeCmd.FORMAT, st))
+    st.problem_count = 2
+    t_true("Next Problem enabled with problems", ide_cmd_enabled(IdeCmd.NEXT_PROBLEM, st))
+
+    // Applying the state to the menus reports changes only once.
+    let st2: IdeCmdState = ide_test_state()
+    t_true("apply state changes items", ide_menus_apply_state(bar, table, st2))
+    t_false("Save item disabled", bar->find_item(IdeCmd.SAVE).enabled)
+    t_false("Stop item disabled", bar->find_item(IdeCmd.STOP).enabled)
+    t_true("Run item enabled", bar->find_item(IdeCmd.RUN).enabled)
+    t_false("same state changes nothing", ide_menus_apply_state(bar, table, st2))
+    st2.running = true
+    t_true("running changes items", ide_menus_apply_state(bar, table, st2))
+    t_true("Stop item enabled while running", bar->find_item(IdeCmd.STOP).enabled)
+    t_false("Run item disabled while running", bar->find_item(IdeCmd.RUN).enabled)
+
+    // Keyboard Shortcuts view lists every bound command.
+    let help: string = ide_shortcuts_text(table)
+    let head: string = "ProLang IDE keyboard shortcuts\n\nCtrl+N            New Solution...\nCtrl+O            Open...\nCtrl+S            Save\nCtrl+Shift+S      Save All\n"
+    t_eq_str("shortcuts first rows", help.substring(0, head.length()), head)
+    let tail: string = "Ctrl+B, F7        Build\nF5                Run\nShift+F5          Stop\n"
+    t_true("shortcuts list Build with F7", help.indexOf(tail) > 0)
+}
+
+func test_ide_status()
+{
+    // Failed builds show the error icon and a correctly pluralised count.
+    let failed1: IdeStatus = ide_build_status(1, 1, false, "app")
+    t_eq_int("failed build kind", failed1.kind, IdeStatusKind.ERROR)
+    t_eq_int("failed build icon", ide_status_icon(failed1.kind), GuiIcon.DIAG_ERR)
+    t_eq_str("failed build text 1", failed1.text, "Build failed (1 problem)")
+    t_eq_str("failed build text 2", ide_build_status(2, 1, false, "app").text, "Build failed (2 problems)")
+    let failed_exit: IdeStatus = ide_build_status(0, 3, false, "app")
+    t_eq_int("failed build exit icon", ide_status_icon(failed_exit.kind), GuiIcon.DIAG_ERR)
+    t_eq_str("failed build exit text", failed_exit.text, "Build failed (exit 3)")
+
+    // Successful builds keep the green check.
+    let ok: IdeStatus = ide_build_status(0, 0, false, "app")
+    t_eq_int("successful build icon", ide_status_icon(ok.kind), GuiIcon.SUCCESS)
+    t_eq_str("successful build text", ok.text, "Build succeeded")
+    let lib: IdeStatus = ide_build_status(0, 0, true, "mylib")
+    t_eq_int("library verified icon", ide_status_icon(lib.kind), GuiIcon.SUCCESS)
+    t_eq_str("library verified text", lib.text, "Library 'mylib' verified")
+
+    // Failed save.
+    let save: IdeStatus = ide_save_failed_status("C:/p/main.prl")
+    t_eq_int("failed save icon", ide_status_icon(save.kind), GuiIcon.DIAG_ERR)
+    t_eq_str("failed save text", save.text, "Save failed: C:/p/main.prl")
+
+    // Theme change is a neutral note.
+    let theme: IdeStatus = ide_theme_status("Nord")
+    t_eq_int("theme change icon", ide_status_icon(theme.kind), GuiIcon.DIAG_INFO)
+    t_eq_str("theme change text", theme.text, "Theme: Nord")
+
+    // Running: the start message and the idle state while a program runs.
+    let run: IdeStatus = ide_running_status("app.exe")
+    t_eq_int("running icon", ide_status_icon(run.kind), GuiIcon.RUNNING)
+    t_eq_str("running text", run.text, "Running app.exe (Shift+F5 stops it)")
+    let idle_run: IdeStatus = ide_status_resolve(IdeStatusKind.OK, "", true, 0, "app")
+    t_eq_int("idle while running icon", ide_status_icon(idle_run.kind), GuiIcon.RUNNING)
+    t_eq_str("idle while running text", idle_run.text, "Running app")
+    let note_run: IdeStatus = ide_status_resolve(IdeStatusKind.INFO, "Theme: Nord", true, 0, "app")
+    t_eq_int("note while running keeps its kind", note_run.kind, IdeStatusKind.INFO)
+    t_eq_str("note while running keeps its text", note_run.text, "Theme: Nord")
+
+    // Ready is a success only when no errors are listed.
+    let ready: IdeStatus = ide_status_resolve(IdeStatusKind.OK, "", false, 0, "app")
+    t_eq_int("ready clean icon", ide_status_icon(ready.kind), GuiIcon.SUCCESS)
+    t_eq_str("ready clean text", ready.text, "Ready")
+    let ready_err: IdeStatus = ide_status_resolve(IdeStatusKind.OK, "", false, 2, "app")
+    t_eq_int("ready with errors icon", ide_status_icon(ready_err.kind), GuiIcon.DIAG_INFO)
+    t_eq_str("ready with errors text", ready_err.text, "Ready")
+
+    // Run exit, warning icon, severity mapping and plurals.
+    t_eq_int("run finished 0 icon", ide_status_icon(ide_run_finished_status(0).kind), GuiIcon.SUCCESS)
+    t_eq_int("run finished 1 icon", ide_status_icon(ide_run_finished_status(1).kind), GuiIcon.DIAG_WARN)
+    t_eq_str("run finished text", ide_run_finished_status(1).text, "Run finished (exit 1)")
+    t_eq_int("severity error", ide_status_kind_for_severity("error"), IdeStatusKind.ERROR)
+    t_eq_int("severity warning", ide_status_kind_for_severity("warning"), IdeStatusKind.WARN)
+    t_eq_int("severity other", ide_status_kind_for_severity("note"), IdeStatusKind.INFO)
+    t_eq_str("plural 0", ide_plural(0, "reference"), "0 references")
+    t_eq_str("plural 1", ide_plural(1, "project"), "1 project")
+    t_eq_str("plural 3", ide_plural(3, "project"), "3 projects")
+}
+
+func test_ide_welcome()
+{
+    // Logo 88, title 32, text 19, action rows 36, shortcut rows every 27, gap 16, 5 shortcuts:
+    // 430 px of content.
+    let tall: IdeWelcomeLayout = ide_welcome_layout(100, 600, 88, 32, 19, 36, 27, 16, 5)
+    t_eq_int("tall logo centred", tall.logo_y, 185)
+    t_eq_int("tall title", tall.title_y, 289)
+    t_eq_int("tall subtitle", tall.sub_y, 325)
+    t_eq_int("tall actions y", tall.act_y, 376)
+    t_eq_int("tall action rows", tall.act_rows, 2)
+    t_eq_int("tall shortcuts y", tall.keys_y, 480)
+    t_eq_int("tall shortcut rows", tall.key_rows, 5)
+
+    // Too short for everything: content starts at top + gap and only whole shortcut rows are kept.
+    let short: IdeWelcomeLayout = ide_welcome_layout(100, 340, 88, 32, 19, 36, 27, 16, 5)
+    t_eq_int("short logo at top + gap", short.logo_y, 116)
+    t_eq_int("short action rows", short.act_rows, 2)
+    t_eq_int("short shortcuts y", short.keys_y, 411)
+    t_eq_int("short shortcut rows", short.key_rows, 1)
+    t_true("short last shortcut row complete", short.keys_y + (short.key_rows - 1) * 27 + 19 <= 440)
+
+    // Shorter still: the second action row does not fit, so it is neither drawn nor clickable.
+    let one: IdeWelcomeLayout = ide_welcome_layout(100, 260, 88, 32, 19, 36, 27, 16, 5)
+    t_eq_int("one action row", one.act_rows, 1)
+    t_eq_int("one no shortcuts", one.key_rows, 0)
+    t_eq_int("hit drawn row", ide_welcome_hit(500, one.act_y, 300, 36, one.act_rows, 600, one.act_y + 3), 0)
+    t_eq_int("no hit on undrawn row", ide_welcome_hit(500, one.act_y, 300, 36, one.act_rows, 600, one.act_y + 40), 0 - 1)
+    t_eq_int("hit second row when drawn", ide_welcome_hit(500, tall.act_y, 300, 36, tall.act_rows, 600, tall.act_y + 40), 1)
+    t_eq_int("no hit left of rows", ide_welcome_hit(500, tall.act_y, 300, 36, tall.act_rows, 499, tall.act_y + 3), 0 - 1)
+    t_eq_int("no hit above rows", ide_welcome_hit(500, tall.act_y, 300, 36, tall.act_rows, 600, tall.act_y - 1), 0 - 1)
+
+    // No room for the action rows at all.
+    let tiny: IdeWelcomeLayout = ide_welcome_layout(100, 200, 88, 32, 19, 36, 27, 16, 5)
+    t_eq_int("tiny subtitle still fits", tiny.sub_y, 256)
+    t_eq_int("tiny no action rows", tiny.act_rows, 0)
+    t_eq_int("tiny no hit", ide_welcome_hit(500, tiny.act_y, 300, 36, tiny.act_rows, 600, tiny.act_y + 3), 0 - 1)
+    let none: IdeWelcomeLayout = ide_welcome_layout(100, 60, 88, 32, 19, 36, 27, 16, 5)
+    t_eq_int("no logo when it cannot fit", none.logo_y, 0 - 1)
+    t_eq_int("no title when the logo is dropped", none.title_y, 0 - 1)
+}
+
 func main(args: [string])
 {
     let repo: string = ""
@@ -438,6 +758,18 @@ func main(args: [string])
     t_begin_module()
     test_ide_save()
     t_end_module("ide/save")
+
+    t_begin_module()
+    test_ide_commands()
+    t_end_module("ide/commands")
+
+    t_begin_module()
+    test_ide_status()
+    t_end_module("ide/status")
+
+    t_begin_module()
+    test_ide_welcome()
+    t_end_module("ide/welcome")
 
     t_report()
 }
