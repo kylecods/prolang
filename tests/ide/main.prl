@@ -1,0 +1,199 @@
+/*
+ * Headless native tests for `ide/project` and `ide/diagnostics`.
+ *
+ * No window, no OpenGL. Deterministic output, exits non-zero on failure.
+ */
+
+import "io"
+import "fs"
+import "path"
+import "testing"
+import "collections/list"
+import "os/fs"
+import "gui/widget"
+import "ide/project"
+import "ide/diagnostics"
+
+func test_ide_write_file(file_path: string, text: string)
+{
+    let n: int = text.length()
+    let bytes: mut [uint8] = slice_alloc<uint8>(n)
+    let i: int = 0
+    while (i < n)
+    {
+        bytes[i] = text.charCode(i) as uint8
+        i = i + 1
+    }
+    writeFileBytes(file_path, bytes)
+}
+
+func test_ide_find_repo_root() : string
+{
+    let from_cwd: string = ide_find_upward_file(os_fs_current_dir(), "ide/prolang.json", 6)
+    if (from_cwd.length() > 0)
+    {
+        return path_dir_of(path_dir_of(from_cwd))
+    }
+    let from_exe: string = ide_find_upward_file(path_dir_of(os_fs_exe_path()), "ide/prolang.json", 6)
+    if (from_exe.length() > 0)
+    {
+        return path_dir_of(path_dir_of(from_exe))
+    }
+    return ""
+}
+
+func test_ide_source_main()
+{
+    t_true("main() detected", ide_source_defines_main("func main()\n{\n}\n"))
+    t_true("main(args) detected", ide_source_defines_main("import \"io\"\nfunc main(args: [string])\n{\n}\n"))
+    t_false("line comment ignored", ide_source_defines_main("// func main()\nfunc helper() {}\n"))
+    t_false("block comment ignored", ide_source_defines_main("/*\nfunc main()\n*/\nfunc helper() {}\n"))
+    t_false("string literal ignored", ide_source_defines_main("func f() : string { return \"func main()\" }\n"))
+    t_false("raw string ignored", ide_source_defines_main("func f() : string\n{\n    return \"\"\"\nfunc main()\n\"\"\"\n}\n"))
+    t_false("main_helper ignored", ide_source_defines_main("func main_helper()\n{\n}\n"))
+    t_false("method main inside imp ignored", ide_source_defines_main("imp Foo\n{\n    func main(self: Foo) {}\n}\n"))
+    t_true("method main then top-level main detected", ide_source_defines_main("imp Foo\n{\n    func main(self: Foo) {}\n}\nfunc main()\n{\n}\n"))
+}
+
+func test_ide_project_open(repo: string)
+{
+    t_true("found repo root", repo.length() > 0)
+    let exe: string = os_fs_exe_path()
+
+    // ide/ -> EXECUTABLE
+    let p_ide: IdeProject = ide_project_open(path_join(repo, "ide"), exe)
+    t_true("ide has_manifest", p_ide.has_manifest)
+    t_eq_str("ide name", p_ide.name, "ide")
+    t_eq_int("ide kind EXECUTABLE", p_ide.kind, IdePackageKind.EXECUTABLE)
+    t_eq_int("ide graph_errors 0", p_ide.graph_errors->len(), 0)
+
+    // std/ -> LIBRARY (no entry)
+    let p_std: IdeProject = ide_project_open(path_join(repo, "std"), exe)
+    t_true("std has_manifest", p_std.has_manifest)
+    t_eq_str("std name", p_std.name, "std")
+    t_eq_int("std kind LIBRARY", p_std.kind, IdePackageKind.LIBRARY)
+
+    // tests/edit/ -> EXECUTABLE
+    let p_edit: IdeProject = ide_project_open(path_join(repo, "tests/edit"), exe)
+    t_true("tests/edit has_manifest", p_edit.has_manifest)
+    t_eq_str("tests/edit name", p_edit.name, "edit-tests")
+    t_eq_int("tests/edit kind EXECUTABLE", p_edit.kind, IdePackageKind.EXECUTABLE)
+
+    // Temporary library package WITH an entry file that has NO main() -> LIBRARY
+    let scratch_base: string = path_dir_of(exe)
+    let lib_dir: string = path_join(scratch_base, "_ide_test_lib_pkg")
+    t_true("create temp lib dir", os_fs_create_dir(lib_dir))
+    test_ide_write_file(
+        path_join(lib_dir, "prolang.json"),
+        "{\n  \"name\": \"mylib\",\n  \"version\": \"0.1.0\",\n  \"entry\": \"lib.prl\"\n}\n")
+    test_ide_write_file(
+        path_join(lib_dir, "lib.prl"),
+        "// func main() in comment only\nfunc mylib_add(a: int, b: int) : int { return a + b }\n")
+    let p_lib: IdeProject = ide_project_open(lib_dir, exe)
+    t_true("temp lib has_manifest", p_lib.has_manifest)
+    t_eq_str("temp lib name", p_lib.name, "mylib")
+    t_eq_int("temp lib kind LIBRARY", p_lib.kind, IdePackageKind.LIBRARY)
+
+    // Single .prl file outside any package -> SINGLE_FILE
+    let solo_dir: string = path_join(scratch_base, "_ide_test_solo")
+    t_true("create temp solo dir", os_fs_create_dir(solo_dir))
+    let solo_file: string = path_join(solo_dir, "solo.prl")
+    test_ide_write_file(solo_file, "func main() {}\n")
+    let p_solo: IdeProject = ide_project_open(solo_file, exe)
+    t_false("solo has_manifest false", p_solo.has_manifest)
+    t_eq_int("solo kind SINGLE_FILE", p_solo.kind, IdePackageKind.SINGLE_FILE)
+    t_eq_str("solo name", p_solo.name, "solo.prl")
+
+    // Clean up temporary directories created during test
+    t_true("remove temp lib manifest", os_fs_remove_file(path_join(lib_dir, "prolang.json")))
+    t_true("remove temp lib source", os_fs_remove_file(path_join(lib_dir, "lib.prl")))
+    t_true("remove temp lib dir", os_fs_remove_dir(lib_dir))
+    t_false("temp lib dir removed", os_fs_exists(lib_dir))
+    t_true("remove temp solo file", os_fs_remove_file(solo_file))
+    t_true("remove temp solo dir", os_fs_remove_dir(solo_dir))
+    t_false("temp solo dir removed", os_fs_exists(solo_dir))
+
+    // Tree scan on ide/
+    let nodes: List<GuiTreeNode> = List<GuiTreeNode>->new()
+    let paths: List<string> = List<string>->new()
+    ide_project_scan_tree(path_join(repo, "ide"), nodes, paths)
+    t_true("ide tree non-empty", nodes->len() >= 4)
+    if (nodes->len() > 0)
+    {
+        t_eq_str("ide tree root label", nodes->get(0).label, "ide")
+        t_true("ide tree root expanded", nodes->get(0).expanded)
+    }
+}
+
+func test_ide_diagnostics()
+{
+    // Manifest error with Windows drive path D:/...
+    let d1: List<IdeDiagnostic> = ide_parse_diagnostics(
+        "manifest error: D:/work/app/prolang.json: line 12, column 4: unknown field 'bad'\nASSERTION FAILED: manifest failed\n",
+        "fallback.prl")
+    t_eq_int("manifest diag count (skips dup ASSERTION)", d1->len(), 1)
+    t_eq_str("manifest diag file", d1->get(0).file, "D:/work/app/prolang.json")
+    t_eq_int("manifest diag line", d1->get(0).line, 12)
+    t_eq_int("manifest diag col", d1->get(0).col, 4)
+    t_eq_str("manifest diag msg", d1->get(0).message, "unknown field 'bad'")
+
+    // Parse error with Windows backslash path + parse error without file path
+    let d2: List<IdeDiagnostic> = ide_parse_diagnostics(
+        "parse error: C:\\repo\\main.prl: line 7: expected ')'\r\nparse error: line 19: unexpected token\r\n",
+        "D:/repo/default.prl")
+    t_eq_int("parse diag count", d2->len(), 2)
+    t_eq_str("parse diag 0 file", d2->get(0).file, "C:/repo/main.prl")
+    t_eq_int("parse diag 0 line", d2->get(0).line, 7)
+    t_eq_str("parse diag 0 msg", d2->get(0).message, "expected ')'")
+    t_eq_str("parse diag 1 default file", d2->get(1).file, "D:/repo/default.prl")
+    t_eq_int("parse diag 1 line", d2->get(1).line, 19)
+    t_eq_str("parse diag 1 msg", d2->get(1).message, "unexpected token")
+
+    // Codegen & validate errors
+    let d3: List<IdeDiagnostic> = ide_parse_diagnostics(
+        "codegen error: unknown symbol 'foo'\nvalidate error: bad reg\n",
+        "D:/repo/app.prl")
+    t_eq_int("codegen+validate count", d3->len(), 2)
+    t_eq_str("codegen msg", d3->get(0).message, "unknown symbol 'foo'")
+    t_eq_str("validate msg", d3->get(1).message, "bad reg")
+
+    // Standalone ASSERTION FAILED captured when no finer diagnostics exist
+    let d4: List<IdeDiagnostic> = ide_parse_diagnostics("ASSERTION FAILED: internal crash\n", "app.prl")
+    t_eq_int("assertion fallback count", d4->len(), 1)
+    t_eq_str("assertion fallback msg", d4->get(0).message, "internal crash")
+
+    // Clean build output returns 0 diagnostics
+    let d5: List<IdeDiagnostic> = ide_parse_diagnostics(
+        "wrote 78848 bytes (PE32+ x86_64 .exe) -> out.exe\ncompiled app 0.1.0: 100 instructions\n",
+        "app.prl")
+    t_eq_int("clean build 0 diags", d5->len(), 0)
+}
+
+func main(args: [string])
+{
+    let repo: string = ""
+    if (args.len > 0 && args[0].length() > 0)
+    {
+        repo = path_normalize(args[0])
+    }
+    else
+    {
+        repo = test_ide_find_repo_root()
+    }
+
+    t_reset()
+
+    t_begin_module()
+    test_ide_source_main()
+    t_end_module("ide/main-detect")
+
+    t_begin_module()
+    test_ide_project_open(repo)
+    t_end_module("ide/project")
+
+    t_begin_module()
+    test_ide_diagnostics()
+    t_end_module("ide/diagnostics")
+
+    t_report()
+}

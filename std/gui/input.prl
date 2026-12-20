@@ -1,0 +1,1465 @@
+/*
+ * GUI input routing (`gui/input`)
+ *
+ * Native x86-64 only. Dispatches raw `GfxEvent`s on a `GuiForm` into one handler per
+ * raw event kind and small per-widget handlers for scrollbar, listbox, splitter,
+ * button, checkbox, and custom widgets.
+ */
+
+import "os/win32"
+import "os/clipboard"
+import "text/utf8"
+import "gfx/window"
+import "edit/buffer"
+import "edit/editor"
+import "gui/theme"
+import "gui/widget"
+import "gui/paint"
+import "gui/codeview"
+import "gui/form"
+
+func gui_input_scrollbar_down(form: GuiForm, sb: GuiWidget, px: int, py: int)
+{
+    let track_len: int = sb.abs_h
+    let coord: int = py - sb.abs_y
+    if (sb.horizontal)
+    {
+        track_len = sb.abs_w
+        coord = px - sb.abs_x
+    }
+
+    let action: int = gui_scrollbar_hit_action(
+        track_len,
+        sb.min_val,
+        sb.max_val,
+        sb.page_size,
+        sb.value,
+        coord,
+        form.theme_obj.scrollbar_thickness,
+        form.geom_buf)
+
+    if (action == 0)
+    {
+        form.drag_mode = GuiDragMode.SCROLLBAR
+        form.drag_start_x = px
+        form.drag_start_y = py
+        form.drag_start_val = sb.value
+        return
+    }
+
+    let step: int = sb.page_size
+    if (step < 1) { step = 1 }
+    let max_v: int = gui_scrollbar_max_value(sb.min_val, sb.max_val, sb.page_size)
+    let next_val: int = gui_clamp_int(sb.value + action * step, sb.min_val, max_v)
+    if (next_val != sb.value)
+    {
+        sb.value = next_val
+        form.dirty = true
+        form->push_event(GuiEventKind.SCROLL, sb.id, 0, 0, 0, 0, sb.value)
+    }
+}
+
+func gui_input_scrollbar_drag(form: GuiForm, sb: GuiWidget, px: int, py: int)
+{
+    let track_len: int = sb.abs_h
+    let delta_px: int = py - form.drag_start_y
+    if (sb.horizontal)
+    {
+        track_len = sb.abs_w
+        delta_px = px - form.drag_start_x
+    }
+    let next_val: int = gui_scrollbar_drag_value(
+        track_len,
+        sb.min_val,
+        sb.max_val,
+        sb.page_size,
+        form.drag_start_val,
+        delta_px,
+        form.theme_obj.scrollbar_thickness,
+        form.geom_buf)
+    if (next_val != sb.value)
+    {
+        sb.value = next_val
+        form.dirty = true
+        form->push_event(GuiEventKind.SCROLL, sb.id, 0, 0, 0, 0, sb.value)
+    }
+}
+
+func gui_input_listbox_down(form: GuiForm, lb: GuiWidget, px: int, py: int)
+{
+    let bw: int = form.theme_obj.border_width
+    let ix: int = lb.abs_x + bw
+    let iy: int = lb.abs_y + bw
+    let iw: int = lb.abs_w - bw * 2
+    let ih: int = lb.abs_h - bw * 2
+    if (iw <= 0 || ih <= 0)
+    {
+        return
+    }
+
+    let has_sb: bool = gui_listbox_needs_scrollbar(lb, form.theme_obj)
+    let content_w: int = iw
+    if (has_sb)
+    {
+        content_w = iw - form.theme_obj.scrollbar_thickness
+    }
+
+    if (has_sb && px >= ix + content_w)
+    {
+        let total_h: int = lb.items->len() * form.theme_obj.row_height
+        let action: int = gui_scrollbar_hit_action(
+            ih,
+            0,
+            total_h,
+            ih,
+            lb.scroll_y,
+            py - iy,
+            form.theme_obj.scrollbar_thickness,
+            form.geom_buf)
+        if (action == 0)
+        {
+            form.drag_mode = GuiDragMode.LISTBOX_SB
+            form.drag_start_y = py
+            form.drag_start_val = lb.scroll_y
+        }
+        else
+        {
+            let max_s: int = gui_listbox_max_scroll(lb, form.theme_obj)
+            lb.scroll_y = gui_clamp_int(lb.scroll_y + action * ih, 0, max_s)
+            form.dirty = true
+        }
+        return
+    }
+
+    let row: int = (py - iy + lb.scroll_y) / form.theme_obj.row_height
+    if (row < 0 || row >= lb.items->len())
+    {
+        return
+    }
+
+    let now: uint64 = win32_get_tick_count64()
+    let dbl_ms: uint64 = win32_get_double_click_time() as uint64
+    if (dbl_ms == 0) { dbl_ms = 500 }
+
+    let is_dbl: bool = form.last_click_widget == lb.id
+        && form.last_click_row == row
+        && form.last_click_ms != 0
+        && (now - form.last_click_ms) <= dbl_ms
+
+    if (lb.selected_index != row)
+    {
+        lb.selected_index = row
+        form->listbox_ensure_visible(lb, row)
+        form.dirty = true
+        form->push_event(GuiEventKind.SELECT, lb.id, 0, 0, 0, 0, row)
+    }
+
+    if (is_dbl)
+    {
+        form.last_click_ms = 0
+        form->push_event(GuiEventKind.ACTIVATE, lb.id, 0, 0, 0, 0, row)
+    }
+    else
+    {
+        form.last_click_widget = lb.id
+        form.last_click_row = row
+        form.last_click_ms = now
+    }
+}
+
+func gui_input_listbox_drag(form: GuiForm, lb: GuiWidget, py: int)
+{
+    let ih: int = lb.abs_h - form.theme_obj.border_width * 2
+    let total_h: int = lb.items->len() * form.theme_obj.row_height
+    let next_s: int = gui_scrollbar_drag_value(
+        ih,
+        0,
+        total_h,
+        ih,
+        form.drag_start_val,
+        py - form.drag_start_y,
+        form.theme_obj.scrollbar_thickness,
+        form.geom_buf)
+    if (next_s != lb.scroll_y)
+    {
+        lb.scroll_y = next_s
+        form.dirty = true
+    }
+}
+
+func gui_input_splitter_down(form: GuiForm, sp: GuiWidget, px: int, py: int)
+{
+    let target: GuiWidget = form->find_splitter_target(sp)
+    if (target == null)
+    {
+        return
+    }
+    form.drag_mode = GuiDragMode.SPLITTER
+    form.drag_target_id = target.id
+    form.drag_start_x = px
+    form.drag_start_y = py
+    if (sp.horizontal)
+    {
+        form.drag_start_val = target.h
+    }
+    else
+    {
+        form.drag_start_val = target.w
+    }
+}
+
+func gui_input_splitter_drag(form: GuiForm, sp: GuiWidget, px: int, py: int)
+{
+    let target: GuiWidget = form->find_widget(form.drag_target_id)
+    let parent: GuiWidget = form->find_widget(sp.parent_id)
+    if (target == null || parent == null)
+    {
+        return
+    }
+
+    if (sp.horizontal)
+    {
+        let dy: int = py - form.drag_start_y
+        let next_h: int = form.drag_start_val + dy
+        if (target.dock == GuiDock.BOTTOM)
+        {
+            next_h = form.drag_start_val - dy
+        }
+        let min_h: int = target.min_h
+        let max_h: int = parent.abs_h - parent.pad_top - parent.pad_bottom - sp.h
+        if (max_h < min_h) { max_h = min_h }
+        next_h = gui_clamp_int(next_h, min_h, max_h)
+        if (target.h != next_h)
+        {
+            target.h = next_h
+            form.layout_dirty = true
+            form.dirty = true
+            form->push_event(GuiEventKind.SPLIT, sp.id, 0, 0, 0, 0, next_h)
+        }
+        return
+    }
+
+    let dx: int = px - form.drag_start_x
+    let next_w: int = form.drag_start_val + dx
+    if (target.dock == GuiDock.RIGHT)
+    {
+        next_w = form.drag_start_val - dx
+    }
+    let min_w: int = target.min_w
+    let max_w: int = parent.abs_w - parent.pad_left - parent.pad_right - sp.w
+    if (max_w < min_w) { max_w = min_w }
+    next_w = gui_clamp_int(next_w, min_w, max_w)
+    if (target.w != next_w)
+    {
+        target.w = next_w
+        form.layout_dirty = true
+        form.dirty = true
+        form->push_event(GuiEventKind.SPLIT, sp.id, 0, 0, 0, 0, next_w)
+    }
+}
+
+func gui_input_listbox_key(form: GuiForm, lb: GuiWidget, ev: GfxEvent) : bool
+{
+    let count: int = lb.items->len()
+    if (count == 0)
+    {
+        return false
+    }
+
+    let next_sel: int = lb.selected_index
+    let page_rows: int = (lb.abs_h - form.theme_obj.border_width * 2) / form.theme_obj.row_height
+    if (page_rows < 1) { page_rows = 1 }
+
+    let handled: bool = false
+    if (ev.key == win32_VK_UP)
+    {
+        if (next_sel < 0) { next_sel = 0 }
+        else { next_sel = next_sel - 1 }
+        handled = true
+    }
+    elif (ev.key == win32_VK_DOWN)
+    {
+        if (next_sel < 0) { next_sel = 0 }
+        else { next_sel = next_sel + 1 }
+        handled = true
+    }
+    elif (ev.key == win32_VK_PRIOR)
+    {
+        if (next_sel < 0) { next_sel = 0 }
+        else { next_sel = next_sel - page_rows }
+        handled = true
+    }
+    elif (ev.key == win32_VK_NEXT)
+    {
+        if (next_sel < 0) { next_sel = 0 }
+        else { next_sel = next_sel + page_rows }
+        handled = true
+    }
+    elif (ev.key == win32_VK_HOME)
+    {
+        next_sel = 0
+        handled = true
+    }
+    elif (ev.key == win32_VK_END)
+    {
+        next_sel = count - 1
+        handled = true
+    }
+    elif (ev.key == win32_VK_RETURN && lb.selected_index >= 0)
+    {
+        form->push_event(GuiEventKind.ACTIVATE, lb.id, 0, 0, ev.key, ev.mods, lb.selected_index)
+        return true
+    }
+
+    if (!handled)
+    {
+        return false
+    }
+
+    next_sel = gui_clamp_int(next_sel, 0, count - 1)
+    if (next_sel != lb.selected_index)
+    {
+        lb.selected_index = next_sel
+        form->listbox_ensure_visible(lb, next_sel)
+        form.dirty = true
+        form->push_event(GuiEventKind.SELECT, lb.id, 0, 0, ev.key, ev.mods, next_sel)
+    }
+    return true
+}
+
+func gui_input_code_after_cmd(
+    form: GuiForm,
+    w: GuiWidget,
+    old_ver: int,
+    old_lines: int,
+    old_caret: EditPos,
+    edit_line: int)
+{
+    let ed: EditEditor = w.editor
+    w.caret_visible = true
+    w.caret_blink_ms = win32_get_tick_count64()
+    form->wake_in(530)
+
+    if (ed.buf->version() != old_ver)
+    {
+        if (w.kind == GuiKind.CODE && w.syntax != null)
+        {
+            let start_ln: int = edit_line
+            if (ed.caret.line < start_ln) { start_ln = ed.caret.line }
+            if (start_ln < 0) { start_ln = 0 }
+            let new_lines: int = ed.buf->line_count()
+            if (new_lines != old_lines)
+            {
+                w.syntax->on_lines_changed(start_ln, old_lines, new_lines)
+            }
+            w.syntax->retokenize_from(ed.buf, start_ln)
+        }
+        form->push_event(GuiEventKind.CHANGE, w.id, ed.caret.col, ed.caret.line, 0, 0, ed.buf->version())
+    }
+    if (!edit_pos_eq(ed.caret, old_caret))
+    {
+        form->push_event(GuiEventKind.CARET, w.id, ed.caret.col, ed.caret.line, 0, 0, 0)
+    }
+
+    if (w.kind == GuiKind.CODE)
+    {
+        gui_code_scroll_caret_into_view(w, form.theme_obj, form.code_metrics_buf)
+    }
+    else
+    {
+        gui_textbox_scroll_caret(w, form.theme_obj)
+    }
+    form.dirty = true
+}
+
+func gui_input_code_down(form: GuiForm, w: GuiWidget, px: int, py: int, mods: int)
+{
+    let m: mut [int] = form.code_metrics_buf
+    gui_code_layout_metrics(w, form.theme_obj, m)
+    let text_x: int = m[0]
+    let text_y: int = m[1]
+    let text_w: int = m[2]
+    let text_h: int = m[3]
+    let has_vsb: int = m[4]
+    let has_hsb: int = m[5]
+    let total_h: int = m[6]
+    let total_w: int = m[7]
+
+    if (has_vsb != 0 && px >= text_x + text_w && py < text_y + text_h)
+    {
+        let action: int = gui_scrollbar_hit_action(text_h, 0, total_h, text_h, w.scroll_y, py - text_y, form.theme_obj.scrollbar_thickness, form.geom_buf)
+        if (action == 0)
+        {
+            form.drag_mode = GuiDragMode.CODE_VSB
+            form.drag_start_y = py
+            form.drag_start_val = w.scroll_y
+        }
+        else
+        {
+            let max_sy: int = gui_scrollbar_max_value(0, total_h, text_h)
+            w.scroll_y = gui_clamp_int(w.scroll_y + action * text_h, 0, max_sy)
+            form.dirty = true
+        }
+        return
+    }
+
+    if (has_hsb != 0 && py >= text_y + text_h && px >= text_x && px < text_x + text_w)
+    {
+        let action: int = gui_scrollbar_hit_action(text_w, 0, total_w, text_w, w.scroll_x, px - text_x, form.theme_obj.scrollbar_thickness, form.geom_buf)
+        if (action == 0)
+        {
+            form.drag_mode = GuiDragMode.CODE_HSB
+            form.drag_start_x = px
+            form.drag_start_val = w.scroll_x
+        }
+        else
+        {
+            let max_sx: int = gui_scrollbar_max_value(0, total_w, text_w)
+            w.scroll_x = gui_clamp_int(w.scroll_x + action * text_w, 0, max_sx)
+            form.dirty = true
+        }
+        return
+    }
+
+    let old_caret: EditPos = w.editor.caret
+    let old_ver: int = w.editor.buf->version()
+    let old_lines: int = w.editor.buf->line_count()
+    let pos: EditPos = gui_code_hit_pos(w, form.theme_obj, px, py, form.code_metrics_buf)
+
+    let now: uint64 = win32_get_tick_count64()
+    let dbl_ms: uint64 = win32_get_double_click_time() as uint64
+    if (dbl_ms == 0) { dbl_ms = 500 }
+
+    let dx_click: int = px - form.last_click_x
+    if (dx_click < 0) { dx_click = 0 - dx_click }
+    let dy_click: int = py - form.last_click_y
+    if (dy_click < 0) { dy_click = 0 - dy_click }
+
+    if (form.last_click_widget == w.id
+        && dx_click <= 4
+        && dy_click <= 4
+        && form.last_click_ms != 0
+        && (now - form.last_click_ms) <= dbl_ms)
+    {
+        form.last_click_count = form.last_click_count + 1
+    }
+    else
+    {
+        form.last_click_count = 1
+    }
+    form.last_click_widget = w.id
+    form.last_click_row = pos.line
+    form.last_click_x = px
+    form.last_click_y = py
+    form.last_click_ms = now
+
+    if (w.popup_visible)
+    {
+        w.popup_visible = false
+        form.dirty = true
+    }
+
+    if ((mods & gfx_MOD_CTRL) != 0)
+    {
+        w.editor->move_to(pos, false)
+        gui_input_code_after_cmd(form, w, old_ver, old_lines, old_caret, pos.line)
+        form->push_event(GuiEventKind.ACTIVATE, w.id, pos.col, pos.line, 0, mods, 0)
+        return
+    }
+    elif ((mods & gfx_MOD_SHIFT) != 0)
+    {
+        w.editor->move_to(pos, true)
+        form.drag_mode = GuiDragMode.CODE_SELECT
+    }
+    elif (form.last_click_count == 2)
+    {
+        w.editor->select_word_at(pos)
+    }
+    elif (form.last_click_count >= 3)
+    {
+        w.editor->select_line_at(pos.line)
+        form.last_click_count = 0
+    }
+    else
+    {
+        w.editor->move_to(pos, false)
+        form.drag_mode = GuiDragMode.CODE_SELECT
+    }
+    gui_input_code_after_cmd(form, w, old_ver, old_lines, old_caret, pos.line)
+}
+
+func gui_input_code_drag(form: GuiForm, w: GuiWidget, px: int, py: int)
+{
+    let m: mut [int] = form.code_metrics_buf
+    gui_code_layout_metrics(w, form.theme_obj, m)
+    if (form.drag_mode == GuiDragMode.CODE_VSB)
+    {
+        let next_sy: int = gui_scrollbar_drag_value(m[3], 0, m[6], m[3], form.drag_start_val, py - form.drag_start_y, form.theme_obj.scrollbar_thickness, form.geom_buf)
+        if (next_sy != w.scroll_y)
+        {
+            w.scroll_y = next_sy
+            form.dirty = true
+        }
+        return
+    }
+    if (form.drag_mode == GuiDragMode.CODE_HSB)
+    {
+        let next_sx: int = gui_scrollbar_drag_value(m[2], 0, m[7], m[2], form.drag_start_val, px - form.drag_start_x, form.theme_obj.scrollbar_thickness, form.geom_buf)
+        if (next_sx != w.scroll_x)
+        {
+            w.scroll_x = next_sx
+            form.dirty = true
+        }
+        return
+    }
+    if (form.drag_mode == GuiDragMode.CODE_SELECT)
+    {
+        if (py < m[1]) { w.scroll_y = w.scroll_y - m[9] }
+        elif (py > m[1] + m[3]) { w.scroll_y = w.scroll_y + m[9] }
+        let max_sy: int = gui_scrollbar_max_value(0, m[6], m[3])
+        w.scroll_y = gui_clamp_int(w.scroll_y, 0, max_sy)
+
+        let old_caret: EditPos = w.editor.caret
+        let old_lines: int = w.editor.buf->line_count()
+        let pos: EditPos = gui_code_hit_pos(w, form.theme_obj, px, py, form.code_metrics_buf)
+        w.editor->move_to(pos, true)
+        gui_input_code_after_cmd(form, w, w.editor.buf->version(), old_lines, old_caret, pos.line)
+    }
+}
+
+func gui_input_textbox_down(form: GuiForm, w: GuiWidget, px: int, mods: int)
+{
+    let old_caret: EditPos = w.editor.caret
+    let col: int = gui_textbox_hit_col(w, form.theme_obj, px)
+    let pos: EditPos = edit_pos(0, col)
+    let sel: bool = (mods & gfx_MOD_SHIFT) != 0
+    w.editor->move_to(pos, sel)
+    form.drag_mode = GuiDragMode.TEXTBOX_SELECT
+    gui_input_code_after_cmd(form, w, w.editor.buf->version(), w.editor.buf->line_count(), old_caret, 0)
+}
+
+func gui_input_textbox_drag(form: GuiForm, w: GuiWidget, px: int)
+{
+    let old_caret: EditPos = w.editor.caret
+    let col: int = gui_textbox_hit_col(w, form.theme_obj, px)
+    w.editor->move_to(edit_pos(0, col), true)
+    gui_input_code_after_cmd(form, w, w.editor.buf->version(), w.editor.buf->line_count(), old_caret, 0)
+}
+
+func gui_input_editor_key(form: GuiForm, w: GuiWidget, ev: GfxEvent) : bool
+{
+    let ed: EditEditor = w.editor
+    if (ed == null) { return false }
+
+    let ctrl: bool = (ev.mods & gfx_MOD_CTRL) != 0
+    let shift: bool = (ev.mods & gfx_MOD_SHIFT) != 0
+    let alt: bool = (ev.mods & gfx_MOD_ALT) != 0
+
+    // When autocomplete popup is open on CODE, Up/Down navigate and Enter/Tab accept
+    if (w.kind == GuiKind.CODE && w.popup_visible && w.popup_labels->len() > 0 && !ctrl && !alt)
+    {
+        let pcount: int = w.popup_labels->len()
+        if (ev.key == win32_VK_UP)
+        {
+            w.popup_selected = w.popup_selected - 1
+            if (w.popup_selected < 0) { w.popup_selected = pcount - 1 }
+            form.dirty = true
+            return true
+        }
+        if (ev.key == win32_VK_DOWN)
+        {
+            w.popup_selected = w.popup_selected + 1
+            if (w.popup_selected >= pcount) { w.popup_selected = 0 }
+            form.dirty = true
+            return true
+        }
+        if (ev.key == win32_VK_RETURN || ev.key == win32_VK_TAB)
+        {
+            form->push_event(GuiEventKind.SUBMIT, w.id, 0, 0, ev.key, ev.mods, w.popup_selected)
+            return true
+        }
+    }
+    let old_ver: int = ed.buf->version()
+    let old_lines: int = ed.buf->line_count()
+    let old_caret: EditPos = ed.caret
+    let edit_ln: int = ed.caret.line
+    if (ed->has_selection())
+    {
+        edit_ln = ed->sel_start().line
+    }
+
+    let handled: bool = true
+    if (ctrl && ev.key == 'A')
+    {
+        ed->select_all()
+    }
+    elif (ctrl && ev.key == 'C')
+    {
+        if (ed->has_selection())
+        {
+            clipboard_set_text(ed->selected_text())
+        }
+    }
+    elif (ctrl && ev.key == 'X')
+    {
+        let cut_s: string = ed->cut()
+        if (cut_s.length() > 0)
+        {
+            clipboard_set_text(cut_s)
+        }
+    }
+    elif (ctrl && ev.key == 'V')
+    {
+        let clip: string = clipboard_get_text()
+        if (clip.length() > 0)
+        {
+            ed->paste(clip)
+        }
+    }
+    elif (ctrl && !shift && ev.key == 'Z')
+    {
+        ed->undo()
+    }
+    elif (ctrl && (ev.key == 'Y' || (shift && ev.key == 'Z')))
+    {
+        ed->redo()
+    }
+    elif (ctrl && ev.key == 'D' && w.kind == GuiKind.CODE)
+    {
+        ed->duplicate_line()
+    }
+    elif (ctrl && ev.key == win32_VK_OEM_2 && w.kind == GuiKind.CODE)
+    {
+        ed->toggle_line_comment()
+    }
+    elif (alt && ev.key == win32_VK_UP && w.kind == GuiKind.CODE)
+    {
+        ed->move_line_up()
+    }
+    elif (alt && ev.key == win32_VK_DOWN && w.kind == GuiKind.CODE)
+    {
+        ed->move_line_down()
+    }
+    elif (ev.key == win32_VK_LEFT)
+    {
+        if (ctrl) { ed->move_word_left(shift) }
+        else { ed->move_left(shift) }
+    }
+    elif (ev.key == win32_VK_RIGHT)
+    {
+        if (ctrl) { ed->move_word_right(shift) }
+        else { ed->move_right(shift) }
+    }
+    elif (ev.key == win32_VK_UP && w.kind == GuiKind.CODE)
+    {
+        ed->move_up(shift)
+    }
+    elif (ev.key == win32_VK_DOWN && w.kind == GuiKind.CODE)
+    {
+        ed->move_down(shift)
+    }
+    elif (ev.key == win32_VK_HOME)
+    {
+        if (ctrl && w.kind == GuiKind.CODE) { ed->move_doc_start(shift) }
+        else { ed->move_home(shift) }
+    }
+    elif (ev.key == win32_VK_END)
+    {
+        if (ctrl && w.kind == GuiKind.CODE) { ed->move_doc_end(shift) }
+        else { ed->move_end(shift) }
+    }
+    elif (ev.key == win32_VK_PRIOR && w.kind == GuiKind.CODE)
+    {
+        let rows: int = w.abs_h / gui_code_line_height(form.theme_obj)
+        ed->move_page_up(rows, shift)
+    }
+    elif (ev.key == win32_VK_NEXT && w.kind == GuiKind.CODE)
+    {
+        let rows: int = w.abs_h / gui_code_line_height(form.theme_obj)
+        ed->move_page_down(rows, shift)
+    }
+    elif (ev.key == win32_VK_BACK)
+    {
+        if (ctrl) { ed->backspace_word() }
+        else { ed->backspace() }
+    }
+    elif (ev.key == win32_VK_DELETE)
+    {
+        if (ctrl) { ed->delete_word() }
+        else { ed->delete_forward() }
+    }
+    elif (ev.key == win32_VK_RETURN)
+    {
+        if (w.kind == GuiKind.TEXTBOX)
+        {
+            form->push_event(GuiEventKind.SUBMIT, w.id, 0, 0, ev.key, ev.mods, 0)
+            return true
+        }
+        ed->insert_newline()
+    }
+    elif (ev.key == win32_VK_TAB && w.kind == GuiKind.CODE && !ctrl)
+    {
+        if (shift) { ed->outdent() }
+        else { ed->insert_tab() }
+    }
+    else
+    {
+        handled = false
+    }
+
+    if (handled)
+    {
+        gui_input_code_after_cmd(form, w, old_ver, old_lines, old_caret, edit_ln)
+    }
+    return handled
+}
+
+func gui_input_tabs_hover(form: GuiForm, tabs: GuiWidget, px: int, py: int)
+{
+    gui_tabs_hit(tabs, form.theme_obj, px, py, form.geom_buf)
+    let hit_idx: int = form.geom_buf[0]
+    let hit_close: bool = form.geom_buf[1] != 0
+    if (tabs.tab_hover_idx != hit_idx || tabs.tab_hover_close != hit_close)
+    {
+        tabs.tab_hover_idx = hit_idx
+        tabs.tab_hover_close = hit_close
+        form.dirty = true
+    }
+}
+
+func gui_input_tabs_down(form: GuiForm, tabs: GuiWidget, px: int, py: int, button: int)
+{
+    gui_tabs_hit(tabs, form.theme_obj, px, py, form.geom_buf)
+    let hit_idx: int = form.geom_buf[0]
+    let hit_close: bool = form.geom_buf[1] != 0
+    if (hit_idx < 0)
+    {
+        return
+    }
+    let closable: bool = hit_idx < tabs.tab_closable->len() && tabs.tab_closable->get(hit_idx)
+    if (button == gfx_MOUSE_MIDDLE)
+    {
+        if (closable)
+        {
+            form->push_event(GuiEventKind.TAB_CLOSE, tabs.id, 0, 0, 0, 0, hit_idx)
+        }
+        return
+    }
+    if (hit_close && closable)
+    {
+        form->push_event(GuiEventKind.TAB_CLOSE, tabs.id, 0, 0, 0, 0, hit_idx)
+        return
+    }
+    if (tabs.selected_index != hit_idx)
+    {
+        tabs.selected_index = hit_idx
+        form.dirty = true
+        form->push_event(GuiEventKind.SELECT, tabs.id, 0, 0, 0, 0, hit_idx)
+    }
+}
+
+func gui_input_tabs_key(form: GuiForm, tabs: GuiWidget, ev: GfxEvent) : bool
+{
+    let n: int = tabs.items->len()
+    if (n == 0)
+    {
+        return false
+    }
+    if (ev.key == win32_VK_LEFT)
+    {
+        let next_idx: int = tabs.selected_index - 1
+        if (next_idx < 0) { next_idx = n - 1 }
+        tabs.selected_index = next_idx
+        form.dirty = true
+        form->push_event(GuiEventKind.SELECT, tabs.id, 0, 0, ev.key, ev.mods, next_idx)
+        return true
+    }
+    if (ev.key == win32_VK_RIGHT)
+    {
+        let next_idx: int = tabs.selected_index + 1
+        if (next_idx >= n) { next_idx = 0 }
+        tabs.selected_index = next_idx
+        form.dirty = true
+        form->push_event(GuiEventKind.SELECT, tabs.id, 0, 0, ev.key, ev.mods, next_idx)
+        return true
+    }
+    return false
+}
+
+func gui_input_tree_down(form: GuiForm, tree: GuiWidget, px: int, py: int)
+{
+    let bw: int = form.theme_obj.border_width
+    let ix: int = tree.abs_x + bw
+    let iy: int = tree.abs_y + bw
+    let iw: int = tree.abs_w - bw * 2
+    let ih: int = tree.abs_h - bw * 2
+    if (iw <= 0 || ih <= 0)
+    {
+        return
+    }
+
+    let has_sb: bool = gui_tree_needs_scrollbar(tree, form.theme_obj)
+    let content_w: int = iw
+    if (has_sb)
+    {
+        content_w = iw - form.theme_obj.scrollbar_thickness
+    }
+
+    if (has_sb && px >= ix + content_w)
+    {
+        let total_h: int = gui_tree_visible_count(tree.tree_nodes) * form.theme_obj.row_height
+        let action: int = gui_scrollbar_hit_action(
+            ih,
+            0,
+            total_h,
+            ih,
+            tree.scroll_y,
+            py - iy,
+            form.theme_obj.scrollbar_thickness,
+            form.geom_buf)
+        if (action == 0)
+        {
+            form.drag_mode = GuiDragMode.TREE_SB
+            form.drag_start_y = py
+            form.drag_start_val = tree.scroll_y
+        }
+        else
+        {
+            let max_s: int = gui_tree_max_scroll(tree, form.theme_obj)
+            tree.scroll_y = gui_clamp_int(tree.scroll_y + action * ih, 0, max_s)
+            form.dirty = true
+        }
+        return
+    }
+
+    let row: int = (py - iy + tree.scroll_y) / form.theme_obj.row_height
+    let node_idx: int = gui_tree_nth_visible(tree.tree_nodes, row)
+    if (node_idx < 0)
+    {
+        return
+    }
+
+    let node: GuiTreeNode = tree.tree_nodes->get(node_idx)
+    let depth: int = gui_tree_depth(tree.tree_nodes, node_idx)
+    let indent_px: int = gfx_scale(14, form.theme_obj.dpi)
+    let chev_w: int = gfx_scale(14, form.theme_obj.dpi)
+    let row_x: int = ix + form.theme_obj.item_pad_x + depth * indent_px
+
+    if (node.is_dir && px >= row_x && px < row_x + chev_w)
+    {
+        node.expanded = !node.expanded
+        form.dirty = true
+        form->push_event(GuiEventKind.TOGGLE, tree.id, 0, 0, 0, 0, node_idx)
+        return
+    }
+
+    let now: uint64 = win32_get_tick_count64()
+    let dbl_ms: uint64 = win32_get_double_click_time() as uint64
+    if (dbl_ms == 0) { dbl_ms = 500 }
+
+    let is_dbl: bool = form.last_click_widget == tree.id
+        && form.last_click_row == node_idx
+        && form.last_click_ms != 0
+        && (now - form.last_click_ms) <= dbl_ms
+
+    if (tree.selected_index != node_idx)
+    {
+        tree.selected_index = node_idx
+        form->tree_ensure_visible(tree, node_idx)
+        form.dirty = true
+        form->push_event(GuiEventKind.SELECT, tree.id, 0, 0, 0, 0, node_idx)
+    }
+
+    if (is_dbl)
+    {
+        form.last_click_ms = 0
+        if (node.is_dir)
+        {
+            node.expanded = !node.expanded
+            form.dirty = true
+            form->push_event(GuiEventKind.TOGGLE, tree.id, 0, 0, 0, 0, node_idx)
+        }
+        else
+        {
+            form->push_event(GuiEventKind.ACTIVATE, tree.id, 0, 0, 0, 0, node_idx)
+        }
+    }
+    else
+    {
+        form.last_click_widget = tree.id
+        form.last_click_row = node_idx
+        form.last_click_ms = now
+    }
+}
+
+func gui_input_tree_drag(form: GuiForm, tree: GuiWidget, py: int)
+{
+    let ih: int = tree.abs_h - form.theme_obj.border_width * 2
+    let total_h: int = gui_tree_visible_count(tree.tree_nodes) * form.theme_obj.row_height
+    let next_s: int = gui_scrollbar_drag_value(
+        ih,
+        0,
+        total_h,
+        ih,
+        form.drag_start_val,
+        py - form.drag_start_y,
+        form.theme_obj.scrollbar_thickness,
+        form.geom_buf)
+    if (next_s != tree.scroll_y)
+    {
+        tree.scroll_y = next_s
+        form.dirty = true
+    }
+}
+
+func gui_input_tree_key(form: GuiForm, tree: GuiWidget, ev: GfxEvent) : bool
+{
+    let vis_count: int = gui_tree_visible_count(tree.tree_nodes)
+    if (vis_count == 0)
+    {
+        return false
+    }
+
+    if (ev.key == win32_VK_UP || ev.key == win32_VK_DOWN)
+    {
+        let cur_row: int = gui_tree_visible_row(tree.tree_nodes, tree.selected_index)
+        let next_row: int = 0
+        if (cur_row < 0)
+        {
+            next_row = 0
+        }
+        elif (ev.key == win32_VK_UP)
+        {
+            next_row = cur_row - 1
+        }
+        else
+        {
+            next_row = cur_row + 1
+        }
+        next_row = gui_clamp_int(next_row, 0, vis_count - 1)
+        let next_node: int = gui_tree_nth_visible(tree.tree_nodes, next_row)
+        if (next_node >= 0 && next_node != tree.selected_index)
+        {
+            tree.selected_index = next_node
+            form->tree_ensure_visible(tree, next_node)
+            form.dirty = true
+            form->push_event(GuiEventKind.SELECT, tree.id, 0, 0, ev.key, ev.mods, next_node)
+        }
+        return true
+    }
+
+    if (tree.selected_index < 0 || tree.selected_index >= tree.tree_nodes->len())
+    {
+        return false
+    }
+    let node: GuiTreeNode = tree.tree_nodes->get(tree.selected_index)
+
+    if (ev.key == win32_VK_RIGHT)
+    {
+        if (node.is_dir && !node.expanded)
+        {
+            node.expanded = true
+            form.dirty = true
+            form->push_event(GuiEventKind.TOGGLE, tree.id, 0, 0, ev.key, ev.mods, tree.selected_index)
+            return true
+        }
+        if (node.is_dir && node.expanded)
+        {
+            let fc: int = gui_tree_first_child(tree.tree_nodes, tree.selected_index)
+            if (fc >= 0)
+            {
+                tree.selected_index = fc
+                form->tree_ensure_visible(tree, fc)
+                form.dirty = true
+                form->push_event(GuiEventKind.SELECT, tree.id, 0, 0, ev.key, ev.mods, fc)
+            }
+            return true
+        }
+        return false
+    }
+
+    if (ev.key == win32_VK_LEFT)
+    {
+        if (node.is_dir && node.expanded)
+        {
+            node.expanded = false
+            form.dirty = true
+            form->push_event(GuiEventKind.TOGGLE, tree.id, 0, 0, ev.key, ev.mods, tree.selected_index)
+            return true
+        }
+        if (node.parent >= 0)
+        {
+            tree.selected_index = node.parent
+            form->tree_ensure_visible(tree, node.parent)
+            form.dirty = true
+            form->push_event(GuiEventKind.SELECT, tree.id, 0, 0, ev.key, ev.mods, node.parent)
+            return true
+        }
+        return false
+    }
+
+    if (ev.key == win32_VK_RETURN)
+    {
+        if (node.is_dir)
+        {
+            node.expanded = !node.expanded
+            form.dirty = true
+            form->push_event(GuiEventKind.TOGGLE, tree.id, 0, 0, ev.key, ev.mods, tree.selected_index)
+        }
+        else
+        {
+            form->push_event(GuiEventKind.ACTIVATE, tree.id, 0, 0, ev.key, ev.mods, tree.selected_index)
+        }
+        return true
+    }
+
+    return false
+}
+
+func gui_input_close(form: GuiForm)
+{
+    form->push_event(GuiEventKind.CLOSE, 0, 0, 0, 0, 0, 0)
+}
+
+func gui_input_resize(form: GuiForm, ev: GfxEvent)
+{
+    form.layout_dirty = true
+    form.dirty = true
+    form->push_event(GuiEventKind.RESIZE, 0, ev.x, ev.y, 0, 0, 0)
+}
+
+func gui_input_mouse_leave(form: GuiForm, ev: GfxEvent)
+{
+    if (form.hovered_id != 0)
+    {
+        let prev: GuiWidget = form->find_widget(form.hovered_id)
+        if (prev != null && prev.kind == GuiKind.CUSTOM)
+        {
+            form->push_event(GuiEventKind.MOUSE, prev.id, 0, 0, 0, ev.mods, GuiMouseAction.LEAVE)
+        }
+        if (prev != null && prev.kind == GuiKind.TABS)
+        {
+            prev.tab_hover_idx = 0 - 1
+            prev.tab_hover_close = false
+        }
+        form.hovered_id = 0
+        form.dirty = true
+    }
+}
+
+func gui_input_mouse_move(form: GuiForm, ev: GfxEvent)
+{
+    let hit: GuiWidget = form->hit_test_node(form.root_widget, ev.x, ev.y)
+    let new_hover: int = 0
+    if (hit != null && hit.enabled && hit.kind != GuiKind.ROOT)
+    {
+        new_hover = hit.id
+    }
+
+    if (form.captured_id != 0)
+    {
+        let cap: GuiWidget = form->find_widget(form.captured_id)
+        form->update_cursor_for(cap)
+        if (new_hover != form.hovered_id)
+        {
+            form.hovered_id = new_hover
+            form.dirty = true
+        }
+        if (cap == null)
+        {
+            return
+        }
+        if (cap.kind == GuiKind.SCROLLBAR && form.drag_mode == GuiDragMode.SCROLLBAR)
+        {
+            gui_input_scrollbar_drag(form, cap, ev.x, ev.y)
+        }
+        elif (cap.kind == GuiKind.LISTBOX && form.drag_mode == GuiDragMode.LISTBOX_SB)
+        {
+            gui_input_listbox_drag(form, cap, ev.y)
+        }
+        elif (cap.kind == GuiKind.TREE && form.drag_mode == GuiDragMode.TREE_SB)
+        {
+            gui_input_tree_drag(form, cap, ev.y)
+        }
+        elif (cap.kind == GuiKind.SPLITTER && form.drag_mode == GuiDragMode.SPLITTER)
+        {
+            gui_input_splitter_drag(form, cap, ev.x, ev.y)
+        }
+        elif (cap.kind == GuiKind.CODE)
+        {
+            gui_input_code_drag(form, cap, ev.x, ev.y)
+        }
+        elif (cap.kind == GuiKind.TEXTBOX && form.drag_mode == GuiDragMode.TEXTBOX_SELECT)
+        {
+            gui_input_textbox_drag(form, cap, ev.x)
+        }
+        elif (cap.kind == GuiKind.CUSTOM)
+        {
+            form->push_event(GuiEventKind.MOUSE, cap.id, ev.x - cap.abs_x, ev.y - cap.abs_y, 0, ev.mods, GuiMouseAction.MOVE)
+        }
+        return
+    }
+
+    form->update_cursor_for(hit)
+    if (new_hover != form.hovered_id)
+    {
+        let prev: GuiWidget = form->find_widget(form.hovered_id)
+        if (prev != null && prev.kind == GuiKind.CUSTOM)
+        {
+            form->push_event(GuiEventKind.MOUSE, prev.id, 0, 0, 0, ev.mods, GuiMouseAction.LEAVE)
+        }
+        if (prev != null && prev.kind == GuiKind.TABS)
+        {
+            prev.tab_hover_idx = 0 - 1
+            prev.tab_hover_close = false
+        }
+        form.hovered_id = new_hover
+        form.dirty = true
+    }
+    if (hit != null && hit.enabled && hit.kind == GuiKind.TABS)
+    {
+        gui_input_tabs_hover(form, hit, ev.x, ev.y)
+    }
+    if (hit != null && hit.enabled && hit.kind == GuiKind.CUSTOM)
+    {
+        form->push_event(GuiEventKind.MOUSE, hit.id, ev.x - hit.abs_x, ev.y - hit.abs_y, 0, ev.mods, GuiMouseAction.MOVE)
+    }
+}
+
+func gui_input_mouse_down(form: GuiForm, ev: GfxEvent)
+{
+    let hit: GuiWidget = form->hit_test_node(form.root_widget, ev.x, ev.y)
+    if (hit == null || !hit.enabled)
+    {
+        return
+    }
+
+    if (ev.key != gfx_MOUSE_LEFT)
+    {
+        if (hit.kind == GuiKind.TABS && ev.key == gfx_MOUSE_MIDDLE)
+        {
+            gui_input_tabs_down(form, hit, ev.x, ev.y, ev.key)
+            return
+        }
+        if (hit.kind == GuiKind.CUSTOM)
+        {
+            form->push_event(GuiEventKind.MOUSE, hit.id, ev.x - hit.abs_x, ev.y - hit.abs_y, ev.key, ev.mods, GuiMouseAction.DOWN)
+        }
+        return
+    }
+
+    if (gui_is_focusable(hit))
+    {
+        form->apply_focus(hit.id)
+    }
+
+    if (hit.kind == GuiKind.TABS)
+    {
+        gui_input_tabs_down(form, hit, ev.x, ev.y, ev.key)
+        return
+    }
+
+    if (hit.kind == GuiKind.BUTTON || hit.kind == GuiKind.CHECKBOX || hit.kind == GuiKind.SCROLLBAR || hit.kind == GuiKind.LISTBOX || hit.kind == GuiKind.TREE || hit.kind == GuiKind.SPLITTER || hit.kind == GuiKind.CUSTOM || hit.kind == GuiKind.CODE || hit.kind == GuiKind.TEXTBOX)
+    {
+        form.pressed_id = hit.id
+        form.captured_id = hit.id
+        form.drag_mode = GuiDragMode.NONE
+        win32_set_capture(form.win->hwnd())
+        form.dirty = true
+
+        if (hit.kind == GuiKind.SCROLLBAR)
+        {
+            gui_input_scrollbar_down(form, hit, ev.x, ev.y)
+        }
+        elif (hit.kind == GuiKind.LISTBOX)
+        {
+            gui_input_listbox_down(form, hit, ev.x, ev.y)
+        }
+        elif (hit.kind == GuiKind.TREE)
+        {
+            gui_input_tree_down(form, hit, ev.x, ev.y)
+        }
+        elif (hit.kind == GuiKind.SPLITTER)
+        {
+            gui_input_splitter_down(form, hit, ev.x, ev.y)
+        }
+        elif (hit.kind == GuiKind.CODE)
+        {
+            gui_input_code_down(form, hit, ev.x, ev.y, ev.mods)
+        }
+        elif (hit.kind == GuiKind.TEXTBOX)
+        {
+            gui_input_textbox_down(form, hit, ev.x, ev.mods)
+        }
+        elif (hit.kind == GuiKind.CUSTOM)
+        {
+            form->push_event(GuiEventKind.MOUSE, hit.id, ev.x - hit.abs_x, ev.y - hit.abs_y, ev.key, ev.mods, GuiMouseAction.DOWN)
+        }
+    }
+}
+
+func gui_input_mouse_up(form: GuiForm, ev: GfxEvent)
+{
+    if (form.captured_id == 0)
+    {
+        let hit_nc: GuiWidget = form->hit_test_node(form.root_widget, ev.x, ev.y)
+        if (hit_nc != null && hit_nc.enabled && hit_nc.kind == GuiKind.CUSTOM)
+        {
+            form->push_event(GuiEventKind.MOUSE, hit_nc.id, ev.x - hit_nc.abs_x, ev.y - hit_nc.abs_y, ev.key, ev.mods, GuiMouseAction.UP)
+        }
+        return
+    }
+
+    let cap: GuiWidget = form->find_widget(form.captured_id)
+    let hit: GuiWidget = form->hit_test_node(form.root_widget, ev.x, ev.y)
+
+    form.captured_id = 0
+    form.pressed_id = 0
+    form.drag_mode = GuiDragMode.NONE
+    form.drag_target_id = 0
+    win32_release_capture()
+    form.dirty = true
+
+    if (cap != null && cap.enabled)
+    {
+        if (cap.kind == GuiKind.BUTTON && hit != null && hit.id == cap.id)
+        {
+            form->push_event(GuiEventKind.CLICK, cap.id, 0, 0, 0, ev.mods, 0)
+        }
+        elif (cap.kind == GuiKind.CHECKBOX && hit != null && hit.id == cap.id)
+        {
+            cap.checked = !cap.checked
+            let v: int = 0
+            if (cap.checked) { v = 1 }
+            form->push_event(GuiEventKind.TOGGLE, cap.id, 0, 0, 0, ev.mods, v)
+        }
+        elif (cap.kind == GuiKind.CUSTOM)
+        {
+            form->push_event(GuiEventKind.MOUSE, cap.id, ev.x - cap.abs_x, ev.y - cap.abs_y, ev.key, ev.mods, GuiMouseAction.UP)
+        }
+    }
+}
+
+func gui_input_wheel(form: GuiForm, ev: GfxEvent)
+{
+    let hit: GuiWidget = form->hit_test_node(form.root_widget, ev.x, ev.y)
+    if (hit == null || !hit.enabled)
+    {
+        return
+    }
+    let notches: int = ev.delta / 120
+    if (notches == 0)
+    {
+        if (ev.delta > 0) { notches = 1 }
+        else { notches = 0 - 1 }
+    }
+
+    if (hit.kind == GuiKind.SCROLLBAR)
+    {
+        let step: int = hit.page_size / 3
+        if (step < 1) { step = 1 }
+        let max_v: int = gui_scrollbar_max_value(hit.min_val, hit.max_val, hit.page_size)
+        let next_v: int = gui_clamp_int(hit.value - notches * step, hit.min_val, max_v)
+        if (next_v != hit.value)
+        {
+            hit.value = next_v
+            form.dirty = true
+            form->push_event(GuiEventKind.SCROLL, hit.id, 0, 0, 0, ev.mods, hit.value)
+        }
+    }
+    elif (hit.kind == GuiKind.LISTBOX)
+    {
+        let max_s: int = gui_listbox_max_scroll(hit, form.theme_obj)
+        let next_s: int = gui_clamp_int(hit.scroll_y - notches * form.theme_obj.row_height * 3, 0, max_s)
+        if (next_s != hit.scroll_y)
+        {
+            hit.scroll_y = next_s
+            form.dirty = true
+        }
+    }
+    elif (hit.kind == GuiKind.TREE)
+    {
+        let max_s: int = gui_tree_max_scroll(hit, form.theme_obj)
+        let next_s: int = gui_clamp_int(hit.scroll_y - notches * form.theme_obj.row_height * 3, 0, max_s)
+        if (next_s != hit.scroll_y)
+        {
+            hit.scroll_y = next_s
+            form.dirty = true
+        }
+    }
+    elif (hit.kind == GuiKind.TABS)
+    {
+        let total_w: int = gui_tabs_total_width(hit, form.theme_obj)
+        let max_sx: int = total_w - hit.abs_w
+        if (max_sx < 0) { max_sx = 0 }
+        let next_sx: int = gui_clamp_int(hit.scroll_x - notches * gfx_scale(40, form.theme_obj.dpi), 0, max_sx)
+        if (next_sx != hit.scroll_x)
+        {
+            hit.scroll_x = next_sx
+            form.dirty = true
+        }
+    }
+    elif (hit.kind == GuiKind.CODE)
+    {
+        let m: mut [int] = form.code_metrics_buf
+        gui_code_layout_metrics(hit, form.theme_obj, m)
+        if ((ev.mods & gfx_MOD_SHIFT) != 0)
+        {
+            let max_sx: int = gui_scrollbar_max_value(0, m[7], m[2])
+            let step_x: int = gui_code_cell_width(form.theme_obj) * 4
+            let next_sx: int = gui_clamp_int(hit.scroll_x - notches * step_x, 0, max_sx)
+            if (next_sx != hit.scroll_x)
+            {
+                hit.scroll_x = next_sx
+                form.dirty = true
+            }
+        }
+        else
+        {
+            let max_sy: int = gui_scrollbar_max_value(0, m[6], m[3])
+            let next_sy: int = gui_clamp_int(hit.scroll_y - notches * m[9] * 3, 0, max_sy)
+            if (next_sy != hit.scroll_y)
+            {
+                hit.scroll_y = next_sy
+                form.dirty = true
+            }
+        }
+    }
+    elif (hit.kind == GuiKind.CUSTOM)
+    {
+        form->push_event(GuiEventKind.MOUSE, hit.id, ev.x - hit.abs_x, ev.y - hit.abs_y, ev.delta, ev.mods, GuiMouseAction.WHEEL)
+    }
+}
+
+func gui_input_key_down(form: GuiForm, ev: GfxEvent)
+{
+    if (form->is_shortcut(ev.key, ev.mods))
+    {
+        form->push_event(GuiEventKind.KEY, form.focused_id, 0, 0, ev.key, ev.mods, 0)
+        return
+    }
+
+    let foc: GuiWidget = form->find_widget(form.focused_id)
+
+    if (ev.key == win32_VK_TAB)
+    {
+        let in_code: bool = foc != null && foc.visible && foc.enabled && foc.kind == GuiKind.CODE
+        let ctrl: bool = (ev.mods & gfx_MOD_CTRL) != 0
+        if (!in_code || ctrl)
+        {
+            let rev: bool = (ev.mods & gfx_MOD_SHIFT) != 0
+            form->move_focus_tab(rev)
+            return
+        }
+    }
+
+    if (foc != null && foc.visible && foc.enabled)
+    {
+        if (foc.kind == GuiKind.BUTTON && (ev.key == win32_VK_SPACE || ev.key == win32_VK_RETURN))
+        {
+            form->push_event(GuiEventKind.CLICK, foc.id, 0, 0, ev.key, ev.mods, 0)
+            return
+        }
+        if (foc.kind == GuiKind.CHECKBOX && (ev.key == win32_VK_SPACE || ev.key == win32_VK_RETURN))
+        {
+            foc.checked = !foc.checked
+            let v: int = 0
+            if (foc.checked) { v = 1 }
+            form.dirty = true
+            form->push_event(GuiEventKind.TOGGLE, foc.id, 0, 0, ev.key, ev.mods, v)
+            return
+        }
+        if (foc.kind == GuiKind.LISTBOX && gui_input_listbox_key(form, foc, ev))
+        {
+            return
+        }
+        if (foc.kind == GuiKind.TREE && gui_input_tree_key(form, foc, ev))
+        {
+            return
+        }
+        if (foc.kind == GuiKind.TABS && gui_input_tabs_key(form, foc, ev))
+        {
+            return
+        }
+        if ((foc.kind == GuiKind.CODE || foc.kind == GuiKind.TEXTBOX) && gui_input_editor_key(form, foc, ev))
+        {
+            return
+        }
+    }
+
+    form->push_event(GuiEventKind.KEY, form.focused_id, 0, 0, ev.key, ev.mods, 0)
+}
+
+func gui_input_char(form: GuiForm, ev: GfxEvent)
+{
+    let foc: GuiWidget = form->find_widget(form.focused_id)
+    if (foc != null && foc.visible && foc.enabled && (foc.kind == GuiKind.CODE || foc.kind == GuiKind.TEXTBOX))
+    {
+        if ((ev.mods & gfx_MOD_CTRL) != 0 && (ev.mods & gfx_MOD_ALT) == 0)
+        {
+            return
+        }
+        if (ev.key >= 32 && ev.key != 127)
+        {
+            let old_ver: int = foc.editor.buf->version()
+            let old_lines: int = foc.editor.buf->line_count()
+            let old_caret: EditPos = foc.editor.caret
+            let edit_ln: int = foc.editor.caret.line
+            if (foc.editor->has_selection())
+            {
+                edit_ln = foc.editor->sel_start().line
+            }
+            if (foc.editor->insert_text(utf8_encode(ev.key)))
+            {
+                gui_input_code_after_cmd(form, foc, old_ver, old_lines, old_caret, edit_ln)
+            }
+        }
+        return
+    }
+    form->push_event(GuiEventKind.CHAR, form.focused_id, 0, 0, ev.key, ev.mods, 0)
+}
+
+func gui_input_dispatch(form: GuiForm, ev: GfxEvent)
+{
+    if (form.layout_dirty)
+    {
+        form->run_layout()
+    }
+
+    if (ev.kind == GfxEventKind.CLOSE)
+    {
+        gui_input_close(form)
+    }
+    elif (ev.kind == GfxEventKind.RESIZE)
+    {
+        gui_input_resize(form, ev)
+    }
+    elif (ev.kind == GfxEventKind.MOUSE_LEAVE)
+    {
+        gui_input_mouse_leave(form, ev)
+    }
+    elif (ev.kind == GfxEventKind.MOUSE_MOVE)
+    {
+        gui_input_mouse_move(form, ev)
+    }
+    elif (ev.kind == GfxEventKind.MOUSE_DOWN)
+    {
+        gui_input_mouse_down(form, ev)
+    }
+    elif (ev.kind == GfxEventKind.MOUSE_UP)
+    {
+        gui_input_mouse_up(form, ev)
+    }
+    elif (ev.kind == GfxEventKind.WHEEL)
+    {
+        gui_input_wheel(form, ev)
+    }
+    elif (ev.kind == GfxEventKind.KEY_DOWN)
+    {
+        gui_input_key_down(form, ev)
+    }
+    elif (ev.kind == GfxEventKind.CHAR)
+    {
+        gui_input_char(form, ev)
+    }
+}

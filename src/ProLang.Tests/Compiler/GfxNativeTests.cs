@@ -1,0 +1,233 @@
+using ProLang.Tests.Infrastructure;
+
+namespace ProLang.Tests.Compiler
+{
+    /// <summary>
+    /// End-to-end native x86-64 tests for the <c>std/edit</c> editor model, the
+    /// <c>std/gfx</c> graphics stack, the <c>std/gui</c> widget kit, and the <c>ide</c>
+    /// package built with the self-hosted Stage-2 <c>prolangc</c> compiler.
+    /// </summary>
+    /// <remarks>
+    /// All packages are compiled from their <c>prolang.json</c> manifests by the real
+    /// Stage-2 compiler. The <c>tests/edit</c>, <c>tests/gfx</c>, and <c>tests/gui</c>
+    /// executables run directly and their complete stdout is asserted; the interactive
+    /// <c>ide</c> executable is verified as a PE32+ binary without launching its window.
+    /// </remarks>
+    public sealed class GfxNativeTests : IClassFixture<PackageBuildTests.CompilerFixture>
+    {
+
+        #region Fields
+
+        private readonly PackageBuildTests.CompilerFixture _fixture;
+
+        #endregion
+
+        #region Constructors
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="GfxNativeTests"/> class.
+        /// </summary>
+        /// <param name="fixture">Shared fixture that builds the Stage-1 and Stage-2 compilers.</param>
+        public GfxNativeTests(PackageBuildTests.CompilerFixture fixture)
+        {
+            ArgumentNullException.ThrowIfNull(fixture);
+            _fixture = fixture;
+        }
+
+        #endregion
+
+        #region Public Methods
+
+        /// <summary>
+        /// Builds the <c>ide</c> package with the Stage-2 compiler and verifies that the
+        /// resulting PE32+ executable imports the exact expected Win32 and OpenGL DLL set.
+        /// </summary>
+        [Fact]
+        public void Build_IdePackage_ProducesPeImportingExpectedLibraries()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("gfx_ide_build");
+            string ideDir = Path.Combine(TestPaths.RepoRoot, "ide");
+            string exePath = scratch.File("ide.exe");
+
+            RunResult build = PackageBuildTests.Run(_fixture.Stage2Exe, ["build", ideDir, "-o", exePath]);
+
+            Assert.True(build.Succeeded, build.Describe() + Environment.NewLine + build.StandardOutput);
+            Assert.True(File.Exists(exePath), $"Expected built executable at {exePath}.");
+
+            string[] imported = PackageBuildTests.ReadImportedLibraries(exePath);
+            Array.Sort(imported, StringComparer.OrdinalIgnoreCase);
+
+            Assert.Equal(
+                (string[])["gdi32.dll", "kernel32.dll", "opengl32.dll", "user32.dll"],
+                imported);
+        }
+
+        /// <summary>
+        /// Builds and runs the <c>tests/edit</c> package with the Stage-2 compiler and asserts
+        /// exit code 0 along with its complete deterministic stdout.
+        /// </summary>
+        [Fact]
+        public void BuildAndRun_EditTestPackage_PassesAllChecks()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("edit_tests_run");
+            string editTestsDir = Path.Combine(TestPaths.RepoRoot, "tests", "edit");
+            string exePath = scratch.File("edit-tests.exe");
+
+            RunResult build = PackageBuildTests.Run(_fixture.Stage2Exe, ["build", editTestsDir, "-o", exePath]);
+
+            Assert.True(build.Succeeded, build.Describe() + Environment.NewLine + build.StandardOutput);
+            Assert.True(File.Exists(exePath), $"Expected built executable at {exePath}.");
+
+            RunResult run = PackageBuildTests.Run(exePath, []);
+
+            Assert.Equal(0, run.ExitCode);
+            Assert.Equal(
+                string.Join(
+                    "\n",
+                    "    39 ok   edit/buffer",
+                    "    17 ok   edit/history",
+                    "    30 ok   edit/syntax",
+                    "    76 ok   edit/editor",
+                    "     6 ok   edit/large",
+                    "",
+                    "passed 168 of 168"),
+                PackageBuildTests.Normalize(run.StandardOutput));
+        }
+
+        /// <summary>
+        /// Builds and runs the <c>tests/gfx</c> package with the Stage-2 compiler and asserts
+        /// exit code 0 along with its complete deterministic stdout.
+        /// </summary>
+        [Fact]
+        public void BuildAndRun_GfxTestPackage_PassesAllChecks()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("gfx_tests_run");
+            string gfxTestsDir = Path.Combine(TestPaths.RepoRoot, "tests", "gfx");
+            string exePath = scratch.File("gfx-tests.exe");
+
+            RunResult build = PackageBuildTests.Run(_fixture.Stage2Exe, ["build", gfxTestsDir, "-o", exePath]);
+
+            Assert.True(build.Succeeded, build.Describe() + Environment.NewLine + build.StandardOutput);
+            Assert.True(File.Exists(exePath), $"Expected built executable at {exePath}.");
+
+            RunResult run = PackageBuildTests.Run(exePath, []);
+
+            Assert.Equal(0, run.ExitCode);
+            Assert.Equal(
+                string.Join(
+                    "\n",
+                    "    17 ok   gfx/f32",
+                    "    19 ok   os/wstr",
+                    "    17 ok   gfx/window",
+                    "    45 ok   gfx/canvas",
+                    "    42 ok   gfx/text",
+                    "    46 ok   gfx/events",
+                    "",
+                    "passed 186 of 186"),
+                PackageBuildTests.Normalize(run.StandardOutput));
+        }
+
+        /// <summary>
+        /// Builds and runs the <c>tests/gui</c> package with the Stage-2 compiler and asserts
+        /// exit code 0 along with its complete deterministic stdout.
+        /// </summary>
+        [Fact]
+        public void BuildAndRun_GuiTestPackage_PassesAllChecks()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("gui_tests_run");
+            string guiTestsDir = Path.Combine(TestPaths.RepoRoot, "tests", "gui");
+            string exePath = scratch.File("gui-tests.exe");
+
+            RunResult build = PackageBuildTests.Run(_fixture.Stage2Exe, ["build", guiTestsDir, "-o", exePath]);
+
+            Assert.True(build.Succeeded, build.Describe() + Environment.NewLine + build.StandardOutput);
+            Assert.True(File.Exists(exePath), $"Expected built executable at {exePath}.");
+
+            RunResult run = PackageBuildTests.Run(exePath, []);
+
+            Assert.Equal(0, run.ExitCode);
+            Assert.Equal(
+                string.Join(
+                    "\n",
+                    "    36 ok   gui/layout",
+                    "    18 ok   gui/routing",
+                    "    11 ok   gui/focus",
+                    "    31 ok   gui/widgets",
+                    "    25 ok   gui/paint",
+                    "     4 ok   os/clipboard",
+                    "    44 ok   gui/code",
+                    "    22 ok   gui/tabs",
+                    "    23 ok   gui/tree",
+                    "    18 ok   os/fs",
+                    "    17 ok   os/process",
+                    "",
+                    "passed 249 of 249"),
+                PackageBuildTests.Normalize(run.StandardOutput));
+        }
+
+        /// <summary>
+        /// Builds and runs the <c>tests/ide</c> package with the Stage-2 compiler and asserts
+        /// exit code 0 along with its complete deterministic stdout.
+        /// </summary>
+        [Fact]
+        public void BuildAndRun_IdeUnitTestPackage_PassesAllChecks()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("ide_tests_run");
+            string ideTestsDir = Path.Combine(TestPaths.RepoRoot, "tests", "ide");
+            string exePath = scratch.File("ide-tests.exe");
+
+            RunResult build = PackageBuildTests.Run(_fixture.Stage2Exe, ["build", ideTestsDir, "-o", exePath]);
+
+            Assert.True(build.Succeeded, build.Describe() + Environment.NewLine + build.StandardOutput);
+            Assert.True(File.Exists(exePath), $"Expected built executable at {exePath}.");
+
+            RunResult run = PackageBuildTests.Run(exePath, [TestPaths.RepoRoot]);
+
+            Assert.Equal(0, run.ExitCode);
+            Assert.Equal(
+                string.Join(
+                    "\n",
+                    "     9 ok   ide/main-detect",
+                    "    29 ok   ide/project",
+                    "    18 ok   ide/diagnostics",
+                    "",
+                    "passed 56 of 56"),
+                PackageBuildTests.Normalize(run.StandardOutput));
+        }
+
+        /// <summary>
+        /// Builds and runs the <c>tests/lsp</c> package with the Stage-2 compiler and asserts
+        /// exit code 0 along with its complete deterministic stdout.
+        /// </summary>
+        [Fact]
+        public void BuildAndRun_LspTestPackage_PassesAllChecks()
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("lsp_tests_run");
+            string lspTestsDir = Path.Combine(TestPaths.RepoRoot, "tests", "lsp");
+            string exePath = scratch.File("lsp-tests.exe");
+
+            RunResult build = PackageBuildTests.Run(_fixture.Stage2Exe, ["build", lspTestsDir, "-o", exePath]);
+
+            Assert.True(build.Succeeded, build.Describe() + Environment.NewLine + build.StandardOutput);
+            Assert.True(File.Exists(exePath), $"Expected built executable at {exePath}.");
+
+            RunResult run = PackageBuildTests.Run(exePath, [TestPaths.RepoRoot]);
+
+            Assert.Equal(0, run.ExitCode);
+            Assert.Equal(
+                string.Join(
+                    "\n",
+                    "    14 ok   lsp/protocol",
+                    "    11 ok   lsp/index",
+                    "    17 ok   lsp/nav",
+                    "    10 ok   lsp/complete",
+                    "     4 ok   lsp/format",
+                    "",
+                    "passed 56 of 56"),
+                PackageBuildTests.Normalize(run.StandardOutput));
+        }
+
+        #endregion
+
+    }
+}

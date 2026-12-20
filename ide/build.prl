@@ -1,0 +1,1010 @@
+/*
+ * ProLang IDE application state, build/run runner, and live `std/lsp` integration (`ide/build`)
+ *
+ * Holds `IdeDoc`, `IdeApp`, multi-file tab management, real `prolangc-native.exe` build/run,
+ * diagnostic & reference navigation, Outline sync, hover/signature-help info bar,
+ * autocomplete popup actions, and single-undo Allman document formatting.
+ */
+
+import "io"
+import "fs"
+import "path"
+import "collections/list"
+import "text/utf8"
+import "os/fs"
+import "os/process"
+import "gfx/window"
+import "edit/buffer"
+import "edit/history"
+import "edit/syntax"
+import "edit/editor"
+import "gui/theme"
+import "gui/widget"
+import "gui/codeview"
+import "gui/form"
+import "lsp/protocol"
+import "lsp/index"
+import "lsp/service"
+import "project.prl"
+import "diagnostics.prl"
+
+class IdeDoc
+{
+    path: string;
+    name: string;
+    editor: EditEditor;
+    syntax: EditSyntax;
+    scroll_x: int;
+    scroll_y: int;
+}
+
+class IdeApp
+{
+    form: GuiForm;
+    win: GfxWindow;
+    project: IdeProject;
+    ws: LspWorkspace;
+    docs: List<IdeDoc>;
+    active_doc: int;
+    tree_paths: List<string>;
+    outline_syms: List<LspSymbol>;
+    diagnostics: List<IdeDiagnostic>;
+    references: List<LspLocation>;
+    completion_items: List<LspCompletionItem>;
+    has_build_diags: bool;
+
+    btn_build: GuiWidget;
+    btn_run: GuiWidget;
+    pkg_lbl: GuiWidget;
+    find_box: GuiWidget;
+    chk_dark: GuiWidget;
+    side_tabs: GuiWidget;
+    tree: GuiWidget;
+    outline_list: GuiWidget;
+    editor_tabs: GuiWidget;
+    code_view: GuiWidget;
+    bottom_tabs: GuiWidget;
+    output_list: GuiWidget;
+    problems_list: GuiWidget;
+    refs_list: GuiWidget;
+    info_lbl: GuiWidget;
+    status_lbl: GuiWidget;
+    last_mod: bool;
+}
+
+func ide_write_text_file(file_path: string, text: string)
+{
+    let n: int = text.length()
+    let bytes: mut [uint8] = slice_alloc<uint8>(n)
+    let i: int = 0
+    while (i < n)
+    {
+        bytes[i] = text.charCode(i) as uint8
+        i = i + 1
+    }
+    writeFileBytes(file_path, bytes)
+}
+
+func ide_ensure_dir_chain(dir_path: string)
+{
+    if (dir_path.length() == 0 || os_fs_is_dir(dir_path))
+    {
+        return
+    }
+    let parent: string = path_dir_of(dir_path)
+    if (parent.length() > 0 && parent != dir_path && !os_fs_is_dir(parent))
+    {
+        ide_ensure_dir_chain(parent)
+    }
+    os_fs_create_dir(dir_path)
+}
+
+func ide_paths_match(a: string, b: string) : bool
+{
+    if (a.length() == 0 || b.length() == 0)
+    {
+        return false
+    }
+    return path_ascii_lower(path_normalize(a)) == path_ascii_lower(path_normalize(b))
+}
+
+func ide_first_line(text: string) : string
+{
+    let i: int = 0
+    while (i < text.length())
+    {
+        if (text.charCode(i) == 10 || text.charCode(i) == 13)
+        {
+            return text.substring(0, i)
+        }
+        i = i + 1
+    }
+    return text
+}
+
+func ide_active_lsp_path(app: IdeApp) : string
+{
+    if (app.active_doc < 0 || app.active_doc >= app.docs->len())
+    {
+        return ""
+    }
+    let doc: IdeDoc = app.docs->get(app.active_doc)
+    if (doc.path.length() > 0)
+    {
+        return doc.path
+    }
+    return path_join(app.project.root_dir, doc.name)
+}
+
+func ide_update_title(app: IdeApp)
+{
+    let name: string = "untitled"
+    let mod: bool = false
+    if (app.active_doc >= 0 && app.active_doc < app.docs->len())
+    {
+        let doc: IdeDoc = app.docs->get(app.active_doc)
+        name = doc.name
+        mod = doc.editor.hist->is_modified()
+    }
+    let star: string = ""
+    if (mod)
+    {
+        star = "*"
+    }
+    let em_dash: string = utf8_encode(0x2014)
+    app.win->set_title(star + name + " " + em_dash + " ProLang IDE")
+    app.last_mod = mod
+}
+
+func ide_format_status(ed: EditEditor, note: string) : string
+{
+    if (ed == null)
+    {
+        return note
+    }
+    let ln: int = ed.caret.line + 1
+    let col: int = ed.buf->column_to_cells(ed.caret.line, ed.caret.col) + 1
+    let base: string = "Ln " + string(ln) + ", Col " + string(col) + "  |  " + ed.buf->line_ending_name() + "  |  UTF-8"
+    if (note.length() > 0)
+    {
+        return base + "  |  " + note
+    }
+    return base
+}
+
+func ide_set_status(app: IdeApp, note: string)
+{
+    app.form->set_text(app.status_lbl, ide_format_status(app.code_view.editor, note))
+}
+
+func ide_diag_lines_contains(lines: List<int>, ln: int) : bool
+{
+    let i: int = 0
+    while (i < lines->len())
+    {
+        if (lines->get(i) == ln)
+        {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func ide_refresh_diag_markers(app: IdeApp)
+{
+    app.code_view.diag_lines->clear()
+    if (app.active_doc < 0 || app.active_doc >= app.docs->len())
+    {
+        return
+    }
+    let doc_path: string = ide_active_lsp_path(app)
+    let i: int = 0
+    while (i < app.diagnostics->len())
+    {
+        let d: IdeDiagnostic = app.diagnostics->get(i)
+        if (d.line > 0 && ide_paths_match(d.file, doc_path))
+        {
+            let ln0: int = d.line - 1
+            if (!ide_diag_lines_contains(app.code_view.diag_lines, ln0))
+            {
+                app.code_view.diag_lines->push(ln0)
+            }
+        }
+        i = i + 1
+    }
+}
+
+func ide_format_diag_row(d: IdeDiagnostic) : string
+{
+    let em_dash: string = utf8_encode(0x2014)
+    let loc: string = path_file_name(d.file)
+    if (loc.length() == 0) { loc = d.file }
+    if (d.line > 0)
+    {
+        loc = loc + ":" + string(d.line)
+        if (d.col > 0)
+        {
+            loc = loc + ":" + string(d.col)
+        }
+    }
+    if (loc.length() > 0)
+    {
+        return "[" + d.severity + "] " + loc + " " + em_dash + " " + d.message
+    }
+    return "[" + d.severity + "] " + d.message
+}
+
+func ide_set_diagnostics(app: IdeApp, diags: List<IdeDiagnostic>, from_build: bool)
+{
+    app.diagnostics = diags
+    app.has_build_diags = from_build
+    app.problems_list.items->clear()
+    app.problems_list.selected_index = 0 - 1
+    app.problems_list.scroll_y = 0
+    let i: int = 0
+    while (i < diags->len())
+    {
+        app.problems_list.items->push(ide_format_diag_row(diags->get(i)))
+        i = i + 1
+    }
+    app.bottom_tabs.items->set(1, "Problems (" + string(diags->len()) + ")")
+    ide_refresh_diag_markers(app)
+}
+
+func ide_refresh_outline(app: IdeApp)
+{
+    app.outline_syms->clear()
+    app.outline_list.items->clear()
+    app.outline_list.selected_index = 0 - 1
+    app.outline_list.scroll_y = 0
+    let fpath: string = ide_active_lsp_path(app)
+    if (fpath.length() == 0 || app.ws == null)
+    {
+        return
+    }
+    let syms: List<LspSymbol> = lsp_document_symbols(app.ws, fpath)
+    let i: int = 0
+    while (i < syms->len())
+    {
+        let sym: LspSymbol = syms->get(i)
+        app.outline_syms->push(sym)
+        let label: string = ""
+        if (sym.kind == LspSymbolKind.METHOD && sym.owner.length() > 0)
+        {
+            label = "  " + sym.owner + "->" + sym.name
+        }
+        elif ((sym.kind == LspSymbolKind.FIELD || sym.kind == LspSymbolKind.ENUM_MEMBER) && sym.owner.length() > 0)
+        {
+            label = "  " + sym.owner + "." + sym.name
+        }
+        else
+        {
+            label = lsp_symbol_kind_name(sym.kind) + " " + sym.name
+        }
+        app.outline_list.items->push(label)
+        i = i + 1
+    }
+}
+
+func ide_refresh_info_bar(app: IdeApp)
+{
+    let fpath: string = ide_active_lsp_path(app)
+    if (fpath.length() == 0 || app.ws == null || app.code_view.editor == null)
+    {
+        app.form->set_text(app.info_lbl, "")
+        return
+    }
+    let caret: EditPos = app.code_view.editor.caret
+    let em_dash: string = utf8_encode(0x2014)
+
+    let sh: LspSignatureHelp = lsp_signature_help(app.ws, fpath, caret.line, caret.col)
+    if (sh.found)
+    {
+        let text: string = sh.label
+        if (sh.param_count > 0)
+        {
+            text = text + "  [arg " + string(sh.active_param + 1) + "/" + string(sh.param_count) + "]"
+        }
+        if (sh.doc.length() > 0)
+        {
+            text = text + "  " + em_dash + "  " + ide_first_line(sh.doc)
+        }
+        app.form->set_text(app.info_lbl, text)
+        return
+    }
+
+    let hv: LspHover = lsp_hover(app.ws, fpath, caret.line, caret.col)
+    if (hv.found)
+    {
+        let text: string = hv.title
+        if (hv.doc.length() > 0)
+        {
+            text = text + "  " + em_dash + "  " + ide_first_line(hv.doc)
+        }
+        app.form->set_text(app.info_lbl, text)
+        return
+    }
+
+    app.form->set_text(app.info_lbl, "")
+}
+
+func ide_sync_lsp_active(app: IdeApp)
+{
+    let fpath: string = ide_active_lsp_path(app)
+    if (fpath.length() == 0 || app.ws == null || app.code_view.editor == null)
+    {
+        return
+    }
+    app.ws->set_open_text(fpath, app.code_view.editor.buf->to_text())
+    ide_refresh_outline(app)
+
+    // Merge live syntax diagnostics when no compiler build diagnostics are active
+    if (!app.has_build_diags)
+    {
+        let doc_idx: LspDocIndex = app.ws->get_doc(fpath)
+        let live: List<IdeDiagnostic> = List<IdeDiagnostic>->new()
+        if (doc_idx != null)
+        {
+            let i: int = 0
+            while (i < doc_idx.diags->len())
+            {
+                let ld: LspDiag = doc_idx.diags->get(i)
+                live->push(IdeDiagnostic {
+                    severity: ld.severity,
+                    file: ld.file,
+                    line: ld.line,
+                    col: ld.col,
+                    message: ld.message
+                })
+                i = i + 1
+            }
+        }
+        ide_set_diagnostics(app, live, false)
+    }
+    ide_refresh_info_bar(app)
+}
+
+func ide_hide_popup(app: IdeApp)
+{
+    if (app.code_view.popup_visible)
+    {
+        app.code_view.popup_visible = false
+        app.code_view.popup_labels->clear()
+        app.code_view.popup_details->clear()
+        app.completion_items->clear()
+        app.form->invalidate()
+    }
+}
+
+func ide_trigger_complete(app: IdeApp)
+{
+    let fpath: string = ide_active_lsp_path(app)
+    if (fpath.length() == 0 || app.ws == null || app.code_view.editor == null)
+    {
+        return
+    }
+    let caret: EditPos = app.code_view.editor.caret
+    let items: List<LspCompletionItem> = lsp_complete(app.ws, fpath, caret.line, caret.col)
+    app.completion_items = items
+    app.code_view.popup_labels->clear()
+    app.code_view.popup_details->clear()
+    let i: int = 0
+    while (i < items->len())
+    {
+        let it: LspCompletionItem = items->get(i)
+        app.code_view.popup_labels->push(it.label)
+        app.code_view.popup_details->push(lsp_symbol_kind_name(it.kind))
+        i = i + 1
+    }
+    app.code_view.popup_selected = 0
+    app.code_view.popup_visible = items->len() > 0
+    app.form->invalidate()
+}
+
+func ide_accept_completion(app: IdeApp, idx: int)
+{
+    if (idx < 0 || idx >= app.completion_items->len() || app.code_view.editor == null)
+    {
+        ide_hide_popup(app)
+        return
+    }
+    let item: LspCompletionItem = app.completion_items->get(idx)
+    let ed: EditEditor = app.code_view.editor
+    let caret: EditPos = ed.caret
+    let line_s: string = ed.buf->line(caret.line)
+    let p_start: int = caret.col
+    while (p_start > 0 && lsp_is_ident_char(line_s.charCode(p_start - 1)))
+    {
+        p_start = p_start - 1
+    }
+    ed.hist->break_coalesce()
+    ed->apply_edit(EditOpKind.REPLACE, edit_pos(caret.line, p_start), caret, item.insert_text, false)
+    if (app.code_view.syntax != null)
+    {
+        app.code_view.syntax->retokenize_from(ed.buf, caret.line)
+    }
+    gui_code_scroll_caret_into_view(app.code_view, app.form->theme(), app.form.code_metrics_buf)
+    ide_hide_popup(app)
+    app.has_build_diags = false
+    ide_sync_lsp_active(app)
+    if (app.active_doc >= 0 && app.active_doc < app.docs->len())
+    {
+        let mod: bool = ed.hist->is_modified()
+        app.editor_tabs->tabs_set_modified(app.active_doc, mod)
+        if (mod != app.last_mod) { ide_update_title(app) }
+    }
+    app.form->invalidate()
+}
+
+func ide_switch_tab(app: IdeApp, index: int)
+{
+    ide_hide_popup(app)
+    if (app.active_doc >= 0 && app.active_doc < app.docs->len())
+    {
+        let prev: IdeDoc = app.docs->get(app.active_doc)
+        prev.scroll_x = app.code_view.scroll_x
+        prev.scroll_y = app.code_view.scroll_y
+    }
+
+    if (index < 0 || index >= app.docs->len())
+    {
+        app.active_doc = 0 - 1
+        app.editor_tabs.selected_index = 0 - 1
+        app.code_view.editor = EditEditor->create("", false)
+        app.code_view.syntax = EditSyntax->new()
+        app.code_view.scroll_x = 0
+        app.code_view.scroll_y = 0
+        app.code_view.diag_lines->clear()
+        app.outline_syms->clear()
+        app.outline_list.items->clear()
+        app.form->set_text(app.info_lbl, "")
+        ide_update_title(app)
+        ide_set_status(app, "No open files")
+        app.form->invalidate()
+        return
+    }
+
+    app.active_doc = index
+    app.editor_tabs.selected_index = index
+    let doc: IdeDoc = app.docs->get(index)
+    app.code_view.editor = doc.editor
+    app.code_view.syntax = doc.syntax
+    app.code_view.scroll_x = doc.scroll_x
+    app.code_view.scroll_y = doc.scroll_y
+    ide_refresh_diag_markers(app)
+    ide_update_title(app)
+    ide_sync_lsp_active(app)
+    ide_set_status(app, doc.name)
+    app.form->invalidate()
+}
+
+func ide_open_buffer(app: IdeApp, file_path: string, display_name: string, text: string) : int
+{
+    if (file_path.length() > 0)
+    {
+        let i: int = 0
+        while (i < app.docs->len())
+        {
+            if (ide_paths_match(app.docs->get(i).path, file_path))
+            {
+                ide_switch_tab(app, i)
+                return i
+            }
+            i = i + 1
+        }
+    }
+
+    let doc: IdeDoc = IdeDoc {
+        path: file_path,
+        name: display_name,
+        editor: EditEditor->create(text, false),
+        syntax: EditSyntax->new(),
+        scroll_x: 0,
+        scroll_y: 0
+    }
+    let idx: int = app.docs->len()
+    app.docs->push(doc)
+    app.editor_tabs->tabs_add(display_name, true)
+    ide_switch_tab(app, idx)
+    return idx
+}
+
+func ide_open_file(app: IdeApp, file_path: string) : bool
+{
+    if (file_path.length() == 0)
+    {
+        return false
+    }
+    let norm: string = path_normalize(file_path)
+    if (!path_is_absolute(norm))
+    {
+        norm = path_join(app.project.root_dir, norm)
+    }
+    if (!os_fs_exists(norm) || os_fs_is_dir(norm))
+    {
+        return false
+    }
+    let name: string = path_file_name(norm)
+    if (name.length() == 0) { name = norm }
+    let text: string = readFile(norm)
+    ide_open_buffer(app, norm, name, text)
+    return true
+}
+
+func ide_close_tab(app: IdeApp, index: int)
+{
+    let n: int = app.docs->len()
+    if (index < 0 || index >= n)
+    {
+        return
+    }
+    let closed_path: string = app.docs->get(index).path
+    if (closed_path.length() > 0 && app.ws != null)
+    {
+        app.ws->close_open_file(closed_path)
+    }
+    let i: int = index
+    while (i + 1 < n)
+    {
+        app.docs->set(i, app.docs->get(i + 1))
+        i = i + 1
+    }
+    app.docs->pop()
+    app.editor_tabs->tabs_remove(index)
+
+    let next_idx: int = app.active_doc
+    if (app.docs->len() == 0)
+    {
+        next_idx = 0 - 1
+    }
+    elif (index < app.active_doc)
+    {
+        next_idx = app.active_doc - 1
+    }
+    elif (next_idx >= app.docs->len())
+    {
+        next_idx = app.docs->len() - 1
+    }
+    app.active_doc = 0 - 1
+    ide_switch_tab(app, next_idx)
+}
+
+func ide_save_doc(app: IdeApp, idx: int) : bool
+{
+    if (idx < 0 || idx >= app.docs->len())
+    {
+        return false
+    }
+    let doc: IdeDoc = app.docs->get(idx)
+    if (doc.path.length() == 0)
+    {
+        return false
+    }
+    ide_write_text_file(doc.path, doc.editor.buf->to_text())
+    doc.editor.hist->mark_saved()
+    app.editor_tabs->tabs_set_modified(idx, false)
+    if (idx == app.active_doc)
+    {
+        ide_update_title(app)
+    }
+    return true
+}
+
+func ide_save_all_modified(app: IdeApp)
+{
+    let i: int = 0
+    while (i < app.docs->len())
+    {
+        let doc: IdeDoc = app.docs->get(i)
+        if (doc.path.length() > 0 && doc.editor.hist->is_modified())
+        {
+            ide_save_doc(app, i)
+        }
+        i = i + 1
+    }
+}
+
+func ide_select_side_tab(app: IdeApp, idx: int)
+{
+    app.side_tabs.selected_index = idx
+    app.form->set_visible(app.tree, idx == 0)
+    app.form->set_visible(app.outline_list, idx == 1)
+    app.form->invalidate_layout()
+}
+
+func ide_select_bottom_tab(app: IdeApp, idx: int)
+{
+    app.bottom_tabs.selected_index = idx
+    app.form->set_visible(app.output_list, idx == 0)
+    app.form->set_visible(app.problems_list, idx == 1)
+    app.form->set_visible(app.refs_list, idx == 2)
+    app.form->invalidate_layout()
+}
+
+func ide_append_output_lines(list: GuiWidget, text: string)
+{
+    if (text.length() == 0)
+    {
+        return
+    }
+    let n: int = text.length()
+    let start: int = 0
+    let i: int = 0
+    while (i <= n)
+    {
+        if (i == n || text.charCode(i) == 10)
+        {
+            let end: int = i
+            if (end > start && text.charCode(end - 1) == 13)
+            {
+                end = end - 1
+            }
+            if (i < n || end > start)
+            {
+                list.items->push(text.substring(start, end))
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+func ide_do_build(app: IdeApp) : bool
+{
+    ide_save_all_modified(app)
+    app.output_list.items->clear()
+    app.output_list.selected_index = 0 - 1
+    app.output_list.scroll_y = 0
+
+    let comp: string = app.project.compiler_path
+    if (comp.length() == 0 || !os_fs_exists(comp))
+    {
+        app.output_list.items->push("error: prolangc-native.exe not found")
+        ide_set_diagnostics(app, List<IdeDiagnostic>->new(), true)
+        ide_select_bottom_tab(app, 0)
+        ide_set_status(app, "Build failed: compiler not found")
+        return false
+    }
+
+    let args: List<string> = List<string>->new()
+    let default_file: string = app.project.entry_path
+    if (app.active_doc >= 0 && app.active_doc < app.docs->len())
+    {
+        let cur_path: string = app.docs->get(app.active_doc).path
+        if (cur_path.length() > 0)
+        {
+            default_file = cur_path
+        }
+    }
+
+    if (app.project.kind == IdePackageKind.EXECUTABLE)
+    {
+        ide_ensure_dir_chain(path_dir_of(app.project.output_path))
+        args->push("build")
+        args->push(app.project.root_dir)
+        args->push("-o")
+        args->push(app.project.output_path)
+    }
+    elif (app.project.kind == IdePackageKind.LIBRARY)
+    {
+        args->push("deps")
+        args->push(app.project.root_dir)
+        default_file = app.project.manifest_path
+    }
+    else
+    {
+        if (default_file.length() == 0)
+        {
+            app.output_list.items->push("error: no file path to compile")
+            ide_select_bottom_tab(app, 0)
+            ide_set_status(app, "Build failed: no file")
+            return false
+        }
+        ide_ensure_dir_chain(path_dir_of(app.project.output_path))
+        args->push("build")
+        args->push(default_file)
+        args->push("--target")
+        args->push("x86_64")
+        let std_dir: string = ide_find_std_dir(app.project.root_dir, os_fs_exe_path())
+        if (std_dir.length() > 0)
+        {
+            args->push("--std")
+            args->push(std_dir)
+        }
+        args->push("-o")
+        args->push(app.project.output_path)
+    }
+
+    app.output_list.items->push("$ " + os_proc_build_cmdline(comp, args))
+    let res: OsProcessResult = os_proc_run(comp, args, app.project.root_dir)
+    if (!res.ok)
+    {
+        app.output_list.items->push(res.error)
+        ide_set_diagnostics(app, List<IdeDiagnostic>->new(), true)
+        ide_select_bottom_tab(app, 0)
+        ide_set_status(app, "Build failed: " + res.error)
+        return false
+    }
+
+    ide_append_output_lines(app.output_list, res.stdout)
+    ide_append_output_lines(app.output_list, res.stderr)
+
+    let combined: string = res.stdout + "\n" + res.stderr
+    let diags: List<IdeDiagnostic> = ide_parse_diagnostics(combined, default_file)
+    ide_set_diagnostics(app, diags, true)
+
+    if (res.exit_code == 0 && app.project.kind == IdePackageKind.LIBRARY)
+    {
+        app.output_list.items->push("Library '" + app.project.name + "' verified (cannot link standalone executable)")
+    }
+    app.output_list.items->push("exit code: " + string(res.exit_code))
+    if (app.output_list.items->len() > 0)
+    {
+        app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
+    }
+
+    if (diags->len() > 0)
+    {
+        ide_select_bottom_tab(app, 1)
+        ide_set_status(app, "Build failed (" + string(diags->len()) + " problem(s))")
+    }
+    else
+    {
+        ide_select_bottom_tab(app, 0)
+        if (res.exit_code == 0)
+        {
+            if (app.project.kind == IdePackageKind.LIBRARY)
+            {
+                ide_set_status(app, "Library '" + app.project.name + "' verified")
+            }
+            else
+            {
+                ide_set_status(app, "Build succeeded")
+            }
+        }
+        else
+        {
+            ide_set_status(app, "Build failed (exit " + string(res.exit_code) + ")")
+        }
+    }
+    app.form->invalidate()
+    return res.exit_code == 0
+}
+
+func ide_do_run(app: IdeApp)
+{
+    if (app.project.kind == IdePackageKind.LIBRARY)
+    {
+        ide_set_status(app, "Library packages cannot be run directly")
+        return
+    }
+    if (!ide_do_build(app))
+    {
+        return
+    }
+    if (!os_fs_exists(app.project.output_path))
+    {
+        app.output_list.items->push("error: built executable missing: " + app.project.output_path)
+        ide_set_status(app, "Run failed: executable missing")
+        app.form->invalidate()
+        return
+    }
+
+    let empty_args: List<string> = List<string>->new()
+    app.output_list.items->push("")
+    app.output_list.items->push("$ " + os_proc_build_cmdline(app.project.output_path, empty_args))
+    let run: OsProcessResult = os_proc_run(app.project.output_path, empty_args, app.project.root_dir)
+    if (!run.ok)
+    {
+        app.output_list.items->push(run.error)
+        ide_set_status(app, "Run failed: " + run.error)
+    }
+    else
+    {
+        ide_append_output_lines(app.output_list, run.stdout)
+        ide_append_output_lines(app.output_list, run.stderr)
+        app.output_list.items->push("exit code: " + string(run.exit_code))
+        ide_set_status(app, "Run finished (exit " + string(run.exit_code) + ")")
+    }
+    ide_select_bottom_tab(app, 0)
+    if (app.output_list.items->len() > 0)
+    {
+        app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
+    }
+    app.form->invalidate()
+}
+
+func ide_jump_to_pos(app: IdeApp, file_path: string, line0: int, col0: int, note: string)
+{
+    if (file_path.length() > 0 && !ide_paths_match(file_path, ide_active_lsp_path(app)))
+    {
+        ide_open_file(app, file_path)
+    }
+    if (app.code_view.editor != null)
+    {
+        let ln: int = line0
+        if (ln < 0) { ln = 0 }
+        let col: int = col0
+        if (col < 0) { col = 0 }
+        app.code_view.editor->move_to(edit_pos(ln, col), false)
+        gui_code_scroll_caret_into_view(app.code_view, app.form->theme(), app.form.code_metrics_buf)
+        app.form->set_focus(app.code_view)
+        ide_refresh_info_bar(app)
+        app.form->invalidate()
+        ide_set_status(app, note)
+    }
+}
+
+func ide_jump_to_diagnostic(app: IdeApp, idx: int)
+{
+    if (idx < 0 || idx >= app.diagnostics->len())
+    {
+        return
+    }
+    let d: IdeDiagnostic = app.diagnostics->get(idx)
+    let ln0: int = 0
+    if (d.line > 0) { ln0 = d.line - 1 }
+    let col0: int = 0
+    if (d.col > 0) { col0 = d.col - 1 }
+    ide_jump_to_pos(app, d.file, ln0, col0, d.message)
+}
+
+func ide_jump_to_outline(app: IdeApp, idx: int)
+{
+    if (idx < 0 || idx >= app.outline_syms->len())
+    {
+        return
+    }
+    let sym: LspSymbol = app.outline_syms->get(idx)
+    ide_jump_to_pos(app, sym.file, sym.line, sym.col, sym.signature)
+}
+
+func ide_jump_to_reference(app: IdeApp, idx: int)
+{
+    if (idx < 0 || idx >= app.references->len())
+    {
+        return
+    }
+    let loc: LspLocation = app.references->get(idx)
+    ide_jump_to_pos(app, loc.file, loc.line, loc.col, path_file_name(loc.file) + ":" + string(loc.line + 1))
+}
+
+func ide_goto_definition(app: IdeApp, line: int, col: int)
+{
+    let fpath: string = ide_active_lsp_path(app)
+    if (fpath.length() == 0 || app.ws == null)
+    {
+        return
+    }
+    let loc: LspLocation = lsp_definition(app.ws, fpath, line, col)
+    if (loc.file.length() == 0)
+    {
+        ide_set_status(app, "No definition found")
+        return
+    }
+    ide_jump_to_pos(app, loc.file, loc.line, loc.col, "Definition: " + path_file_name(loc.file) + ":" + string(loc.line + 1))
+}
+
+func ide_find_references(app: IdeApp)
+{
+    let fpath: string = ide_active_lsp_path(app)
+    if (fpath.length() == 0 || app.ws == null || app.code_view.editor == null)
+    {
+        return
+    }
+    let caret: EditPos = app.code_view.editor.caret
+    let refs: List<LspLocation> = lsp_references(app.ws, fpath, caret.line, caret.col)
+    app.references = refs
+    app.refs_list.items->clear()
+    app.refs_list.selected_index = 0 - 1
+    app.refs_list.scroll_y = 0
+
+    let em_dash: string = utf8_encode(0x2014)
+    let i: int = 0
+    while (i < refs->len())
+    {
+        let loc: LspLocation = refs->get(i)
+        let snippet: string = ""
+        let d: LspDocIndex = app.ws->get_doc(loc.file)
+        if (d != null)
+        {
+            let b: EditBuffer = EditBuffer->from_text(d.source)
+            if (loc.line >= 0 && loc.line < b->line_count())
+            {
+                snippet = lsp_trim_ws(b->line(loc.line))
+            }
+        }
+        let row: string = path_file_name(loc.file) + ":" + string(loc.line + 1) + ":" + string(loc.col + 1)
+        if (snippet.length() > 0)
+        {
+            row = row + " " + em_dash + " " + snippet
+        }
+        app.refs_list.items->push(row)
+        i = i + 1
+    }
+    app.bottom_tabs.items->set(2, "References (" + string(refs->len()) + ")")
+    ide_select_bottom_tab(app, 2)
+    ide_set_status(app, string(refs->len()) + " reference(s)")
+}
+
+func ide_format_strip_trailing_eol(formatted: string, has_trailing_nl: bool) : string
+{
+    if (!has_trailing_nl)
+    {
+        return formatted
+    }
+    let n: int = formatted.length()
+    if (n >= 2 && formatted.charCode(n - 2) == 13 && formatted.charCode(n - 1) == 10)
+    {
+        return formatted.substring(0, n - 2)
+    }
+    if (n >= 1 && formatted.charCode(n - 1) == 10)
+    {
+        return formatted.substring(0, n - 1)
+    }
+    return formatted
+}
+
+func ide_format_active_doc(app: IdeApp)
+{
+    if (app.code_view.editor == null)
+    {
+        return
+    }
+    let ed: EditEditor = app.code_view.editor
+    let old_text: string = ed.buf->to_text()
+    let formatted: string = lsp_format_document(old_text)
+    if (formatted == old_text)
+    {
+        ide_set_status(app, "Already formatted")
+        return
+    }
+    let last_ln: int = ed.buf->line_count() - 1
+    let last_col: int = ed.buf->line(last_ln).length()
+    let old_caret: EditPos = ed.caret
+    let payload: string = ide_format_strip_trailing_eol(formatted, ed.buf->has_trailing_newline())
+    ed.hist->break_coalesce()
+    ed->apply_edit(EditOpKind.REPLACE, edit_pos(0, 0), edit_pos(last_ln, last_col), payload, false)
+    ed->move_to(old_caret, false)
+    if (app.code_view.syntax != null)
+    {
+        app.code_view.syntax->reset()
+    }
+    gui_code_scroll_caret_into_view(app.code_view, app.form->theme(), app.form.code_metrics_buf)
+    if (app.active_doc >= 0 && app.active_doc < app.docs->len())
+    {
+        let mod: bool = ed.hist->is_modified()
+        app.editor_tabs->tabs_set_modified(app.active_doc, mod)
+        if (mod != app.last_mod) { ide_update_title(app) }
+    }
+    app.has_build_diags = false
+    ide_sync_lsp_active(app)
+    ide_set_status(app, "Formatted document")
+    app.form->invalidate()
+}
+
+func ide_do_find_next(app: IdeApp)
+{
+    let needle: string = app.find_box.editor.buf->line(0)
+    if (needle.length() == 0 || app.code_view.editor == null)
+    {
+        return
+    }
+    let start_from: EditPos = app.code_view.editor.buf->next_scalar(app.code_view.editor.caret)
+    let found: EditPos = app.code_view.editor->find_next(needle, start_from, false)
+    if (found.line >= 0)
+    {
+        app.code_view.editor->move_to(found, false)
+        app.code_view.editor->move_to(edit_pos(found.line, found.col + needle.length()), true)
+        gui_code_scroll_caret_into_view(app.code_view, app.form->theme(), app.form.code_metrics_buf)
+        app.form->set_focus(app.code_view)
+        ide_refresh_info_bar(app)
+        app.form->invalidate()
+        ide_set_status(app, "Found '" + needle + "'")
+    }
+    else
+    {
+        ide_set_status(app, "Not found: '" + needle + "'")
+    }
+}

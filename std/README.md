@@ -30,6 +30,28 @@ so an application's own modules and the library's never collide.
 | `pkg/graph` | resolves a package and everything it depends on: `pkg_graph_resolve`, `PkgGraph` — missing packages, name and version mismatches, cycles, conflicting native libraries |
 | `runtime/gc` | **native x86-64 only.** The allocator, conservative garbage collector and scoped regions every `prolangc` executable is built with (`__prl_alloc`, `__prl_region_begin`, …); loaded automatically, importable to call directly |
 | `runtime/string` | **native x86-64 only.** The string runtime behind `==`, `+`, `substring`, `indexOf`, `prolang_hash` and `string(x)` (`__prl_str_eq`, `__prl_str_concat`, `__prl_str_hash`, …); loaded automatically, importable to call directly |
+| `os/win32` | **native x86-64 only.** `kernel32`/`user32`/`gdi32` externs and constants, C-string helpers, and little-endian structure buffer readers/writers (`win32_*`) |
+| `os/clipboard` | **native x86-64 only.** Windows `CF_UNICODETEXT` clipboard read/write helpers (`clipboard_get_text`, `clipboard_set_text`) |
+| `os/fs` | **native x86-64 only.** Wide-string Win32 directory listing, path existence, directory creation, current working directory, and executable path helpers (`os_fs_*`, `OsDirEntry`) |
+| `os/process` | **native x86-64 only.** Exact Windows `CommandLineToArgvW` quoting and deadlock-free stdout/stderr child process runner (`os_proc_*`, `OsProcessResult`) |
+| `gfx/gl11` | **native x86-64 only.** Integer/pointer-only OpenGL 1.1 and WGL bindings exported by `opengl32.dll` (`gl11_*`) |
+| `gfx/f32` | pure-integer IEEE-754 single-precision bit-pattern encoder (`f32_from_ratio`, `f32_from_int`) with round-to-nearest-even |
+| `gfx/window` | **native x86-64 only.** Native Win32 + OpenGL 1.1 window and event stream (`GfxWindow`, `GfxEvent`, `GfxEventKind`, `gfx_scale`) |
+| `gfx/font` | **native x86-64 only.** GDI-rasterised font metrics and glyph bitmaps (`GfxFont`) |
+| `gfx/canvas` | **native x86-64 only.** Batched 2D GPU canvas on OpenGL 1.1 (`GfxCanvas`: `clear`, `fill_rect`, `stroke_rect`, `draw_text`, nested clips, `read_pixel`) |
+| `gui/theme` | **native x86-64 only.** `GuiTheme` colour palette, DPI-scaled metrics, and UI/code fonts (`gui_theme_dark`, `gui_theme_light`) |
+| `gui/widget` | **native x86-64 only.** `GuiWidget`, `GuiKind`, `GuiDock`, `GuiEvent`, WinForms-style docking layout, and scrollbar thumb geometry |
+| `gui/paint` | **native x86-64 only.** Built-in widget rendering (`PANEL`, `LABEL`, `BUTTON`, `CHECKBOX`, `SCROLLBAR`, `LISTBOX`, `SPLITTER`, `CODE`, `TEXTBOX`, `TABS`, `TREE`) over `GfxCanvas` |
+| `gui/input` | **native x86-64 only.** Per-event and per-widget input routing for `GuiForm` |
+| `gui/codeview` | **native x86-64 only.** Syntax-highlighted `CODE` editor widget and proportional `TEXTBOX` widget over `std/edit` |
+| `gui/form` | **native x86-64 only.** `GuiForm` window/canvas host, O(1) id map, shortcuts, focus/capture, idle-blocking `update()`, and custom-paint iterator |
+| `edit/buffer` | pure-ProLang UTF-8 line buffer (`EditBuffer`, `EditPos`, `EditLineEnding`) with CRLF/LF preservation and tab-stop cell layout |
+| `edit/history` | pure-ProLang undo/redo history (`EditHistory`) with single-character typing coalescing and saved-state tracking |
+| `edit/syntax` | pure-ProLang incremental ProLang syntax tokenizer (`EditSyntax`) with multi-line block comments and `"""` raw strings |
+| `edit/editor` | pure-ProLang editor controller (`EditEditor`) with caret, selection, indentation, comments, search, and single-line mode |
+| `lsp/protocol` | pure-ProLang LSP data types, `file:///` URI conversion, and `Content-Length` JSON-RPC framing (`lsp_uri_*`, `lsp_rpc_*`) |
+| `lsp/index` | pure-ProLang workspace and per-file ProLang symbol, scope, doc comment, import, occurrence, and live diagnostic analyzer (`LspWorkspace`, `LspDocIndex`) |
+| `lsp/service` | pure-ProLang language intelligence (`lsp_document_symbols`, `lsp_hover`, `lsp_definition`, `lsp_references`, `lsp_complete`, `lsp_signature_help`, `lsp_format_document`) |
 | `collections` | umbrella module for generic collections (`List<T>`, `Stack<T>`, `Deque<T>`, `HashMap<K, V>`, `HashSet<T>`, `ByteBuffer`, `slice_*` helpers) |
 | `collections/slice` | generic slice helpers (`slice_copy`, `slice_fill`, `slice_reverse`, `slice_equal`, `slice_index_of`, `slice_contains`, `slice_clone`) |
 | `collections/list` | growable generic `List<T>` class backed by `mut [T]` |

@@ -1,0 +1,552 @@
+/*
+ * ProLang IDE — Milestone 5 (workspace, packages, tabs, tree, build/run, diagnostics, std/lsp)
+ *
+ * Usage: `ide.exe [path]`
+ * Opens a package directory, `prolang.json`, or `.prl` file (or the current directory's
+ * `prolang.json` / embedded sample when omitted). Provides Explorer/Outline sidebar tabs,
+ * multi-file closable tabs, syntax-highlighted `CODE` editor with diagnostic markers,
+ * live `std/lsp` hover & signature-help info bar, `F12` / `Ctrl+Click` Go to Definition,
+ * `Shift+F12` Find References, `Ctrl+Space` & `.`/`->` autocomplete popup, `Shift+Alt+F`
+ * Allman formatting, Build (`Ctrl+B`/`F7`), Run (`F5`, disabled for libraries), and Find.
+ *
+ * Known limit: closing the window with unsaved changes cannot prompt yet because
+ * the window class uses the system default procedure (`DefWindowProcW`).
+ */
+
+import "io"
+import "fs"
+import "path"
+import "collections/list"
+import "os/win32"
+import "os/fs"
+import "gfx/window"
+import "edit/buffer"
+import "edit/editor"
+import "gui/theme"
+import "gui/widget"
+import "gui/form"
+import "lsp/protocol"
+import "lsp/index"
+import "project.prl"
+import "diagnostics.prl"
+import "build.prl"
+
+func ide_sample_source() : string
+{
+    return """
+// ProLang IDE — sample buffer
+import "io"
+import "collections/list"
+
+struct Point
+{
+    x: int;
+    y: int;
+}
+
+func ide_sum_points(pts: List<Point>) : int
+{
+    let total: int = 0
+    let i: int = 0
+    while (i < pts->len())
+    {
+        let p: Point = pts->get(i)
+        total = total + p.x + p.y
+        i = i + 1
+    }
+    return total
+}
+
+func main()
+{
+    let pts: List<Point> = List<Point>->new()
+    pts->push(Point { x: 10, y: 20 })
+    pts->push(Point { x: 30, y: 40 })
+    print("sum = " + string(ide_sum_points(pts)))
+}
+"""
+}
+
+func ide_compute_initial_size(req_w: int, req_h: int, out_wh: mut [int])
+{
+    win32_set_process_dpi_awareness_context(win32_dpi_awareness_per_monitor_v2())
+    let work: mut [uint8] = slice_alloc<uint8>(16)
+    if (win32_system_parameters_info(win32_SPI_GETWORKAREA, 0, &mut work[0], 0) == 0)
+    {
+        out_wh[0] = req_w
+        out_wh[1] = req_h
+        return
+    }
+
+    let work_w: int = win32_read_i32(work, 8) - win32_read_i32(work, 0)
+    let work_h: int = win32_read_i32(work, 12) - win32_read_i32(work, 4)
+
+    let dpi: uint32 = win32_get_dpi_for_system()
+    if (dpi == 0) { dpi = 96 }
+    let chrome: mut [uint8] = slice_alloc<uint8>(16)
+    win32_write_i32(chrome, 0, 0)
+    win32_write_i32(chrome, 4, 0)
+    win32_write_i32(chrome, 8, 100)
+    win32_write_i32(chrome, 12, 100)
+    win32_adjust_window_rect_ex_for_dpi(&mut chrome[0], win32_WS_OVERLAPPEDWINDOW, 0, 0, dpi)
+    let frame_w: int = (win32_read_i32(chrome, 8) - win32_read_i32(chrome, 0)) - 100
+    let frame_h: int = (win32_read_i32(chrome, 12) - win32_read_i32(chrome, 4)) - 100
+
+    let max_cw: int = work_w - frame_w - 16
+    let max_ch: int = work_h - frame_h - 16
+    if (max_cw < 320) { max_cw = 320 }
+    if (max_ch < 240) { max_ch = 240 }
+
+    let cw: int = req_w
+    if (cw > max_cw) { cw = max_cw }
+    let ch: int = req_h
+    if (ch > max_ch) { ch = max_ch }
+    out_wh[0] = cw
+    out_wh[1] = ch
+}
+
+func ide_format_pkg_badge(proj: IdeProject) : string
+{
+    let kind_s: string = ide_package_kind_name(proj.kind)
+    if (proj.has_manifest && proj.version.length() > 0)
+    {
+        return proj.name + " " + proj.version + " [" + kind_s + "]"
+    }
+    if (proj.name.length() > 0)
+    {
+        return proj.name + " [" + kind_s + "]"
+    }
+    return "[" + kind_s + "]"
+}
+
+func main(args: [string])
+{
+    let exe_path: string = os_fs_exe_path()
+    let arg_path: string = ""
+    let has_arg: bool = false
+    if (args.len > 0 && args[0].length() > 0)
+    {
+        arg_path = args[0]
+        if (!path_is_absolute(arg_path))
+        {
+            arg_path = path_join(os_fs_current_dir(), arg_path)
+        }
+        else
+        {
+            arg_path = path_normalize(arg_path)
+        }
+        has_arg = true
+    }
+
+    let open_target: string = arg_path
+    let use_sample: bool = false
+    if (!has_arg)
+    {
+        let cwd_m: string = path_join(os_fs_current_dir(), "prolang.json")
+        if (os_fs_exists(cwd_m))
+        {
+            open_target = cwd_m
+        }
+        else
+        {
+            use_sample = true
+        }
+    }
+
+    let proj: IdeProject = ide_project_open(open_target, exe_path)
+    let std_dir: string = ide_find_std_dir(proj.root_dir, exe_path)
+    let ws: LspWorkspace = LspWorkspace->create(proj.root_dir, std_dir, proj.manifest_path)
+
+    let init_wh: mut [int] = slice_alloc<int>(2)
+    ide_compute_initial_size(1200, 760, init_wh)
+
+    let form: GuiForm = GuiForm->create("ProLang IDE", init_wh[0], init_wh[1])
+    if (!form->is_open())
+    {
+        print("failed to create ProLang IDE window: " + form->error())
+        win32_exit_process(1)
+        return
+    }
+
+    let win: GfxWindow = form->window()
+    print("renderer: " + win->renderer())
+    if (win->is_accelerated())
+    {
+        print("accelerated: yes")
+    }
+    else
+    {
+        print("accelerated: no")
+    }
+
+    let dpi: int = win->dpi()
+    let theme: GuiTheme = form->theme()
+    let root: GuiWidget = form->root()
+
+    // Application-level shortcuts delivered before focused widgets consume them.
+    form->register_shortcut(win32_VK_ESCAPE, 0)
+    form->register_shortcut('S', gfx_MOD_CTRL)
+    form->register_shortcut('W', gfx_MOD_CTRL)
+    form->register_shortcut('F', gfx_MOD_CTRL)
+    form->register_shortcut('F', gfx_MOD_SHIFT | gfx_MOD_ALT)
+    form->register_shortcut('B', gfx_MOD_CTRL)
+    form->register_shortcut('K', gfx_MOD_CTRL)
+    form->register_shortcut(win32_VK_SPACE, gfx_MOD_CTRL)
+    form->register_shortcut(win32_VK_F3, 0)
+    form->register_shortcut(win32_VK_F5, 0)
+    form->register_shortcut(win32_VK_F7, 0)
+    form->register_shortcut(win32_VK_F12, 0)
+    form->register_shortcut(win32_VK_F12, gfx_MOD_SHIFT)
+
+    // Top toolbar
+    let toolbar: GuiWidget = form->add_panel(root, GuiDock.TOP)
+    toolbar.h = gfx_scale(40, dpi)
+    toolbar.draw_border = true
+    toolbar->set_padding(gfx_scale(6, dpi))
+
+    let btn_build: GuiWidget = form->add_button(toolbar, "Build", GuiDock.LEFT)
+    btn_build.w = gfx_scale(72, dpi)
+
+    let btn_run: GuiWidget = form->add_button(toolbar, "Run", GuiDock.LEFT)
+    btn_run.w = gfx_scale(72, dpi)
+    if (proj.kind == IdePackageKind.LIBRARY)
+    {
+        form->set_enabled(btn_run, false)
+    }
+
+    let pkg_badge: string = ide_format_pkg_badge(proj)
+    let pkg_lbl: GuiWidget = form->add_label(toolbar, pkg_badge, GuiDock.LEFT)
+    pkg_lbl.bold = true
+    pkg_lbl.w = pkg_lbl->preferred_width(theme) + gfx_scale(12, dpi)
+
+    let find_box: GuiWidget = form->add_textbox(toolbar, "Find (Enter)...", GuiDock.LEFT)
+    find_box.w = gfx_scale(220, dpi)
+
+    let chk_dark: GuiWidget = form->add_checkbox(toolbar, "Dark theme", GuiDock.RIGHT)
+    chk_dark.checked = true
+    chk_dark.w = chk_dark->preferred_width(theme) + gfx_scale(8, dpi)
+
+    // Bottom status bar + live hover/signature-help info bar directly above it
+    let status_bar: GuiWidget = form->add_panel(root, GuiDock.BOTTOM)
+    status_bar.h = gfx_scale(26, dpi)
+    status_bar.draw_border = true
+    let status_lbl: GuiWidget = form->add_label(status_bar, "", GuiDock.FILL)
+
+    let info_bar: GuiWidget = form->add_panel(root, GuiDock.BOTTOM)
+    info_bar.h = theme.control_height
+    info_bar.draw_border = true
+    let info_lbl: GuiWidget = form->add_label(info_bar, "", GuiDock.FILL)
+
+    // Left sidebar: Explorer / Outline tabs + vertical splitter
+    let side_panel: GuiWidget = form->add_panel(root, GuiDock.LEFT)
+    side_panel.w = gfx_scale(240, dpi)
+    side_panel->set_min_size(gfx_scale(140, dpi), 0)
+    side_panel->set_padding(gfx_scale(4, dpi))
+
+    let side_tabs: GuiWidget = form->add_tabs(side_panel, GuiDock.TOP)
+    side_tabs->tabs_add("Explorer", false)
+    side_tabs->tabs_add("Outline", false)
+
+    let tree: GuiWidget = form->add_tree(side_panel, GuiDock.FILL)
+    let tree_paths: List<string> = List<string>->new()
+    ide_project_scan_tree(proj.root_dir, tree.tree_nodes, tree_paths)
+
+    let outline_list: GuiWidget = form->add_listbox(side_panel, GuiDock.FILL)
+    form->set_visible(outline_list, false)
+
+    let side_splitter: GuiWidget = form->add_splitter(root, GuiDock.LEFT)
+
+    // Bottom Output / Problems / References panel + horizontal splitter
+    let bottom_panel: GuiWidget = form->add_panel(root, GuiDock.BOTTOM)
+    bottom_panel.h = gfx_scale(180, dpi)
+    bottom_panel->set_min_size(0, gfx_scale(80, dpi))
+    bottom_panel.draw_border = true
+
+    let bottom_tabs: GuiWidget = form->add_tabs(bottom_panel, GuiDock.TOP)
+    bottom_tabs->tabs_add("Output", false)
+    bottom_tabs->tabs_add("Problems (0)", false)
+    bottom_tabs->tabs_add("References (0)", false)
+
+    let output_list: GuiWidget = form->add_listbox(bottom_panel, GuiDock.FILL)
+    let problems_list: GuiWidget = form->add_listbox(bottom_panel, GuiDock.FILL)
+    let refs_list: GuiWidget = form->add_listbox(bottom_panel, GuiDock.FILL)
+    form->set_visible(problems_list, false)
+    form->set_visible(refs_list, false)
+
+    let bottom_splitter: GuiWidget = form->add_splitter(root, GuiDock.BOTTOM)
+
+    // Center editor area: multi-file tab strip + CODE view
+    let center_panel: GuiWidget = form->add_panel(root, GuiDock.FILL)
+    center_panel.draw_bg = false
+    let editor_tabs: GuiWidget = form->add_tabs(center_panel, GuiDock.TOP)
+    let code_view: GuiWidget = form->add_code(center_panel, "", GuiDock.FILL)
+
+    let app: IdeApp = IdeApp {
+        form: form,
+        win: win,
+        project: proj,
+        ws: ws,
+        docs: List<IdeDoc>->new(),
+        active_doc: 0 - 1,
+        tree_paths: tree_paths,
+        outline_syms: List<LspSymbol>->new(),
+        diagnostics: List<IdeDiagnostic>->new(),
+        references: List<LspLocation>->new(),
+        completion_items: List<LspCompletionItem>->new(),
+        has_build_diags: false,
+        btn_build: btn_build,
+        btn_run: btn_run,
+        pkg_lbl: pkg_lbl,
+        find_box: find_box,
+        chk_dark: chk_dark,
+        side_tabs: side_tabs,
+        tree: tree,
+        outline_list: outline_list,
+        editor_tabs: editor_tabs,
+        code_view: code_view,
+        bottom_tabs: bottom_tabs,
+        output_list: output_list,
+        problems_list: problems_list,
+        refs_list: refs_list,
+        info_lbl: info_lbl,
+        status_lbl: status_lbl,
+        last_mod: false
+    }
+
+    // Open initial document
+    if (use_sample)
+    {
+        ide_open_buffer(app, "", "sample.prl", ide_sample_source())
+    }
+    elif (has_arg && path_has_extension(arg_path, ".prl") && ide_open_file(app, arg_path))
+    {
+        // Opened requested .prl file directly in first tab
+    }
+    elif (proj.entry_path.length() > 0 && ide_open_file(app, proj.entry_path))
+    {
+        // Opened package entry file
+    }
+    elif (proj.manifest_path.length() > 0 && ide_open_file(app, proj.manifest_path))
+    {
+        // Library with no entry -> opened prolang.json
+    }
+    else
+    {
+        ide_open_buffer(app, "", "sample.prl", ide_sample_source())
+    }
+
+    if (proj.graph_errors->len() > 0)
+    {
+        let ge: int = 0
+        while (ge < proj.graph_errors->len())
+        {
+            output_list.items->push("manifest error: " + proj.graph_errors->get(ge))
+            ge = ge + 1
+        }
+    }
+
+    form->set_focus(code_view)
+    form->run_layout()
+    ide_set_status(app, "Ready")
+
+    let running: bool = true
+    while (running && form->is_open())
+    {
+        form->update()
+
+        while (form->has_event())
+        {
+            let ev: GuiEvent = form->take_event()
+            if (ev.kind == GuiEventKind.CLOSE)
+            {
+                running = false
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_ESCAPE)
+            {
+                if (code_view.popup_visible)
+                {
+                    ide_hide_popup(app)
+                }
+                elif (form->focused_id_value() == find_box.id)
+                {
+                    form->set_focus(code_view)
+                }
+                else
+                {
+                    running = false
+                }
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == 'S' && (ev.mods & gfx_MOD_CTRL) != 0)
+            {
+                if (ide_save_doc(app, app.active_doc))
+                {
+                    ide_set_status(app, "Saved " + app.docs->get(app.active_doc).name)
+                }
+                else
+                {
+                    ide_set_status(app, "No file path")
+                }
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == 'W' && (ev.mods & gfx_MOD_CTRL) != 0)
+            {
+                if (app.active_doc >= 0) { ide_close_tab(app, app.active_doc) }
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == 'F' && (ev.mods & gfx_MOD_CTRL) != 0)
+            {
+                form->set_focus(find_box)
+                find_box.editor->select_all()
+                form->invalidate()
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == 'F' && (ev.mods & gfx_MOD_SHIFT) != 0 && (ev.mods & gfx_MOD_ALT) != 0)
+            {
+                ide_format_active_doc(app)
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_F3)
+            {
+                ide_do_find_next(app)
+            }
+            elif (ev.kind == GuiEventKind.KEY && ((ev.key == 'B' && (ev.mods & gfx_MOD_CTRL) != 0) || ev.key == win32_VK_F7))
+            {
+                ide_do_build(app)
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_F5)
+            {
+                if (btn_run.enabled) { ide_do_run(app) }
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_F12 && (ev.mods & gfx_MOD_SHIFT) != 0)
+            {
+                ide_find_references(app)
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_F12)
+            {
+                if (code_view.editor != null)
+                {
+                    ide_goto_definition(app, code_view.editor.caret.line, code_view.editor.caret.col)
+                }
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == 'K' && (ev.mods & gfx_MOD_CTRL) != 0)
+            {
+                ide_refresh_info_bar(app)
+            }
+            elif (ev.kind == GuiEventKind.KEY && ev.key == win32_VK_SPACE && (ev.mods & gfx_MOD_CTRL) != 0)
+            {
+                ide_trigger_complete(app)
+            }
+            elif (ev.kind == GuiEventKind.SUBMIT && ev.widget == find_box.id)
+            {
+                ide_do_find_next(app)
+            }
+            elif (ev.kind == GuiEventKind.SUBMIT && ev.widget == code_view.id)
+            {
+                ide_accept_completion(app, ev.value)
+            }
+            elif (ev.kind == GuiEventKind.ACTIVATE && ev.widget == code_view.id)
+            {
+                ide_goto_definition(app, ev.y, ev.x)
+            }
+            elif (ev.kind == GuiEventKind.CLICK && ev.widget == btn_build.id)
+            {
+                ide_do_build(app)
+            }
+            elif (ev.kind == GuiEventKind.CLICK && ev.widget == btn_run.id)
+            {
+                ide_do_run(app)
+            }
+            elif (ev.kind == GuiEventKind.SELECT && ev.widget == side_tabs.id)
+            {
+                ide_select_side_tab(app, ev.value)
+            }
+            elif (ev.kind == GuiEventKind.SELECT && ev.widget == editor_tabs.id)
+            {
+                ide_switch_tab(app, ev.value)
+            }
+            elif (ev.kind == GuiEventKind.TAB_CLOSE && ev.widget == editor_tabs.id)
+            {
+                ide_close_tab(app, ev.value)
+            }
+            elif (ev.kind == GuiEventKind.SELECT && ev.widget == bottom_tabs.id)
+            {
+                ide_select_bottom_tab(app, ev.value)
+            }
+            elif (ev.kind == GuiEventKind.ACTIVATE && ev.widget == tree.id)
+            {
+                if (ev.value >= 0 && ev.value < app.tree_paths->len())
+                {
+                    if (ide_open_file(app, app.tree_paths->get(ev.value)))
+                    {
+                        form->set_focus(code_view)
+                    }
+                }
+            }
+            elif ((ev.kind == GuiEventKind.SELECT || ev.kind == GuiEventKind.ACTIVATE) && ev.widget == outline_list.id)
+            {
+                ide_jump_to_outline(app, ev.value)
+            }
+            elif ((ev.kind == GuiEventKind.SELECT || ev.kind == GuiEventKind.ACTIVATE) && ev.widget == problems_list.id)
+            {
+                ide_jump_to_diagnostic(app, ev.value)
+            }
+            elif ((ev.kind == GuiEventKind.SELECT || ev.kind == GuiEventKind.ACTIVATE) && ev.widget == refs_list.id)
+            {
+                ide_jump_to_reference(app, ev.value)
+            }
+            elif (ev.kind == GuiEventKind.CHANGE && ev.widget == code_view.id)
+            {
+                if (app.active_doc >= 0 && app.active_doc < app.docs->len())
+                {
+                    let mod: bool = code_view.editor.hist->is_modified()
+                    editor_tabs->tabs_set_modified(app.active_doc, mod)
+                    if (mod != app.last_mod) { ide_update_title(app) }
+                }
+                app.has_build_diags = false
+                ide_sync_lsp_active(app)
+                // Auto-trigger completion after `.` or `->`, or refresh filter if popup already open
+                let ln_s: string = code_view.editor.buf->line(code_view.editor.caret.line)
+                let col: int = code_view.editor.caret.col
+                let trig: bool = (col >= 1 && ln_s.charCode(col - 1) == '.')
+                    || (col >= 2 && ln_s.charCode(col - 2) == '-' && ln_s.charCode(col - 1) == '>')
+                if (trig || code_view.popup_visible)
+                {
+                    ide_trigger_complete(app)
+                }
+                ide_set_status(app, "")
+            }
+            elif (ev.kind == GuiEventKind.CARET && ev.widget == code_view.id)
+            {
+                ide_refresh_info_bar(app)
+                ide_set_status(app, "")
+            }
+            elif (ev.kind == GuiEventKind.TOGGLE && ev.widget == chk_dark.id)
+            {
+                if (ev.value != 0)
+                {
+                    form->set_theme(gui_theme_dark(win->dpi()))
+                    ide_set_status(app, "Theme: Dark")
+                }
+                else
+                {
+                    form->set_theme(gui_theme_light(win->dpi()))
+                    ide_set_status(app, "Theme: Light")
+                }
+            }
+            elif (ev.kind == GuiEventKind.SPLIT && ev.widget == side_splitter.id)
+            {
+                ide_set_status(app, "Sidebar: " + string(ev.value) + "px")
+            }
+            elif (ev.kind == GuiEventKind.SPLIT && ev.widget == bottom_splitter.id)
+            {
+                ide_set_status(app, "Panel: " + string(ev.value) + "px")
+            }
+        }
+
+        if (running && form->begin_paint())
+        {
+            while (form->next_custom())
+            {
+            }
+            form->end_paint()
+        }
+    }
+
+    form->close()
+}

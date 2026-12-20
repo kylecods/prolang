@@ -1,0 +1,295 @@
+/*
+ * ProLang compiler diagnostic parser (`ide/diagnostics`)
+ *
+ * Pure ProLang (zero OS or GUI imports). Parses `prolangc` manifest, parse,
+ * codegen, validate, and assertion output lines into structured `IdeDiagnostic`
+ * records, handling Windows drive paths (`C:/...`, `D:\...`) cleanly.
+ */
+
+import "collections/list"
+import "path"
+
+struct IdeDiagnostic
+{
+    severity: string;
+    file: string;
+    line: int;
+    col: int;
+    message: string;
+}
+
+func ide_diag_starts_with(s: string, prefix: string) : bool
+{
+    let pn: int = prefix.length()
+    if (s.length() < pn)
+    {
+        return false
+    }
+    let i: int = 0
+    while (i < pn)
+    {
+        if (s.charCode(i) != prefix.charCode(i))
+        {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+func ide_diag_find_sub(s: string, needle: string, start: int) : int
+{
+    let sn: int = s.length()
+    let nn: int = needle.length()
+    if (nn == 0 || start < 0 || start + nn > sn)
+    {
+        return 0 - 1
+    }
+    let last: int = sn - nn
+    let i: int = start
+    while (i <= last)
+    {
+        let k: int = 0
+        let ok: bool = true
+        while (k < nn)
+        {
+            if (s.charCode(i + k) != needle.charCode(k))
+            {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if (ok)
+        {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+func ide_diag_parse_uint(s: string, start: int, out_end: mut [int]) : int
+{
+    let n: int = s.length()
+    let i: int = start
+    let val: int = 0
+    let any: bool = false
+    while (i < n)
+    {
+        let ch: int = s.charCode(i)
+        if (ch >= '0' && ch <= '9')
+        {
+            val = val * 10 + (ch - '0')
+            any = true
+            i = i + 1
+        }
+        else
+        {
+            break
+        }
+    }
+    out_end[0] = i
+    if (!any)
+    {
+        return 0
+    }
+    return val
+}
+
+func ide_diag_trim_line(s: string) : string
+{
+    let n: int = s.length()
+    while (n > 0 && (s.charCode(n - 1) == 13 || s.charCode(n - 1) == 10 || s.charCode(n - 1) == 32 || s.charCode(n - 1) == 9))
+    {
+        n = n - 1
+    }
+    let a: int = 0
+    while (a < n && (s.charCode(a) == 32 || s.charCode(a) == 9))
+    {
+        a = a + 1
+    }
+    return s.substring(a, n)
+}
+
+func ide_diag_parse_loc_rest(rest: string, default_file: string) : IdeDiagnostic
+{
+    let end_buf: mut [int] = slice_alloc<int>(1)
+
+    // Case 1: "<file>: line <L>[, column <C>]: <msg>"
+    let line_sep: int = ide_diag_find_sub(rest, ": line ", 0)
+    if (line_sep >= 0)
+    {
+        let raw_file: string = rest.substring(0, line_sep)
+        let file: string = default_file
+        if (raw_file.length() > 0)
+        {
+            file = path_normalize(raw_file)
+        }
+        let pos: int = line_sep + 7
+        let ln: int = ide_diag_parse_uint(rest, pos, end_buf)
+        pos = end_buf[0]
+        let col: int = 0
+        if (ide_diag_find_sub(rest, ", column ", pos) == pos)
+        {
+            pos = pos + 9
+            col = ide_diag_parse_uint(rest, pos, end_buf)
+            pos = end_buf[0]
+        }
+        let msg: string = ""
+        if (ide_diag_find_sub(rest, ": ", pos) == pos)
+        {
+            msg = rest.substring(pos + 2, rest.length())
+        }
+        else
+        {
+            msg = rest.substring(pos, rest.length())
+        }
+        return IdeDiagnostic {
+            severity: "error",
+            file: file,
+            line: ln,
+            col: col,
+            message: msg
+        }
+    }
+
+    // Case 2: "line <L>[, column <C>]: <msg>" (no file prefix -> use default_file)
+    if (ide_diag_starts_with(rest, "line "))
+    {
+        let pos: int = 5
+        let ln: int = ide_diag_parse_uint(rest, pos, end_buf)
+        pos = end_buf[0]
+        let col: int = 0
+        if (ide_diag_find_sub(rest, ", column ", pos) == pos)
+        {
+            pos = pos + 9
+            col = ide_diag_parse_uint(rest, pos, end_buf)
+            pos = end_buf[0]
+        }
+        let msg: string = ""
+        if (ide_diag_find_sub(rest, ": ", pos) == pos)
+        {
+            msg = rest.substring(pos + 2, rest.length())
+        }
+        else
+        {
+            msg = rest.substring(pos, rest.length())
+        }
+        return IdeDiagnostic {
+            severity: "error",
+            file: default_file,
+            line: ln,
+            col: col,
+            message: msg
+        }
+    }
+
+    // Case 3: "<file>: <msg>" (skipping Windows drive colon at index 1)
+    let search_from: int = 0
+    if (rest.length() >= 2 && rest.charCode(1) == ':')
+    {
+        search_from = 2
+    }
+    let sep: int = ide_diag_find_sub(rest, ": ", search_from)
+    if (sep > 0)
+    {
+        let cand_file: string = rest.substring(0, sep)
+        if (path_extension(cand_file).length() > 0)
+        {
+            return IdeDiagnostic {
+                severity: "error",
+                file: path_normalize(cand_file),
+                line: 0,
+                col: 0,
+                message: rest.substring(sep + 2, rest.length())
+            }
+        }
+    }
+
+    return IdeDiagnostic {
+        severity: "error",
+        file: default_file,
+        line: 0,
+        col: 0,
+        message: rest
+    }
+}
+
+func ide_parse_diagnostics(output: string, default_file: string) : List<IdeDiagnostic>
+{
+    let out: List<IdeDiagnostic> = List<IdeDiagnostic>->new()
+    let assertions: List<IdeDiagnostic> = List<IdeDiagnostic>->new()
+
+    let norm_default: string = default_file
+    if (norm_default.length() > 0)
+    {
+        norm_default = path_normalize(norm_default)
+    }
+
+    let n: int = output.length()
+    let line_start: int = 0
+    let i: int = 0
+    while (i <= n)
+    {
+        if (i == n || output.charCode(i) == 10)
+        {
+            let raw: string = output.substring(line_start, i)
+            let line: string = ide_diag_trim_line(raw)
+            if (line.length() > 0)
+            {
+                if (ide_diag_starts_with(line, "manifest error: "))
+                {
+                    out->push(ide_diag_parse_loc_rest(line.substring(16, line.length()), norm_default))
+                }
+                elif (ide_diag_starts_with(line, "parse error: "))
+                {
+                    out->push(ide_diag_parse_loc_rest(line.substring(13, line.length()), norm_default))
+                }
+                elif (ide_diag_starts_with(line, "codegen error: "))
+                {
+                    out->push(IdeDiagnostic {
+                        severity: "error",
+                        file: norm_default,
+                        line: 0,
+                        col: 0,
+                        message: line.substring(15, line.length())
+                    })
+                }
+                elif (ide_diag_starts_with(line, "validate error: "))
+                {
+                    out->push(IdeDiagnostic {
+                        severity: "error",
+                        file: norm_default,
+                        line: 0,
+                        col: 0,
+                        message: line.substring(16, line.length())
+                    })
+                }
+                elif (ide_diag_starts_with(line, "ASSERTION FAILED: "))
+                {
+                    assertions->push(IdeDiagnostic {
+                        severity: "error",
+                        file: norm_default,
+                        line: 0,
+                        col: 0,
+                        message: line.substring(18, line.length())
+                    })
+                }
+            }
+            line_start = i + 1
+        }
+        i = i + 1
+    }
+
+    if (out->len() == 0 && assertions->len() > 0)
+    {
+        let k: int = 0
+        while (k < assertions->len())
+        {
+            out->push(assertions->get(k))
+            k = k + 1
+        }
+    }
+    return out
+}

@@ -1,0 +1,910 @@
+/*
+ * GUI form, widget registry, idle-blocking loop, and custom-paint iterator (`gui/form`)
+ *
+ * Native x86-64 only. `GuiForm` owns the `GfxWindow`, `GfxCanvas`, `GuiTheme`, root
+ * `GuiWidget`, and an O(1) id -> widget map. Input routing lives in `std/gui/input.prl`.
+ */
+
+import "collections/hashmap"
+import "collections/list"
+import "os/win32"
+import "gfx/window"
+import "gfx/canvas"
+import "edit/editor"
+import "edit/syntax"
+import "gui/theme"
+import "gui/widget"
+import "gui/paint"
+import "gui/codeview"
+import "gui/input"
+
+class GuiForm
+{
+    win: GfxWindow;
+    canvas_obj: GfxCanvas;
+    theme_obj: GuiTheme;
+    root_widget: GuiWidget;
+    id_map: HashMap<int, GuiWidget>;
+    next_id: int;
+
+    dirty: bool;
+    layout_dirty: bool;
+    wake_deadline_ms: uint64;
+
+    hovered_id: int;
+    pressed_id: int;
+    captured_id: int;
+    focused_id: int;
+
+    drag_mode: int;
+    drag_start_x: int;
+    drag_start_y: int;
+    drag_start_val: int;
+    drag_target_id: int;
+
+    last_click_widget: int;
+    last_click_row: int;
+    last_click_x: int;
+    last_click_y: int;
+    last_click_count: int;
+    last_click_ms: uint64;
+
+    shortcut_keys: List<int>;
+    shortcut_mods: List<int>;
+
+    events: List<GuiEvent>;
+    event_head: int;
+    raw_events: List<GfxEvent>;
+
+    paint_ops: List<int>;
+    paint_widgets: List<GuiWidget>;
+    paint_idx: int;
+    painting: bool;
+    cur_custom: GuiWidget;
+    geom_buf: mut [int];
+    code_metrics_buf: mut [int];
+    code_toks_buf: List<EditTok>;
+
+    cur_arrow: uint64;
+    cur_ibeam: uint64;
+    cur_size_we: uint64;
+    cur_size_ns: uint64;
+}
+
+imp GuiForm
+{
+    func create_internal(title: string, width: int, height: int, visible: bool) : GuiForm
+    {
+        let win: GfxWindow = GfxWindow->create(title, width, height, visible)
+        let dpi: int = win->dpi()
+        let theme: GuiTheme = gui_theme_dark(dpi)
+        let root: GuiWidget = GuiWidget->create(1, GuiKind.ROOT, GuiDock.FILL)
+        let id_map: HashMap<int, GuiWidget> = HashMap<int, GuiWidget>->new()
+        id_map->set(root.id, root)
+
+        let form: GuiForm = GuiForm {
+            win: win,
+            canvas_obj: GfxCanvas->new(),
+            theme_obj: theme,
+            root_widget: root,
+            id_map: id_map,
+            next_id: 2,
+            dirty: true,
+            layout_dirty: true,
+            wake_deadline_ms: 0,
+            hovered_id: 0,
+            pressed_id: 0,
+            captured_id: 0,
+            focused_id: 0,
+            drag_mode: GuiDragMode.NONE,
+            drag_start_x: 0,
+            drag_start_y: 0,
+            drag_start_val: 0,
+            drag_target_id: 0,
+            last_click_widget: 0,
+            last_click_row: 0 - 1,
+            last_click_x: 0,
+            last_click_y: 0,
+            last_click_count: 0,
+            last_click_ms: 0,
+            shortcut_keys: List<int>->new(),
+            shortcut_mods: List<int>->new(),
+            events: List<GuiEvent>->new(),
+            event_head: 0,
+            raw_events: List<GfxEvent>->new(),
+            paint_ops: List<int>->new(),
+            paint_widgets: List<GuiWidget>->new(),
+            paint_idx: 0,
+            painting: false,
+            cur_custom: root,
+            geom_buf: slice_alloc<int>(2),
+            code_metrics_buf: slice_alloc<int>(10),
+            code_toks_buf: List<EditTok>->new(),
+            cur_arrow: win32_load_cursor(0, win32_IDC_ARROW),
+            cur_ibeam: win32_load_cursor(0, win32_IDC_IBEAM),
+            cur_size_we: win32_load_cursor(0, win32_IDC_SIZEWE),
+            cur_size_ns: win32_load_cursor(0, win32_IDC_SIZENS)
+        }
+        form->run_layout()
+        return form
+    }
+
+    func create(title: string, width: int, height: int) : GuiForm
+    {
+        return GuiForm->create_internal(title, width, height, true)
+    }
+
+    func create_hidden(title: string, width: int, height: int) : GuiForm
+    {
+        return GuiForm->create_internal(title, width, height, false)
+    }
+
+    func is_open(self: GuiForm) : bool
+    {
+        return self.win->is_open()
+    }
+
+    func error(self: GuiForm) : string
+    {
+        return self.win->error()
+    }
+
+    func window(self: GuiForm) : GfxWindow
+    {
+        return self.win
+    }
+
+    func canvas(self: GuiForm) : GfxCanvas
+    {
+        return self.canvas_obj
+    }
+
+    func theme(self: GuiForm) : GuiTheme
+    {
+        return self.theme_obj
+    }
+
+    func root(self: GuiForm) : GuiWidget
+    {
+        return self.root_widget
+    }
+
+    func find_widget(self: GuiForm, id: int) : GuiWidget
+    {
+        if (id == 0)
+        {
+            return null
+        }
+        return self.id_map->get_or(id, null)
+    }
+
+    func focused_id_value(self: GuiForm) : int
+    {
+        return self.focused_id
+    }
+
+    func hovered_id_value(self: GuiForm) : int
+    {
+        return self.hovered_id
+    }
+
+    func pressed_id_value(self: GuiForm) : int
+    {
+        return self.pressed_id
+    }
+
+    func set_theme(self: GuiForm, new_theme: GuiTheme)
+    {
+        self.theme_obj->destroy()
+        self.theme_obj = new_theme
+        self.layout_dirty = true
+        self.dirty = true
+    }
+
+    func invalidate(self: GuiForm)
+    {
+        self.dirty = true
+    }
+
+    func invalidate_layout(self: GuiForm)
+    {
+        self.layout_dirty = true
+        self.dirty = true
+    }
+
+    func wake_in(self: GuiForm, ms: int)
+    {
+        let delay: uint64 = 0
+        if (ms > 0)
+        {
+            delay = ms as uint64
+        }
+        let target: uint64 = win32_get_tick_count64() + delay
+        if (self.wake_deadline_ms == 0 || target < self.wake_deadline_ms)
+        {
+            self.wake_deadline_ms = target
+        }
+    }
+
+    func alloc_widget(self: GuiForm, parent: GuiWidget, kind: int, dock: int) : GuiWidget
+    {
+        let id: int = self.next_id
+        self.next_id = self.next_id + 1
+        let w: GuiWidget = GuiWidget->create(id, kind, dock)
+        parent->add(w)
+        self.id_map->set(w.id, w)
+        self.layout_dirty = true
+        self.dirty = true
+        return w
+    }
+
+    func unregister_subtree(self: GuiForm, w: GuiWidget)
+    {
+        self.id_map->remove(w.id)
+        let i: int = 0
+        while (i < w.children->len())
+        {
+            self->unregister_subtree(w.children->get(i))
+            i = i + 1
+        }
+    }
+
+    func remove_widget(self: GuiForm, w: GuiWidget) : bool
+    {
+        let parent: GuiWidget = self->find_widget(w.parent_id)
+        if (parent == null)
+        {
+            return false
+        }
+        if (!parent->remove(w))
+        {
+            return false
+        }
+        self->unregister_subtree(w)
+        if (self.focused_id == w.id) { self.focused_id = 0 }
+        if (self.hovered_id == w.id) { self.hovered_id = 0 }
+        if (self.pressed_id == w.id) { self.pressed_id = 0 }
+        if (self.captured_id == w.id) { self.captured_id = 0 }
+        self.layout_dirty = true
+        self.dirty = true
+        return true
+    }
+
+    func add_panel(self: GuiForm, parent: GuiWidget, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.PANEL, dock)
+        w.draw_bg = true
+        w.draw_border = false
+        return w
+    }
+
+    func add_label(self: GuiForm, parent: GuiWidget, text: string, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.LABEL, dock)
+        w.text = text
+        w.h = w->preferred_height(self.theme_obj)
+        w.w = w->preferred_width(self.theme_obj)
+        return w
+    }
+
+    func add_button(self: GuiForm, parent: GuiWidget, text: string, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.BUTTON, dock)
+        w.text = text
+        w.h = w->preferred_height(self.theme_obj)
+        w.w = w->preferred_width(self.theme_obj)
+        return w
+    }
+
+    func add_checkbox(self: GuiForm, parent: GuiWidget, text: string, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.CHECKBOX, dock)
+        w.text = text
+        w.h = w->preferred_height(self.theme_obj)
+        w.w = w->preferred_width(self.theme_obj)
+        return w
+    }
+
+    func add_scrollbar(self: GuiForm, parent: GuiWidget, horizontal: bool, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.SCROLLBAR, dock)
+        w.horizontal = horizontal
+        if (horizontal)
+        {
+            w.h = self.theme_obj.scrollbar_thickness
+        }
+        else
+        {
+            w.w = self.theme_obj.scrollbar_thickness
+        }
+        return w
+    }
+
+    func add_listbox(self: GuiForm, parent: GuiWidget, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.LISTBOX, dock)
+        w.draw_border = true
+        return w
+    }
+
+    func add_splitter(self: GuiForm, parent: GuiWidget, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.SPLITTER, dock)
+        w.horizontal = dock == GuiDock.TOP || dock == GuiDock.BOTTOM
+        if (w.horizontal)
+        {
+            w.h = self.theme_obj.splitter_thickness
+        }
+        else
+        {
+            w.w = self.theme_obj.splitter_thickness
+        }
+        return w
+    }
+
+    func add_custom(self: GuiForm, parent: GuiWidget, dock: int) : GuiWidget
+    {
+        return self->alloc_widget(parent, GuiKind.CUSTOM, dock)
+    }
+
+    func add_code(self: GuiForm, parent: GuiWidget, text: string, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.CODE, dock)
+        w.editor = EditEditor->create(text, false)
+        w.syntax = EditSyntax->new()
+        w.draw_border = true
+        return w
+    }
+
+    func add_textbox(self: GuiForm, parent: GuiWidget, placeholder: string, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.TEXTBOX, dock)
+        w.editor = EditEditor->create("", true)
+        w.placeholder = placeholder
+        w.draw_border = true
+        w.h = w->preferred_height(self.theme_obj)
+        w.w = gfx_scale(180, self.theme_obj.dpi)
+        return w
+    }
+
+    func add_tabs(self: GuiForm, parent: GuiWidget, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.TABS, dock)
+        w.h = w->preferred_height(self.theme_obj)
+        return w
+    }
+
+    func add_tree(self: GuiForm, parent: GuiWidget, dock: int) : GuiWidget
+    {
+        let w: GuiWidget = self->alloc_widget(parent, GuiKind.TREE, dock)
+        w.draw_border = true
+        return w
+    }
+
+    // Registers an application-level shortcut delivered as `GuiEventKind.KEY` BEFORE the
+    // focused widget can consume it.
+    func register_shortcut(self: GuiForm, key: int, mods: int)
+    {
+        self.shortcut_keys->push(key)
+        self.shortcut_mods->push(mods)
+    }
+
+    func is_shortcut(self: GuiForm, key: int, mods: int) : bool
+    {
+        let i: int = 0
+        while (i < self.shortcut_keys->len())
+        {
+            if (self.shortcut_keys->get(i) == key && self.shortcut_mods->get(i) == mods)
+            {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    func set_text(self: GuiForm, w: GuiWidget, text: string)
+    {
+        if (w.text != text)
+        {
+            w.text = text
+            self.dirty = true
+        }
+    }
+
+    func set_checked(self: GuiForm, w: GuiWidget, checked: bool)
+    {
+        if (w.checked != checked)
+        {
+            w.checked = checked
+            self.dirty = true
+        }
+    }
+
+    func set_visible(self: GuiForm, w: GuiWidget, visible: bool)
+    {
+        if (w.visible != visible)
+        {
+            w.visible = visible
+            if (!visible && self.focused_id == w.id)
+            {
+                self.focused_id = 0
+            }
+            self.layout_dirty = true
+            self.dirty = true
+        }
+    }
+
+    func set_enabled(self: GuiForm, w: GuiWidget, enabled: bool)
+    {
+        if (w.enabled != enabled)
+        {
+            w.enabled = enabled
+            if (!enabled && self.focused_id == w.id)
+            {
+                self.focused_id = 0
+            }
+            self.dirty = true
+        }
+    }
+
+    func apply_focus(self: GuiForm, new_id: int)
+    {
+        if (self.focused_id == new_id)
+        {
+            return
+        }
+        self.focused_id = new_id
+        let foc: GuiWidget = self->find_widget(new_id)
+        if (foc != null && (foc.kind == GuiKind.CODE || foc.kind == GuiKind.TEXTBOX))
+        {
+            foc.caret_visible = true
+            foc.caret_blink_ms = win32_get_tick_count64()
+            self->wake_in(530)
+        }
+        self.dirty = true
+    }
+
+    func set_focus(self: GuiForm, w: GuiWidget)
+    {
+        if (gui_is_focusable(w))
+        {
+            self->apply_focus(w.id)
+        }
+    }
+
+    func set_scroll(self: GuiForm, sb: GuiWidget, val: int)
+    {
+        let max_v: int = gui_scrollbar_max_value(sb.min_val, sb.max_val, sb.page_size)
+        let clamped: int = gui_clamp_int(val, sb.min_val, max_v)
+        if (sb.value != clamped)
+        {
+            sb.value = clamped
+            self.dirty = true
+        }
+    }
+
+    func set_scroll_range(self: GuiForm, sb: GuiWidget, min_val: int, max_val: int, page_size: int)
+    {
+        sb.min_val = min_val
+        sb.max_val = max_val
+        sb.page_size = page_size
+        let max_v: int = gui_scrollbar_max_value(min_val, max_val, page_size)
+        sb.value = gui_clamp_int(sb.value, min_val, max_v)
+        self.dirty = true
+    }
+
+    func listbox_ensure_visible(self: GuiForm, lb: GuiWidget, idx: int)
+    {
+        if (idx < 0 || idx >= lb.items->len())
+        {
+            return
+        }
+        let rh: int = self.theme_obj.row_height
+        let inner_h: int = lb.abs_h - self.theme_obj.border_width * 2
+        if (inner_h <= 0)
+        {
+            return
+        }
+        let row_top: int = idx * rh
+        let row_bot: int = row_top + rh
+        if (row_top < lb.scroll_y)
+        {
+            lb.scroll_y = row_top
+        }
+        elif (row_bot > lb.scroll_y + inner_h)
+        {
+            lb.scroll_y = row_bot - inner_h
+        }
+        let max_s: int = gui_listbox_max_scroll(lb, self.theme_obj)
+        lb.scroll_y = gui_clamp_int(lb.scroll_y, 0, max_s)
+    }
+
+    func tree_ensure_visible(self: GuiForm, tree: GuiWidget, node_idx: int)
+    {
+        let row: int = gui_tree_visible_row(tree.tree_nodes, node_idx)
+        if (row < 0)
+        {
+            return
+        }
+        let rh: int = self.theme_obj.row_height
+        let inner_h: int = tree.abs_h - self.theme_obj.border_width * 2
+        if (inner_h <= 0)
+        {
+            return
+        }
+        let row_top: int = row * rh
+        let row_bot: int = row_top + rh
+        if (row_top < tree.scroll_y)
+        {
+            tree.scroll_y = row_top
+        }
+        elif (row_bot > tree.scroll_y + inner_h)
+        {
+            tree.scroll_y = row_bot - inner_h
+        }
+        let max_s: int = gui_tree_max_scroll(tree, self.theme_obj)
+        tree.scroll_y = gui_clamp_int(tree.scroll_y, 0, max_s)
+    }
+
+    func push_event(self: GuiForm, kind: int, widget_id: int, x: int, y: int, key: int, mods: int, value: int)
+    {
+        self.events->push(GuiEvent {
+            kind: kind,
+            widget: widget_id,
+            x: x,
+            y: y,
+            key: key,
+            mods: mods,
+            value: value
+        })
+    }
+
+    func has_event(self: GuiForm) : bool
+    {
+        return self.event_head < self.events->len()
+    }
+
+    func take_event(self: GuiForm) : GuiEvent
+    {
+        let ev: GuiEvent = self.events->get(self.event_head)
+        self.event_head = self.event_head + 1
+        if (self.event_head >= self.events->len())
+        {
+            self.events->clear()
+            self.event_head = 0
+        }
+        return ev
+    }
+
+    func run_layout(self: GuiForm)
+    {
+        gui_layout_widget(self.root_widget, 0, 0, self.win->client_width(), self.win->client_height())
+        self.layout_dirty = false
+    }
+
+    func hit_test_node(self: GuiForm, w: GuiWidget, px: int, py: int) : GuiWidget
+    {
+        if (!w.visible || !gui_point_in_widget(w, px, py))
+        {
+            return null
+        }
+        let i: int = w.children->len() - 1
+        while (i >= 0)
+        {
+            let child: GuiWidget = w.children->get(i)
+            let hit: GuiWidget = self->hit_test_node(child, px, py)
+            if (hit != null)
+            {
+                return hit
+            }
+            i = i - 1
+        }
+        return w
+    }
+
+    func collect_focusable(self: GuiForm, w: GuiWidget, out: List<GuiWidget>)
+    {
+        if (!w.visible)
+        {
+            return
+        }
+        if (gui_is_focusable(w))
+        {
+            out->push(w)
+        }
+        let i: int = 0
+        while (i < w.children->len())
+        {
+            self->collect_focusable(w.children->get(i), out)
+            i = i + 1
+        }
+    }
+
+    func move_focus_tab(self: GuiForm, reverse: bool)
+    {
+        let list: List<GuiWidget> = List<GuiWidget>->new()
+        self->collect_focusable(self.root_widget, list)
+        let n: int = list->len()
+        if (n == 0)
+        {
+            return
+        }
+
+        let cur_idx: int = 0 - 1
+        let i: int = 0
+        while (i < n)
+        {
+            let item: GuiWidget = list->get(i)
+            if (item.id == self.focused_id)
+            {
+                cur_idx = i
+                break
+            }
+            i = i + 1
+        }
+
+        let next_idx: int = 0
+        if (cur_idx < 0)
+        {
+            if (reverse)
+            {
+                next_idx = n - 1
+            }
+        }
+        elif (reverse)
+        {
+            next_idx = cur_idx - 1
+            if (next_idx < 0) { next_idx = n - 1 }
+        }
+        else
+        {
+            next_idx = cur_idx + 1
+            if (next_idx >= n) { next_idx = 0 }
+        }
+
+        let target: GuiWidget = list->get(next_idx)
+        self->apply_focus(target.id)
+    }
+
+    func find_splitter_target(self: GuiForm, splitter: GuiWidget) : GuiWidget
+    {
+        let parent: GuiWidget = self->find_widget(splitter.parent_id)
+        if (parent == null)
+        {
+            return null
+        }
+        let i: int = 0
+        let prev_vis: GuiWidget = null
+        while (i < parent.children->len())
+        {
+            let cur: GuiWidget = parent.children->get(i)
+            if (cur.id == splitter.id)
+            {
+                return prev_vis
+            }
+            if (cur.visible && cur.dock != GuiDock.NONE)
+            {
+                prev_vis = cur
+            }
+            i = i + 1
+        }
+        return null
+    }
+
+    func update_cursor_for(self: GuiForm, w: GuiWidget)
+    {
+        if (w != null && w.enabled)
+        {
+            if (w.kind == GuiKind.SPLITTER)
+            {
+                if (w.horizontal)
+                {
+                    win32_set_cursor(self.cur_size_ns)
+                }
+                else
+                {
+                    win32_set_cursor(self.cur_size_we)
+                }
+                return
+            }
+            if (w.kind == GuiKind.CODE || w.kind == GuiKind.TEXTBOX)
+            {
+                win32_set_cursor(self.cur_ibeam)
+                return
+            }
+        }
+        win32_set_cursor(self.cur_arrow)
+    }
+
+    func inject(self: GuiForm, ev: GfxEvent)
+    {
+        gui_input_dispatch(self, ev)
+    }
+
+    func update_no_wait(self: GuiForm)
+    {
+        self.raw_events->clear()
+        self.win->poll(self.raw_events)
+        let i: int = 0
+        while (i < self.raw_events->len())
+        {
+            self->inject(self.raw_events->get(i))
+            i = i + 1
+        }
+        if (self.layout_dirty)
+        {
+            self->run_layout()
+        }
+    }
+
+    func update(self: GuiForm)
+    {
+        if (!self.dirty && !self.layout_dirty && !self->has_event() && self.win->is_open())
+        {
+            let timeout: uint32 = win32_INFINITE
+            if (self.wake_deadline_ms != 0)
+            {
+                let now: uint64 = win32_get_tick_count64()
+                if (now >= self.wake_deadline_ms)
+                {
+                    timeout = 0
+                }
+                else
+                {
+                    let rem: uint64 = self.wake_deadline_ms - now
+                    if (rem > 0xFFFFFFFE)
+                    {
+                        timeout = 0xFFFFFFFE
+                    }
+                    else
+                    {
+                        timeout = rem as uint32
+                    }
+                }
+            }
+            win32_msg_wait_for_multiple_objects(0, 0 as *uint64, 0, timeout, win32_QS_ALLINPUT)
+            if (self.wake_deadline_ms != 0 && win32_get_tick_count64() >= self.wake_deadline_ms)
+            {
+                self.wake_deadline_ms = 0
+                let foc: GuiWidget = self->find_widget(self.focused_id)
+                if (foc != null && (foc.kind == GuiKind.CODE || foc.kind == GuiKind.TEXTBOX))
+                {
+                    foc.caret_visible = !foc.caret_visible
+                    foc.caret_blink_ms = win32_get_tick_count64()
+                    self->wake_in(530)
+                    self.dirty = true
+                }
+            }
+        }
+        self->update_no_wait()
+    }
+
+    func build_paint_plan(self: GuiForm, w: GuiWidget)
+    {
+        if (!w.visible)
+        {
+            return
+        }
+
+        if (w.kind == GuiKind.CUSTOM)
+        {
+            self.paint_ops->push(GuiPaintOp.PUSH_CLIP)
+            self.paint_widgets->push(w)
+            self.paint_ops->push(GuiPaintOp.CUSTOM)
+            self.paint_widgets->push(w)
+            self.paint_ops->push(GuiPaintOp.POP_CLIP)
+            self.paint_widgets->push(w)
+            return
+        }
+
+        self.paint_ops->push(GuiPaintOp.PAINT)
+        self.paint_widgets->push(w)
+
+        if (w.children->len() > 0)
+        {
+            self.paint_ops->push(GuiPaintOp.PUSH_CLIP)
+            self.paint_widgets->push(w)
+            let i: int = 0
+            while (i < w.children->len())
+            {
+                self->build_paint_plan(w.children->get(i))
+                i = i + 1
+            }
+            self.paint_ops->push(GuiPaintOp.POP_CLIP)
+            self.paint_widgets->push(w)
+        }
+    }
+
+    func step_paint_ops(self: GuiForm, stop_at_custom: bool) : bool
+    {
+        while (self.paint_idx < self.paint_ops->len())
+        {
+            let op: int = self.paint_ops->get(self.paint_idx)
+            let w: GuiWidget = self.paint_widgets->get(self.paint_idx)
+            self.paint_idx = self.paint_idx + 1
+
+            if (op == GuiPaintOp.PAINT)
+            {
+                gui_paint_widget(self.canvas_obj, self.theme_obj, w, self.hovered_id, self.pressed_id, self.focused_id, self.geom_buf, self.code_metrics_buf, self.code_toks_buf)
+            }
+            elif (op == GuiPaintOp.PUSH_CLIP)
+            {
+                self.canvas_obj->push_clip(w.abs_x, w.abs_y, w.abs_w, w.abs_h)
+            }
+            elif (op == GuiPaintOp.POP_CLIP)
+            {
+                self.canvas_obj->pop_clip()
+            }
+            elif (op == GuiPaintOp.CUSTOM && stop_at_custom)
+            {
+                self.cur_custom = w
+                return true
+            }
+        }
+        return false
+    }
+
+    func begin_paint(self: GuiForm) : bool
+    {
+        if (!self.dirty || !self.win->is_open())
+        {
+            return false
+        }
+        if (self.layout_dirty)
+        {
+            self->run_layout()
+        }
+
+        self.paint_ops->clear()
+        self.paint_widgets->clear()
+        self->build_paint_plan(self.root_widget)
+        self.paint_idx = 0
+        self.painting = true
+        self.dirty = false
+
+        self.canvas_obj->begin(self.win->client_width(), self.win->client_height())
+        return true
+    }
+
+    func next_custom(self: GuiForm) : bool
+    {
+        if (!self.painting)
+        {
+            return false
+        }
+        return self->step_paint_ops(true)
+    }
+
+    func custom_widget(self: GuiForm) : GuiWidget
+    {
+        return self.cur_custom
+    }
+
+    func flush_paint(self: GuiForm)
+    {
+        if (!self.painting)
+        {
+            return
+        }
+        self->step_paint_ops(false)
+        self.canvas_obj->end()
+    }
+
+    func end_paint(self: GuiForm)
+    {
+        if (!self.painting)
+        {
+            return
+        }
+        self->flush_paint()
+        self.win->present()
+        self.painting = false
+    }
+
+    func close(self: GuiForm)
+    {
+        self.theme_obj->destroy()
+        self.win->close()
+    }
+}

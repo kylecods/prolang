@@ -1,0 +1,320 @@
+/*
+ * Pure-ProLang Language Server Protocol data types, URI conversion, and JSON-RPC framing (`lsp/protocol`)
+ *
+ * Pure ProLang (zero Win32, zero OpenGL). Provides LSP position/location/symbol/hover/
+ * completion/signature-help/diagnostic types, file:// URI encoding/decoding, and
+ * Content-Length framed JSON-RPC message encoding and incremental stream decoding.
+ */
+
+import "path"
+import "text/builder"
+import "text/utf8"
+
+struct LspPos
+{
+    line: int;
+    col: int;
+}
+
+struct LspRange
+{
+    start: LspPos;
+    end: LspPos;
+}
+
+struct LspLocation
+{
+    file: string;
+    line: int;
+    col: int;
+    end_col: int;
+}
+
+enum LspSymbolKind
+{
+    FUNC = 1,
+    METHOD = 2,
+    STRUCT = 3,
+    CLASS = 4,
+    ENUM = 5,
+    ENUM_MEMBER = 6,
+    FIELD = 7,
+    GLOBAL = 8,
+    PARAM = 9,
+    LOCAL = 10,
+    IMPORT = 11
+}
+
+class LspSymbol
+{
+    name: string;
+    kind: int;
+    owner: string;
+    type_name: string;
+    signature: string;
+    doc: string;
+    file: string;
+    line: int;
+    col: int;
+    end_col: int;
+    scope_start_line: int;
+    scope_end_line: int;
+}
+
+struct LspOccurrence
+{
+    file: string;
+    line: int;
+    col: int;
+    end_col: int;
+    name: string;
+    owner: string;
+    is_def: bool;
+}
+
+class LspHover
+{
+    found: bool;
+    title: string;
+    doc: string;
+    file: string;
+    line: int;
+}
+
+struct LspCompletionItem
+{
+    label: string;
+    kind: int;
+    detail: string;
+    doc: string;
+    insert_text: string;
+}
+
+class LspSignatureHelp
+{
+    found: bool;
+    label: string;
+    doc: string;
+    active_param: int;
+    param_count: int;
+}
+
+struct LspDiag
+{
+    file: string;
+    line: int;
+    col: int;
+    message: string;
+    severity: string;
+}
+
+func lsp_symbol_kind_name(kind: int) : string
+{
+    if (kind == LspSymbolKind.FUNC) { return "func" }
+    if (kind == LspSymbolKind.METHOD) { return "method" }
+    if (kind == LspSymbolKind.STRUCT) { return "struct" }
+    if (kind == LspSymbolKind.CLASS) { return "class" }
+    if (kind == LspSymbolKind.ENUM) { return "enum" }
+    if (kind == LspSymbolKind.ENUM_MEMBER) { return "member" }
+    if (kind == LspSymbolKind.FIELD) { return "field" }
+    if (kind == LspSymbolKind.GLOBAL) { return "global" }
+    if (kind == LspSymbolKind.PARAM) { return "param" }
+    if (kind == LspSymbolKind.LOCAL) { return "local" }
+    if (kind == LspSymbolKind.IMPORT) { return "import" }
+    return "symbol"
+}
+
+func lsp_hex_digit(v: int) : char
+{
+    let digits: string = "0123456789ABCDEF"
+    return digits.charAt(v & 15)
+}
+
+func lsp_hex_val(ch: int) : int
+{
+    if (ch >= '0' && ch <= '9') { return ch - '0' }
+    if (ch >= 'a' && ch <= 'f') { return ch - 'a' + 10 }
+    if (ch >= 'A' && ch <= 'F') { return ch - 'A' + 10 }
+    return 0 - 1
+}
+
+// Converts a filesystem path into a normalized `file:///` URI.
+func lsp_uri_from_path(file_path: string) : string
+{
+    let norm: string = path_normalize(file_path)
+    let sb: StringBuilder = StringBuilder->with_capacity(norm.length() + 16)
+    if (norm.length() > 0 && norm.charCode(0) == '/')
+    {
+        sb->append("file://")
+    }
+    else
+    {
+        sb->append("file:///")
+    }
+    let i: int = 0
+    while (i < norm.length())
+    {
+        let ch: int = norm.charCode(i)
+        if (ch == ' ' || ch == '%' || ch == '#' || ch == '?')
+        {
+            sb->append_char('%')
+            sb->append_char(lsp_hex_digit(ch >> 4))
+            sb->append_char(lsp_hex_digit(ch & 15))
+        }
+        else
+        {
+            sb->append_char(norm.charAt(i))
+        }
+        i = i + 1
+    }
+    return sb->to_string()
+}
+
+// Converts a `file://` URI back into a normalized filesystem path.
+func lsp_path_from_uri(uri: string) : string
+{
+    let s: string = uri
+    if (s.length() >= 7 && s.substring(0, 7) == "file://")
+    {
+        s = s.substring(7, s.length())
+    }
+    // Strip leading '/' before a Windows drive letter ("/D:/..." -> "D:/...")
+    if (s.length() >= 3 && s.charCode(0) == '/' && s.charCode(2) == ':')
+    {
+        let c1: int = s.charCode(1)
+        if ((c1 >= 'A' && c1 <= 'Z') || (c1 >= 'a' && c1 <= 'z'))
+        {
+            s = s.substring(1, s.length())
+        }
+    }
+
+    let sb: StringBuilder = StringBuilder->with_capacity(s.length())
+    let i: int = 0
+    while (i < s.length())
+    {
+        if (s.charCode(i) == '%' && i + 2 < s.length())
+        {
+            let hi: int = lsp_hex_val(s.charCode(i + 1))
+            let lo: int = lsp_hex_val(s.charCode(i + 2))
+            if (hi >= 0 && lo >= 0)
+            {
+                sb->append_char(utf8_byte((hi << 4) | lo))
+                i = i + 3
+                continue
+            }
+        }
+        sb->append_char(s.charAt(i))
+        i = i + 1
+    }
+    return path_normalize(sb->to_string())
+}
+
+// Encodes a UTF-8 JSON-RPC body with `Content-Length` header framing.
+func lsp_rpc_encode(json_body: string) : string
+{
+    return "Content-Length: " + string(json_body.length()) + "\r\n\r\n" + json_body
+}
+
+func lsp_rpc_find_crlfcrlf(buf: string) : int
+{
+    let n: int = buf.length()
+    let i: int = 0
+    while (i + 3 < n)
+    {
+        if (buf.charCode(i) == 13 && buf.charCode(i + 1) == 10 && buf.charCode(i + 2) == 13 && buf.charCode(i + 3) == 10)
+        {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Decodes one Content-Length framed JSON-RPC message from the start of `buf`.
+// Returns false if `buf` does not yet contain a complete frame.
+func lsp_rpc_try_decode(buf: string, out_body: mut [string], out_consumed: mut [int]) : bool
+{
+    let sep: int = lsp_rpc_find_crlfcrlf(buf)
+    if (sep < 0)
+    {
+        return false
+    }
+
+    let content_len: int = 0 - 1
+    let line_start: int = 0
+    let i: int = 0
+    while (i <= sep)
+    {
+        let at_end: bool = i == sep || (buf.charCode(i) == 13 && i + 1 <= sep && buf.charCode(i + 1) == 10)
+        if (at_end)
+        {
+            let header_line: string = buf.substring(line_start, i)
+            let colon: int = 0 - 1
+            let k: int = 0
+            while (k < header_line.length())
+            {
+                if (header_line.charCode(k) == ':')
+                {
+                    colon = k
+                    break
+                }
+                k = k + 1
+            }
+            if (colon > 0)
+            {
+                let hname: string = path_ascii_lower(header_line.substring(0, colon))
+                if (hname == "content-length")
+                {
+                    let p: int = colon + 1
+                    while (p < header_line.length() && (header_line.charCode(p) == 32 || header_line.charCode(p) == 9))
+                    {
+                        p = p + 1
+                    }
+                    let val: int = 0
+                    let any: bool = false
+                    while (p < header_line.length())
+                    {
+                        let ch: int = header_line.charCode(p)
+                        if (ch >= '0' && ch <= '9')
+                        {
+                            val = val * 10 + (ch - '0')
+                            any = true
+                            p = p + 1
+                        }
+                        else
+                        {
+                            break
+                        }
+                    }
+                    if (any)
+                    {
+                        content_len = val
+                    }
+                }
+            }
+            if (i < sep)
+            {
+                line_start = i + 2
+                i = i + 2
+                continue
+            }
+            break
+        }
+        i = i + 1
+    }
+
+    if (content_len < 0)
+    {
+        return false
+    }
+    let body_start: int = sep + 4
+    let total: int = body_start + content_len
+    if (total > buf.length())
+    {
+        return false
+    }
+
+    out_body[0] = buf.substring(body_start, total)
+    out_consumed[0] = total
+    return true
+}

@@ -1,0 +1,545 @@
+/*
+ * Pure-ProLang UTF-8 text buffer (`edit/buffer`)
+ *
+ * Stores text as a `List<string>` of lines without line terminators. Positions are
+ * `(line, col)` where `col` is a UTF-8 byte offset into the line, always aligned to
+ * a Unicode scalar boundary. Preserves original line ending (CRLF or LF, choosing the
+ * majority on mixed files), trailing-newline presence, and sanitizes invalid UTF-8
+ * to U+FFFD on load.
+ */
+
+import "collections/list"
+import "text/builder"
+import "text/utf8"
+
+enum EditLineEnding
+{
+    LF = 0,
+    CRLF = 1
+}
+
+struct EditPos
+{
+    line: int;
+    col: int;
+}
+
+func edit_pos(line: int, col: int) : EditPos
+{
+    return EditPos { line: line, col: col }
+}
+
+func edit_pos_cmp(a: EditPos, b: EditPos) : int
+{
+    if (a.line < b.line) { return 0 - 1 }
+    if (a.line > b.line) { return 1 }
+    if (a.col < b.col) { return 0 - 1 }
+    if (a.col > b.col) { return 1 }
+    return 0
+}
+
+func edit_pos_eq(a: EditPos, b: EditPos) : bool
+{
+    return a.line == b.line && a.col == b.col
+}
+
+// Snaps byte offset `col` down to a valid UTF-8 scalar start within `s`.
+func edit_snap_col(s: string, col: int) : int
+{
+    let n: int = s.length()
+    if (col <= 0) { return 0 }
+    if (col >= n) { return n }
+    let c: int = col
+    while (c > 0 && utf8_is_continuation(s.charCode(c)))
+    {
+        c = c - 1
+    }
+    return c
+}
+
+class EditBuffer
+{
+    lines: List<string>;
+    eol: int;
+    mixed_eol: bool;
+    trailing_nl: bool;
+    invalid_utf8: bool;
+    ver: int;
+    tab_width: int;
+}
+
+imp EditBuffer
+{
+    func empty() : EditBuffer
+    {
+        let lines: List<string> = List<string>->new()
+        lines->push("")
+        return EditBuffer {
+            lines: lines,
+            eol: EditLineEnding.LF,
+            mixed_eol: false,
+            trailing_nl: false,
+            invalid_utf8: false,
+            ver: 0,
+            tab_width: 4
+        }
+    }
+
+    func from_text(text: string) : EditBuffer
+    {
+        let invalid: bool = !utf8_is_valid(text)
+        let clean: string = text
+        if (invalid)
+        {
+            clean = utf8_sanitize(text)
+        }
+
+        let lines: List<string> = List<string>->new()
+        let n: int = clean.length()
+        if (n == 0)
+        {
+            lines->push("")
+            return EditBuffer {
+                lines: lines,
+                eol: EditLineEnding.LF,
+                mixed_eol: false,
+                trailing_nl: false,
+                invalid_utf8: invalid,
+                ver: 0,
+                tab_width: 4
+            }
+        }
+
+        let crlf_count: int = 0
+        let lf_count: int = 0
+        let start: int = 0
+        let i: int = 0
+        let ended_nl: bool = false
+
+        while (i < n)
+        {
+            let ch: int = clean.charCode(i)
+            if (ch == 13)
+            {
+                lines->push(clean.substring(start, i))
+                if (i + 1 < n && clean.charCode(i + 1) == 10)
+                {
+                    crlf_count = crlf_count + 1
+                    i = i + 2
+                }
+                else
+                {
+                    lf_count = lf_count + 1
+                    i = i + 1
+                }
+                start = i
+                if (i == n)
+                {
+                    ended_nl = true
+                }
+            }
+            elif (ch == 10)
+            {
+                lines->push(clean.substring(start, i))
+                lf_count = lf_count + 1
+                i = i + 1
+                start = i
+                if (i == n)
+                {
+                    ended_nl = true
+                }
+            }
+            else
+            {
+                i = i + 1
+            }
+        }
+
+        if (start < n)
+        {
+            lines->push(clean.substring(start, n))
+        }
+        elif (lines->len() == 0)
+        {
+            lines->push("")
+        }
+
+        let eol: int = EditLineEnding.LF
+        if (crlf_count > lf_count)
+        {
+            eol = EditLineEnding.CRLF
+        }
+        let mixed: bool = crlf_count > 0 && lf_count > 0
+
+        return EditBuffer {
+            lines: lines,
+            eol: eol,
+            mixed_eol: mixed,
+            trailing_nl: ended_nl,
+            invalid_utf8: invalid,
+            ver: 0,
+            tab_width: 4
+        }
+    }
+
+    func to_text(self: EditBuffer) : string
+    {
+        let sep: string = "\n"
+        if (self.eol == EditLineEnding.CRLF)
+        {
+            sep = "\r\n"
+        }
+
+        let sb: StringBuilder = StringBuilder->new()
+        let n: int = self.lines->len()
+        let i: int = 0
+        while (i < n)
+        {
+            if (i > 0)
+            {
+                sb->append(sep)
+            }
+            sb->append(self.lines->get(i))
+            i = i + 1
+        }
+        if (self.trailing_nl && n > 0)
+        {
+            sb->append(sep)
+        }
+        return sb->to_string()
+    }
+
+    func line_count(self: EditBuffer) : int
+    {
+        return self.lines->len()
+    }
+
+    func line(self: EditBuffer, index: int) : string
+    {
+        if (index < 0 || index >= self.lines->len())
+        {
+            return ""
+        }
+        return self.lines->get(index)
+    }
+
+    func version(self: EditBuffer) : int
+    {
+        return self.ver
+    }
+
+    func line_ending(self: EditBuffer) : int
+    {
+        return self.eol
+    }
+
+    func line_ending_name(self: EditBuffer) : string
+    {
+        if (self.eol == EditLineEnding.CRLF)
+        {
+            return "CRLF"
+        }
+        return "LF"
+    }
+
+    func is_mixed_eol(self: EditBuffer) : bool
+    {
+        return self.mixed_eol
+    }
+
+    func had_invalid_utf8(self: EditBuffer) : bool
+    {
+        return self.invalid_utf8
+    }
+
+    func has_trailing_newline(self: EditBuffer) : bool
+    {
+        return self.trailing_nl
+    }
+
+    func clamp(self: EditBuffer, pos: EditPos) : EditPos
+    {
+        let n: int = self.lines->len()
+        let ln: int = pos.line
+        if (ln < 0) { ln = 0 }
+        if (ln >= n) { ln = n - 1 }
+        let s: string = self.lines->get(ln)
+        let c: int = edit_snap_col(s, pos.col)
+        return EditPos { line: ln, col: c }
+    }
+
+    func next_scalar(self: EditBuffer, pos: EditPos) : EditPos
+    {
+        let p: EditPos = self->clamp(pos)
+        let s: string = self.lines->get(p.line)
+        if (p.col < s.length())
+        {
+            let step: int = utf8_step(s, p.col)
+            if (step < 1) { step = 1 }
+            return EditPos { line: p.line, col: p.col + step }
+        }
+        if (p.line + 1 < self.lines->len())
+        {
+            return EditPos { line: p.line + 1, col: 0 }
+        }
+        return p
+    }
+
+    func prev_scalar(self: EditBuffer, pos: EditPos) : EditPos
+    {
+        let p: EditPos = self->clamp(pos)
+        if (p.col > 0)
+        {
+            let s: string = self.lines->get(p.line)
+            let c: int = p.col - 1
+            while (c > 0 && utf8_is_continuation(s.charCode(c)))
+            {
+                c = c - 1
+            }
+            return EditPos { line: p.line, col: c }
+        }
+        if (p.line > 0)
+        {
+            let prev_ln: int = p.line - 1
+            let prev_s: string = self.lines->get(prev_ln)
+            return EditPos { line: prev_ln, col: prev_s.length() }
+        }
+        return p
+    }
+
+    func column_to_cells(self: EditBuffer, line_idx: int, col: int) : int
+    {
+        let s: string = self->line(line_idx)
+        let limit: int = edit_snap_col(s, col)
+        let tw: int = self.tab_width
+        if (tw < 1) { tw = 4 }
+        let at: int = 0
+        let cells: int = 0
+        while (at < limit)
+        {
+            if (s.charCode(at) == 9)
+            {
+                cells = cells + (tw - (cells % tw))
+                at = at + 1
+            }
+            else
+            {
+                let step: int = utf8_step(s, at)
+                if (step < 1) { step = 1 }
+                cells = cells + 1
+                at = at + step
+            }
+        }
+        return cells
+    }
+
+    func cells_to_column(self: EditBuffer, line_idx: int, target_cells: int) : int
+    {
+        if (target_cells <= 0)
+        {
+            return 0
+        }
+        let s: string = self->line(line_idx)
+        let n: int = s.length()
+        let tw: int = self.tab_width
+        if (tw < 1) { tw = 4 }
+        let at: int = 0
+        let cells: int = 0
+        while (at < n)
+        {
+            let next_cells: int = cells + 1
+            let step: int = 1
+            if (s.charCode(at) == 9)
+            {
+                next_cells = cells + (tw - (cells % tw))
+            }
+            else
+            {
+                step = utf8_step(s, at)
+                if (step < 1) { step = 1 }
+            }
+            if (target_cells < next_cells)
+            {
+                if (target_cells - cells >= next_cells - target_cells)
+                {
+                    return at + step
+                }
+                return at
+            }
+            cells = next_cells
+            at = at + step
+        }
+        return n
+    }
+
+    func text_in(self: EditBuffer, start_raw: EditPos, end_raw: EditPos) : string
+    {
+        let a: EditPos = self->clamp(start_raw)
+        let b: EditPos = self->clamp(end_raw)
+        if (edit_pos_cmp(a, b) > 0)
+        {
+            let tmp: EditPos = a
+            a = b
+            b = tmp
+        }
+        if (edit_pos_eq(a, b))
+        {
+            return ""
+        }
+        if (a.line == b.line)
+        {
+            let s: string = self.lines->get(a.line)
+            return s.substring(a.col, b.col)
+        }
+
+        let sb: StringBuilder = StringBuilder->new()
+        let first: string = self.lines->get(a.line)
+        sb->append(first.substring(a.col, first.length()))
+        let ln: int = a.line + 1
+        while (ln < b.line)
+        {
+            sb->append("\n")
+            sb->append(self.lines->get(ln))
+            ln = ln + 1
+        }
+        sb->append("\n")
+        let last: string = self.lines->get(b.line)
+        sb->append(last.substring(0, b.col))
+        return sb->to_string()
+    }
+
+    // Inserts `text` (normalizing CRLF/CR/LF to buffer lines) at `pos`. Returns end position.
+    func insert(self: EditBuffer, pos_raw: EditPos, text: string) : EditPos
+    {
+        let p: EditPos = self->clamp(pos_raw)
+        let tn: int = text.length()
+        if (tn == 0)
+        {
+            return p
+        }
+
+        // Split `text` into segments by CRLF / CR / LF.
+        let parts: List<string> = List<string>->new()
+        let start: int = 0
+        let i: int = 0
+        while (i < tn)
+        {
+            let ch: int = text.charCode(i)
+            if (ch == 13)
+            {
+                parts->push(text.substring(start, i))
+                if (i + 1 < tn && text.charCode(i + 1) == 10)
+                {
+                    i = i + 2
+                }
+                else
+                {
+                    i = i + 1
+                }
+                start = i
+            }
+            elif (ch == 10)
+            {
+                parts->push(text.substring(start, i))
+                i = i + 1
+                start = i
+            }
+            else
+            {
+                i = i + 1
+            }
+        }
+        parts->push(text.substring(start, tn))
+
+        let orig: string = self.lines->get(p.line)
+        let prefix: string = orig.substring(0, p.col)
+        let suffix: string = orig.substring(p.col, orig.length())
+
+        if (parts->len() == 1)
+        {
+            let mid: string = parts->get(0)
+            self.lines->set(p.line, prefix + mid + suffix)
+            self.ver = self.ver + 1
+            return EditPos { line: p.line, col: p.col + mid.length() }
+        }
+
+        let added: int = parts->len() - 1
+        let old_n: int = self.lines->len()
+        self.lines->reserve(old_n + added)
+        let k: int = 0
+        while (k < added)
+        {
+            self.lines->push("")
+            k = k + 1
+        }
+
+        // Shift lines after `p.line` down by `added`.
+        let mv: int = old_n - 1
+        while (mv > p.line)
+        {
+            self.lines->set(mv + added, self.lines->get(mv))
+            mv = mv - 1
+        }
+
+        self.lines->set(p.line, prefix + parts->get(0))
+        let pi: int = 1
+        while (pi < added)
+        {
+            self.lines->set(p.line + pi, parts->get(pi))
+            pi = pi + 1
+        }
+        let last_part: string = parts->get(added)
+        self.lines->set(p.line + added, last_part + suffix)
+        self.ver = self.ver + 1
+        return EditPos { line: p.line + added, col: last_part.length() }
+    }
+
+    // Deletes `[start, end)` and returns the deleted text (lines joined by `\n`).
+    func delete(self: EditBuffer, start_raw: EditPos, end_raw: EditPos) : string
+    {
+        let a: EditPos = self->clamp(start_raw)
+        let b: EditPos = self->clamp(end_raw)
+        if (edit_pos_cmp(a, b) > 0)
+        {
+            let tmp: EditPos = a
+            a = b
+            b = tmp
+        }
+        if (edit_pos_eq(a, b))
+        {
+            return ""
+        }
+
+        let removed: string = self->text_in(a, b)
+        if (a.line == b.line)
+        {
+            let s: string = self.lines->get(a.line)
+            self.lines->set(a.line, s.substring(0, a.col) + s.substring(b.col, s.length()))
+            self.ver = self.ver + 1
+            return removed
+        }
+
+        let first: string = self.lines->get(a.line)
+        let last: string = self.lines->get(b.line)
+        self.lines->set(a.line, first.substring(0, a.col) + last.substring(b.col, last.length()))
+
+        let drop: int = b.line - a.line
+        let n: int = self.lines->len()
+        let dst: int = a.line + 1
+        let src: int = b.line + 1
+        while (src < n)
+        {
+            self.lines->set(dst, self.lines->get(src))
+            dst = dst + 1
+            src = src + 1
+        }
+        let k: int = 0
+        while (k < drop)
+        {
+            self.lines->pop()
+            k = k + 1
+        }
+        self.ver = self.ver + 1
+        return removed
+    }
+}

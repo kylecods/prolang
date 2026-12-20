@@ -1,0 +1,946 @@
+/*
+ * Pure-ProLang Language Server capabilities and Allman formatter (`lsp/service`)
+ *
+ * Pure ProLang (zero Win32, zero OpenGL). Implements document symbols, hover,
+ * go to definition, find references, context-aware completion (identifiers, `.`
+ * fields/enums, `->` methods, `import "` modules), signature help, and Allman-style
+ * document formatting over `LspWorkspace`.
+ */
+
+import "path"
+import "collections/list"
+import "collections/hashset"
+import "text/builder"
+import "edit/buffer"
+import "edit/syntax"
+import "lsp/protocol"
+import "lsp/index"
+
+func lsp_is_ident_char(ch: int) : bool
+{
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+func lsp_prefix_matches_ci(candidate: string, prefix: string) : bool
+{
+    if (prefix.length() == 0)
+    {
+        return true
+    }
+    if (candidate.length() < prefix.length())
+    {
+        return false
+    }
+    return path_ascii_lower(candidate.substring(0, prefix.length())) == path_ascii_lower(prefix)
+}
+
+func lsp_collect_reachable_docs(ws: LspWorkspace, start_file: string) : List<LspDocIndex>
+{
+    let out: List<LspDocIndex> = List<LspDocIndex>->new()
+    let seen: HashSet<string> = HashSet<string>->new()
+    let queue: List<string> = List<string>->new()
+    if (start_file.length() == 0)
+    {
+        return out
+    }
+    let norm0: string = path_normalize(start_file)
+    seen->add(lsp_path_key(norm0))
+    queue->push(norm0)
+
+    let head: int = 0
+    while (head < queue->len() && out->len() < 128)
+    {
+        let cur_path: string = queue->get(head)
+        head = head + 1
+        let doc: LspDocIndex = ws->get_doc(cur_path)
+        if (doc == null)
+        {
+            continue
+        }
+        out->push(doc)
+        let i: int = 0
+        while (i < doc.imports->len())
+        {
+            let target: string = ws->resolve_import(doc.file, doc.imports->get(i))
+            if (target.length() > 0)
+            {
+                let k: string = lsp_path_key(target)
+                if (!seen->contains(k))
+                {
+                    seen->add(k)
+                    queue->push(target)
+                }
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// Returns top-level declarations, fields, methods, and enum members in document order.
+func lsp_document_symbols(ws: LspWorkspace, file_path: string) : List<LspSymbol>
+{
+    let out: List<LspSymbol> = List<LspSymbol>->new()
+    let doc: LspDocIndex = ws->get_doc(file_path)
+    if (doc == null)
+    {
+        return out
+    }
+    let i: int = 0
+    while (i < doc.symbols->len())
+    {
+        let sym: LspSymbol = doc.symbols->get(i)
+        if (sym.kind != LspSymbolKind.LOCAL && sym.kind != LspSymbolKind.PARAM && sym.kind != LspSymbolKind.IMPORT)
+        {
+            out->push(sym)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func lsp_find_member_in_docs(docs: List<LspDocIndex>, owner: string, name: string, want_method: bool) : LspSymbol
+{
+    let base_owner: string = lsp_base_type_name(owner)
+    let di: int = 0
+    while (di < docs->len())
+    {
+        let doc: LspDocIndex = docs->get(di)
+        let si: int = 0
+        while (si < doc.symbols->len())
+        {
+            let sym: LspSymbol = doc.symbols->get(si)
+            if (sym.name == name && sym.owner == base_owner)
+            {
+                if (want_method && sym.kind == LspSymbolKind.METHOD)
+                {
+                    return sym
+                }
+                if (!want_method && (sym.kind == LspSymbolKind.FIELD || sym.kind == LspSymbolKind.ENUM_MEMBER))
+                {
+                    return sym
+                }
+            }
+            si = si + 1
+        }
+        di = di + 1
+    }
+    return null
+}
+
+func lsp_find_ident_in_docs(doc: LspDocIndex, docs: List<LspDocIndex>, name: string, line: int) : LspSymbol
+{
+    // 1. Scoped locals & parameters in current document (innermost first)
+    let i: int = doc.symbols->len() - 1
+    while (i >= 0)
+    {
+        let sym: LspSymbol = doc.symbols->get(i)
+        if (sym.name == name && (sym.kind == LspSymbolKind.LOCAL || sym.kind == LspSymbolKind.PARAM))
+        {
+            if (line >= sym.scope_start_line && line <= sym.scope_end_line)
+            {
+                return sym
+            }
+        }
+        i = i - 1
+    }
+
+    // 2. Top-level declarations in current and reachable imported documents
+    let di: int = 0
+    while (di < docs->len())
+    {
+        let d: LspDocIndex = docs->get(di)
+        let si: int = 0
+        while (si < d.symbols->len())
+        {
+            let sym: LspSymbol = d.symbols->get(si)
+            if (sym.name == name
+                && (sym.kind == LspSymbolKind.FUNC
+                    || sym.kind == LspSymbolKind.STRUCT
+                    || sym.kind == LspSymbolKind.CLASS
+                    || sym.kind == LspSymbolKind.ENUM
+                    || sym.kind == LspSymbolKind.GLOBAL))
+            {
+                return sym
+            }
+            si = si + 1
+        }
+        di = di + 1
+    }
+    return null
+}
+
+// Resolves a dotted receiver chain ending at `end_pos` (exclusive) on `line_s`, e.g. `self.editor` -> `EditEditor`.
+func lsp_resolve_receiver_type(doc: LspDocIndex, docs: List<LspDocIndex>, line_s: string, end_pos: int, line: int) : string
+{
+    let p: int = end_pos
+    while (p > 0 && (line_s.charCode(p - 1) == 32 || line_s.charCode(p - 1) == 9))
+    {
+        p = p - 1
+    }
+    // Collect segments right-to-left separated by `.`
+    let segs: List<string> = List<string>->new()
+    while (p > 0)
+    {
+        let seg_end: int = p
+        while (p > 0 && lsp_is_ident_char(line_s.charCode(p - 1)))
+        {
+            p = p - 1
+        }
+        if (p == seg_end)
+        {
+            break
+        }
+        segs->push(line_s.substring(p, seg_end))
+        while (p > 0 && (line_s.charCode(p - 1) == 32 || line_s.charCode(p - 1) == 9))
+        {
+            p = p - 1
+        }
+        if (p > 0 && line_s.charCode(p - 1) == '.')
+        {
+            p = p - 1
+            while (p > 0 && (line_s.charCode(p - 1) == 32 || line_s.charCode(p - 1) == 9))
+            {
+                p = p - 1
+            }
+        }
+        else
+        {
+            break
+        }
+    }
+    if (segs->len() == 0)
+    {
+        return ""
+    }
+
+    // Start from leftmost segment
+    let first: string = segs->get(segs->len() - 1)
+    let cur_type: string = lsp_doc_resolve_ident_type(doc, first, line)
+    if (cur_type.length() == 0)
+    {
+        let sym0: LspSymbol = lsp_find_ident_in_docs(doc, docs, first, line)
+        if (sym0 != null)
+        {
+            if (sym0.kind == LspSymbolKind.STRUCT || sym0.kind == LspSymbolKind.CLASS || sym0.kind == LspSymbolKind.ENUM)
+            {
+                cur_type = sym0.name
+            }
+            elif (sym0.type_name.length() > 0)
+            {
+                cur_type = lsp_base_type_name(sym0.type_name)
+            }
+        }
+    }
+
+    let idx: int = segs->len() - 2
+    while (idx >= 0 && cur_type.length() > 0)
+    {
+        let field_name: string = segs->get(idx)
+        let fsym: LspSymbol = lsp_find_member_in_docs(docs, cur_type, field_name, false)
+        if (fsym == null || fsym.type_name.length() == 0)
+        {
+            return ""
+        }
+        cur_type = lsp_base_type_name(fsym.type_name)
+        idx = idx - 1
+    }
+    return cur_type
+}
+
+// Extracts identifier bounds `[out_span[0], out_span[1])` at `(line, col)` and checks for `.` or `->` before it.
+// `out_span[2]` = 0 (plain), 1 (after `.`), 2 (after `->`); `out_span[3]` = receiver end offset.
+func lsp_ident_context_at(line_s: string, col: int, out_span: mut [int]) : string
+{
+    let n: int = line_s.length()
+    out_span[0] = 0
+    out_span[1] = 0
+    out_span[2] = 0
+    out_span[3] = 0
+    if (n == 0 || col < 0)
+    {
+        return ""
+    }
+
+    let c: int = col
+    if (c > n) { c = n }
+    if (c == n && c > 0) { c = c - 1 }
+    if (c < n && !lsp_is_ident_char(line_s.charCode(c)))
+    {
+        if (c > 0 && lsp_is_ident_char(line_s.charCode(c - 1)))
+        {
+            c = c - 1
+        }
+        else
+        {
+            return ""
+        }
+    }
+
+    let a: int = c
+    while (a > 0 && lsp_is_ident_char(line_s.charCode(a - 1)))
+    {
+        a = a - 1
+    }
+    let b: int = c
+    while (b < n && lsp_is_ident_char(line_s.charCode(b)))
+    {
+        b = b + 1
+    }
+    if (b <= a)
+    {
+        return ""
+    }
+
+    out_span[0] = a
+    out_span[1] = b
+
+    let p: int = a
+    while (p > 0 && (line_s.charCode(p - 1) == 32 || line_s.charCode(p - 1) == 9))
+    {
+        p = p - 1
+    }
+    if (p >= 2 && line_s.charCode(p - 2) == '-' && line_s.charCode(p - 1) == '>')
+    {
+        out_span[2] = 2
+        out_span[3] = p - 2
+    }
+    elif (p >= 1 && line_s.charCode(p - 1) == '.')
+    {
+        out_span[2] = 1
+        out_span[3] = p - 1
+    }
+    return line_s.substring(a, b)
+}
+
+func lsp_resolve_symbol_at(ws: LspWorkspace, file_path: string, line: int, col: int) : LspSymbol
+{
+    let doc: LspDocIndex = ws->get_doc(file_path)
+    if (doc == null)
+    {
+        return null
+    }
+    let buf: EditBuffer = EditBuffer->from_text(doc.source)
+    if (line < 0 || line >= buf->line_count())
+    {
+        return null
+    }
+    let line_s: string = buf->line(line)
+    let span: mut [int] = slice_alloc<int>(4)
+    let name: string = lsp_ident_context_at(line_s, col, span)
+    if (name.length() == 0)
+    {
+        return null
+    }
+
+    let docs: List<LspDocIndex> = lsp_collect_reachable_docs(ws, doc.file)
+    let mode: int = span[2]
+    if (mode == 1 || mode == 2)
+    {
+        let recv_type: string = lsp_resolve_receiver_type(doc, docs, line_s, span[3], line)
+        if (recv_type.length() > 0)
+        {
+            let msym: LspSymbol = lsp_find_member_in_docs(docs, recv_type, name, mode == 2)
+            if (msym != null)
+            {
+                return msym
+            }
+        }
+    }
+
+    // Check if cursor sits directly on a symbol definition in `doc`
+    let si: int = 0
+    while (si < doc.symbols->len())
+    {
+        let sym: LspSymbol = doc.symbols->get(si)
+        if (sym.line == line && col >= sym.col && col <= sym.end_col && sym.name == name)
+        {
+            return sym
+        }
+        si = si + 1
+    }
+
+    return lsp_find_ident_in_docs(doc, docs, name, line)
+}
+
+func lsp_builtin_hover(name: string) : LspHover
+{
+    if (name == "print") { return LspHover { found: true, title: "builtin func print(value: string) : void", doc: "Writes text followed by a newline to stdout.", file: "", line: 0 } }
+    if (name == "assert") { return LspHover { found: true, title: "builtin func assert(cond: bool, message: string) : void", doc: "Aborts execution if cond is false.", file: "", line: 0 } }
+    if (name == "readFile") { return LspHover { found: true, title: "builtin func readFile(path: string) : string", doc: "Reads a UTF-8 file into a string.", file: "", line: 0 } }
+    if (name == "readFileBytes") { return LspHover { found: true, title: "builtin func readFileBytes(path: string) : mut [uint8]", doc: "Reads a binary file into a byte slice.", file: "", line: 0 } }
+    if (name == "writeFileBytes") { return LspHover { found: true, title: "builtin func writeFileBytes(path: string, bytes: [uint8]) : void", doc: "Writes a byte slice to disk.", file: "", line: 0 } }
+    if (name == "fileExists") { return LspHover { found: true, title: "builtin func fileExists(path: string) : bool", doc: "Returns true if path exists as a file.", file: "", line: 0 } }
+    if (name == "slice_alloc") { return LspHover { found: true, title: "builtin func slice_alloc<T>(len: int) : mut [T]", doc: "Allocates a zero-initialized mutable slice of length len.", file: "", line: 0 } }
+    if (name == "string") { return LspHover { found: true, title: "builtin type string / func string(x) : string", doc: "UTF-8 string type and value-to-string conversion.", file: "", line: 0 } }
+    if (edit_syn_is_builtin_type(name)) { return LspHover { found: true, title: "builtin type " + name, doc: "ProLang primitive type.", file: "", line: 0 } }
+    return LspHover { found: false, title: "", doc: "", file: "", line: 0 }
+}
+
+func lsp_hover(ws: LspWorkspace, file_path: string, line: int, col: int) : LspHover
+{
+    let sym: LspSymbol = lsp_resolve_symbol_at(ws, file_path, line, col)
+    if (sym != null)
+    {
+        return LspHover {
+            found: true,
+            title: sym.signature,
+            doc: sym.doc,
+            file: sym.file,
+            line: sym.line
+        }
+    }
+    let doc: LspDocIndex = ws->get_doc(file_path)
+    if (doc != null)
+    {
+        let buf: EditBuffer = EditBuffer->from_text(doc.source)
+        if (line >= 0 && line < buf->line_count())
+        {
+            let span: mut [int] = slice_alloc<int>(4)
+            let name: string = lsp_ident_context_at(buf->line(line), col, span)
+            if (name.length() > 0)
+            {
+                return lsp_builtin_hover(name)
+            }
+        }
+    }
+    return LspHover { found: false, title: "", doc: "", file: "", line: 0 }
+}
+
+func lsp_definition(ws: LspWorkspace, file_path: string, line: int, col: int) : LspLocation
+{
+    let doc: LspDocIndex = ws->get_doc(file_path)
+    if (doc == null)
+    {
+        return LspLocation { file: "", line: 0, col: 0, end_col: 0 }
+    }
+
+    // Check if cursor is on an `import "..."` string literal
+    let si: int = 0
+    while (si < doc.symbols->len())
+    {
+        let sym: LspSymbol = doc.symbols->get(si)
+        if (sym.kind == LspSymbolKind.IMPORT && sym.line == line && col >= sym.col && col <= sym.end_col)
+        {
+            let target: string = ws->resolve_import(doc.file, sym.name)
+            if (target.length() > 0)
+            {
+                return LspLocation { file: target, line: 0, col: 0, end_col: 0 }
+            }
+            return LspLocation { file: "", line: 0, col: 0, end_col: 0 }
+        }
+        si = si + 1
+    }
+
+    let sym: LspSymbol = lsp_resolve_symbol_at(ws, file_path, line, col)
+    if (sym == null)
+    {
+        return LspLocation { file: "", line: 0, col: 0, end_col: 0 }
+    }
+    return LspLocation {
+        file: sym.file,
+        line: sym.line,
+        col: sym.col,
+        end_col: sym.end_col
+    }
+}
+
+func lsp_references(ws: LspWorkspace, file_path: string, line: int, col: int) : List<LspLocation>
+{
+    let out: List<LspLocation> = List<LspLocation>->new()
+    let sym: LspSymbol = lsp_resolve_symbol_at(ws, file_path, line, col)
+    if (sym == null)
+    {
+        return out
+    }
+
+    // Locals & parameters: restricted to enclosing function scope in defining file
+    if (sym.kind == LspSymbolKind.LOCAL || sym.kind == LspSymbolKind.PARAM)
+    {
+        let doc: LspDocIndex = ws->get_doc(sym.file)
+        if (doc == null) { return out }
+        let oi: int = 0
+        while (oi < doc.occurrences->len())
+        {
+            let occ: LspOccurrence = doc.occurrences->get(oi)
+            if (occ.name == sym.name
+                && occ.line >= sym.scope_start_line
+                && occ.line <= sym.scope_end_line
+                && (occ.is_def || occ.owner.length() == 0))
+            {
+                out->push(LspLocation { file: occ.file, line: occ.line, col: occ.col, end_col: occ.end_col })
+            }
+            oi = oi + 1
+        }
+        return out
+    }
+
+    let is_member: bool = sym.kind == LspSymbolKind.FIELD || sym.kind == LspSymbolKind.METHOD || sym.kind == LspSymbolKind.ENUM_MEMBER
+    let di: int = 0
+    while (di < ws.doc_keys->len())
+    {
+        let d: LspDocIndex = ws.docs->get_or(ws.doc_keys->get(di), null)
+        if (d != null)
+        {
+            let oi: int = 0
+            while (oi < d.occurrences->len())
+            {
+                let occ: LspOccurrence = d.occurrences->get(oi)
+                if (occ.name == sym.name)
+                {
+                    if (is_member)
+                    {
+                        if (occ.owner == sym.owner)
+                        {
+                            out->push(LspLocation { file: occ.file, line: occ.line, col: occ.col, end_col: occ.end_col })
+                        }
+                    }
+                    else
+                    {
+                        if (occ.owner.length() == 0)
+                        {
+                            out->push(LspLocation { file: occ.file, line: occ.line, col: occ.col, end_col: occ.end_col })
+                        }
+                    }
+                }
+                oi = oi + 1
+            }
+        }
+        di = di + 1
+    }
+    return out
+}
+
+func lsp_add_completion(out: List<LspCompletionItem>, seen: HashSet<string>, label: string, kind: int, detail: string, doc: string)
+{
+    if (label.length() == 0 || seen->contains(label))
+    {
+        return
+    }
+    seen->add(label)
+    out->push(LspCompletionItem {
+        label: label,
+        kind: kind,
+        detail: detail,
+        doc: doc,
+        insert_text: label
+    })
+}
+
+func lsp_complete_import_modules(ws: LspWorkspace, prefix: string, out: List<LspCompletionItem>, seen: HashSet<string>)
+{
+    let std_mods: List<string> = List<string>->new()
+    std_mods->push("io")
+    std_mods->push("fs")
+    std_mods->push("path")
+    std_mods->push("json")
+    std_mods->push("semver")
+    std_mods->push("testing")
+    std_mods->push("util")
+    std_mods->push("char")
+    std_mods->push("collections/list")
+    std_mods->push("collections/hashmap")
+    std_mods->push("collections/hashset")
+    std_mods->push("collections/bytebuf")
+    std_mods->push("text/builder")
+    std_mods->push("text/reader")
+    std_mods->push("text/utf8")
+    std_mods->push("pkg/manifest")
+    std_mods->push("pkg/graph")
+    std_mods->push("os/win32")
+    std_mods->push("os/clipboard")
+    std_mods->push("os/fs")
+    std_mods->push("os/process")
+    std_mods->push("gfx/window")
+    std_mods->push("gfx/canvas")
+    std_mods->push("gfx/font")
+    std_mods->push("gui/theme")
+    std_mods->push("gui/widget")
+    std_mods->push("gui/form")
+    std_mods->push("gui/codeview")
+    std_mods->push("edit/buffer")
+    std_mods->push("edit/history")
+    std_mods->push("edit/syntax")
+    std_mods->push("edit/editor")
+    std_mods->push("lsp/protocol")
+    std_mods->push("lsp/index")
+    std_mods->push("lsp/service")
+
+    let i: int = 0
+    while (i < std_mods->len())
+    {
+        let m: string = std_mods->get(i)
+        if (lsp_prefix_matches_ci(m, prefix))
+        {
+            lsp_add_completion(out, seen, m, LspSymbolKind.IMPORT, "module", "")
+        }
+        i = i + 1
+    }
+}
+
+func lsp_complete(ws: LspWorkspace, file_path: string, line: int, col: int) : List<LspCompletionItem>
+{
+    let out: List<LspCompletionItem> = List<LspCompletionItem>->new()
+    let seen: HashSet<string> = HashSet<string>->new()
+    let doc: LspDocIndex = ws->get_doc(file_path)
+    if (doc == null)
+    {
+        return out
+    }
+    let buf: EditBuffer = EditBuffer->from_text(doc.source)
+    if (line < 0 || line >= buf->line_count())
+    {
+        return out
+    }
+    let line_s: string = buf->line(line)
+    let c: int = col
+    if (c < 0) { c = 0 }
+    if (c > line_s.length()) { c = line_s.length() }
+
+    // 1. Check `import "prefix`
+    let before: string = line_s.substring(0, c)
+    let trimmed_before: string = lsp_trim_ws(before)
+    if (trimmed_before.length() >= 8 && trimmed_before.substring(0, 8) == "import \"")
+    {
+        let mod_prefix: string = trimmed_before.substring(8, trimmed_before.length())
+        lsp_complete_import_modules(ws, mod_prefix, out, seen)
+        return out
+    }
+
+    // Extract typed identifier prefix before `c`
+    let p_start: int = c
+    while (p_start > 0 && lsp_is_ident_char(line_s.charCode(p_start - 1)))
+    {
+        p_start = p_start - 1
+    }
+    let prefix: string = line_s.substring(p_start, c)
+
+    // Check if preceded by `.` or `->`
+    let op_end: int = p_start
+    while (op_end > 0 && (line_s.charCode(op_end - 1) == 32 || line_s.charCode(op_end - 1) == 9))
+    {
+        op_end = op_end - 1
+    }
+
+    let docs: List<LspDocIndex> = lsp_collect_reachable_docs(ws, doc.file)
+
+    // 2. Method completion after `recv->`
+    if (op_end >= 2 && line_s.charCode(op_end - 2) == '-' && line_s.charCode(op_end - 1) == '>')
+    {
+        let recv_type: string = lsp_resolve_receiver_type(doc, docs, line_s, op_end - 2, line)
+        if (recv_type.length() > 0)
+        {
+            let di: int = 0
+            while (di < docs->len())
+            {
+                let d: LspDocIndex = docs->get(di)
+                let si: int = 0
+                while (si < d.symbols->len())
+                {
+                    let sym: LspSymbol = d.symbols->get(si)
+                    if (sym.kind == LspSymbolKind.METHOD && sym.owner == recv_type && lsp_prefix_matches_ci(sym.name, prefix))
+                    {
+                        lsp_add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
+                    }
+                    si = si + 1
+                }
+                di = di + 1
+            }
+        }
+        return out
+    }
+
+    // 3. Field / Enum member completion after `recv.`
+    if (op_end >= 1 && line_s.charCode(op_end - 1) == '.')
+    {
+        let recv_type: string = lsp_resolve_receiver_type(doc, docs, line_s, op_end - 1, line)
+        if (recv_type.length() > 0)
+        {
+            let di: int = 0
+            while (di < docs->len())
+            {
+                let d: LspDocIndex = docs->get(di)
+                let si: int = 0
+                while (si < d.symbols->len())
+                {
+                    let sym: LspSymbol = d.symbols->get(si)
+                    if ((sym.kind == LspSymbolKind.FIELD || sym.kind == LspSymbolKind.ENUM_MEMBER)
+                        && sym.owner == recv_type
+                        && lsp_prefix_matches_ci(sym.name, prefix))
+                    {
+                        lsp_add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
+                    }
+                    si = si + 1
+                }
+                di = di + 1
+            }
+        }
+        return out
+    }
+
+    // 4. General identifier completion: in-scope locals/params -> current file -> imported -> builtins -> keywords
+    let li: int = doc.symbols->len() - 1
+    while (li >= 0)
+    {
+        let sym: LspSymbol = doc.symbols->get(li)
+        if ((sym.kind == LspSymbolKind.LOCAL || sym.kind == LspSymbolKind.PARAM)
+            && line >= sym.scope_start_line
+            && line <= sym.scope_end_line
+            && lsp_prefix_matches_ci(sym.name, prefix))
+        {
+            lsp_add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
+        }
+        li = li - 1
+    }
+
+    let di: int = 0
+    while (di < docs->len())
+    {
+        let d: LspDocIndex = docs->get(di)
+        let si: int = 0
+        while (si < d.symbols->len())
+        {
+            let sym: LspSymbol = d.symbols->get(si)
+            if ((sym.kind == LspSymbolKind.FUNC
+                    || sym.kind == LspSymbolKind.STRUCT
+                    || sym.kind == LspSymbolKind.CLASS
+                    || sym.kind == LspSymbolKind.ENUM
+                    || sym.kind == LspSymbolKind.GLOBAL)
+                && lsp_prefix_matches_ci(sym.name, prefix))
+            {
+                lsp_add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
+            }
+            si = si + 1
+        }
+        di = di + 1
+    }
+
+    let builtins: List<string> = List<string>->new()
+    builtins->push("int")
+    builtins->push("bool")
+    builtins->push("string")
+    builtins->push("uint8")
+    builtins->push("uint16")
+    builtins->push("uint32")
+    builtins->push("uint64")
+    builtins->push("void")
+    builtins->push("print")
+    builtins->push("assert")
+    builtins->push("readFile")
+    builtins->push("fileExists")
+    builtins->push("slice_alloc")
+    builtins->push("func")
+    builtins->push("let")
+    builtins->push("struct")
+    builtins->push("class")
+    builtins->push("imp")
+    builtins->push("enum")
+    builtins->push("import")
+    builtins->push("return")
+    builtins->push("while")
+    builtins->push("for")
+    builtins->push("if")
+    builtins->push("elif")
+    builtins->push("else")
+    builtins->push("true")
+    builtins->push("false")
+    builtins->push("null")
+
+    let bi: int = 0
+    while (bi < builtins->len())
+    {
+        let bw: string = builtins->get(bi)
+        if (lsp_prefix_matches_ci(bw, prefix))
+        {
+            lsp_add_completion(out, seen, bw, LspSymbolKind.FUNC, "builtin", "")
+        }
+        bi = bi + 1
+    }
+    return out
+}
+
+func lsp_count_sig_params(sig: string) : int
+{
+    let n: int = sig.length()
+    let lp: int = 0 - 1
+    let i: int = 0
+    while (i < n)
+    {
+        if (sig.charCode(i) == '(')
+        {
+            lp = i
+            break
+        }
+        i = i + 1
+    }
+    if (lp < 0) { return 0 }
+    let rp: int = lp + 1
+    let depth: int = 1
+    let commas: int = 0
+    let has_non_ws: bool = false
+    while (rp < n && depth > 0)
+    {
+        let ch: int = sig.charCode(rp)
+        if (ch == '(' || ch == '<' || ch == '[') { depth = depth + 1 }
+        elif (ch == ')' || ch == '>' || ch == ']') { depth = depth - 1 }
+        elif (depth == 1 && ch == ',') { commas = commas + 1 }
+        elif (depth == 1 && ch != 32 && ch != 9) { has_non_ws = true }
+        rp = rp + 1
+    }
+    if (!has_non_ws) { return 0 }
+    return commas + 1
+}
+
+func lsp_signature_help(ws: LspWorkspace, file_path: string, line: int, col: int) : LspSignatureHelp
+{
+    let none: LspSignatureHelp = LspSignatureHelp { found: false, label: "", doc: "", active_param: 0, param_count: 0 }
+    let doc: LspDocIndex = ws->get_doc(file_path)
+    if (doc == null) { return none }
+    let buf: EditBuffer = EditBuffer->from_text(doc.source)
+    if (line < 0 || line >= buf->line_count()) { return none }
+    let line_s: string = buf->line(line)
+    let c: int = col
+    if (c > line_s.length()) { c = line_s.length() }
+
+    // Scan backwards from `c` to find nearest unclosed '(' while counting top-level commas
+    let depth_p: int = 0
+    let depth_b: int = 0
+    let commas: int = 0
+    let in_str: bool = false
+    let open_pos: int = 0 - 1
+    let i: int = c - 1
+    while (i >= 0)
+    {
+        let ch: int = line_s.charCode(i)
+        if (ch == '"' && (i == 0 || line_s.charCode(i - 1) != '\\'))
+        {
+            in_str = !in_str
+        }
+        elif (!in_str)
+        {
+            if (ch == ')') { depth_p = depth_p + 1 }
+            elif (ch == '(')
+            {
+                if (depth_p == 0 && depth_b == 0)
+                {
+                    open_pos = i
+                    break
+                }
+                if (depth_p > 0) { depth_p = depth_p - 1 }
+            }
+            elif (ch == ']') { depth_b = depth_b + 1 }
+            elif (ch == '[' && depth_b > 0) { depth_b = depth_b - 1 }
+            elif (ch == ',' && depth_p == 0 && depth_b == 0)
+            {
+                commas = commas + 1
+            }
+        }
+        i = i - 1
+    }
+    if (open_pos <= 0) { return none }
+
+    // Find callee identifier ending before `open_pos`
+    let ce: int = open_pos
+    while (ce > 0 && (line_s.charCode(ce - 1) == 32 || line_s.charCode(ce - 1) == 9))
+    {
+        ce = ce - 1
+    }
+    if (ce <= 0) { return none }
+
+    let sym: LspSymbol = lsp_resolve_symbol_at(ws, file_path, line, ce - 1)
+    if (sym == null || (sym.kind != LspSymbolKind.FUNC && sym.kind != LspSymbolKind.METHOD))
+    {
+        return none
+    }
+
+    let pcount: int = lsp_count_sig_params(sym.signature)
+    return LspSignatureHelp {
+        found: true,
+        label: sym.signature,
+        doc: sym.doc,
+        active_param: commas,
+        param_count: pcount
+    }
+}
+
+// Formats ProLang source in Allman style, preserving line endings, trailing newline,
+// block comments, and raw triple-quoted strings verbatim.
+func lsp_format_document(source: string) : string
+{
+    let buf: EditBuffer = EditBuffer->from_text(source)
+    let syn: EditSyntax = EditSyntax->new()
+    let toks: List<EditTok> = List<EditTok>->new()
+    let sb: StringBuilder = StringBuilder->with_capacity(source.length() + 64)
+
+    let eol: string = "\n"
+    if (buf.eol == EditLineEnding.CRLF)
+    {
+        eol = "\r\n"
+    }
+
+    let depth: int = 0
+    let state: int = EditLineState.NORMAL
+    let n: int = buf->line_count()
+    let ln: int = 0
+    while (ln < n)
+    {
+        if (ln > 0)
+        {
+            sb->append(eol)
+        }
+        let line_s: string = buf->line(ln)
+        let next_state: int = edit_syn_scan_line(line_s, state, true, toks)
+
+        if (state == EditLineState.IN_BLOCK_COMMENT || state == EditLineState.IN_RAW_STRING)
+        {
+            sb->append(line_s)
+        }
+        else
+        {
+            let trimmed: string = lsp_trim_ws(line_s)
+            if (trimmed.length() > 0)
+            {
+                let lead_close: int = 0
+                let k: int = 0
+                while (k < trimmed.length() && trimmed.charCode(k) == '}')
+                {
+                    lead_close = lead_close + 1
+                    k = k + 1
+                }
+                let eff_depth: int = depth - lead_close
+                if (eff_depth < 0) { eff_depth = 0 }
+                let sp: int = 0
+                while (sp < eff_depth * 4)
+                {
+                    sb->append_char(' ')
+                    sp = sp + 1
+                }
+                sb->append(trimmed)
+            }
+
+            // Update brace depth from non-comment / non-string tokens
+            let ti: int = 0
+            while (ti < toks->len())
+            {
+                let tk: EditTok = toks->get(ti)
+                if (tk.kind == EditTokKind.PUNCT && tk.len == 1)
+                {
+                    let ch: int = line_s.charCode(tk.start)
+                    if (ch == '{') { depth = depth + 1 }
+                    elif (ch == '}' && depth > 0) { depth = depth - 1 }
+                }
+                ti = ti + 1
+            }
+        }
+
+        toks->clear()
+        state = next_state
+        ln = ln + 1
+    }
+
+    if (buf->has_trailing_newline())
+    {
+        sb->append(eol)
+    }
+    return sb->to_string()
+}

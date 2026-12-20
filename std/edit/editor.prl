@@ -1,0 +1,1013 @@
+/*
+ * Pure-ProLang code and single-line text editor controller (`edit/editor`)
+ *
+ * Pure ProLang (no Win32, no OpenGL). Wraps `EditBuffer` and `EditHistory` with caret,
+ * selection anchor, preferred visual column, single-line and read-only modes, and all
+ * editing/navigation/search commands.
+ */
+
+import "collections/list"
+import "text/builder"
+import "text/utf8"
+import "edit/buffer"
+import "edit/history"
+
+func edit_strip_newlines(text: string) : string
+{
+    let sb: StringBuilder = StringBuilder->with_capacity(text.length())
+    let i: int = 0
+    while (i < text.length())
+    {
+        let ch: int = text.charCode(i)
+        if (ch != 10 && ch != 13)
+        {
+            sb->append_char(text.charAt(i))
+        }
+        i = i + 1
+    }
+    return sb->to_string()
+}
+
+func edit_is_word_byte(ch: int) : bool
+{
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch >= 128
+}
+
+func edit_ascii_lower_byte(ch: int) : int
+{
+    if (ch >= 'A' && ch <= 'Z')
+    {
+        return ch + 32
+    }
+    return ch
+}
+
+func edit_find_in_line(line: string, needle: string, start_col: int, match_case: bool) : int
+{
+    let ln: int = line.length()
+    let nn: int = needle.length()
+    if (nn == 0 || start_col < 0 || start_col + nn > ln)
+    {
+        return 0 - 1
+    }
+    let last: int = ln - nn
+    let i: int = start_col
+    while (i <= last)
+    {
+        let k: int = 0
+        let ok: bool = true
+        while (k < nn)
+        {
+            let a: int = line.charCode(i + k)
+            let b: int = needle.charCode(k)
+            if (!match_case)
+            {
+                a = edit_ascii_lower_byte(a)
+                b = edit_ascii_lower_byte(b)
+            }
+            if (a != b)
+            {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if (ok)
+        {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+class EditEditor
+{
+    buf: EditBuffer;
+    hist: EditHistory;
+    caret: EditPos;
+    anchor: EditPos;
+    pref_cells: int;
+    single_line: bool;
+    read_only: bool;
+}
+
+imp EditEditor
+{
+    func create(text: string, single_line: bool) : EditEditor
+    {
+        let clean_text: string = text
+        if (single_line)
+        {
+            clean_text = edit_strip_newlines(text)
+        }
+        return EditEditor {
+            buf: EditBuffer->from_text(clean_text),
+            hist: EditHistory->new(),
+            caret: edit_pos(0, 0),
+            anchor: edit_pos(0, 0),
+            pref_cells: 0,
+            single_line: single_line,
+            read_only: false
+        }
+    }
+
+    func set_text(self: EditEditor, text: string)
+    {
+        let clean_text: string = text
+        if (self.single_line)
+        {
+            clean_text = edit_strip_newlines(text)
+        }
+        self.buf = EditBuffer->from_text(clean_text)
+        self.hist->clear()
+        self.caret = edit_pos(0, 0)
+        self.anchor = edit_pos(0, 0)
+        self.pref_cells = 0
+    }
+
+    func has_selection(self: EditEditor) : bool
+    {
+        return !edit_pos_eq(self.caret, self.anchor)
+    }
+
+    func sel_start(self: EditEditor) : EditPos
+    {
+        if (edit_pos_cmp(self.caret, self.anchor) <= 0)
+        {
+            return self.caret
+        }
+        return self.anchor
+    }
+
+    func sel_end(self: EditEditor) : EditPos
+    {
+        if (edit_pos_cmp(self.caret, self.anchor) >= 0)
+        {
+            return self.caret
+        }
+        return self.anchor
+    }
+
+    func selected_text(self: EditEditor) : string
+    {
+        if (!self->has_selection())
+        {
+            return ""
+        }
+        return self.buf->text_in(self->sel_start(), self->sel_end())
+    }
+
+    func update_pref_cells(self: EditEditor)
+    {
+        self.pref_cells = self.buf->column_to_cells(self.caret.line, self.caret.col)
+    }
+
+    func move_to(self: EditEditor, pos: EditPos, select: bool)
+    {
+        let p: EditPos = self.buf->clamp(pos)
+        self.caret = p
+        if (!select)
+        {
+            self.anchor = p
+        }
+        self->update_pref_cells()
+        self.hist->break_coalesce()
+    }
+
+    func apply_edit(self: EditEditor, op_kind: int, start: EditPos, end_pos: EditPos, insert_str: string, can_coalesce: bool) : bool
+    {
+        if (self.read_only)
+        {
+            return false
+        }
+        let a: EditPos = self.buf->clamp(start)
+        let b: EditPos = self.buf->clamp(end_pos)
+        if (edit_pos_cmp(a, b) > 0)
+        {
+            let tmp: EditPos = a
+            a = b
+            b = tmp
+        }
+
+        let caret_before: EditPos = self.caret
+        let anchor_before: EditPos = self.anchor
+        let deleted: string = ""
+        if (!edit_pos_eq(a, b))
+        {
+            deleted = self.buf->delete(a, b)
+        }
+        let end_after: EditPos = a
+        if (insert_str.length() > 0)
+        {
+            end_after = self.buf->insert(a, insert_str)
+        }
+        self.caret = end_after
+        self.anchor = end_after
+        self->update_pref_cells()
+
+        self.hist->record(EditUndoEntry {
+            op_kind: op_kind,
+            start: a,
+            end_before: b,
+            end_after: end_after,
+            deleted_text: deleted,
+            inserted_text: insert_str,
+            caret_before: caret_before,
+            anchor_before: anchor_before,
+            caret_after: self.caret,
+            anchor_after: self.anchor,
+            can_coalesce: can_coalesce
+        })
+        return true
+    }
+
+    func move_left(self: EditEditor, select: bool)
+    {
+        if (!select && self->has_selection())
+        {
+            let s: EditPos = self->sel_start()
+            self.caret = s
+            self.anchor = s
+            self->update_pref_cells()
+            self.hist->break_coalesce()
+            return
+        }
+        self->move_to(self.buf->prev_scalar(self.caret), select)
+    }
+
+    func move_right(self: EditEditor, select: bool)
+    {
+        if (!select && self->has_selection())
+        {
+            let e: EditPos = self->sel_end()
+            self.caret = e
+            self.anchor = e
+            self->update_pref_cells()
+            self.hist->break_coalesce()
+            return
+        }
+        self->move_to(self.buf->next_scalar(self.caret), select)
+    }
+
+    func word_left_pos(self: EditEditor, pos: EditPos) : EditPos
+    {
+        let p: EditPos = self.buf->clamp(pos)
+        if (p.col == 0)
+        {
+            if (p.line > 0)
+            {
+                let pl: int = p.line - 1
+                return edit_pos(pl, self.buf->line(pl).length())
+            }
+            return p
+        }
+        let s: string = self.buf->line(p.line)
+        let cur: EditPos = p
+        while (cur.col > 0)
+        {
+            let prev: EditPos = self.buf->prev_scalar(cur)
+            if (edit_is_word_byte(s.charCode(prev.col)))
+            {
+                break
+            }
+            cur = prev
+        }
+        while (cur.col > 0)
+        {
+            let prev: EditPos = self.buf->prev_scalar(cur)
+            if (!edit_is_word_byte(s.charCode(prev.col)))
+            {
+                break
+            }
+            cur = prev
+        }
+        return cur
+    }
+
+    func word_right_pos(self: EditEditor, pos: EditPos) : EditPos
+    {
+        let p: EditPos = self.buf->clamp(pos)
+        let s: string = self.buf->line(p.line)
+        let n: int = s.length()
+        if (p.col >= n)
+        {
+            if (p.line + 1 < self.buf->line_count())
+            {
+                return edit_pos(p.line + 1, 0)
+            }
+            return p
+        }
+        let cur: EditPos = p
+        while (cur.col < n && edit_is_word_byte(s.charCode(cur.col)))
+        {
+            cur = self.buf->next_scalar(cur)
+        }
+        while (cur.col < n && !edit_is_word_byte(s.charCode(cur.col)))
+        {
+            cur = self.buf->next_scalar(cur)
+        }
+        return cur
+    }
+
+    func move_word_left(self: EditEditor, select: bool)
+    {
+        self->move_to(self->word_left_pos(self.caret), select)
+    }
+
+    func move_word_right(self: EditEditor, select: bool)
+    {
+        self->move_to(self->word_right_pos(self.caret), select)
+    }
+
+    // Smart Home: toggles between first non-whitespace column and column 0.
+    func move_home(self: EditEditor, select: bool)
+    {
+        let s: string = self.buf->line(self.caret.line)
+        let n: int = s.length()
+        let first_nb: int = 0
+        while (first_nb < n && (s.charCode(first_nb) == 32 || s.charCode(first_nb) == 9))
+        {
+            first_nb = first_nb + 1
+        }
+        let target_col: int = first_nb
+        if (self.caret.col == first_nb || first_nb == n)
+        {
+            target_col = 0
+        }
+        self->move_to(edit_pos(self.caret.line, target_col), select)
+    }
+
+    func move_end(self: EditEditor, select: bool)
+    {
+        let s: string = self.buf->line(self.caret.line)
+        self->move_to(edit_pos(self.caret.line, s.length()), select)
+    }
+
+    func move_vertical(self: EditEditor, delta_lines: int, select: bool)
+    {
+        if (self.single_line)
+        {
+            return
+        }
+        let target_ln: int = self.caret.line + delta_lines
+        if (target_ln < 0) { target_ln = 0 }
+        if (target_ln >= self.buf->line_count()) { target_ln = self.buf->line_count() - 1 }
+        let target_col: int = self.buf->cells_to_column(target_ln, self.pref_cells)
+        self.caret = edit_pos(target_ln, target_col)
+        if (!select)
+        {
+            self.anchor = self.caret
+        }
+        self.hist->break_coalesce()
+    }
+
+    func move_up(self: EditEditor, select: bool)
+    {
+        self->move_vertical(0 - 1, select)
+    }
+
+    func move_down(self: EditEditor, select: bool)
+    {
+        self->move_vertical(1, select)
+    }
+
+    func move_page_up(self: EditEditor, rows: int, select: bool)
+    {
+        let r: int = rows
+        if (r < 1) { r = 1 }
+        self->move_vertical(0 - r, select)
+    }
+
+    func move_page_down(self: EditEditor, rows: int, select: bool)
+    {
+        let r: int = rows
+        if (r < 1) { r = 1 }
+        self->move_vertical(r, select)
+    }
+
+    func move_doc_start(self: EditEditor, select: bool)
+    {
+        self->move_to(edit_pos(0, 0), select)
+    }
+
+    func move_doc_end(self: EditEditor, select: bool)
+    {
+        let last: int = self.buf->line_count() - 1
+        self->move_to(edit_pos(last, self.buf->line(last).length()), select)
+    }
+
+    func insert_text(self: EditEditor, text: string) : bool
+    {
+        if (self.read_only || text.length() == 0)
+        {
+            return false
+        }
+        let payload: string = text
+        if (self.single_line)
+        {
+            payload = edit_strip_newlines(text)
+            if (payload.length() == 0)
+            {
+                return false
+            }
+        }
+
+        let has_sel: bool = self->has_selection()
+        let single_scalar: bool = !has_sel && utf8_count(payload) == 1 && payload.charCode(0) != 10 && payload.charCode(0) != 13
+        let op: int = EditOpKind.INSERT
+        if (has_sel)
+        {
+            op = EditOpKind.REPLACE
+        }
+        return self->apply_edit(op, self->sel_start(), self->sel_end(), payload, single_scalar)
+    }
+
+    func insert_newline(self: EditEditor) : bool
+    {
+        if (self.read_only || self.single_line)
+        {
+            return false
+        }
+        let start: EditPos = self->sel_start()
+        let line_s: string = self.buf->line(start.line)
+        let indent_end: int = 0
+        while (indent_end < start.col && (line_s.charCode(indent_end) == 32 || line_s.charCode(indent_end) == 9))
+        {
+            indent_end = indent_end + 1
+        }
+        let indent: string = line_s.substring(0, indent_end)
+
+        // Add one indent level when the non-whitespace prefix before caret ends with '{'.
+        let trim_end: int = start.col
+        while (trim_end > 0 && (line_s.charCode(trim_end - 1) == 32 || line_s.charCode(trim_end - 1) == 9))
+        {
+            trim_end = trim_end - 1
+        }
+        if (trim_end > 0 && line_s.charCode(trim_end - 1) == '{')
+        {
+            let tw: int = self.buf.tab_width
+            if (tw < 1) { tw = 4 }
+            let sb: StringBuilder = StringBuilder->from_string(indent)
+            let k: int = 0
+            while (k < tw)
+            {
+                sb->append_char(' ')
+                k = k + 1
+            }
+            indent = sb->to_string()
+        }
+
+        self.hist->break_coalesce()
+        return self->apply_edit(EditOpKind.INSERT, start, self->sel_end(), "\n" + indent, false)
+    }
+
+    func insert_tab(self: EditEditor) : bool
+    {
+        if (self.read_only)
+        {
+            return false
+        }
+        let tw: int = self.buf.tab_width
+        if (tw < 1) { tw = 4 }
+
+        let a: EditPos = self->sel_start()
+        let b: EditPos = self->sel_end()
+        if (!self.single_line && a.line != b.line)
+        {
+            let last_ln: int = b.line
+            if (b.col == 0 && last_ln > a.line)
+            {
+                last_ln = last_ln - 1
+            }
+            let spaces_sb: StringBuilder = StringBuilder->with_capacity(tw)
+            let k: int = 0
+            while (k < tw)
+            {
+                spaces_sb->append_char(' ')
+                k = k + 1
+            }
+            let pad: string = spaces_sb->to_string()
+            let rep: StringBuilder = StringBuilder->new()
+            let ln: int = a.line
+            while (ln <= last_ln)
+            {
+                if (ln > a.line) { rep->append("\n") }
+                rep->append(pad)
+                rep->append(self.buf->line(ln))
+                ln = ln + 1
+            }
+            let end_line_len: int = self.buf->line(last_ln).length()
+            self.hist->break_coalesce()
+            let ok: bool = self->apply_edit(EditOpKind.REPLACE, edit_pos(a.line, 0), edit_pos(last_ln, end_line_len), rep->to_string(), false)
+            self.anchor = edit_pos(a.line, a.col + tw)
+            self.caret = edit_pos(last_ln, end_line_len + tw)
+            self->update_pref_cells()
+            self.hist->update_last_after(self.caret, self.anchor)
+            return ok
+        }
+
+        let cur_cells: int = self.buf->column_to_cells(a.line, a.col)
+        let spaces: int = tw - (cur_cells % tw)
+        let sb: StringBuilder = StringBuilder->with_capacity(spaces)
+        let j: int = 0
+        while (j < spaces)
+        {
+            sb->append_char(' ')
+            j = j + 1
+        }
+        self.hist->break_coalesce()
+        return self->apply_edit(EditOpKind.INSERT, a, b, sb->to_string(), false)
+    }
+
+    func outdent(self: EditEditor) : bool
+    {
+        if (self.read_only)
+        {
+            return false
+        }
+        let tw: int = self.buf.tab_width
+        if (tw < 1) { tw = 4 }
+
+        let a: EditPos = self->sel_start()
+        let b: EditPos = self->sel_end()
+        let first_ln: int = a.line
+        let last_ln: int = b.line
+        if (a.line != b.line && b.col == 0 && last_ln > first_ln)
+        {
+            last_ln = last_ln - 1
+        }
+
+        let rep: StringBuilder = StringBuilder->new()
+        let changed: bool = false
+        let first_removed: int = 0
+        let last_removed: int = 0
+        let ln: int = first_ln
+        while (ln <= last_ln)
+        {
+            if (ln > first_ln) { rep->append("\n") }
+            let s: string = self.buf->line(ln)
+            let rem: int = 0
+            if (s.length() > 0 && s.charCode(0) == 9)
+            {
+                rem = 1
+            }
+            else
+            {
+                while (rem < tw && rem < s.length() && s.charCode(rem) == 32)
+                {
+                    rem = rem + 1
+                }
+            }
+            if (rem > 0) { changed = true }
+            if (ln == first_ln) { first_removed = rem }
+            if (ln == last_ln) { last_removed = rem }
+            rep->append(s.substring(rem, s.length()))
+            ln = ln + 1
+        }
+        if (!changed)
+        {
+            return false
+        }
+
+        let end_len: int = self.buf->line(last_ln).length()
+        let had_sel: bool = self->has_selection()
+        let orig_caret: EditPos = self.caret
+        let orig_anchor: EditPos = self.anchor
+        self.hist->break_coalesce()
+        self->apply_edit(EditOpKind.REPLACE, edit_pos(first_ln, 0), edit_pos(last_ln, end_len), rep->to_string(), false)
+
+        let new_c: int = orig_caret.col - last_removed
+        if (orig_caret.line == first_ln) { new_c = orig_caret.col - first_removed }
+        if (new_c < 0) { new_c = 0 }
+        self.caret = self.buf->clamp(edit_pos(orig_caret.line, new_c))
+        if (had_sel)
+        {
+            let new_a: int = orig_anchor.col - first_removed
+            if (orig_anchor.line == last_ln) { new_a = orig_anchor.col - last_removed }
+            if (new_a < 0) { new_a = 0 }
+            self.anchor = self.buf->clamp(edit_pos(orig_anchor.line, new_a))
+        }
+        else
+        {
+            self.anchor = self.caret
+        }
+        self->update_pref_cells()
+        self.hist->update_last_after(self.caret, self.anchor)
+        return true
+    }
+
+    func backspace(self: EditEditor) : bool
+    {
+        if (self.read_only)
+        {
+            return false
+        }
+        if (self->has_selection())
+        {
+            self.hist->break_coalesce()
+            return self->apply_edit(EditOpKind.DELETE, self->sel_start(), self->sel_end(), "", false)
+        }
+        let prev: EditPos = self.buf->prev_scalar(self.caret)
+        if (edit_pos_eq(prev, self.caret))
+        {
+            return false
+        }
+        self.hist->break_coalesce()
+        return self->apply_edit(EditOpKind.DELETE, prev, self.caret, "", false)
+    }
+
+    func delete_forward(self: EditEditor) : bool
+    {
+        if (self.read_only)
+        {
+            return false
+        }
+        if (self->has_selection())
+        {
+            self.hist->break_coalesce()
+            return self->apply_edit(EditOpKind.DELETE, self->sel_start(), self->sel_end(), "", false)
+        }
+        let next: EditPos = self.buf->next_scalar(self.caret)
+        if (edit_pos_eq(next, self.caret))
+        {
+            return false
+        }
+        self.hist->break_coalesce()
+        return self->apply_edit(EditOpKind.DELETE, self.caret, next, "", false)
+    }
+
+    func backspace_word(self: EditEditor) : bool
+    {
+        if (self.read_only)
+        {
+            return false
+        }
+        if (self->has_selection())
+        {
+            return self->backspace()
+        }
+        let target: EditPos = self->word_left_pos(self.caret)
+        if (edit_pos_eq(target, self.caret))
+        {
+            return false
+        }
+        self.hist->break_coalesce()
+        return self->apply_edit(EditOpKind.DELETE, target, self.caret, "", false)
+    }
+
+    func delete_word(self: EditEditor) : bool
+    {
+        if (self.read_only)
+        {
+            return false
+        }
+        if (self->has_selection())
+        {
+            return self->delete_forward()
+        }
+        let target: EditPos = self->word_right_pos(self.caret)
+        if (edit_pos_eq(target, self.caret))
+        {
+            return false
+        }
+        self.hist->break_coalesce()
+        return self->apply_edit(EditOpKind.DELETE, self.caret, target, "", false)
+    }
+
+    func delete_line(self: EditEditor) : bool
+    {
+        if (self.read_only)
+        {
+            return false
+        }
+        let ln: int = self.caret.line
+        let n: int = self.buf->line_count()
+        self.hist->break_coalesce()
+        if (n == 1)
+        {
+            let s: string = self.buf->line(0)
+            if (s.length() == 0) { return false }
+            return self->apply_edit(EditOpKind.DELETE, edit_pos(0, 0), edit_pos(0, s.length()), "", false)
+        }
+        if (ln + 1 < n)
+        {
+            return self->apply_edit(EditOpKind.DELETE, edit_pos(ln, 0), edit_pos(ln + 1, 0), "", false)
+        }
+        let prev_len: int = self.buf->line(ln - 1).length()
+        return self->apply_edit(EditOpKind.DELETE, edit_pos(ln - 1, prev_len), edit_pos(ln, self.buf->line(ln).length()), "", false)
+    }
+
+    func duplicate_line(self: EditEditor) : bool
+    {
+        if (self.read_only || self.single_line)
+        {
+            return false
+        }
+        let ln: int = self.caret.line
+        let orig_col: int = self.caret.col
+        let s: string = self.buf->line(ln)
+        self.hist->break_coalesce()
+        self->apply_edit(EditOpKind.INSERT, edit_pos(ln, s.length()), edit_pos(ln, s.length()), "\n" + s, false)
+        self.caret = edit_pos(ln + 1, orig_col)
+        self.anchor = self.caret
+        self->update_pref_cells()
+        self.hist->update_last_after(self.caret, self.anchor)
+        return true
+    }
+
+    func move_line_up(self: EditEditor) : bool
+    {
+        if (self.read_only || self.single_line || self.caret.line <= 0)
+        {
+            return false
+        }
+        let ln: int = self.caret.line
+        let orig_col: int = self.caret.col
+        let prev_s: string = self.buf->line(ln - 1)
+        let cur_s: string = self.buf->line(ln)
+        self.hist->break_coalesce()
+        self->apply_edit(EditOpKind.REPLACE, edit_pos(ln - 1, 0), edit_pos(ln, cur_s.length()), cur_s + "\n" + prev_s, false)
+        self.caret = edit_pos(ln - 1, orig_col)
+        self.anchor = self.caret
+        self->update_pref_cells()
+        self.hist->update_last_after(self.caret, self.anchor)
+        return true
+    }
+
+    func move_line_down(self: EditEditor) : bool
+    {
+        if (self.read_only || self.single_line || self.caret.line + 1 >= self.buf->line_count())
+        {
+            return false
+        }
+        let ln: int = self.caret.line
+        let orig_col: int = self.caret.col
+        let cur_s: string = self.buf->line(ln)
+        let next_s: string = self.buf->line(ln + 1)
+        self.hist->break_coalesce()
+        self->apply_edit(EditOpKind.REPLACE, edit_pos(ln, 0), edit_pos(ln + 1, next_s.length()), next_s + "\n" + cur_s, false)
+        self.caret = edit_pos(ln + 1, orig_col)
+        self.anchor = self.caret
+        self->update_pref_cells()
+        self.hist->update_last_after(self.caret, self.anchor)
+        return true
+    }
+
+    func select_all(self: EditEditor)
+    {
+        let last: int = self.buf->line_count() - 1
+        self.anchor = edit_pos(0, 0)
+        self.caret = edit_pos(last, self.buf->line(last).length())
+        self->update_pref_cells()
+        self.hist->break_coalesce()
+    }
+
+    func select_word_at(self: EditEditor, pos: EditPos)
+    {
+        let p: EditPos = self.buf->clamp(pos)
+        let s: string = self.buf->line(p.line)
+        let n: int = s.length()
+        if (n == 0)
+        {
+            self->move_to(p, false)
+            return
+        }
+        let c: int = p.col
+        if (c >= n) { c = self.buf->prev_scalar(p).col }
+        let want_word: bool = edit_is_word_byte(s.charCode(c))
+        let lo: EditPos = edit_pos(p.line, c)
+        while (lo.col > 0)
+        {
+            let pr: EditPos = self.buf->prev_scalar(lo)
+            if (edit_is_word_byte(s.charCode(pr.col)) != want_word)
+            {
+                break
+            }
+            lo = pr
+        }
+        let hi: EditPos = edit_pos(p.line, c)
+        while (hi.col < n && edit_is_word_byte(s.charCode(hi.col)) == want_word)
+        {
+            hi = self.buf->next_scalar(hi)
+        }
+        self.anchor = lo
+        self.caret = hi
+        self->update_pref_cells()
+        self.hist->break_coalesce()
+    }
+
+    func select_line_at(self: EditEditor, line_idx: int)
+    {
+        let ln: int = line_idx
+        if (ln < 0) { ln = 0 }
+        if (ln >= self.buf->line_count()) { ln = self.buf->line_count() - 1 }
+        self.anchor = edit_pos(ln, 0)
+        if (ln + 1 < self.buf->line_count())
+        {
+            self.caret = edit_pos(ln + 1, 0)
+        }
+        else
+        {
+            self.caret = edit_pos(ln, self.buf->line(ln).length())
+        }
+        self->update_pref_cells()
+        self.hist->break_coalesce()
+    }
+
+    func cut(self: EditEditor) : string
+    {
+        if (self.read_only || !self->has_selection())
+        {
+            return ""
+        }
+        let text: string = self->selected_text()
+        self.hist->break_coalesce()
+        self->apply_edit(EditOpKind.DELETE, self->sel_start(), self->sel_end(), "", false)
+        return text
+    }
+
+    func paste(self: EditEditor, text: string) : bool
+    {
+        if (self.read_only || text.length() == 0)
+        {
+            return false
+        }
+        let payload: string = text
+        if (self.single_line)
+        {
+            payload = edit_strip_newlines(text)
+            if (payload.length() == 0)
+            {
+                return false
+            }
+        }
+        self.hist->break_coalesce()
+        let op: int = EditOpKind.INSERT
+        if (self->has_selection()) { op = EditOpKind.REPLACE }
+        return self->apply_edit(op, self->sel_start(), self->sel_end(), payload, false)
+    }
+
+    func undo(self: EditEditor) : bool
+    {
+        if (self.read_only || !self.hist->can_undo())
+        {
+            return false
+        }
+        let entry: EditUndoEntry = self.hist->pop_undo()
+        if (!edit_pos_eq(entry.start, entry.end_after))
+        {
+            self.buf->delete(entry.start, entry.end_after)
+        }
+        if (entry.deleted_text.length() > 0)
+        {
+            self.buf->insert(entry.start, entry.deleted_text)
+        }
+        self.caret = self.buf->clamp(entry.caret_before)
+        self.anchor = self.buf->clamp(entry.anchor_before)
+        self->update_pref_cells()
+        return true
+    }
+
+    func redo(self: EditEditor) : bool
+    {
+        if (self.read_only || !self.hist->can_redo())
+        {
+            return false
+        }
+        let entry: EditUndoEntry = self.hist->pop_redo()
+        if (!edit_pos_eq(entry.start, entry.end_before))
+        {
+            self.buf->delete(entry.start, entry.end_before)
+        }
+        if (entry.inserted_text.length() > 0)
+        {
+            self.buf->insert(entry.start, entry.inserted_text)
+        }
+        self.caret = self.buf->clamp(entry.caret_after)
+        self.anchor = self.buf->clamp(entry.anchor_after)
+        self->update_pref_cells()
+        return true
+    }
+
+    func toggle_line_comment(self: EditEditor) : bool
+    {
+        if (self.read_only || self.single_line)
+        {
+            return false
+        }
+        let a: EditPos = self->sel_start()
+        let b: EditPos = self->sel_end()
+        let first_ln: int = a.line
+        let last_ln: int = b.line
+        if (a.line != b.line && b.col == 0 && last_ln > first_ln)
+        {
+            last_ln = last_ln - 1
+        }
+
+        // Check whether every non-empty line in range already starts with "//".
+        let all_commented: bool = true
+        let ln: int = first_ln
+        while (ln <= last_ln)
+        {
+            let s: string = self.buf->line(ln)
+            let ws: int = 0
+            while (ws < s.length() && (s.charCode(ws) == 32 || s.charCode(ws) == 9))
+            {
+                ws = ws + 1
+            }
+            if (ws < s.length())
+            {
+                if (ws + 1 >= s.length() || s.charCode(ws) != '/' || s.charCode(ws + 1) != '/')
+                {
+                    all_commented = false
+                    break
+                }
+            }
+            ln = ln + 1
+        }
+
+        let rep: StringBuilder = StringBuilder->new()
+        ln = first_ln
+        while (ln <= last_ln)
+        {
+            if (ln > first_ln) { rep->append("\n") }
+            let s: string = self.buf->line(ln)
+            let ws: int = 0
+            while (ws < s.length() && (s.charCode(ws) == 32 || s.charCode(ws) == 9))
+            {
+                ws = ws + 1
+            }
+            if (all_commented)
+            {
+                if (ws + 1 < s.length() && s.charCode(ws) == '/' && s.charCode(ws + 1) == '/')
+                {
+                    let cut_end: int = ws + 2
+                    if (cut_end < s.length() && s.charCode(cut_end) == 32)
+                    {
+                        cut_end = cut_end + 1
+                    }
+                    rep->append(s.substring(0, ws))
+                    rep->append(s.substring(cut_end, s.length()))
+                }
+                else
+                {
+                    rep->append(s)
+                }
+            }
+            else
+            {
+                rep->append(s.substring(0, ws))
+                rep->append("// ")
+                rep->append(s.substring(ws, s.length()))
+            }
+            ln = ln + 1
+        }
+
+        let end_len: int = self.buf->line(last_ln).length()
+        self.hist->break_coalesce()
+        return self->apply_edit(EditOpKind.REPLACE, edit_pos(first_ln, 0), edit_pos(last_ln, end_len), rep->to_string(), false)
+    }
+
+    // Finds the next occurrence of `needle` at or after `from` (wrapping around).
+    // Returns `EditPos { line: -1, col: -1 }` if not found.
+    func find_next(self: EditEditor, needle: string, from: EditPos, match_case: bool) : EditPos
+    {
+        if (needle.length() == 0)
+        {
+            return edit_pos(0 - 1, 0 - 1)
+        }
+        let start: EditPos = self.buf->clamp(from)
+        let n: int = self.buf->line_count()
+
+        // Search from `start` to end of buffer
+        let ln: int = start.line
+        while (ln < n)
+        {
+            let col0: int = 0
+            if (ln == start.line) { col0 = start.col }
+            let found: int = edit_find_in_line(self.buf->line(ln), needle, col0, match_case)
+            if (found >= 0)
+            {
+                return edit_pos(ln, found)
+            }
+            ln = ln + 1
+        }
+
+        // Wrap around from line 0 up to `start.line`
+        ln = 0
+        while (ln <= start.line)
+        {
+            let found: int = edit_find_in_line(self.buf->line(ln), needle, 0, match_case)
+            if (found >= 0)
+            {
+                if (ln < start.line || found < start.col)
+                {
+                    return edit_pos(ln, found)
+                }
+            }
+            ln = ln + 1
+        }
+        return edit_pos(0 - 1, 0 - 1)
+    }
+}

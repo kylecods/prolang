@@ -1,0 +1,853 @@
+/*
+ * GUI widget tree, docking layout, and scrollbar geometry (`gui/widget`)
+ *
+ * Native x86-64 only. Every widget is an instance of `GuiWidget` tagged by `GuiKind`.
+ * Layout implements WinForms-style docking (`TOP`, `BOTTOM`, `LEFT`, `RIGHT`, `FILL`,
+ * `NONE`) inside each container's padding, skipping hidden widgets and clamping sizes
+ * to non-negative values.
+ */
+
+import "collections/list"
+import "gfx/window"
+import "edit/editor"
+import "edit/syntax"
+import "gui/theme"
+
+enum GuiKind
+{
+    ROOT = 0,
+    PANEL = 1,
+    LABEL = 2,
+    BUTTON = 3,
+    CHECKBOX = 4,
+    SCROLLBAR = 5,
+    LISTBOX = 6,
+    SPLITTER = 7,
+    CUSTOM = 8,
+    CODE = 9,
+    TEXTBOX = 10,
+    TABS = 11,
+    TREE = 12
+}
+
+enum GuiDock
+{
+    NONE = 0,
+    TOP = 1,
+    BOTTOM = 2,
+    LEFT = 3,
+    RIGHT = 4,
+    FILL = 5
+}
+
+enum GuiEventKind
+{
+    CLICK = 1,
+    TOGGLE = 2,
+    SCROLL = 3,
+    SELECT = 4,
+    ACTIVATE = 5,
+    SPLIT = 6,
+    KEY = 7,
+    CHAR = 8,
+    MOUSE = 9,
+    RESIZE = 10,
+    CLOSE = 11,
+    CHANGE = 12,
+    CARET = 13,
+    SUBMIT = 14,
+    TAB_CLOSE = 15
+}
+
+enum GuiMouseAction
+{
+    MOVE = 1,
+    DOWN = 2,
+    UP = 3,
+    WHEEL = 4,
+    LEAVE = 5
+}
+
+enum GuiDragMode
+{
+    NONE = 0,
+    SCROLLBAR = 1,
+    LISTBOX_SB = 2,
+    SPLITTER = 3,
+    CODE_SELECT = 4,
+    CODE_VSB = 5,
+    CODE_HSB = 6,
+    TEXTBOX_SELECT = 7,
+    TREE_SB = 8
+}
+
+enum GuiPaintOp
+{
+    PAINT = 0,
+    PUSH_CLIP = 1,
+    POP_CLIP = 2,
+    CUSTOM = 3
+}
+
+struct GuiEvent
+{
+    kind: int;
+    widget: int;
+    x: int;
+    y: int;
+    key: int;
+    mods: int;
+    value: int;
+}
+
+class GuiTreeNode
+{
+    label: string;
+    parent: int;
+    is_dir: bool;
+    expanded: bool;
+    tag: int;
+}
+
+class GuiWidget
+{
+    id: int;
+    kind: int;
+    name: string;
+    parent_id: int;
+    children: List<GuiWidget>;
+
+    // Relative bounds (used directly when dock == NONE, or w/h for LEFT/RIGHT/TOP/BOTTOM)
+    x: int;
+    y: int;
+    w: int;
+    h: int;
+
+    // Absolute bounds in window client pixels, computed by layout
+    abs_x: int;
+    abs_y: int;
+    abs_w: int;
+    abs_h: int;
+
+    visible: bool;
+    enabled: bool;
+    dock: int;
+
+    pad_left: int;
+    pad_top: int;
+    pad_right: int;
+    pad_bottom: int;
+
+    min_w: int;
+    min_h: int;
+
+    // Appearance & widget-specific state
+    draw_bg: bool;
+    draw_border: bool;
+    bold: bool;
+    horizontal: bool;
+    text: string;
+    checked: bool;
+    value: int;
+    min_val: int;
+    max_val: int;
+    page_size: int;
+    items: List<string>;
+    selected_index: int;
+    scroll_y: int;
+    scroll_x: int;
+    tag: int;
+    placeholder: string;
+    editor: EditEditor;
+    syntax: EditSyntax;
+    caret_visible: bool;
+    caret_blink_ms: uint64;
+    last_painted_lines: int;
+    last_tokenized_lines: int;
+    tab_modified: List<bool>;
+    tab_closable: List<bool>;
+    tab_hover_idx: int;
+    tab_hover_close: bool;
+    tree_nodes: List<GuiTreeNode>;
+    diag_lines: List<int>;
+    popup_visible: bool;
+    popup_labels: List<string>;
+    popup_details: List<string>;
+    popup_selected: int;
+}
+
+imp GuiWidget
+{
+    func create(id: int, kind: int, dock: int) : GuiWidget
+    {
+        return GuiWidget {
+            id: id,
+            kind: kind,
+            name: "",
+            parent_id: 0,
+            children: List<GuiWidget>->new(),
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            abs_x: 0,
+            abs_y: 0,
+            abs_w: 0,
+            abs_h: 0,
+            visible: true,
+            enabled: true,
+            dock: dock,
+            pad_left: 0,
+            pad_top: 0,
+            pad_right: 0,
+            pad_bottom: 0,
+            min_w: 0,
+            min_h: 0,
+            draw_bg: true,
+            draw_border: false,
+            bold: false,
+            horizontal: false,
+            text: "",
+            checked: false,
+            value: 0,
+            min_val: 0,
+            max_val: 100,
+            page_size: 10,
+            items: List<string>->new(),
+            selected_index: 0 - 1,
+            scroll_y: 0,
+            scroll_x: 0,
+            tag: 0,
+            placeholder: "",
+            editor: null,
+            syntax: null,
+            caret_visible: true,
+            caret_blink_ms: 0,
+            last_painted_lines: 0,
+            last_tokenized_lines: 0,
+            tab_modified: List<bool>->new(),
+            tab_closable: List<bool>->new(),
+            tab_hover_idx: 0 - 1,
+            tab_hover_close: false,
+            tree_nodes: List<GuiTreeNode>->new(),
+            diag_lines: List<int>->new(),
+            popup_visible: false,
+            popup_labels: List<string>->new(),
+            popup_details: List<string>->new(),
+            popup_selected: 0
+        }
+    }
+
+    func tabs_add(self: GuiWidget, label: string, closable: bool) : int
+    {
+        let idx: int = self.items->len()
+        self.items->push(label)
+        self.tab_modified->push(false)
+        self.tab_closable->push(closable)
+        if (self.selected_index < 0)
+        {
+            self.selected_index = 0
+        }
+        return idx
+    }
+
+    func tabs_remove(self: GuiWidget, index: int)
+    {
+        let n: int = self.items->len()
+        if (index < 0 || index >= n)
+        {
+            return
+        }
+        let i: int = index
+        while (i + 1 < n)
+        {
+            self.items->set(i, self.items->get(i + 1))
+            if (i + 1 < self.tab_modified->len())
+            {
+                self.tab_modified->set(i, self.tab_modified->get(i + 1))
+            }
+            if (i + 1 < self.tab_closable->len())
+            {
+                self.tab_closable->set(i, self.tab_closable->get(i + 1))
+            }
+            i = i + 1
+        }
+        self.items->pop()
+        if (self.tab_modified->len() > self.items->len()) { self.tab_modified->pop() }
+        if (self.tab_closable->len() > self.items->len()) { self.tab_closable->pop() }
+        let rem: int = self.items->len()
+        if (rem == 0)
+        {
+            self.selected_index = 0 - 1
+        }
+        elif (self.selected_index >= rem)
+        {
+            self.selected_index = rem - 1
+        }
+        if (self.tab_hover_idx >= rem)
+        {
+            self.tab_hover_idx = 0 - 1
+            self.tab_hover_close = false
+        }
+    }
+
+    func tabs_set_modified(self: GuiWidget, index: int, mod: bool)
+    {
+        if (index >= 0 && index < self.tab_modified->len())
+        {
+            self.tab_modified->set(index, mod)
+        }
+    }
+
+    func tabs_clear(self: GuiWidget)
+    {
+        self.items->clear()
+        self.tab_modified->clear()
+        self.tab_closable->clear()
+        self.selected_index = 0 - 1
+        self.scroll_x = 0
+        self.tab_hover_idx = 0 - 1
+        self.tab_hover_close = false
+    }
+
+    func add(self: GuiWidget, child: GuiWidget)
+    {
+        child.parent_id = self.id
+        self.children->push(child)
+    }
+
+    func remove(self: GuiWidget, child: GuiWidget) : bool
+    {
+        let i: int = 0
+        while (i < self.children->len())
+        {
+            let cur: GuiWidget = self.children->get(i)
+            if (cur.id == child.id)
+            {
+                // Preserve sibling order for docking layout.
+                let k: int = i
+                while (k + 1 < self.children->len())
+                {
+                    self.children->set(k, self.children->get(k + 1))
+                    k = k + 1
+                }
+                self.children->pop()
+                child.parent_id = 0
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    func find_by_id(self: GuiWidget, target_id: int) : GuiWidget
+    {
+        if (self.id == target_id)
+        {
+            return self
+        }
+        let i: int = 0
+        while (i < self.children->len())
+        {
+            let child: GuiWidget = self.children->get(i)
+            let found: GuiWidget = child->find_by_id(target_id)
+            if (found != null)
+            {
+                return found
+            }
+            i = i + 1
+        }
+        return null
+    }
+
+    func find_by_name(self: GuiWidget, target_name: string) : GuiWidget
+    {
+        if (self.name == target_name)
+        {
+            return self
+        }
+        let i: int = 0
+        while (i < self.children->len())
+        {
+            let child: GuiWidget = self.children->get(i)
+            let found: GuiWidget = child->find_by_name(target_name)
+            if (found != null)
+            {
+                return found
+            }
+            i = i + 1
+        }
+        return null
+    }
+
+    func set_padding(self: GuiWidget, p: int)
+    {
+        self.pad_left = p
+        self.pad_top = p
+        self.pad_right = p
+        self.pad_bottom = p
+    }
+
+    func set_bounds(self: GuiWidget, x: int, y: int, w: int, h: int)
+    {
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+    }
+
+    func set_min_size(self: GuiWidget, mw: int, mh: int)
+    {
+        self.min_w = mw
+        self.min_h = mh
+    }
+
+    func preferred_width(self: GuiWidget, theme: GuiTheme) : int
+    {
+        if (self.kind == GuiKind.LABEL)
+        {
+            let tw: int = 0
+            if (self.bold)
+            {
+                tw = theme.ui_bold->measure(self.text)
+            }
+            else
+            {
+                tw = theme.ui_font->measure(self.text)
+            }
+            return tw + theme.item_pad_x * 2
+        }
+        if (self.kind == GuiKind.BUTTON)
+        {
+            let tw: int = theme.ui_font->measure(self.text)
+            return tw + theme.item_pad_x * 3
+        }
+        if (self.kind == GuiKind.CHECKBOX)
+        {
+            let tw: int = theme.ui_font->measure(self.text)
+            return theme.item_pad_x + theme.checkbox_size + theme.item_pad_x + tw + theme.item_pad_x
+        }
+        if (self.kind == GuiKind.SCROLLBAR && !self.horizontal)
+        {
+            return theme.scrollbar_thickness
+        }
+        if (self.kind == GuiKind.SPLITTER && !self.horizontal)
+        {
+            return theme.splitter_thickness
+        }
+        return self.w
+    }
+
+    func preferred_height(self: GuiWidget, theme: GuiTheme) : int
+    {
+        if (self.kind == GuiKind.LABEL || self.kind == GuiKind.BUTTON || self.kind == GuiKind.CHECKBOX || self.kind == GuiKind.TEXTBOX || self.kind == GuiKind.TABS)
+        {
+            return theme.control_height
+        }
+        if (self.kind == GuiKind.SCROLLBAR && self.horizontal)
+        {
+            return theme.scrollbar_thickness
+        }
+        if (self.kind == GuiKind.SPLITTER && self.horizontal)
+        {
+            return theme.splitter_thickness
+        }
+        return self.h
+    }
+}
+
+func gui_clamp_int(v: int, lo: int, hi: int) : int
+{
+    if (v < lo) { return lo }
+    if (v > hi) { return hi }
+    return v
+}
+
+func gui_point_in_widget(w: GuiWidget, px: int, py: int) : bool
+{
+    return px >= w.abs_x && py >= w.abs_y && px < w.abs_x + w.abs_w && py < w.abs_y + w.abs_h
+}
+
+func gui_is_focusable(w: GuiWidget) : bool
+{
+    if (!w.visible || !w.enabled)
+    {
+        return false
+    }
+    return w.kind == GuiKind.BUTTON
+        || w.kind == GuiKind.CHECKBOX
+        || w.kind == GuiKind.LISTBOX
+        || w.kind == GuiKind.CUSTOM
+        || w.kind == GuiKind.CODE
+        || w.kind == GuiKind.TEXTBOX
+        || w.kind == GuiKind.TABS
+        || w.kind == GuiKind.TREE
+}
+
+func gui_tree_is_visible(nodes: List<GuiTreeNode>, idx: int) : bool
+{
+    if (idx < 0 || idx >= nodes->len())
+    {
+        return false
+    }
+    let p: int = nodes->get(idx).parent
+    while (p >= 0 && p < nodes->len())
+    {
+        let pn: GuiTreeNode = nodes->get(p)
+        if (!pn.expanded)
+        {
+            return false
+        }
+        p = pn.parent
+    }
+    return true
+}
+
+func gui_tree_depth(nodes: List<GuiTreeNode>, idx: int) : int
+{
+    if (idx < 0 || idx >= nodes->len())
+    {
+        return 0
+    }
+    let d: int = 0
+    let p: int = nodes->get(idx).parent
+    while (p >= 0 && p < nodes->len())
+    {
+        d = d + 1
+        p = nodes->get(p).parent
+    }
+    return d
+}
+
+func gui_tree_visible_count(nodes: List<GuiTreeNode>) : int
+{
+    let count: int = 0
+    let i: int = 0
+    while (i < nodes->len())
+    {
+        if (gui_tree_is_visible(nodes, i))
+        {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+func gui_tree_nth_visible(nodes: List<GuiTreeNode>, row: int) : int
+{
+    if (row < 0)
+    {
+        return 0 - 1
+    }
+    let cur: int = 0
+    let i: int = 0
+    while (i < nodes->len())
+    {
+        if (gui_tree_is_visible(nodes, i))
+        {
+            if (cur == row)
+            {
+                return i
+            }
+            cur = cur + 1
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+func gui_tree_visible_row(nodes: List<GuiTreeNode>, node_idx: int) : int
+{
+    if (node_idx < 0 || node_idx >= nodes->len())
+    {
+        return 0 - 1
+    }
+    let cur: int = 0
+    let i: int = 0
+    while (i < nodes->len())
+    {
+        if (gui_tree_is_visible(nodes, i))
+        {
+            if (i == node_idx)
+            {
+                return cur
+            }
+            cur = cur + 1
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+func gui_tree_first_child(nodes: List<GuiTreeNode>, node_idx: int) : int
+{
+    let i: int = node_idx + 1
+    while (i < nodes->len())
+    {
+        if (nodes->get(i).parent == node_idx)
+        {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+func gui_tabs_close_width(theme: GuiTheme) : int
+{
+    return gfx_scale(18, theme.dpi)
+}
+
+func gui_tabs_tab_width(w: GuiWidget, theme: GuiTheme, idx: int) : int
+{
+    let label: string = w.items->get(idx)
+    if (idx < w.tab_modified->len() && w.tab_modified->get(idx))
+    {
+        label = "* " + label
+    }
+    let tw: int = theme.ui_font->measure(label) + theme.item_pad_x * 2
+    if (idx < w.tab_closable->len() && w.tab_closable->get(idx))
+    {
+        tw = tw + gui_tabs_close_width(theme)
+    }
+    let min_w: int = gfx_scale(56, theme.dpi)
+    if (tw < min_w) { tw = min_w }
+    return tw
+}
+
+func gui_tabs_total_width(w: GuiWidget, theme: GuiTheme) : int
+{
+    let total: int = 0
+    let i: int = 0
+    while (i < w.items->len())
+    {
+        total = total + gui_tabs_tab_width(w, theme, i)
+        i = i + 1
+    }
+    return total
+}
+
+// Hit-tests a `TABS` widget at `(px, py)`.
+// Writes `out_hit[0] = tab index (or -1)` and `out_hit[1] = 1 if on close button else 0`.
+func gui_tabs_hit(w: GuiWidget, theme: GuiTheme, px: int, py: int, out_hit: mut [int])
+{
+    out_hit[0] = 0 - 1
+    out_hit[1] = 0
+    if (py < w.abs_y || py >= w.abs_y + w.abs_h || px < w.abs_x || px >= w.abs_x + w.abs_w)
+    {
+        return
+    }
+    let tx: int = w.abs_x - w.scroll_x
+    let close_w: int = gui_tabs_close_width(theme)
+    let i: int = 0
+    while (i < w.items->len())
+    {
+        let tw: int = gui_tabs_tab_width(w, theme, i)
+        if (px >= tx && px < tx + tw)
+        {
+            out_hit[0] = i
+            if (i < w.tab_closable->len() && w.tab_closable->get(i) && px >= tx + tw - close_w)
+            {
+                out_hit[1] = 1
+            }
+            return
+        }
+        tx = tx + tw
+        i = i + 1
+    }
+}
+
+// Clamps a scrollbar value to `[min_val, max_scroll]` where `max_scroll = max(min_val, max_val - page_size)`.
+func gui_scrollbar_max_value(min_val: int, max_val: int, page_size: int) : int
+{
+    let m: int = max_val - page_size
+    if (m < min_val)
+    {
+        return min_val
+    }
+    return m
+}
+
+// Computes scrollbar thumb offset (relative to track start) and thumb length into `out_pos_size[0..1]`.
+func gui_scrollbar_thumb_geom(
+    track_len: int,
+    min_val: int,
+    max_val: int,
+    page_size: int,
+    value: int,
+    min_thumb: int,
+    out_pos_size: mut [int])
+{
+    if (track_len <= 0)
+    {
+        out_pos_size[0] = 0
+        out_pos_size[1] = 0
+        return
+    }
+
+    let range: int = max_val - min_val
+    if (range <= 0 || page_size >= range)
+    {
+        out_pos_size[0] = 0
+        out_pos_size[1] = track_len
+        return
+    }
+
+    let p: int = page_size
+    if (p < 1) { p = 1 }
+
+    let thumb_len: int = (track_len * p) / range
+    let mt: int = min_thumb
+    if (mt > track_len) { mt = track_len }
+    if (thumb_len < mt) { thumb_len = mt }
+    if (thumb_len > track_len) { thumb_len = track_len }
+
+    let max_scroll: int = gui_scrollbar_max_value(min_val, max_val, page_size)
+    let clamped: int = gui_clamp_int(value, min_val, max_scroll)
+    let travel: int = track_len - thumb_len
+    let denom: int = max_scroll - min_val
+    let pos: int = 0
+    if (denom > 0 && travel > 0)
+    {
+        pos = ((clamped - min_val) * travel + denom / 2) / denom
+        pos = gui_clamp_int(pos, 0, travel)
+    }
+
+    out_pos_size[0] = pos
+    out_pos_size[1] = thumb_len
+}
+
+// Classifies a click at `local_coord` along a scrollbar track:
+// returns 0 if on the thumb, -1 if before the thumb (page up/left), +1 if after (page down/right).
+func gui_scrollbar_hit_action(
+    track_len: int,
+    min_val: int,
+    max_val: int,
+    page_size: int,
+    cur_val: int,
+    local_coord: int,
+    min_thumb: int,
+    geom_buf: mut [int]) : int
+{
+    gui_scrollbar_thumb_geom(track_len, min_val, max_val, page_size, cur_val, min_thumb, geom_buf)
+    let thumb_pos: int = geom_buf[0]
+    let thumb_len: int = geom_buf[1]
+    if (local_coord >= thumb_pos && local_coord < thumb_pos + thumb_len)
+    {
+        return 0
+    }
+    if (local_coord < thumb_pos)
+    {
+        return 0 - 1
+    }
+    return 1
+}
+
+// Computes the new clamped scrollbar value for a thumb drag of `delta_px` pixels.
+func gui_scrollbar_drag_value(
+    track_len: int,
+    min_val: int,
+    max_val: int,
+    page_size: int,
+    start_val: int,
+    delta_px: int,
+    min_thumb: int,
+    geom_buf: mut [int]) : int
+{
+    gui_scrollbar_thumb_geom(track_len, min_val, max_val, page_size, start_val, min_thumb, geom_buf)
+    let travel: int = track_len - geom_buf[1]
+    let max_v: int = gui_scrollbar_max_value(min_val, max_val, page_size)
+    let span: int = max_v - min_val
+    if (travel <= 0 || span <= 0)
+    {
+        return gui_clamp_int(start_val, min_val, max_v)
+    }
+    return gui_clamp_int(start_val + (delta_px * span) / travel, min_val, max_v)
+}
+
+func gui_clear_hidden_bounds(w: GuiWidget)
+{
+    w.abs_x = 0
+    w.abs_y = 0
+    w.abs_w = 0
+    w.abs_h = 0
+    let i: int = 0
+    while (i < w.children->len())
+    {
+        gui_clear_hidden_bounds(w.children->get(i))
+        i = i + 1
+    }
+}
+
+// Runs WinForms-style docking layout recursively from `w`.
+func gui_layout_widget(w: GuiWidget, abs_x: int, abs_y: int, abs_w: int, abs_h: int)
+{
+    let cw: int = abs_w
+    let ch: int = abs_h
+    if (cw < 0) { cw = 0 }
+    if (ch < 0) { ch = 0 }
+
+    w.abs_x = abs_x
+    w.abs_y = abs_y
+    w.abs_w = cw
+    w.abs_h = ch
+
+    let rx: int = abs_x + w.pad_left
+    let ry: int = abs_y + w.pad_top
+    let rw: int = cw - w.pad_left - w.pad_right
+    let rh: int = ch - w.pad_top - w.pad_bottom
+    if (rw < 0) { rw = 0 }
+    if (rh < 0) { rh = 0 }
+
+    let i: int = 0
+    while (i < w.children->len())
+    {
+        let child: GuiWidget = w.children->get(i)
+        if (!child.visible)
+        {
+            gui_clear_hidden_bounds(child)
+        }
+        elif (child.dock == GuiDock.TOP)
+        {
+            let take_h: int = gui_clamp_int(child.h, 0, rh)
+            gui_layout_widget(child, rx, ry, rw, take_h)
+            ry = ry + take_h
+            rh = rh - take_h
+        }
+        elif (child.dock == GuiDock.BOTTOM)
+        {
+            let take_h: int = gui_clamp_int(child.h, 0, rh)
+            gui_layout_widget(child, rx, ry + rh - take_h, rw, take_h)
+            rh = rh - take_h
+        }
+        elif (child.dock == GuiDock.LEFT)
+        {
+            let take_w: int = gui_clamp_int(child.w, 0, rw)
+            gui_layout_widget(child, rx, ry, take_w, rh)
+            rx = rx + take_w
+            rw = rw - take_w
+        }
+        elif (child.dock == GuiDock.RIGHT)
+        {
+            let take_w: int = gui_clamp_int(child.w, 0, rw)
+            gui_layout_widget(child, rx + rw - take_w, ry, take_w, rh)
+            rw = rw - take_w
+        }
+        elif (child.dock == GuiDock.FILL)
+        {
+            gui_layout_widget(child, rx, ry, rw, rh)
+            rw = 0
+            rh = 0
+        }
+        else
+        {
+            let nw: int = child.w
+            let nh: int = child.h
+            if (nw < 0) { nw = 0 }
+            if (nh < 0) { nh = 0 }
+            gui_layout_widget(child, abs_x + child.x, abs_y + child.y, nw, nh)
+        }
+        i = i + 1
+    }
+}

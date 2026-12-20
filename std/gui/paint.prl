@@ -1,0 +1,491 @@
+/*
+ * Built-in widget painting (`gui/paint`)
+ *
+ * Native x86-64 only. Renders each built-in `GuiKind` using `GfxCanvas` and `GuiTheme`.
+ */
+
+import "collections/list"
+import "text/utf8"
+import "gfx/window"
+import "gfx/canvas"
+import "gfx/font"
+import "edit/syntax"
+import "gui/theme"
+import "gui/widget"
+import "gui/codeview"
+
+func gui_listbox_needs_scrollbar(w: GuiWidget, theme: GuiTheme) : bool
+{
+    let inner_h: int = w.abs_h - theme.border_width * 2
+    if (inner_h <= 0)
+    {
+        return false
+    }
+    return w.items->len() * theme.row_height > inner_h
+}
+
+func gui_listbox_max_scroll(w: GuiWidget, theme: GuiTheme) : int
+{
+    let inner_h: int = w.abs_h - theme.border_width * 2
+    let total_h: int = w.items->len() * theme.row_height
+    if (total_h <= inner_h || inner_h <= 0)
+    {
+        return 0
+    }
+    return total_h - inner_h
+}
+
+func gui_tree_needs_scrollbar(w: GuiWidget, theme: GuiTheme) : bool
+{
+    let inner_h: int = w.abs_h - theme.border_width * 2
+    if (inner_h <= 0)
+    {
+        return false
+    }
+    return gui_tree_visible_count(w.tree_nodes) * theme.row_height > inner_h
+}
+
+func gui_tree_max_scroll(w: GuiWidget, theme: GuiTheme) : int
+{
+    let inner_h: int = w.abs_h - theme.border_width * 2
+    let total_h: int = gui_tree_visible_count(w.tree_nodes) * theme.row_height
+    if (total_h <= inner_h || inner_h <= 0)
+    {
+        return 0
+    }
+    return total_h - inner_h
+}
+
+func gui_paint_widget(
+    canvas: GfxCanvas,
+    theme: GuiTheme,
+    w: GuiWidget,
+    hovered_id: int,
+    pressed_id: int,
+    focused_id: int,
+    geom_buf: mut [int],
+    code_metrics_buf: mut [int],
+    code_toks_buf: List<EditTok>)
+{
+    if (!w.visible || w.abs_w <= 0 || w.abs_h <= 0)
+    {
+        return
+    }
+
+    let is_hover: bool = w.enabled && hovered_id == w.id
+    let is_press: bool = w.enabled && pressed_id == w.id
+    let is_focus: bool = w.enabled && focused_id == w.id
+    let bw: int = theme.border_width
+
+    if (w.kind == GuiKind.ROOT)
+    {
+        canvas->clear(theme.bg_window)
+        return
+    }
+
+    if (w.kind == GuiKind.PANEL)
+    {
+        if (w.draw_bg)
+        {
+            canvas->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.bg_panel)
+        }
+        if (w.draw_border)
+        {
+            canvas->stroke_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, bw, theme.border)
+        }
+        return
+    }
+
+    if (w.kind == GuiKind.LABEL)
+    {
+        let col: uint32 = theme.text
+        if (!w.enabled)
+        {
+            col = theme.text_disabled
+        }
+        let font: GfxFont = theme.ui_font
+        if (w.bold)
+        {
+            font = theme.ui_bold
+        }
+        let ty: int = w.abs_y + (w.abs_h - font->line_height()) / 2
+        canvas->draw_text(font, w.abs_x + theme.item_pad_x, ty, w.text, col)
+        return
+    }
+
+    if (w.kind == GuiKind.BUTTON)
+    {
+        let bg: uint32 = theme.bg_control
+        let fg: uint32 = theme.text
+        if (!w.enabled)
+        {
+            bg = theme.bg_disabled
+            fg = theme.text_disabled
+        }
+        elif (is_press)
+        {
+            bg = theme.bg_pressed
+        }
+        elif (is_hover)
+        {
+            bg = theme.bg_hover
+        }
+
+        canvas->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, bg)
+        canvas->stroke_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, bw, theme.border)
+        if (is_focus && w.abs_w > 4 && w.abs_h > 4)
+        {
+            canvas->stroke_rect(w.abs_x + 2, w.abs_y + 2, w.abs_w - 4, w.abs_h - 4, bw, theme.focus_ring)
+        }
+
+        let tw: int = theme.ui_font->measure(w.text)
+        let tx: int = w.abs_x + (w.abs_w - tw) / 2
+        let ty: int = w.abs_y + (w.abs_h - theme.ui_font->line_height()) / 2
+        canvas->draw_text(theme.ui_font, tx, ty, w.text, fg)
+        return
+    }
+
+    if (w.kind == GuiKind.CHECKBOX)
+    {
+        let fg: uint32 = theme.text
+        let box_bg: uint32 = theme.bg_control
+        if (!w.enabled)
+        {
+            fg = theme.text_disabled
+            box_bg = theme.bg_disabled
+        }
+        elif (is_press)
+        {
+            box_bg = theme.bg_pressed
+        }
+        elif (is_hover)
+        {
+            box_bg = theme.bg_hover
+        }
+
+        let box_sz: int = theme.checkbox_size
+        let bx: int = w.abs_x + theme.item_pad_x
+        let by: int = w.abs_y + (w.abs_h - box_sz) / 2
+        canvas->fill_rect(bx, by, box_sz, box_sz, box_bg)
+        canvas->stroke_rect(bx, by, box_sz, box_sz, bw, theme.border)
+        if (w.checked && box_sz > 6)
+        {
+            let fill_col: uint32 = theme.accent
+            if (!w.enabled)
+            {
+                fill_col = theme.text_disabled
+            }
+            canvas->fill_rect(bx + 3, by + 3, box_sz - 6, box_sz - 6, fill_col)
+        }
+
+        let tx: int = bx + box_sz + theme.item_pad_x
+        let ty: int = w.abs_y + (w.abs_h - theme.ui_font->line_height()) / 2
+        canvas->draw_text(theme.ui_font, tx, ty, w.text, fg)
+
+        if (is_focus && w.abs_w > 2 && w.abs_h > 2)
+        {
+            canvas->stroke_rect(w.abs_x + 1, w.abs_y + 1, w.abs_w - 2, w.abs_h - 2, bw, theme.focus_ring)
+        }
+        return
+    }
+
+    if (w.kind == GuiKind.SCROLLBAR)
+    {
+        canvas->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.scrollbar_track)
+        let thumb_col: uint32 = theme.scrollbar_thumb
+        if (is_hover || is_press)
+        {
+            thumb_col = theme.scrollbar_thumb_hover
+        }
+        if (w.horizontal)
+        {
+            gui_scrollbar_thumb_geom(w.abs_w, w.min_val, w.max_val, w.page_size, w.value, theme.scrollbar_thickness, geom_buf)
+            if (geom_buf[1] > 0)
+            {
+                canvas->fill_rect(w.abs_x + geom_buf[0], w.abs_y + 2, geom_buf[1], w.abs_h - 4, thumb_col)
+            }
+        }
+        else
+        {
+            gui_scrollbar_thumb_geom(w.abs_h, w.min_val, w.max_val, w.page_size, w.value, theme.scrollbar_thickness, geom_buf)
+            if (geom_buf[1] > 0)
+            {
+                canvas->fill_rect(w.abs_x + 2, w.abs_y + geom_buf[0], w.abs_w - 4, geom_buf[1], thumb_col)
+            }
+        }
+        return
+    }
+
+    if (w.kind == GuiKind.LISTBOX)
+    {
+        canvas->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.bg_control)
+        canvas->stroke_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, bw, theme.border)
+
+        let ix: int = w.abs_x + bw
+        let iy: int = w.abs_y + bw
+        let iw: int = w.abs_w - bw * 2
+        let ih: int = w.abs_h - bw * 2
+        if (iw <= 0 || ih <= 0)
+        {
+            return
+        }
+
+        let has_sb: bool = gui_listbox_needs_scrollbar(w, theme)
+        let content_w: int = iw
+        if (has_sb)
+        {
+            content_w = iw - theme.scrollbar_thickness
+            if (content_w < 0) { content_w = 0 }
+        }
+
+        let max_scroll: int = gui_listbox_max_scroll(w, theme)
+        if (w.scroll_y > max_scroll) { w.scroll_y = max_scroll }
+        if (w.scroll_y < 0) { w.scroll_y = 0 }
+
+        // Draw only visible rows.
+        canvas->push_clip(ix, iy, content_w, ih)
+        let rh: int = theme.row_height
+        let first_row: int = w.scroll_y / rh
+        let last_row: int = (w.scroll_y + ih + rh - 1) / rh
+        if (last_row > w.items->len())
+        {
+            last_row = w.items->len()
+        }
+
+        let r: int = first_row
+        while (r < last_row)
+        {
+            let ry: int = iy + r * rh - w.scroll_y
+            let fg: uint32 = theme.text
+            if (r == w.selected_index)
+            {
+                canvas->fill_rect(ix, ry, content_w, rh, theme.selection)
+                fg = theme.selection_text
+            }
+            elif (!w.enabled)
+            {
+                fg = theme.text_disabled
+            }
+            let ty: int = ry + (rh - theme.ui_font->line_height()) / 2
+            canvas->draw_text(theme.ui_font, ix + theme.item_pad_x, ty, w.items->get(r), fg)
+            r = r + 1
+        }
+        canvas->pop_clip()
+
+        if (has_sb && theme.scrollbar_thickness > 0)
+        {
+            let sbx: int = ix + content_w
+            canvas->fill_rect(sbx, iy, theme.scrollbar_thickness, ih, theme.scrollbar_track)
+            let total_h: int = w.items->len() * rh
+            gui_scrollbar_thumb_geom(ih, 0, total_h, ih, w.scroll_y, theme.scrollbar_thickness, geom_buf)
+            if (geom_buf[1] > 0)
+            {
+                canvas->fill_rect(sbx + 2, iy + geom_buf[0], theme.scrollbar_thickness - 4, geom_buf[1], theme.scrollbar_thumb)
+            }
+        }
+
+        if (is_focus && w.abs_w > 2 && w.abs_h > 2)
+        {
+            canvas->stroke_rect(w.abs_x + 1, w.abs_y + 1, w.abs_w - 2, w.abs_h - 2, bw, theme.focus_ring)
+        }
+        return
+    }
+
+    if (w.kind == GuiKind.SPLITTER)
+    {
+        let bg: uint32 = theme.splitter
+        if (is_press)
+        {
+            bg = theme.bg_pressed
+        }
+        elif (is_hover)
+        {
+            bg = theme.bg_hover
+        }
+        canvas->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, bg)
+        return
+    }
+
+    if (w.kind == GuiKind.CODE)
+    {
+        gui_code_paint(canvas, theme, w, is_focus, geom_buf, code_metrics_buf, code_toks_buf)
+        return
+    }
+
+    if (w.kind == GuiKind.TEXTBOX)
+    {
+        gui_textbox_paint(canvas, theme, w, is_focus)
+        return
+    }
+
+    if (w.kind == GuiKind.TABS)
+    {
+        canvas->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.bg_panel)
+        canvas->fill_rect(w.abs_x, w.abs_y + w.abs_h - bw, w.abs_w, bw, theme.border)
+
+        let total_w: int = gui_tabs_total_width(w, theme)
+        let max_sx: int = total_w - w.abs_w
+        if (max_sx < 0) { max_sx = 0 }
+        w.scroll_x = gui_clamp_int(w.scroll_x, 0, max_sx)
+
+        canvas->push_clip(w.abs_x, w.abs_y, w.abs_w, w.abs_h)
+        let tx: int = w.abs_x - w.scroll_x
+        let close_w: int = gui_tabs_close_width(theme)
+        let close_sym: string = utf8_encode(0x00D7)
+        let close_sym_w: int = theme.ui_font->measure(close_sym)
+        let ty: int = w.abs_y + (w.abs_h - theme.ui_font->line_height()) / 2
+        let i: int = 0
+        while (i < w.items->len())
+        {
+            let tw: int = gui_tabs_tab_width(w, theme, i)
+            if (tx + tw > w.abs_x && tx < w.abs_x + w.abs_w)
+            {
+                let is_sel: bool = i == w.selected_index
+                let is_hov: bool = is_hover && w.tab_hover_idx == i
+                let bg: uint32 = theme.bg_panel
+                let fg: uint32 = theme.text_dim
+                if (is_sel)
+                {
+                    bg = theme.bg_window
+                    fg = theme.text
+                }
+                elif (is_hov)
+                {
+                    bg = theme.bg_hover
+                    fg = theme.text
+                }
+                if (!w.enabled)
+                {
+                    fg = theme.text_disabled
+                }
+
+                canvas->fill_rect(tx, w.abs_y, tw, w.abs_h - bw, bg)
+                if (is_sel)
+                {
+                    canvas->fill_rect(tx, w.abs_y, tw, 2, theme.accent)
+                }
+                canvas->fill_rect(tx + tw - bw, w.abs_y, bw, w.abs_h, theme.border)
+
+                let label: string = w.items->get(i)
+                if (i < w.tab_modified->len() && w.tab_modified->get(i))
+                {
+                    label = "* " + label
+                }
+                canvas->draw_text(theme.ui_font, tx + theme.item_pad_x, ty, label, fg)
+
+                if (i < w.tab_closable->len() && w.tab_closable->get(i))
+                {
+                    let cx: int = tx + tw - close_w
+                    if (is_hov && w.tab_hover_close && w.abs_h > 8)
+                    {
+                        canvas->fill_rect(cx + 2, w.abs_y + 4, close_w - 4, w.abs_h - 8, theme.bg_pressed)
+                    }
+                    let sx: int = cx + (close_w - close_sym_w) / 2
+                    canvas->draw_text(theme.ui_font, sx, ty, close_sym, fg)
+                }
+            }
+            tx = tx + tw
+            i = i + 1
+        }
+        canvas->pop_clip()
+
+        if (is_focus && w.abs_w > 2 && w.abs_h > 2)
+        {
+            canvas->stroke_rect(w.abs_x + 1, w.abs_y + 1, w.abs_w - 2, w.abs_h - 2, bw, theme.focus_ring)
+        }
+        return
+    }
+
+    if (w.kind == GuiKind.TREE)
+    {
+        canvas->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.bg_control)
+        canvas->stroke_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, bw, theme.border)
+
+        let ix: int = w.abs_x + bw
+        let iy: int = w.abs_y + bw
+        let iw: int = w.abs_w - bw * 2
+        let ih: int = w.abs_h - bw * 2
+        if (iw <= 0 || ih <= 0)
+        {
+            return
+        }
+
+        let vis_total: int = gui_tree_visible_count(w.tree_nodes)
+        let rh: int = theme.row_height
+        let total_h: int = vis_total * rh
+        let has_sb: bool = total_h > ih
+        let content_w: int = iw
+        if (has_sb)
+        {
+            content_w = iw - theme.scrollbar_thickness
+            if (content_w < 0) { content_w = 0 }
+        }
+
+        let max_scroll: int = total_h - ih
+        if (max_scroll < 0) { max_scroll = 0 }
+        w.scroll_y = gui_clamp_int(w.scroll_y, 0, max_scroll)
+
+        canvas->push_clip(ix, iy, content_w, ih)
+        let first_row: int = w.scroll_y / rh
+        let last_row: int = (w.scroll_y + ih + rh - 1) / rh
+        let indent_px: int = gfx_scale(14, theme.dpi)
+        let chev_w: int = gfx_scale(14, theme.dpi)
+        let vis_row: int = 0
+        let i: int = 0
+        while (i < w.tree_nodes->len())
+        {
+            if (gui_tree_is_visible(w.tree_nodes, i))
+            {
+                if (vis_row >= last_row)
+                {
+                    break
+                }
+                if (vis_row >= first_row)
+                {
+                    let node: GuiTreeNode = w.tree_nodes->get(i)
+                    let ry: int = iy + vis_row * rh - w.scroll_y
+                    let fg: uint32 = theme.text
+                    if (i == w.selected_index)
+                    {
+                        canvas->fill_rect(ix, ry, content_w, rh, theme.selection)
+                        fg = theme.selection_text
+                    }
+                    elif (!w.enabled)
+                    {
+                        fg = theme.text_disabled
+                    }
+                    let depth: int = gui_tree_depth(w.tree_nodes, i)
+                    let row_x: int = ix + theme.item_pad_x + depth * indent_px
+                    let ty: int = ry + (rh - theme.ui_font->line_height()) / 2
+                    if (node.is_dir)
+                    {
+                        let chev: string = ">"
+                        if (node.expanded) { chev = "v" }
+                        canvas->draw_text(theme.ui_font, row_x, ty, chev, fg)
+                    }
+                    canvas->draw_text(theme.ui_font, row_x + chev_w, ty, node.label, fg)
+                }
+                vis_row = vis_row + 1
+            }
+            i = i + 1
+        }
+        canvas->pop_clip()
+
+        if (has_sb && theme.scrollbar_thickness > 0)
+        {
+            let sbx: int = ix + content_w
+            canvas->fill_rect(sbx, iy, theme.scrollbar_thickness, ih, theme.scrollbar_track)
+            gui_scrollbar_thumb_geom(ih, 0, total_h, ih, w.scroll_y, theme.scrollbar_thickness, geom_buf)
+            if (geom_buf[1] > 0)
+            {
+                canvas->fill_rect(sbx + 2, iy + geom_buf[0], theme.scrollbar_thickness - 4, geom_buf[1], theme.scrollbar_thumb)
+            }
+        }
+
+        if (is_focus && w.abs_w > 2 && w.abs_h > 2)
+        {
+            canvas->stroke_rect(w.abs_x + 1, w.abs_y + 1, w.abs_w - 2, w.abs_h - 2, bw, theme.focus_ring)
+        }
+        return
+    }
+}

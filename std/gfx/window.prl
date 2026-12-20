@@ -1,0 +1,726 @@
+/*
+ * Native Win32 + OpenGL 1.1 window and event stream (`gfx/window`)
+ *
+ * Native x86-64 only. Uses the wide Win32 APIs (`RegisterClassExW`, `CreateWindowExW`,
+ * `DefWindowProcW`, `PeekMessageW`, `DispatchMessageW`, `SetWindowTextW`) with `CS_OWNDC`
+ * and per-monitor-v2 DPI awareness. Drains posted input messages into `List<GfxEvent>`,
+ * combines UTF-16 surrogate pairs in `WM_CHAR` into Unicode scalar values, converts
+ * `WM_MOUSEWHEEL` screen coordinates to client coordinates, and tracks `MOUSE_LEAVE`.
+ */
+
+import "collections/list"
+import "os/win32"
+import "gfx/gl11"
+
+enum GfxEventKind
+{
+    KEY_DOWN = 1,
+    KEY_UP = 2,
+    CHAR = 3,
+    MOUSE_MOVE = 4,
+    MOUSE_DOWN = 5,
+    MOUSE_UP = 6,
+    WHEEL = 7,
+    RESIZE = 8,
+    CLOSE = 9,
+    MOUSE_LEAVE = 10
+}
+
+global gfx_MOD_SHIFT: int = 1
+global gfx_MOD_CTRL: int = 2
+global gfx_MOD_ALT: int = 4
+
+global gfx_MOUSE_LEFT: int = 1
+global gfx_MOUSE_RIGHT: int = 2
+global gfx_MOUSE_MIDDLE: int = 3
+
+global gfx_dpi_initialized: bool = false
+global gfx_class_registered: bool = false
+
+struct GfxEvent
+{
+    kind: int;
+    x: int;
+    y: int;
+    key: int;
+    mods: int;
+    delta: int;
+}
+
+// Scales a 96-DPI logical pixel count to physical pixels at `dpi`, rounded to nearest.
+func gfx_scale(value: int, dpi: int) : int
+{
+    let d: int = dpi
+    if (d <= 0)
+    {
+        d = 96
+    }
+    if (value >= 0)
+    {
+        return (value * d + 48) / 96
+    }
+    return 0 - (((0 - value) * d + 48) / 96)
+}
+
+func gfx_sign_extend_i16(v: uint64) : int
+{
+    let low: int = (v & 0xFFFF) as int
+    if (low >= 32768)
+    {
+        return low - 65536
+    }
+    return low
+}
+
+func gfx_read_mods() : int
+{
+    let mods: int = 0
+    if ((win32_get_key_state(win32_VK_SHIFT) & 0x8000) != 0)
+    {
+        mods = mods | gfx_MOD_SHIFT
+    }
+    if ((win32_get_key_state(win32_VK_CONTROL) & 0x8000) != 0)
+    {
+        mods = mods | gfx_MOD_CTRL
+    }
+    if ((win32_get_key_state(win32_VK_MENU) & 0x8000) != 0)
+    {
+        mods = mods | gfx_MOD_ALT
+    }
+    return mods
+}
+
+func gfx_ensure_dpi_awareness()
+{
+    if (!gfx_dpi_initialized)
+    {
+        win32_set_process_dpi_awareness_context(win32_dpi_awareness_per_monitor_v2())
+        gfx_dpi_initialized = true
+    }
+}
+
+func gfx_ensure_window_class(hinst: uint64, class_name_buf: mut [uint16]) : bool
+{
+    if (gfx_class_registered)
+    {
+        return true
+    }
+
+    let user32_name: mut [uint8] = win32_to_cstr("user32.dll")
+    let user32: uint64 = win32_get_module_handle(&mut user32_name[0])
+    let def_name: mut [uint8] = win32_to_cstr("DefWindowProcW")
+    let def_wndproc: uint64 = win32_get_proc_address(user32, &mut def_name[0])
+    if (def_wndproc == 0)
+    {
+        return false
+    }
+
+    // Register with a null cursor so DefWindowProcW does not reset custom cursors set on mouse move.
+    let wc: mut [uint8] = slice_alloc<uint8>(80)
+    win32_write_u32(wc, 0, 80)
+    win32_write_u32(wc, 4, win32_CS_OWNDC | win32_CS_HREDRAW | win32_CS_VREDRAW)
+    win32_write_u64(wc, 8, def_wndproc)
+    win32_write_i32(wc, 16, 0)
+    win32_write_i32(wc, 20, 0)
+    win32_write_u64(wc, 24, hinst)
+    win32_write_u64(wc, 32, 0)
+    win32_write_u64(wc, 40, 0)
+    win32_write_u64(wc, 48, 0)
+    win32_write_u64(wc, 56, 0)
+    let cls_ptr: *mut uint16 = &mut class_name_buf[0]
+    win32_write_u64(wc, 64, cls_ptr as uint64)
+    win32_write_u64(wc, 72, 0)
+
+    let atom: uint16 = win32_register_class_ex(&mut wc[0])
+    if (atom == 0)
+    {
+        return false
+    }
+
+    gfx_class_registered = true
+    return true
+}
+
+func gfx_failed_window(step: string, err_code: uint32) : GfxWindow
+{
+    return GfxWindow {
+        hwnd_val: 0,
+        hdc_val: 0,
+        hglrc_val: 0,
+        open: false,
+        accelerated: false,
+        cur_width: 0,
+        cur_height: 0,
+        renderer_name: "",
+        error_msg: step + " failed (GetLastError=" + string(err_code) + ")",
+        tracking_mouse: false,
+        pending_high_surrogate: 0,
+        msg_buf: slice_alloc<uint8>(48),
+        rect_buf: slice_alloc<uint8>(16),
+        pt_buf: slice_alloc<uint8>(8),
+        tme_buf: slice_alloc<uint8>(24)
+    }
+}
+
+class GfxWindow
+{
+    hwnd_val: uint64;
+    hdc_val: uint64;
+    hglrc_val: uint64;
+    open: bool;
+    accelerated: bool;
+    cur_width: int;
+    cur_height: int;
+    renderer_name: string;
+    error_msg: string;
+    tracking_mouse: bool;
+    pending_high_surrogate: int;
+    msg_buf: mut [uint8];
+    rect_buf: mut [uint8];
+    pt_buf: mut [uint8];
+    tme_buf: mut [uint8];
+}
+
+imp GfxWindow
+{
+    // Creates a window with the requested physical client size and an active OpenGL 1.1 context.
+    func create(title: string, width: int, height: int, visible: bool) : GfxWindow
+    {
+        gfx_ensure_dpi_awareness()
+
+        let hinst: uint64 = win32_get_module_handle(0 as *uint8)
+        let class_name: mut [uint16] = win32_to_wstr("ProLangGfxWindow")
+
+        if (!gfx_ensure_window_class(hinst, class_name))
+        {
+            return gfx_failed_window("RegisterClassExW", win32_get_last_error())
+        }
+
+        let rect_buf: mut [uint8] = slice_alloc<uint8>(16)
+        let sys_dpi: uint32 = win32_get_dpi_for_system()
+        if (sys_dpi == 0)
+        {
+            sys_dpi = 96
+        }
+        win32_write_i32(rect_buf, 0, 0)
+        win32_write_i32(rect_buf, 4, 0)
+        win32_write_i32(rect_buf, 8, width)
+        win32_write_i32(rect_buf, 12, height)
+        win32_adjust_window_rect_ex_for_dpi(&mut rect_buf[0], win32_WS_OVERLAPPEDWINDOW, 0, 0, sys_dpi)
+        let win_w: int = win32_read_i32(rect_buf, 8) - win32_read_i32(rect_buf, 0)
+        let win_h: int = win32_read_i32(rect_buf, 12) - win32_read_i32(rect_buf, 4)
+
+        let title_buf: mut [uint16] = win32_to_wstr(title)
+        let pos_x: int = win32_cw_usedefault()
+        let pos_y: int = win32_cw_usedefault()
+        let work_buf: mut [uint8] = slice_alloc<uint8>(16)
+        if (win32_system_parameters_info(win32_SPI_GETWORKAREA, 0, &mut work_buf[0], 0) != 0)
+        {
+            let wl: int = win32_read_i32(work_buf, 0)
+            let wt: int = win32_read_i32(work_buf, 4)
+            let wr: int = win32_read_i32(work_buf, 8)
+            let wb: int = win32_read_i32(work_buf, 12)
+            let ww: int = wr - wl
+            let wh: int = wb - wt
+            if (win_w <= ww)
+            {
+                pos_x = wl + (ww - win_w) / 2
+            }
+            else
+            {
+                pos_x = wl
+            }
+            if (win_h <= wh)
+            {
+                pos_y = wt + (wh - win_h) / 2
+            }
+            else
+            {
+                pos_y = wt
+            }
+        }
+        let hwnd: uint64 = win32_create_window_ex(
+            0,
+            &mut class_name[0],
+            &mut title_buf[0],
+            win32_WS_OVERLAPPEDWINDOW,
+            pos_x,
+            pos_y,
+            win_w,
+            win_h,
+            0,
+            0,
+            hinst,
+            0)
+
+        if (hwnd == 0)
+        {
+            return gfx_failed_window("CreateWindowExW", win32_get_last_error())
+        }
+
+        // If the window landed on a monitor with a different DPI than system DPI, resize to keep
+        // the exact requested physical client area.
+        win32_get_client_rect(hwnd, &mut rect_buf[0])
+        let cw: int = win32_read_i32(rect_buf, 8) - win32_read_i32(rect_buf, 0)
+        let ch: int = win32_read_i32(rect_buf, 12) - win32_read_i32(rect_buf, 4)
+        if (cw != width || ch != height)
+        {
+            let win_dpi: uint32 = win32_get_dpi_for_window(hwnd)
+            if (win_dpi == 0)
+            {
+                win_dpi = sys_dpi
+            }
+            win32_write_i32(rect_buf, 0, 0)
+            win32_write_i32(rect_buf, 4, 0)
+            win32_write_i32(rect_buf, 8, width)
+            win32_write_i32(rect_buf, 12, height)
+            win32_adjust_window_rect_ex_for_dpi(&mut rect_buf[0], win32_WS_OVERLAPPEDWINDOW, 0, 0, win_dpi)
+            let adj_w: int = win32_read_i32(rect_buf, 8) - win32_read_i32(rect_buf, 0)
+            let adj_h: int = win32_read_i32(rect_buf, 12) - win32_read_i32(rect_buf, 4)
+            win32_set_window_pos(hwnd, 0, 0, 0, adj_w, adj_h, win32_SWP_NOMOVE | win32_SWP_NOZORDER | win32_SWP_NOACTIVATE)
+            win32_get_client_rect(hwnd, &mut rect_buf[0])
+            cw = win32_read_i32(rect_buf, 8) - win32_read_i32(rect_buf, 0)
+            ch = win32_read_i32(rect_buf, 12) - win32_read_i32(rect_buf, 4)
+        }
+
+        let hdc: uint64 = win32_get_dc(hwnd)
+        if (hdc == 0)
+        {
+            let err: uint32 = win32_get_last_error()
+            win32_destroy_window(hwnd)
+            return gfx_failed_window("GetDC", err)
+        }
+
+        let pfd: mut [uint8] = slice_alloc<uint8>(40)
+        win32_write_u16(pfd, 0, 40)
+        win32_write_u16(pfd, 2, 1)
+        win32_write_u32(pfd, 4, win32_PFD_DRAW_TO_WINDOW | win32_PFD_SUPPORT_OPENGL | win32_PFD_DOUBLEBUFFER)
+        pfd[8] = win32_PFD_TYPE_RGBA
+        pfd[9] = 32
+        pfd[16] = 8
+        pfd[23] = 24
+        pfd[24] = 8
+        pfd[26] = win32_PFD_MAIN_PLANE
+
+        let pf: int = win32_choose_pixel_format(hdc, &mut pfd[0])
+        if (pf == 0 || win32_set_pixel_format(hdc, pf, &mut pfd[0]) == 0)
+        {
+            let err: uint32 = win32_get_last_error()
+            win32_release_dc(hwnd, hdc)
+            win32_destroy_window(hwnd)
+            return gfx_failed_window("SetPixelFormat", err)
+        }
+
+        let desc: mut [uint8] = slice_alloc<uint8>(40)
+        win32_describe_pixel_format(hdc, pf, 40, &mut desc[0])
+        let desc_flags: uint32 = win32_read_u32(desc, 4)
+        let is_generic: bool = (desc_flags & win32_PFD_GENERIC_FORMAT) != 0
+        let is_generic_accel: bool = (desc_flags & win32_PFD_GENERIC_ACCELERATED) != 0
+        let accel: bool = !(is_generic && !is_generic_accel)
+
+        let hglrc: uint64 = gl11_wgl_create_context(hdc)
+        if (hglrc == 0 || gl11_wgl_make_current(hdc, hglrc) == 0)
+        {
+            let err: uint32 = win32_get_last_error()
+            if (hglrc != 0)
+            {
+                gl11_wgl_delete_context(hglrc)
+            }
+            win32_release_dc(hwnd, hdc)
+            win32_destroy_window(hwnd)
+            return gfx_failed_window("wglCreateContext/wglMakeCurrent", err)
+        }
+
+        let rend: string = win32_from_cstr(gl11_get_string(gl11_RENDERER))
+
+        if (visible)
+        {
+            win32_show_window(hwnd, win32_SW_SHOW)
+            win32_update_window(hwnd)
+        }
+
+        win32_get_client_rect(hwnd, &mut rect_buf[0])
+        cw = win32_read_i32(rect_buf, 8) - win32_read_i32(rect_buf, 0)
+        ch = win32_read_i32(rect_buf, 12) - win32_read_i32(rect_buf, 4)
+
+        return GfxWindow {
+            hwnd_val: hwnd,
+            hdc_val: hdc,
+            hglrc_val: hglrc,
+            open: true,
+            accelerated: accel,
+            cur_width: cw,
+            cur_height: ch,
+            renderer_name: rend,
+            error_msg: "",
+            tracking_mouse: false,
+            pending_high_surrogate: 0,
+            msg_buf: slice_alloc<uint8>(48),
+            rect_buf: rect_buf,
+            pt_buf: slice_alloc<uint8>(8),
+            tme_buf: slice_alloc<uint8>(24)
+        }
+    }
+
+    func is_open(self: GfxWindow) : bool
+    {
+        return self.open
+    }
+
+    func error(self: GfxWindow) : string
+    {
+        return self.error_msg
+    }
+
+    func client_width(self: GfxWindow) : int
+    {
+        return self.cur_width
+    }
+
+    func client_height(self: GfxWindow) : int
+    {
+        return self.cur_height
+    }
+
+    func hwnd(self: GfxWindow) : uint64
+    {
+        return self.hwnd_val
+    }
+
+    func dpi(self: GfxWindow) : int
+    {
+        if (self.hwnd_val == 0)
+        {
+            return 96
+        }
+        let d: uint32 = win32_get_dpi_for_window(self.hwnd_val)
+        if (d == 0)
+        {
+            return 96
+        }
+        return d as int
+    }
+
+    func is_accelerated(self: GfxWindow) : bool
+    {
+        return self.accelerated
+    }
+
+    func renderer(self: GfxWindow) : string
+    {
+        return self.renderer_name
+    }
+
+    func make_current(self: GfxWindow) : bool
+    {
+        if (!self.open || self.hdc_val == 0 || self.hglrc_val == 0)
+        {
+            return false
+        }
+        return gl11_wgl_make_current(self.hdc_val, self.hglrc_val) != 0
+    }
+
+    func present(self: GfxWindow)
+    {
+        if (self.open && self.hdc_val != 0)
+        {
+            win32_swap_buffers(self.hdc_val)
+        }
+    }
+
+    func set_title(self: GfxWindow, title: string)
+    {
+        if (self.open && self.hwnd_val != 0)
+        {
+            let buf: mut [uint16] = win32_to_wstr(title)
+            win32_set_window_text(self.hwnd_val, &mut buf[0])
+        }
+    }
+
+    // Drains all pending messages for this window and appends translated events.
+    func poll(self: GfxWindow, events: List<GfxEvent>)
+    {
+        if (!self.open)
+        {
+            return
+        }
+
+        if (win32_is_window(self.hwnd_val) == 0)
+        {
+            self.open = false
+            events->push(GfxEvent {
+                kind: GfxEventKind.CLOSE,
+                x: 0,
+                y: 0,
+                key: 0,
+                mods: 0,
+                delta: 0
+            })
+            return
+        }
+
+        let msg: mut [uint8] = self.msg_buf
+        while (win32_peek_message(&mut msg[0], self.hwnd_val, 0, 0, win32_PM_REMOVE) != 0)
+        {
+            let m: uint32 = win32_read_u32(msg, 8)
+            let wparam: uint64 = win32_read_u64(msg, 16)
+            let lparam: uint64 = win32_read_u64(msg, 24)
+            let mods: int = gfx_read_mods()
+
+            if (m == win32_WM_KEYDOWN || m == win32_WM_SYSKEYDOWN)
+            {
+                events->push(GfxEvent {
+                    kind: GfxEventKind.KEY_DOWN,
+                    x: 0,
+                    y: 0,
+                    key: (wparam & 0xFFFF) as int,
+                    mods: mods,
+                    delta: 0
+                })
+            }
+            elif (m == win32_WM_KEYUP || m == win32_WM_SYSKEYUP)
+            {
+                events->push(GfxEvent {
+                    kind: GfxEventKind.KEY_UP,
+                    x: 0,
+                    y: 0,
+                    key: (wparam & 0xFFFF) as int,
+                    mods: mods,
+                    delta: 0
+                })
+            }
+            elif (m == win32_WM_CHAR)
+            {
+                let u: int = (wparam & 0xFFFF) as int
+                if (u >= 0xD800 && u <= 0xDBFF)
+                {
+                    self.pending_high_surrogate = u
+                }
+                elif (u >= 0xDC00 && u <= 0xDFFF)
+                {
+                    if (self.pending_high_surrogate != 0)
+                    {
+                        let cp: int = 0x10000 + ((self.pending_high_surrogate - 0xD800) << 10) + (u - 0xDC00)
+                        self.pending_high_surrogate = 0
+                        events->push(GfxEvent {
+                            kind: GfxEventKind.CHAR,
+                            x: 0,
+                            y: 0,
+                            key: cp,
+                            mods: mods,
+                            delta: 0
+                        })
+                    }
+                }
+                else
+                {
+                    self.pending_high_surrogate = 0
+                    events->push(GfxEvent {
+                        kind: GfxEventKind.CHAR,
+                        x: 0,
+                        y: 0,
+                        key: u,
+                        mods: mods,
+                        delta: 0
+                    })
+                }
+            }
+            elif (m == win32_WM_MOUSEMOVE)
+            {
+                if (!self.tracking_mouse)
+                {
+                    let tme: mut [uint8] = self.tme_buf
+                    win32_write_u32(tme, 0, 24)
+                    win32_write_u32(tme, 4, win32_TME_LEAVE)
+                    win32_write_u64(tme, 8, self.hwnd_val)
+                    win32_write_u32(tme, 16, 0)
+                    win32_write_u32(tme, 20, 0)
+                    if (win32_track_mouse_event(&mut tme[0]) != 0)
+                    {
+                        self.tracking_mouse = true
+                    }
+                }
+                let mx: int = gfx_sign_extend_i16(lparam)
+                let my: int = gfx_sign_extend_i16(lparam >> 16)
+                events->push(GfxEvent {
+                    kind: GfxEventKind.MOUSE_MOVE,
+                    x: mx,
+                    y: my,
+                    key: 0,
+                    mods: mods,
+                    delta: 0
+                })
+            }
+            elif (m == win32_WM_MOUSELEAVE)
+            {
+                self.tracking_mouse = false
+                events->push(GfxEvent {
+                    kind: GfxEventKind.MOUSE_LEAVE,
+                    x: 0,
+                    y: 0,
+                    key: 0,
+                    mods: mods,
+                    delta: 0
+                })
+            }
+            elif (m == win32_WM_LBUTTONDOWN)
+            {
+                let mx: int = gfx_sign_extend_i16(lparam)
+                let my: int = gfx_sign_extend_i16(lparam >> 16)
+                events->push(GfxEvent {
+                    kind: GfxEventKind.MOUSE_DOWN,
+                    x: mx,
+                    y: my,
+                    key: gfx_MOUSE_LEFT,
+                    mods: mods,
+                    delta: 0
+                })
+            }
+            elif (m == win32_WM_LBUTTONUP)
+            {
+                let mx: int = gfx_sign_extend_i16(lparam)
+                let my: int = gfx_sign_extend_i16(lparam >> 16)
+                events->push(GfxEvent {
+                    kind: GfxEventKind.MOUSE_UP,
+                    x: mx,
+                    y: my,
+                    key: gfx_MOUSE_LEFT,
+                    mods: mods,
+                    delta: 0
+                })
+            }
+            elif (m == win32_WM_RBUTTONDOWN)
+            {
+                let mx: int = gfx_sign_extend_i16(lparam)
+                let my: int = gfx_sign_extend_i16(lparam >> 16)
+                events->push(GfxEvent {
+                    kind: GfxEventKind.MOUSE_DOWN,
+                    x: mx,
+                    y: my,
+                    key: gfx_MOUSE_RIGHT,
+                    mods: mods,
+                    delta: 0
+                })
+            }
+            elif (m == win32_WM_RBUTTONUP)
+            {
+                let mx: int = gfx_sign_extend_i16(lparam)
+                let my: int = gfx_sign_extend_i16(lparam >> 16)
+                events->push(GfxEvent {
+                    kind: GfxEventKind.MOUSE_UP,
+                    x: mx,
+                    y: my,
+                    key: gfx_MOUSE_RIGHT,
+                    mods: mods,
+                    delta: 0
+                })
+            }
+            elif (m == win32_WM_MBUTTONDOWN)
+            {
+                let mx: int = gfx_sign_extend_i16(lparam)
+                let my: int = gfx_sign_extend_i16(lparam >> 16)
+                events->push(GfxEvent {
+                    kind: GfxEventKind.MOUSE_DOWN,
+                    x: mx,
+                    y: my,
+                    key: gfx_MOUSE_MIDDLE,
+                    mods: mods,
+                    delta: 0
+                })
+            }
+            elif (m == win32_WM_MBUTTONUP)
+            {
+                let mx: int = gfx_sign_extend_i16(lparam)
+                let my: int = gfx_sign_extend_i16(lparam >> 16)
+                events->push(GfxEvent {
+                    kind: GfxEventKind.MOUSE_UP,
+                    x: mx,
+                    y: my,
+                    key: gfx_MOUSE_MIDDLE,
+                    mods: mods,
+                    delta: 0
+                })
+            }
+            elif (m == win32_WM_MOUSEWHEEL)
+            {
+                let sx: int = gfx_sign_extend_i16(lparam)
+                let sy: int = gfx_sign_extend_i16(lparam >> 16)
+                let pt: mut [uint8] = self.pt_buf
+                win32_write_i32(pt, 0, sx)
+                win32_write_i32(pt, 4, sy)
+                win32_screen_to_client(self.hwnd_val, &mut pt[0])
+                let mx: int = win32_read_i32(pt, 0)
+                let my: int = win32_read_i32(pt, 4)
+                let delta: int = gfx_sign_extend_i16(wparam >> 16)
+                events->push(GfxEvent {
+                    kind: GfxEventKind.WHEEL,
+                    x: mx,
+                    y: my,
+                    key: 0,
+                    mods: mods,
+                    delta: delta
+                })
+            }
+
+            win32_translate_message(&mut msg[0])
+            win32_dispatch_message(&mut msg[0])
+        }
+
+        if (win32_is_window(self.hwnd_val) == 0)
+        {
+            self.open = false
+            events->push(GfxEvent {
+                kind: GfxEventKind.CLOSE,
+                x: 0,
+                y: 0,
+                key: 0,
+                mods: 0,
+                delta: 0
+            })
+            return
+        }
+
+        let rect: mut [uint8] = self.rect_buf
+        win32_get_client_rect(self.hwnd_val, &mut rect[0])
+        let cw: int = win32_read_i32(rect, 8) - win32_read_i32(rect, 0)
+        let ch: int = win32_read_i32(rect, 12) - win32_read_i32(rect, 4)
+        if (cw != self.cur_width || ch != self.cur_height)
+        {
+            self.cur_width = cw
+            self.cur_height = ch
+            events->push(GfxEvent {
+                kind: GfxEventKind.RESIZE,
+                x: cw,
+                y: ch,
+                key: 0,
+                mods: 0,
+                delta: 0
+            })
+        }
+    }
+
+    // Destroys the OpenGL context, releases the DC, and destroys the window.
+    func close(self: GfxWindow)
+    {
+        if (self.hglrc_val != 0)
+        {
+            gl11_wgl_make_current(0, 0)
+            gl11_wgl_delete_context(self.hglrc_val)
+            self.hglrc_val = 0
+        }
+        if (self.hdc_val != 0 && self.hwnd_val != 0)
+        {
+            win32_release_dc(self.hwnd_val, self.hdc_val)
+            self.hdc_val = 0
+        }
+        if (self.hwnd_val != 0)
+        {
+            if (win32_is_window(self.hwnd_val) != 0)
+            {
+                win32_destroy_window(self.hwnd_val)
+            }
+            self.hwnd_val = 0
+        }
+        self.open = false
+    }
+}
