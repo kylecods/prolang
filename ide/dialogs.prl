@@ -1,0 +1,186 @@
+/*
+ * Native Windows dialogs for the ProLang IDE (`ide/dialogs`)
+ *
+ * Native x86-64 only. Wraps the common Open dialog (`comdlg32!GetOpenFileNameW`), the folder
+ * browser (`shell32!SHBrowseForFolderW`), and the unsaved-changes prompt (`MessageBoxW`).
+ * The dialogs are modal: they run their own message loop and return when the user closes
+ * them. Paths come back normalized with `/` separators, or "" when the user cancels.
+ */
+
+import "path"
+import "text/utf8"
+import "os/win32"
+
+@[extern(lib = "comdlg32.dll", symbol = "GetOpenFileNameW")]
+extern func ide_dlg_get_open_file_name(ofn: *mut uint8) : int
+
+@[extern(lib = "shell32.dll", symbol = "SHBrowseForFolderW")]
+extern func ide_dlg_sh_browse_for_folder(bi: *mut uint8) : uint64
+
+@[extern(lib = "shell32.dll", symbol = "SHGetPathFromIDListW")]
+extern func ide_dlg_sh_get_path_from_id_list(pidl: uint64, path: *mut uint16) : int
+
+@[extern(lib = "ole32.dll", symbol = "CoInitializeEx")]
+extern func ide_dlg_co_initialize_ex(reserved: uint64, coinit: uint32) : int
+
+@[extern(lib = "ole32.dll", symbol = "CoTaskMemFree")]
+extern func ide_dlg_co_task_mem_free(mem: uint64) : void
+
+global ide_dlg_com_ready: bool = false
+
+global ide_dlg_OFN_HIDEREADONLY: uint32 = 0x00000004
+global ide_dlg_OFN_NOCHANGEDIR: uint32 = 0x00000008
+global ide_dlg_OFN_PATHMUSTEXIST: uint32 = 0x00000800
+global ide_dlg_OFN_FILEMUSTEXIST: uint32 = 0x00001000
+global ide_dlg_OFN_EXPLORER: uint32 = 0x00080000
+global ide_dlg_BIF_RETURNONLYFSDIRS: uint32 = 0x00000001
+global ide_dlg_BIF_EDITBOX: uint32 = 0x00000010
+global ide_dlg_BIF_NEWDIALOGSTYLE: uint32 = 0x00000040
+global ide_dlg_COINIT_APARTMENTTHREADED: uint32 = 0x2
+
+// The shell dialogs need COM on the calling (UI) thread; initialised once, single-threaded.
+func ide_dlg_ensure_com()
+{
+    if (!ide_dlg_com_ready)
+    {
+        ide_dlg_co_initialize_ex(0, ide_dlg_COINIT_APARTMENTTHREADED)
+        ide_dlg_com_ready = true
+    }
+}
+
+// Copies `text` as UTF-16 into `buf` at unit `at`, NUL included. Returns the unit after the NUL.
+func ide_dlg_put_wstr(buf: mut [uint16], at: int, text: string) : int
+{
+    let w: mut [uint16] = win32_to_wstr(text)
+    let i: int = 0
+    while (i < w.len)
+    {
+        buf[at + i] = w[i]
+        i = i + 1
+    }
+    return at + w.len
+}
+
+// The double-NUL-terminated filter list of the Open dialog.
+func ide_dlg_open_filter() : mut [uint16]
+{
+    let d1: string = "ProLang Solutions & Projects (*.sln.json;prolang.json;*.prl)"
+    let p1: string = "*.sln.json;prolang.json;*.prl"
+    let d2: string = "All Files (*.*)"
+    let p2: string = "*.*"
+    let total: int = win32_to_wstr(d1).len + win32_to_wstr(p1).len + win32_to_wstr(d2).len + win32_to_wstr(p2).len + 1
+    let buf: mut [uint16] = slice_alloc<uint16>(total)
+    let at: int = ide_dlg_put_wstr(buf, 0, d1)
+    at = ide_dlg_put_wstr(buf, at, p1)
+    at = ide_dlg_put_wstr(buf, at, d2)
+    at = ide_dlg_put_wstr(buf, at, p2)
+    buf[at] = 0
+    return buf
+}
+
+func ide_dlg_backslashes(text: string) : string
+{
+    let out: string = ""
+    let i: int = 0
+    while (i < text.length())
+    {
+        if (text.charCode(i) == '/')
+        {
+            out = out + "\\"
+        }
+        else
+        {
+            out = out + text.substring(i, i + 1)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Shows the Open dialog for a solution (`*.sln.json`), package (`prolang.json`), or `.prl` file,
+// starting in `initial_dir` ("" for the system default). Returns the chosen path or "".
+func ide_dialog_open_solution(owner_hwnd: uint64, initial_dir: string) : string
+{
+    ide_dlg_ensure_com()
+    let max_file: int = 4096
+    let file_buf: mut [uint16] = slice_alloc<uint16>(max_file)
+    file_buf[0] = 0
+    let filter: mut [uint16] = ide_dlg_open_filter()
+    let title: mut [uint16] = win32_to_wstr("Open Solution, Package or File")
+    let init_dir: mut [uint16] = win32_to_wstr(ide_dlg_backslashes(initial_dir))
+
+    // OPENFILENAMEW (152 bytes on x64)
+    let ofn: mut [uint8] = slice_alloc<uint8>(152)
+    win32_write_u32(ofn, 0, 152)
+    win32_write_u64(ofn, 8, owner_hwnd)
+    win32_write_u64(ofn, 24, (&filter[0]) as uint64)
+    win32_write_u32(ofn, 44, 1)
+    win32_write_u64(ofn, 48, (&file_buf[0]) as uint64)
+    win32_write_u32(ofn, 56, max_file as uint32)
+    if (initial_dir.length() > 0)
+    {
+        win32_write_u64(ofn, 80, (&init_dir[0]) as uint64)
+    }
+    win32_write_u64(ofn, 88, (&title[0]) as uint64)
+    win32_write_u32(ofn, 96, ide_dlg_OFN_EXPLORER | ide_dlg_OFN_FILEMUSTEXIST | ide_dlg_OFN_PATHMUSTEXIST | ide_dlg_OFN_HIDEREADONLY | ide_dlg_OFN_NOCHANGEDIR)
+
+    if (ide_dlg_get_open_file_name(&mut ofn[0]) == 0)
+    {
+        return ""
+    }
+    let chosen: string = win32_from_wstr(&file_buf[0])
+    if (chosen.length() == 0)
+    {
+        return ""
+    }
+    return path_normalize(chosen)
+}
+
+// Shows the folder browser with `title` and a Folder edit box for typing a path. Returns the
+// chosen folder or "".
+func ide_dialog_browse_folder(owner_hwnd: uint64, title: string) : string
+{
+    ide_dlg_ensure_com()
+    let display: mut [uint16] = slice_alloc<uint16>(520)
+    let wtitle: mut [uint16] = win32_to_wstr(title)
+
+    // BROWSEINFOW (64 bytes on x64)
+    let bi: mut [uint8] = slice_alloc<uint8>(64)
+    win32_write_u64(bi, 0, owner_hwnd)
+    win32_write_u64(bi, 16, (&display[0]) as uint64)
+    win32_write_u64(bi, 24, (&wtitle[0]) as uint64)
+    win32_write_u32(bi, 32, ide_dlg_BIF_RETURNONLYFSDIRS | ide_dlg_BIF_NEWDIALOGSTYLE | ide_dlg_BIF_EDITBOX)
+
+    let pidl: uint64 = ide_dlg_sh_browse_for_folder(&mut bi[0])
+    if (pidl == 0)
+    {
+        return ""
+    }
+    let path_buf: mut [uint16] = slice_alloc<uint16>(1024)
+    let ok: int = ide_dlg_sh_get_path_from_id_list(pidl, &mut path_buf[0])
+    ide_dlg_co_task_mem_free(pidl)
+    if (ok == 0)
+    {
+        return ""
+    }
+    let chosen: string = win32_from_wstr(&path_buf[0])
+    if (chosen.length() == 0)
+    {
+        return ""
+    }
+    return path_normalize(chosen)
+}
+
+// Asks whether to save `file_summary` before closing. Returns `win32_IDYES`, `win32_IDNO`, or
+// `win32_IDCANCEL`.
+func ide_dialog_confirm_save(owner_hwnd: uint64, file_summary: string) : int
+{
+    let text: mut [uint16] = win32_to_wstr("Save changes to " + file_summary + " before closing?")
+    let caption: mut [uint16] = win32_to_wstr("Unsaved Changes " + utf8_encode(0x2014) + " ProLang IDE")
+    let res: int = win32_message_box(owner_hwnd, &text[0], &caption[0], win32_MB_YESNOCANCEL | win32_MB_ICONWARNING)
+    if (res == win32_IDYES || res == win32_IDNO)
+    {
+        return res
+    }
+    return win32_IDCANCEL
+}

@@ -1,5 +1,6 @@
 /*
- * Headless native tests for `ide/project` and `ide/diagnostics`.
+ * Headless native tests for `ide/project`, `ide/diagnostics`, `ide/solution`, and the
+ * window-free document save path of `ide/build` (`ide_doc_write`, `ide_write_text_file`).
  *
  * No window, no OpenGL. Deterministic output, exits non-zero on failure.
  */
@@ -10,9 +11,15 @@ import "path"
 import "testing"
 import "collections/list"
 import "os/fs"
+import "os/process"
 import "gui/widget"
+import "gui/icons"
 import "ide/project"
 import "ide/diagnostics"
+import "ide/solution"
+import "ide/build"
+import "edit/editor"
+import "edit/syntax"
 
 func test_ide_write_file(file_path: string, text: string)
 {
@@ -122,7 +129,28 @@ func test_ide_project_open(repo: string)
     {
         t_eq_str("ide tree root label", nodes->get(0).label, "ide")
         t_true("ide tree root expanded", nodes->get(0).expanded)
+        t_eq_int("ide tree root icon", nodes->get(0).icon, GuiIcon.FOLDER_OPEN)
     }
+    let found_main: bool = false
+    let found_manifest: bool = false
+    let ni: int = 0
+    while (ni < nodes->len())
+    {
+        let n: GuiTreeNode = nodes->get(ni)
+        if (n.parent == 0 && n.label == "main.prl")
+        {
+            found_main = true
+            t_eq_int("ide tree main.prl icon", n.icon, GuiIcon.FILE_PROLANG)
+        }
+        if (n.parent == 0 && n.label == "prolang.json")
+        {
+            found_manifest = true
+            t_eq_int("ide tree prolang.json icon", n.icon, GuiIcon.FILE_MANIFEST)
+        }
+        ni = ni + 1
+    }
+    t_true("ide tree has main.prl", found_main)
+    t_true("ide tree has prolang.json", found_manifest)
 }
 
 func test_ide_diagnostics()
@@ -169,6 +197,205 @@ func test_ide_diagnostics()
     t_eq_int("clean build 0 diags", d5->len(), 0)
 }
 
+func test_ide_remove_tree(dir: string) : bool
+{
+    if (!os_fs_is_dir(dir))
+    {
+        return !os_fs_exists(dir)
+    }
+    let entries: List<OsDirEntry> = os_fs_list_dir(dir)
+    let i: int = 0
+    while (i < entries->len())
+    {
+        let e: OsDirEntry = entries->get(i)
+        if (e.is_dir)
+        {
+            test_ide_remove_tree(e.path)
+        }
+        else
+        {
+            os_fs_remove_file(e.path)
+        }
+        i = i + 1
+    }
+    os_fs_remove_dir(dir)
+    return !os_fs_exists(dir)
+}
+
+func test_ide_solution(repo: string, compiler: string)
+{
+    let exe: string = os_fs_exe_path()
+    let base: string = path_join(path_dir_of(exe), "_ide_test_solutions")
+    test_ide_remove_tree(base)
+    t_true("create solutions base dir", os_fs_create_dir(base))
+    let std_dir: string = path_join(repo, "std")
+
+    // Relative paths between directories.
+    t_eq_str("rel sibling", ide_solution_relative_path("D:/a/b/c", "D:/a/std"), "../../std")
+    t_eq_str("rel same", ide_solution_relative_path("D:/a", "D:/A"), ".")
+    t_eq_str("rel child", ide_solution_relative_path("D:/a", "D:/a/b"), "b")
+    t_eq_str("rel other drive", ide_solution_relative_path("C:/x", "D:/a/std"), "D:/a/std")
+
+    // Executable solution: create, open, build with prolangc, run.
+    let app_sln: string = ide_solution_create(base, "hello_app", IdePackageKind.EXECUTABLE, std_dir)
+    t_eq_str("exe sln path", app_sln, path_join(base, "hello_app/prolang.sln.json"))
+    t_true("exe main.prl written", os_fs_exists(path_join(base, "hello_app/main.prl")))
+    let app: IdeSolution = ide_solution_open(path_join(base, "hello_app"), exe)
+    t_true("exe has_sln_file", app.has_sln_file)
+    t_eq_str("exe sln name", app.name, "hello_app")
+    t_eq_str("exe sln_path", app.sln_path, app_sln)
+    t_eq_int("exe errors", app.errors->len(), 0)
+    t_eq_int("exe projects", app.projects->len(), 1)
+    t_eq_int("exe active", app.active_project, 0)
+    let app_proj: IdeProject = app->active()
+    t_eq_int("exe kind EXECUTABLE", app_proj.kind, IdePackageKind.EXECUTABLE)
+    t_eq_str("exe project name", app_proj.name, "hello_app")
+    t_eq_int("exe graph errors", app_proj.graph_errors->len(), 0)
+    t_eq_str("exe entry", app_proj.entry_path, path_join(base, "hello_app/main.prl"))
+
+    t_true("compiler found", compiler.length() > 0 && os_fs_exists(compiler))
+    let out_exe: string = path_join(base, "hello_app.exe")
+    let bargs: List<string> = List<string>->new()
+    bargs->push("build")
+    bargs->push(app_proj.root_dir)
+    bargs->push("-o")
+    bargs->push(out_exe)
+    let br: OsProcessResult = os_proc_run(compiler, bargs, app_proj.root_dir)
+    t_true("exe build ran", br.ok)
+    t_eq_int("exe build exit 0", br.exit_code, 0)
+    if (br.exit_code != 0)
+    {
+        print(br.stdout)
+        print(br.stderr)
+    }
+    let rr: OsProcessResult = os_proc_run(out_exe, List<string>->new(), app_proj.root_dir)
+    t_true("exe run ok", rr.ok)
+    t_eq_int("exe run exit 0", rr.exit_code, 0)
+    t_eq_str("exe run stdout", rr.stdout, "Hello from hello_app!\n")
+    t_eq_str("exe run stderr", rr.stderr, "")
+
+    // Opening the solution file itself is the same as opening its directory.
+    let app2: IdeSolution = ide_solution_open(app_sln, exe)
+    t_true("open by sln file", app2.has_sln_file)
+    t_eq_int("open by sln file projects", app2.projects->len(), 1)
+
+    // Library solution.
+    let lib_sln: string = ide_solution_create(base, "util-lib", IdePackageKind.LIBRARY, "")
+    t_eq_str("lib sln path", lib_sln, path_join(base, "util-lib/prolang.sln.json"))
+    t_true("lib lib.prl written", os_fs_exists(path_join(base, "util-lib/lib.prl")))
+    t_false("lib has no main.prl", os_fs_exists(path_join(base, "util-lib/main.prl")))
+    let lib: IdeSolution = ide_solution_open(lib_sln, exe)
+    t_true("lib has_sln_file", lib.has_sln_file)
+    t_eq_int("lib projects", lib.projects->len(), 1)
+    t_eq_int("lib kind LIBRARY", lib->active().kind, IdePackageKind.LIBRARY)
+    t_eq_str("lib project name", lib->active().name, "util-lib")
+    let dargs: List<string> = List<string>->new()
+    dargs->push("deps")
+    dargs->push(lib->active().root_dir)
+    let dr: OsProcessResult = os_proc_run(compiler, dargs, lib->active().root_dir)
+    t_eq_int("lib deps exit 0", dr.exit_code, 0)
+
+    // Rejected requests create nothing.
+    t_eq_str("reject bad name", ide_solution_create(base, "Bad Name", IdePackageKind.EXECUTABLE, ""), "")
+    t_eq_str("reject reserved name", ide_solution_create(base, "io", IdePackageKind.EXECUTABLE, ""), "")
+    t_eq_str("reject existing dir", ide_solution_create(base, "hello_app", IdePackageKind.EXECUTABLE, ""), "")
+    t_eq_str("reject single-file kind", ide_solution_create(base, "solo", IdePackageKind.SINGLE_FILE, ""), "")
+    t_eq_str("reject missing parent", ide_solution_create(path_join(base, "missing"), "x", IdePackageKind.LIBRARY, ""), "")
+    t_eq_str("existing dir error", ide_solution_create_error(base, "hello_app", IdePackageKind.EXECUTABLE), "'" + path_join(base, "hello_app") + "' already exists")
+    t_false("bad name dir absent", os_fs_exists(path_join(base, "Bad Name")))
+
+    // Multi-project solution: one library and one executable, startup by directory.
+    let multi: string = path_join(base, "multi")
+    t_true("create multi dir", os_fs_create_dir(multi))
+    t_true("create multi/mylib", os_fs_create_dir(path_join(multi, "mylib")))
+    t_true("create multi/app", os_fs_create_dir(path_join(multi, "app")))
+    test_ide_write_file(path_join(multi, "prolang.sln.json"), "{\n  \"name\": \"my_solution\",\n  \"projects\": [\"mylib\", \"app\"],\n  \"startup\": \"app\"\n}\n")
+    test_ide_write_file(path_join(multi, "mylib/prolang.json"), "{\n  \"name\": \"mylib\",\n  \"version\": \"0.1.0\",\n  \"entry\": \"lib.prl\"\n}\n")
+    test_ide_write_file(path_join(multi, "mylib/lib.prl"), "func mylib_twice(x: int) : int\n{\n    return x * 2\n}\n")
+    test_ide_write_file(path_join(multi, "app/prolang.json"), "{\n  \"name\": \"app\",\n  \"version\": \"0.1.0\",\n  \"entry\": \"main.prl\"\n}\n")
+    test_ide_write_file(path_join(multi, "app/main.prl"), "import \"io\"\nfunc main()\n{\n    print(\"app\")\n}\n")
+    let ms: IdeSolution = ide_solution_open(multi, exe)
+    t_true("multi has_sln_file", ms.has_sln_file)
+    t_eq_str("multi name", ms.name, "my_solution")
+    t_eq_int("multi errors", ms.errors->len(), 0)
+    t_eq_int("multi projects", ms.projects->len(), 2)
+    t_eq_str("multi project 0 name", ms.projects->get(0).name, "mylib")
+    t_eq_int("multi project 0 LIBRARY", ms.projects->get(0).kind, IdePackageKind.LIBRARY)
+    t_eq_str("multi project 1 name", ms.projects->get(1).name, "app")
+    t_eq_int("multi project 1 EXECUTABLE", ms.projects->get(1).kind, IdePackageKind.EXECUTABLE)
+    t_eq_int("multi startup active", ms.active_project, 1)
+    t_true("multi set_active", ms->set_active(0))
+    t_eq_str("multi active after set", ms->active().name, "mylib")
+    t_false("multi set_active out of range", ms->set_active(2))
+
+    // Broken solution file: errors are reported and the directory still opens as a project.
+    test_ide_write_file(path_join(multi, "prolang.sln.json"), "{\n  \"name\": \"broken\",\n  \"projects\": [\"nope\"],\n  \"startup\": \"zzz\"\n}\n")
+    let bs: IdeSolution = ide_solution_open(multi, exe)
+    t_eq_int("broken errors", bs.errors->len(), 2)
+    if (bs.errors->len() == 2)
+    {
+        t_eq_str("broken error 0", bs.errors->get(0), path_join(multi, "prolang.sln.json") + ": project directory 'nope' not found")
+        t_eq_str("broken error 1", bs.errors->get(1), path_join(multi, "prolang.sln.json") + ": startup project 'zzz' is not in 'projects'")
+    }
+    t_eq_int("broken fallback projects", bs.projects->len(), 1)
+
+    // A plain package directory opens as a one-project solution.
+    let plain: IdeSolution = ide_solution_open(path_join(repo, "ide"), exe)
+    t_false("plain has_sln_file", plain.has_sln_file)
+    t_eq_str("plain name", plain.name, "ide")
+    t_eq_int("plain projects", plain.projects->len(), 1)
+    t_eq_int("plain kind", plain->active().kind, IdePackageKind.EXECUTABLE)
+
+    t_true("remove solutions base dir", test_ide_remove_tree(base))
+}
+
+func test_ide_save()
+{
+    let base: string = path_join(path_dir_of(os_fs_exe_path()), "_ide_test_save")
+    test_ide_remove_tree(base)
+    t_true("save base dir", os_fs_create_dir(base))
+    let f: string = path_join(base, "doc.prl")
+    test_ide_write_file(f, "orig\n")
+
+    let doc: IdeDoc = IdeDoc {
+        path: f,
+        name: "doc.prl",
+        editor: EditEditor->create("orig\n", false),
+        syntax: EditSyntax->new(),
+        scroll_x: 0,
+        scroll_y: 0
+    }
+    t_true("save edit applied", doc.editor->insert_text("new "))
+    t_true("save doc modified", doc.editor.hist->is_modified())
+
+    // Read-only file: the write fails, the document stays modified, the file is untouched.
+    t_true("save set read-only", os_fs_set_read_only(f, true))
+    t_false("save read-only fails", ide_doc_write(doc))
+    t_true("save read-only still modified", doc.editor.hist->is_modified())
+    t_eq_str("save read-only file intact", readFile(f), "orig\n")
+    t_false("write_text read-only fails", ide_write_text_file(f, "x"))
+
+    // Writable again: the save succeeds and clears the modified state.
+    t_true("save clear read-only", os_fs_set_read_only(f, false))
+    t_true("save writable succeeds", ide_doc_write(doc))
+    t_false("save writable not modified", doc.editor.hist->is_modified())
+    t_eq_str("save writable content", readFile(f), "new orig\n")
+
+    // No file path and a missing directory fail without ending the process.
+    let scratch: IdeDoc = IdeDoc {
+        path: "",
+        name: "sample.prl",
+        editor: EditEditor->create("x", false),
+        syntax: EditSyntax->new(),
+        scroll_x: 0,
+        scroll_y: 0
+    }
+    t_false("save no path fails", ide_doc_write(scratch))
+    t_false("write_text missing dir fails", ide_write_text_file(path_join(base, "missing/doc.prl"), "x"))
+
+    t_true("save cleanup", test_ide_remove_tree(base))
+}
+
 func main(args: [string])
 {
     let repo: string = ""
@@ -179,6 +406,15 @@ func main(args: [string])
     else
     {
         repo = test_ide_find_repo_root()
+    }
+    let compiler: string = ""
+    if (args.len > 1 && args[1].length() > 0)
+    {
+        compiler = path_normalize(args[1])
+    }
+    else
+    {
+        compiler = ide_find_compiler(repo, os_fs_exe_path())
     }
 
     t_reset()
@@ -194,6 +430,14 @@ func main(args: [string])
     t_begin_module()
     test_ide_diagnostics()
     t_end_module("ide/diagnostics")
+
+    t_begin_module()
+    test_ide_solution(repo, compiler)
+    t_end_module("ide/solution")
+
+    t_begin_module()
+    test_ide_save()
+    t_end_module("ide/save")
 
     t_report()
 }

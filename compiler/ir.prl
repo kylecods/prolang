@@ -56,7 +56,21 @@ enum ScIrOp
     IR_TRAP = 35,       // aux = ScIrTrap; never returns
     IR_INTRIN = 36,     // dst = intrinsic aux (ScBuiltinKind) over the imm vregs args[aux2 ..];
                         // b = literal operands the instruction encodes, or -1 (not a vreg)
-    IR_ASM = 37         // aux = ScIrAsm
+    IR_ASM = 37,        // aux = ScIrAsm
+    IR_CONST64 = 38,    // dst = mod.const64s[aux]
+    IR_LEA_FUNC = 39,   // dst = address of function mod.func_refs[aux]
+    IR_CALL_IND = 40,   // dst (and aux2, or -1) = call indirect vreg a, calls[aux]
+    IR_FADD = 41,       // dst = a + b (aux = 1 for f32, 2 for f64)
+    IR_FSUB = 42,       // dst = a - b (aux = 1 for f32, 2 for f64)
+    IR_FMUL = 43,       // dst = a * b (aux = 1 for f32, 2 for f64)
+    IR_FDIV = 44,       // dst = a / b (aux = 1 for f32, 2 for f64)
+    IR_FNEG = 45,       // dst = -a (aux = 1 for f32, 2 for f64)
+    IR_FCMP = 46,       // dst = (a <aux:cc> b) ? 1 : 0 (aux2 = 1 for f32, 2 for f64)
+    IR_I2F = 47,        // dst = (f32/f64)(int64)a (aux = 1 for f32, 2 for f64)
+    IR_U2F = 48,        // dst = (f32/f64)(uint64)a (aux = 1 for f32, 2 for f64)
+    IR_F2I = 49,        // dst = (int64)(f32/f64)a (aux = 1 for f32, 2 for f64)
+    IR_F32_TO_F64 = 50, // dst = (f64)a
+    IR_F64_TO_F32 = 51  // dst = (f32)a
 }
 
 enum ScIrCc
@@ -123,6 +137,7 @@ struct ScIrCall
     import_idx: int;
     arg_start: int;     // index of the first argument vreg in ScIrFunc.args
     arg_count: int;
+    ret_kind: int;      // 0 = int/ptr, 1 = f32, 2 = f64
 }
 
 struct ScIrExtern
@@ -141,6 +156,9 @@ class ScIrFunc
     insts: List<ScIrInst>;
     calls: List<ScIrCall>;
     args: List<int>;
+    arg_kinds: List<int>;       // parallel to args: 0 = int/ptr, 1 = f32, 2 = f64
+    param_kinds: List<int>;     // per incoming parameter slot: 0 = int/ptr, 1 = f32, 2 = f64
+    ret_kind: int;              // 0 = int/ptr/void, 1 = f32, 2 = f64
     frame_sizes: List<int>;     // byte size of each frame object
     vreg_count: int;
     label_count: int;
@@ -157,6 +175,9 @@ imp ScIrFunc
             insts: List<ScIrInst>->new(),
             calls: List<ScIrCall>->new(),
             args: List<int>->new(),
+            arg_kinds: List<int>->new(),
+            param_kinds: List<int>->new(),
+            ret_kind: 0,
             frame_sizes: List<int>->new(),
             vreg_count: 0,
             label_count: 0,
@@ -200,6 +221,8 @@ class ScIrModule
 {
     funcs: List<ScIrFunc>;
     strings: List<string>;      // string literal table (raw source text, escapes undecoded)
+    const64s: List<uint64>;     // 64-bit constant table (float64/float32 bit patterns)
+    func_refs: List<string>;    // referenced function symbols (for IR_LEA_FUNC)
     externs: List<ScIrExtern>;
     data_size: int;             // bytes of global data, including any reserved prefix
     user_data_end: int;         // end offset of user globals (GC root range end)
@@ -215,6 +238,8 @@ imp ScIrModule
         return ScIrModule {
             funcs: List<ScIrFunc>->new(),
             strings: List<string>->new(),
+            const64s: List<uint64>->new(),
+            func_refs: List<string>->new(),
             externs: List<ScIrExtern>->new(),
             data_size: 0,
             user_data_end: 0,
@@ -230,7 +255,12 @@ func sc_ir_reads_a(op: int) : bool
 {
     if (op == ScIrOp.IR_MOV || op == ScIrOp.IR_BR || op == ScIrOp.IR_SETCC || op == ScIrOp.IR_EXT
         || op == ScIrOp.IR_NEG || op == ScIrOp.IR_NOT || op == ScIrOp.IR_LOAD || op == ScIrOp.IR_STORE
-        || op == ScIrOp.IR_COPY || op == ScIrOp.IR_ZERO || op == ScIrOp.IR_RET)
+        || op == ScIrOp.IR_COPY || op == ScIrOp.IR_ZERO || op == ScIrOp.IR_RET
+        || op == ScIrOp.IR_CALL_IND)
+    {
+        return true
+    }
+    if (op >= ScIrOp.IR_FADD && op <= ScIrOp.IR_F64_TO_F32)
     {
         return true
     }
@@ -241,7 +271,9 @@ func sc_ir_reads_a(op: int) : bool
 func sc_ir_reads_b(op: int) : bool
 {
     if (op == ScIrOp.IR_BR || op == ScIrOp.IR_SETCC || op == ScIrOp.IR_STORE || op == ScIrOp.IR_STOREF
-        || op == ScIrOp.IR_COPY || op == ScIrOp.IR_RET)
+        || op == ScIrOp.IR_COPY || op == ScIrOp.IR_RET
+        || op == ScIrOp.IR_FADD || op == ScIrOp.IR_FSUB || op == ScIrOp.IR_FMUL
+        || op == ScIrOp.IR_FDIV || op == ScIrOp.IR_FCMP)
     {
         return true
     }
@@ -290,6 +322,20 @@ func sc_ir_op_name(op: int) : string
     if (op == ScIrOp.IR_TRAP) { return "trap" }
     if (op == ScIrOp.IR_INTRIN) { return "intrin" }
     if (op == ScIrOp.IR_ASM) { return "asm" }
+    if (op == ScIrOp.IR_CONST64) { return "const64" }
+    if (op == ScIrOp.IR_LEA_FUNC) { return "lea_func" }
+    if (op == ScIrOp.IR_CALL_IND) { return "call_ind" }
+    if (op == ScIrOp.IR_FADD) { return "fadd" }
+    if (op == ScIrOp.IR_FSUB) { return "fsub" }
+    if (op == ScIrOp.IR_FMUL) { return "fmul" }
+    if (op == ScIrOp.IR_FDIV) { return "fdiv" }
+    if (op == ScIrOp.IR_FNEG) { return "fneg" }
+    if (op == ScIrOp.IR_FCMP) { return "fcmp" }
+    if (op == ScIrOp.IR_I2F) { return "i2f" }
+    if (op == ScIrOp.IR_U2F) { return "u2f" }
+    if (op == ScIrOp.IR_F2I) { return "f2i" }
+    if (op == ScIrOp.IR_F32_TO_F64) { return "f32_to_f64" }
+    if (op == ScIrOp.IR_F64_TO_F32) { return "f64_to_f32" }
     return "?"
 }
 
@@ -328,12 +374,13 @@ func sc_ir_format_inst(fn: ScIrFunc, ins: ScIrInst) : string
         if (op == ScIrOp.IR_BR) { s = s + " -> L" + string(ins.aux2) }
         return s
     }
-    if (op == ScIrOp.IR_CALL)
+    if (op == ScIrOp.IR_CALL || op == ScIrOp.IR_CALL_IND)
     {
         let c: ScIrCall = fn.calls->get(ins.aux)
         s = s + " " + sc_ir_vreg_text(ins.dst)
         if (ins.aux2 >= 0) { s = s + ", " + sc_ir_vreg_text(ins.aux2) }
-        s = s + " = " + c.name + "("
+        if (op == ScIrOp.IR_CALL_IND) { s = s + " = (" + sc_ir_vreg_text(ins.a) + ")(" }
+        else { s = s + " = " + c.name + "(" }
         let i: int = 0
         while (i < c.arg_count)
         {

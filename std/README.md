@@ -33,14 +33,15 @@ so an application's own modules and the library's never collide.
 | `os/win32` | **native x86-64 only.** `kernel32`/`user32`/`gdi32` externs and constants, C-string helpers, and little-endian structure buffer readers/writers (`win32_*`) |
 | `os/clipboard` | **native x86-64 only.** Windows `CF_UNICODETEXT` clipboard read/write helpers (`clipboard_get_text`, `clipboard_set_text`) |
 | `os/fs` | **native x86-64 only.** Wide-string Win32 directory listing, path existence, directory creation, current working directory, and executable path helpers (`os_fs_*`, `OsDirEntry`) |
-| `os/process` | **native x86-64 only.** Exact Windows `CommandLineToArgvW` quoting and deadlock-free stdout/stderr child process runner (`os_proc_*`, `OsProcessResult`) |
+| `os/process` | **native x86-64 only.** Exact Windows `CommandLineToArgvW` quoting, the blocking deadlock-free stdout/stderr runner (`os_proc_run`, `OsProcessResult`), and the non-blocking `OsChildProcess` (`os_proc_start`, `poll` with a 64 KB per-pipe budget per call, Job Object process-tree `kill`) |
 | `gfx/gl11` | **native x86-64 only.** Integer/pointer-only OpenGL 1.1 and WGL bindings exported by `opengl32.dll` (`gl11_*`) |
 | `gfx/f32` | pure-integer IEEE-754 single-precision bit-pattern encoder (`f32_from_ratio`, `f32_from_int`) with round-to-nearest-even |
 | `gfx/window` | **native x86-64 only.** Native Win32 + OpenGL 1.1 window and event stream (`GfxWindow`, `GfxEvent`, `GfxEventKind`, `gfx_scale`) |
 | `gfx/font` | **native x86-64 only.** GDI-rasterised font metrics and glyph bitmaps (`GfxFont`) |
 | `gfx/canvas` | **native x86-64 only.** Batched 2D GPU canvas on OpenGL 1.1 (`GfxCanvas`: `clear`, `fill_rect`, `stroke_rect`, `draw_text`, nested clips, `read_pixel`) |
-| `gui/theme` | **native x86-64 only.** `GuiTheme` colour palette, DPI-scaled metrics, and UI/code fonts (`gui_theme_dark`, `gui_theme_light`) |
-| `gui/widget` | **native x86-64 only.** `GuiWidget`, `GuiKind`, `GuiDock`, `GuiEvent`, WinForms-style docking layout, and scrollbar thumb geometry |
+| `gui/theme` | **native x86-64 only.** `GuiTheme` colour palette, DPI-scaled metrics, and UI/code fonts (6 built-in themes: Catppuccin Mocha, Light, Nord, Monokai, Gruvbox, Tokyo Night) |
+| `gui/icons` | **native x86-64 only.** Procedural DPI-scaled `GuiIcon` pack (`gui_draw_icon`, `gui_icon_for_file`) and 32-bit BGRA Win32 `HICON` logo generator (`gui_create_logo_hicon`, `gui_set_window_icon`) |
+| `gui/widget` | **native x86-64 only.** `GuiWidget`, `GuiKind`, `GuiDock`, `GuiEvent`, WinForms-style docking layout (with `gap` between docked siblings), per-widget/tab/list-item/tree-node `GuiIcon`s, and scrollbar thumb geometry |
 | `gui/paint` | **native x86-64 only.** Built-in widget rendering (`PANEL`, `LABEL`, `BUTTON`, `CHECKBOX`, `SCROLLBAR`, `LISTBOX`, `SPLITTER`, `CODE`, `TEXTBOX`, `TABS`, `TREE`) over `GfxCanvas` |
 | `gui/input` | **native x86-64 only.** Per-event and per-widget input routing for `GuiForm` |
 | `gui/codeview` | **native x86-64 only.** Syntax-highlighted `CODE` editor widget and proportional `TEXTBOX` widget over `std/edit` |

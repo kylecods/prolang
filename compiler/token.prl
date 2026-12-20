@@ -13,6 +13,8 @@ enum TokKind
     INT_LIT = 2,
     STR_LIT = 3,
     CHAR_LIT = 4,
+    FLOAT32_LIT = 5,
+    FLOAT64_LIT = 6,
     // Keywords
     KW_FUNC = 10,
     KW_EXTERN = 11,
@@ -138,6 +140,414 @@ func sc_keyword_kind(word: string) : int
     if (word == "enum") { return TokKind.KW_ENUM }
     if (word == "elif") { return TokKind.KW_ELIF }
     return TokKind.IDENT
+}
+
+// ── Deterministic pure-integer decimal-to-IEEE-754 conversion ─────────────────
+//
+// Uses base-2^30 big integers so Stage-1 (.NET), Stage-2 (native), and Stage-3 (native)
+// produce bit-for-bit identical IEEE-754 binary32 / binary64 bit patterns.
+
+func sc_bi_trim(a: List<uint32>)
+{
+    while (a->len() > 0)
+    {
+        if (a->get(a->len() - 1) != 0)
+        {
+            break
+        }
+        a->pop()
+    }
+}
+
+func sc_bi_mul_add(a: List<uint32>, mul: uint64, add: uint64)
+{
+    let carry: uint64 = add
+    let mask: uint64 = 0x3FFFFFFF
+    let i: int = 0
+    while (i < a->len())
+    {
+        let lv: uint64 = a->get(i)
+        let prod: uint64 = lv * mul + carry
+        let lo: uint32 = prod & mask
+        a->set(i, lo)
+        carry = prod >> 30
+        i = i + 1
+    }
+    while (carry > 0)
+    {
+        let lo2: uint32 = carry & mask
+        a->push(lo2)
+        carry = carry >> 30
+    }
+}
+
+func sc_bi_mul_pow5(a: List<uint32>, exp_in: int)
+{
+    let exp: int = exp_in
+    let p5_13: uint64 = 1220703125
+    while (exp >= 13)
+    {
+        sc_bi_mul_add(a, p5_13, 0)
+        exp = exp - 13
+    }
+    while (exp > 0)
+    {
+        sc_bi_mul_add(a, 5, 0)
+        exp = exp - 1
+    }
+}
+
+func sc_bi_shl(a: List<uint32>, bits: int)
+{
+    if (a->len() == 0 || bits <= 0)
+    {
+        return
+    }
+    let whole: int = bits / 30
+    let rem: int = bits % 30
+    if (rem > 0)
+    {
+        let mask: uint64 = 0x3FFFFFFF
+        let carry: uint64 = 0
+        let i: int = 0
+        while (i < a->len())
+        {
+            let lv: uint64 = a->get(i)
+            let shifted: uint64 = (lv << rem) | carry
+            let lo: uint32 = shifted & mask
+            a->set(i, lo)
+            carry = shifted >> 30
+            i = i + 1
+        }
+        if (carry > 0)
+        {
+            let lo2: uint32 = carry
+            a->push(lo2)
+        }
+    }
+    if (whole > 0)
+    {
+        let old_len: int = a->len()
+        let k: int = 0
+        while (k < whole)
+        {
+            a->push(0)
+            k = k + 1
+        }
+        let j: int = old_len - 1
+        while (j >= 0)
+        {
+            a->set(j + whole, a->get(j))
+            j = j - 1
+        }
+        k = 0
+        while (k < whole)
+        {
+            a->set(k, 0)
+            k = k + 1
+        }
+    }
+}
+
+func sc_bi_shr1(a: List<uint32>)
+{
+    let carry: uint32 = 0
+    let i: int = a->len() - 1
+    while (i >= 0)
+    {
+        let cur: uint32 = a->get(i)
+        a->set(i, (cur >> 1) | (carry << 29))
+        carry = cur & 1
+        i = i - 1
+    }
+    sc_bi_trim(a)
+}
+
+func sc_bi_bit_len(a: List<uint32>) : int
+{
+    sc_bi_trim(a)
+    let n: int = a->len()
+    if (n == 0) { return 0 }
+    let top: uint32 = a->get(n - 1)
+    let bits: int = 0
+    while (top > 0)
+    {
+        bits = bits + 1
+        top = top >> 1
+    }
+    return (n - 1) * 30 + bits
+}
+
+func sc_bi_cmp(a: List<uint32>, b: List<uint32>) : int
+{
+    sc_bi_trim(a)
+    sc_bi_trim(b)
+    if (a->len() != b->len())
+    {
+        if (a->len() < b->len()) { return 0 - 1 }
+        return 1
+    }
+    let i: int = a->len() - 1
+    while (i >= 0)
+    {
+        let av: uint32 = a->get(i)
+        let bv: uint32 = b->get(i)
+        if (av != bv)
+        {
+            if (av < bv) { return 0 - 1 }
+            return 1
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+func sc_bi_sub_in_place(a: List<uint32>, b: List<uint32>)
+{
+    let borrow: uint64 = 0
+    let base: uint64 = 1073741824
+    let i: int = 0
+    while (i < a->len())
+    {
+        let av: uint64 = a->get(i)
+        let bv: uint64 = 0
+        if (i < b->len()) { bv = b->get(i) }
+        let sub: uint64 = bv + borrow
+        if (av >= sub)
+        {
+            let diff: uint32 = av - sub
+            a->set(i, diff)
+            borrow = 0
+        }
+        else
+        {
+            let diff2: uint32 = av + base - sub
+            a->set(i, diff2)
+            borrow = 1
+        }
+        i = i + 1
+    }
+    sc_bi_trim(a)
+}
+
+func sc_bi_divmod_u64(num: List<uint32>, den: List<uint32>) : uint64
+{
+    let d: int = sc_bi_bit_len(num) - sc_bi_bit_len(den)
+    if (d < 0) { return 0 }
+    let cur: List<uint32> = List<uint32>->with_capacity(den->len() + (d / 30) + 2)
+    let ci: int = 0
+    while (ci < den->len())
+    {
+        cur->push(den->get(ci))
+        ci = ci + 1
+    }
+    sc_bi_shl(cur, d)
+    let q: uint64 = 0
+    let i: int = d
+    while (i >= 0)
+    {
+        q = q << 1
+        if (sc_bi_cmp(num, cur) >= 0)
+        {
+            sc_bi_sub_in_place(num, cur)
+            q = q | 1
+        }
+        if (i > 0) { sc_bi_shr1(cur) }
+        i = i - 1
+    }
+    return q
+}
+
+func sc_parse_ieee_float(source: string, start: int, num_end: int, is_f32: bool) : uint64
+{
+    let digits: List<int> = List<int>->with_capacity(32)
+    let seen_dot: bool = false
+    let started: bool = false
+    let sticky: bool = false
+    let dec_exp: int = 0
+    let p: int = start
+
+    while (p < num_end)
+    {
+        let c: int = source.charCode(p)
+        if (c == '.')
+        {
+            seen_dot = true
+            p = p + 1
+            continue
+        }
+        if (c == 'e' || c == 'E')
+        {
+            p = p + 1
+            let exp_neg: bool = false
+            if (p < num_end)
+            {
+                let ec: int = source.charCode(p)
+                if (ec == '+' || ec == '-')
+                {
+                    if (ec == '-') { exp_neg = true }
+                    p = p + 1
+                }
+            }
+            let exp_val: int = 0
+            while (p < num_end)
+            {
+                let ed: int = source.charCode(p)
+                if (!sc_is_digit(ed)) { break }
+                if (exp_val < 100000)
+                {
+                    exp_val = exp_val * 10 + (ed - '0')
+                }
+                p = p + 1
+            }
+            if (exp_neg) { dec_exp = dec_exp - exp_val }
+            else { dec_exp = dec_exp + exp_val }
+            break
+        }
+        if (sc_is_digit(c))
+        {
+            let d: int = c - '0'
+            if (!started)
+            {
+                if (d == 0)
+                {
+                    if (seen_dot) { dec_exp = dec_exp - 1 }
+                }
+                else
+                {
+                    started = true
+                    digits->push(d)
+                    if (seen_dot) { dec_exp = dec_exp - 1 }
+                }
+            }
+            else if (digits->len() < 768)
+            {
+                digits->push(d)
+                if (seen_dot) { dec_exp = dec_exp - 1 }
+            }
+            else
+            {
+                if (!seen_dot) { dec_exp = dec_exp + 1 }
+                if (d != 0) { sticky = true }
+            }
+        }
+        p = p + 1
+    }
+
+    if (digits->len() == 0)
+    {
+        return 0
+    }
+
+    let inf_hi: uint64 = 0x7FF00000
+    let inf_bits: uint64 = inf_hi << 32
+    let prec: int = 53
+    let min_exp: int = 0 - 1022
+    let max_exp: int = 1023
+    let bias: int = 1023
+    if (is_f32)
+    {
+        inf_bits = 0x7F800000
+        prec = 24
+        min_exp = 0 - 126
+        max_exp = 127
+        bias = 127
+    }
+
+    let sci_exp: int = dec_exp + digits->len() - 1
+    if (is_f32)
+    {
+        if (sci_exp > 40) { return inf_bits }
+        if (sci_exp < 0 - 48) { return 0 }
+    }
+    else
+    {
+        if (sci_exp > 310) { return inf_bits }
+        if (sci_exp < 0 - 326) { return 0 }
+    }
+
+    let num: List<uint32> = List<uint32>->with_capacity(16)
+    let di: int = 0
+    while (di < digits->len())
+    {
+        let dv: uint64 = digits->get(di)
+        sc_bi_mul_add(num, 10, dv)
+        di = di + 1
+    }
+    let den: List<uint32> = List<uint32>->with_capacity(16)
+    den->push(1)
+
+    if (dec_exp >= 0) { sc_bi_mul_pow5(num, dec_exp) }
+    else { sc_bi_mul_pow5(den, 0 - dec_exp) }
+    let bin_exp: int = dec_exp
+
+    let k: int = sc_bi_bit_len(num) - sc_bi_bit_len(den)
+    let e: int = bin_exp + k
+    let target_e: int = e
+    let is_sub: bool = false
+    if (target_e < min_exp)
+    {
+        target_e = min_exp
+        is_sub = true
+    }
+
+    let shift: int = (prec - 1) - (target_e - bin_exp)
+    if (shift > 0) { sc_bi_shl(num, shift) }
+    else if (shift < 0) { sc_bi_shl(den, 0 - shift) }
+
+    let q: uint64 = sc_bi_divmod_u64(num, den)
+    let one64: uint64 = 1
+    let min_norm: uint64 = one64 << (prec - 1)
+    let max_norm: uint64 = one64 << prec
+
+    if (!is_sub && q < min_norm)
+    {
+        if (target_e == min_exp)
+        {
+            is_sub = true
+        }
+        else
+        {
+            target_e = target_e - 1
+            q = q << 1
+            sc_bi_shl(num, 1)
+            if (sc_bi_cmp(num, den) >= 0)
+            {
+                sc_bi_sub_in_place(num, den)
+                q = q | 1
+            }
+        }
+    }
+
+    // Round to nearest, ties to even
+    sc_bi_shl(num, 1)
+    let rcmp: int = sc_bi_cmp(num, den)
+    if (rcmp > 0 || (rcmp == 0 && (sticky || (q & 1) != 0)))
+    {
+        q = q + 1
+    }
+
+    if (is_sub)
+    {
+        if (q >= min_norm)
+        {
+            return one64 << (prec - 1)
+        }
+        return q
+    }
+
+    if (q >= max_norm)
+    {
+        q = q >> 1
+        target_e = target_e + 1
+    }
+    if (target_e > max_exp)
+    {
+        return inf_bits
+    }
+    let biased: uint64 = target_e + bias
+    let mant_mask: uint64 = min_norm - 1
+    return (biased << (prec - 1)) | (q & mant_mask)
 }
 
 // ── Raw string literals ───────────────────────────────────────────────────────
@@ -443,7 +853,7 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
             continue
         }
 
-        // Numbers (hex 0x... or decimal)
+        // Numbers (hex 0x..., decimal integer, or float literal)
         if (sc_is_digit(ch))
         {
             let start: int = pos
@@ -480,6 +890,78 @@ func sc_lex_into(source: string, errors: List<string>) : List<ScToken>
             }
             else
             {
+                let scan: int = pos
+                while (scan < n && sc_is_digit(source.charCode(scan)))
+                {
+                    scan = scan + 1
+                }
+                let is_dot_float: bool = (scan + 1 < n && source.charCode(scan) == '.' && sc_is_digit(source.charCode(scan + 1)))
+                let is_exp_float: bool = false
+                if (!is_dot_float && scan < n && (source.charCode(scan) == 'e' || source.charCode(scan) == 'E'))
+                {
+                    if (scan + 1 < n && sc_is_digit(source.charCode(scan + 1)))
+                    {
+                        is_exp_float = true
+                    }
+                    else if (scan + 2 < n && (source.charCode(scan + 1) == '+' || source.charCode(scan + 1) == '-') && sc_is_digit(source.charCode(scan + 2)))
+                    {
+                        is_exp_float = true
+                    }
+                }
+                if (is_dot_float || is_exp_float)
+                {
+                    pos = scan
+                    if (is_dot_float)
+                    {
+                        pos = pos + 1
+                        while (pos < n && sc_is_digit(source.charCode(pos)))
+                        {
+                            pos = pos + 1
+                        }
+                    }
+                    if (pos < n && (source.charCode(pos) == 'e' || source.charCode(pos) == 'E'))
+                    {
+                        let ep: int = pos + 1
+                        if (ep < n && (source.charCode(ep) == '+' || source.charCode(ep) == '-'))
+                        {
+                            ep = ep + 1
+                        }
+                        if (ep < n && sc_is_digit(source.charCode(ep)))
+                        {
+                            pos = ep
+                            while (pos < n && sc_is_digit(source.charCode(pos)))
+                            {
+                                pos = pos + 1
+                            }
+                        }
+                    }
+                    let num_end: int = pos
+                    let is_f32: bool = false
+                    if (pos < n && (source.charCode(pos) == 'f' || source.charCode(pos) == 'F'))
+                    {
+                        pos = pos + 1
+                        if (pos + 1 < n && source.charCode(pos) == '3' && source.charCode(pos + 1) == '2')
+                        {
+                            pos = pos + 2
+                            is_f32 = true
+                        }
+                        else if (pos + 1 < n && source.charCode(pos) == '6' && source.charCode(pos + 1) == '4')
+                        {
+                            pos = pos + 2
+                            is_f32 = false
+                        }
+                        else
+                        {
+                            is_f32 = true
+                        }
+                    }
+                    let fkind: int = TokKind.FLOAT64_LIT
+                    if (is_f32) { fkind = TokKind.FLOAT32_LIT }
+                    let fraw: string = source.substring(start, pos)
+                    let fnum_len: uint32 = num_end - start
+                    tokens->push(ScToken { kind: fkind, text: fraw, int_val: fnum_len, line: line })
+                    continue
+                }
                 while (pos < n && sc_is_digit(source.charCode(pos)))
                 {
                     let dv: uint32 = source.charCode(pos) - '0'

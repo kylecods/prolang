@@ -18,23 +18,51 @@ imp ScIrLower
 {
     // ── Call emission ─────────────────────────────────────────────────────────
 
-    func emit_call_inst(self: ScIrLower, name: string, kind: int, import_idx: int, vals: List<int>, want_pair: bool) : int
+    func emit_call_inst_ex(self: ScIrLower, name: string, kind: int, import_idx: int, vals: List<int>, kinds: List<int>, ret_kind: int, want_pair: bool) : int
     {
         let start: int = self.fn.args->len()
         let i: int = 0
         while (i < vals->len())
         {
             self.fn.args->push(vals->get(i))
+            if (i < kinds->len()) { self.fn.arg_kinds->push(kinds->get(i)) }
+            else { self.fn.arg_kinds->push(0) }
             i = i + 1
         }
         let ci: int = self.fn.calls->len()
-        self.fn.calls->push(ScIrCall { name: name, kind: kind, import_idx: import_idx, arg_start: start, arg_count: vals->len() })
+        self.fn.calls->push(ScIrCall { name: name, kind: kind, import_idx: import_idx, arg_start: start, arg_count: vals->len(), ret_kind: ret_kind })
         let d: int = self->nv()
         let d2: int = 0 - 1
         if (want_pair) { d2 = self->nv() }
         self.fn->emit(ScIrOp.IR_CALL, d, 0 - 1, 0 - 1, 0, ci, d2)
         self.pair_b = d2
         return d
+    }
+
+    func emit_call_ind_inst(self: ScIrLower, callee_v: int, vals: List<int>, kinds: List<int>, ret_kind: int, want_pair: bool) : int
+    {
+        let start: int = self.fn.args->len()
+        let i: int = 0
+        while (i < vals->len())
+        {
+            self.fn.args->push(vals->get(i))
+            if (i < kinds->len()) { self.fn.arg_kinds->push(kinds->get(i)) }
+            else { self.fn.arg_kinds->push(0) }
+            i = i + 1
+        }
+        let ci: int = self.fn.calls->len()
+        self.fn.calls->push(ScIrCall { name: "", kind: ScIrCallKind.CALL_INTERNAL, import_idx: 0 - 1, arg_start: start, arg_count: vals->len(), ret_kind: ret_kind })
+        let d: int = self->nv()
+        let d2: int = 0 - 1
+        if (want_pair) { d2 = self->nv() }
+        self.fn->emit(ScIrOp.IR_CALL_IND, d, callee_v, 0 - 1, 0, ci, d2)
+        self.pair_b = d2
+        return d
+    }
+
+    func emit_call_inst(self: ScIrLower, name: string, kind: int, import_idx: int, vals: List<int>, want_pair: bool) : int
+    {
+        return self->emit_call_inst_ex(name, kind, import_idx, vals, List<int>->new(), 0, want_pair)
     }
 
     // Normalizations the result of a runtime helper is known to satisfy.
@@ -165,10 +193,16 @@ imp ScIrLower
         }
 
         let vals: List<int> = List<int>->new()
-        if (has_sret) { vals->push(0 - 1) }
+        let kinds: List<int> = List<int>->new()
+        if (has_sret)
+        {
+            vals->push(0 - 1)
+            kinds->push(0)
+        }
         if (recv_expr >= 0)
         {
             vals->push(self->hold_args(self->lower_expr(recv_expr), args, 0))
+            kinds->push(0)
         }
 
         let ai: int = 0
@@ -190,15 +224,28 @@ imp ScIrLower
                 let pair: ScIrPair = self->lower_slice_pair(args->get(ai))
                 vals->push(self->hold_args(pair.a, args, ai + 1))
                 vals->push(self->hold_args(pair.b, args, ai + 1))
+                kinds->push(0)
+                kinds->push(0)
             }
             else
             {
+                let arg_ty: int = self->infer_expr_type(args->get(ai))
                 let av: int = self->lower_expr(args->get(ai))
-                if (param_tid >= 0 && !self->is_aggregate_type(param_tid))
+                let ak: int = 0
+                if (param_tid >= 0)
                 {
-                    av = self->coerce(av, param_tid)
+                    if (!self->is_aggregate_type(param_tid))
+                    {
+                        av = self->coerce_typed(av, arg_ty, param_tid)
+                    }
+                    ak = self->float_abi_kind(param_tid)
+                }
+                else
+                {
+                    ak = self->float_abi_kind(arg_ty)
                 }
                 vals->push(self->hold_args(av, args, ai + 1))
+                kinds->push(ak)
             }
             ai = ai + 1
         }
@@ -213,10 +260,16 @@ imp ScIrLower
             vals->set(0, self->addr_value(dest))
         }
 
+        let ret_kind: int = 0
+        if (fidx >= 0 && !has_sret && !returns_slice)
+        {
+            ret_kind = self->float_abi_kind(ret_tid)
+        }
+
         if (is_ext)
         {
             let imp_id: int = self.extern_idx->get_or(target_sym, 0)
-            let er: int = self->emit_call_inst(target_sym, ScIrCallKind.CALL_EXTERN, imp_id, vals, false)
+            let er: int = self->emit_call_inst_ex(target_sym, ScIrCallKind.CALL_EXTERN, imp_id, vals, kinds, ret_kind, false)
             if (fidx >= 0)
             {
                 // A foreign function leaves the bits above its declared result type undefined
@@ -230,7 +283,7 @@ imp ScIrLower
             return er
         }
 
-        let r: int = self->emit_call_inst(target_sym, ScIrCallKind.CALL_INTERNAL, 0 - 1, vals, returns_slice)
+        let r: int = self->emit_call_inst_ex(target_sym, ScIrCallKind.CALL_INTERNAL, 0 - 1, vals, kinds, ret_kind, returns_slice)
         if (fidx >= 0 && !has_sret && !returns_slice)
         {
             // ProLang functions return values already normalized for their declared type
@@ -242,6 +295,92 @@ imp ScIrLower
             self.hint_kind = 0 - 2
         }
         return r
+    }
+
+    func invoke_indirect(self: ScIrLower, callee_in: int, fn_tid: int, args: List<int>) : int
+    {
+        let hk: int = self.hint_kind
+        let hb: int = self.hint_base
+        let ho: int = self.hint_off
+        self.hint_kind = 0 - 1
+
+        let ftn: ScTypeNode = self.prog.types->get(self->resolve_type(fn_tid))
+        let ptypes: List<int> = List<int>->new()
+        if (ftn.fixed_len >= 0) { ptypes = self.prog->get_expr_list(ftn.fixed_len) }
+        if (args->len() != ptypes->len())
+        {
+            self->report("function pointer expects " + string(ptypes->len()) + " argument(s), got " + string(args->len()))
+            return self->e_const(0)
+        }
+        let ret_tid: int = self->resolve_type(ftn.elem_type)
+        let has_sret: bool = self->is_value_struct_type(ret_tid)
+        let returns_slice: bool = self->is_slice_type(ret_tid)
+        let callee_v: int = self->hold_args(callee_in, args, 0)
+
+        let vals: List<int> = List<int>->new()
+        let kinds: List<int> = List<int>->new()
+        if (has_sret)
+        {
+            vals->push(0 - 1)
+            kinds->push(0)
+        }
+        let ai: int = 0
+        while (ai < args->len())
+        {
+            let ptid: int = self->resolve_type(ptypes->get(ai))
+            self->check_kind_compatible(ptid, args->get(ai), "indirect call")
+            if (self->is_slice_type(ptid))
+            {
+                let pair: ScIrPair = self->lower_slice_pair(args->get(ai))
+                vals->push(self->hold_args(pair.a, args, ai + 1))
+                vals->push(self->hold_args(pair.b, args, ai + 1))
+                kinds->push(0)
+                kinds->push(0)
+            }
+            else
+            {
+                let arg_ty: int = self->infer_expr_type(args->get(ai))
+                let av: int = self->lower_expr(args->get(ai))
+                if (!self->is_aggregate_type(ptid))
+                {
+                    av = self->coerce_typed(av, arg_ty, ptid)
+                }
+                vals->push(self->hold_args(av, args, ai + 1))
+                kinds->push(self->float_abi_kind(ptid))
+            }
+            ai = ai + 1
+        }
+        if (has_sret)
+        {
+            let dest: ScIrAddr = ScIrAddr { kind: hk, base: hb, off: ho }
+            if (hk < 0)
+            {
+                dest = self->addr_frame(self.fn->new_frame_object(self->type_byte_size(ret_tid)), 0)
+            }
+            vals->set(0, self->addr_value(dest))
+        }
+        let ret_kind: int = 0
+        if (!has_sret && !returns_slice) { ret_kind = self->float_abi_kind(ret_tid) }
+        let r: int = self->emit_call_ind_inst(callee_v, vals, kinds, ret_kind, returns_slice)
+        if (!has_sret && !returns_slice)
+        {
+            self.vnorm->set(r, sc_ir_ext_mask(self->type_ext_kind(ret_tid)))
+        }
+        if (has_sret && hk >= 0) { self.hint_kind = 0 - 2 }
+        return r
+    }
+
+    func lower_call_expr(self: ScIrLower, e: ScExprNode) : int
+    {
+        let args: List<int> = self.prog->get_expr_list(e.list_idx)
+        let ct: int = self->resolve_type(self->infer_expr_type(e.lhs))
+        if (self->type_kind(ct) != ScTypeKind.TY_FUNC)
+        {
+            self->report("cannot call value of non-function type '" + self->type_display_name(ct) + "'")
+            return self->e_const(0)
+        }
+        let cv: int = self->lower_expr(e.lhs)
+        return self->invoke_indirect(cv, ct, args)
     }
 
     func lower_static_call(self: ScIrLower, e: ScExprNode) : int
@@ -333,6 +472,8 @@ imp ScIrLower
             if (ak == ScTypeKind.TY_CHAR) { return self->rt_call1("__prl_print_str", self->rt_call1("__prl_char_to_str", pv)) }
             if (ak == ScTypeKind.TY_UINT32) { return self->rt_call1("__prl_print_str", self->rt_call1("__prl_u32_to_str", pv)) }
             if (ak == ScTypeKind.TY_UINT64) { return self->rt_call1("__prl_print_str", self->rt_call1("__prl_u64_to_str", pv)) }
+            if (ak == ScTypeKind.TY_FLOAT32) { return self->rt_call1("__prl_print_str", self->rt_call1("__prl_f32_to_str", pv)) }
+            if (ak == ScTypeKind.TY_FLOAT64) { return self->rt_call1("__prl_print_str", self->rt_call1("__prl_f64_to_str", pv)) }
             return self->rt_call1("__prl_print_int", pv)
         }
 
@@ -351,7 +492,30 @@ imp ScIrLower
             if (ak == ScTypeKind.TY_CHAR) { return self->rt_call1("__prl_char_to_str", sv) }
             if (ak == ScTypeKind.TY_UINT32) { return self->rt_call1("__prl_u32_to_str", sv) }
             if (ak == ScTypeKind.TY_UINT64) { return self->rt_call1("__prl_u64_to_str", sv) }
+            if (ak == ScTypeKind.TY_FLOAT32) { return self->rt_call1("__prl_f32_to_str", sv) }
+            if (ak == ScTypeKind.TY_FLOAT64) { return self->rt_call1("__prl_f64_to_str", sv) }
             return self->rt_call1("__prl_int_to_str", sv)
+        }
+
+        // 2d. Float bit-cast builtins: f32_bits, f32_from_bits, f64_bits, f64_from_bits
+        if (bi == ScBuiltinKind.BI_F32_BITS && args->len() == 1)
+        {
+            let aty: int = self->infer_expr_type(args->get(0))
+            let fv: int = self->coerce_typed(self->lower_expr(args->get(0)), aty, self.ty_f32)
+            return self->coerce(fv, self.ty_u32)
+        }
+        if (bi == ScBuiltinKind.BI_F32_FROM_BITS && args->len() == 1)
+        {
+            return self->coerce(self->lower_expr(args->get(0)), self.ty_u32)
+        }
+        if (bi == ScBuiltinKind.BI_F64_BITS && args->len() == 1)
+        {
+            let aty: int = self->infer_expr_type(args->get(0))
+            return self->coerce_typed(self->lower_expr(args->get(0)), aty, self.ty_f64)
+        }
+        if (bi == ScBuiltinKind.BI_F64_FROM_BITS && args->len() == 1)
+        {
+            return self->lower_expr(args->get(0))
         }
 
         // 2a. string_from_chars(chars: [char]) : string — a native char is one byte, so the
@@ -525,6 +689,31 @@ imp ScIrLower
             return self->lower_intrinsic_generic(bi, args)
         }
 
+        // 7b. Indirect call through a local or global function-pointer variable
+        let cli: int = self->find_local(name)
+        if (cli >= 0)
+        {
+            let clv: ScIrLocal = self.locals->get(cli)
+            let clt: int = self->resolve_type(clv.type_idx)
+            if (self->type_kind(clt) == ScTypeKind.TY_FUNC)
+            {
+                let fptr: int = clv.vreg
+                if (clv.slot >= 0) { fptr = self->load_typed(self->addr_frame(clv.slot, 0), clt) }
+                return self->invoke_indirect(fptr, clt, args)
+            }
+        }
+        let cgi: int = self->find_global_slot(name)
+        if (cgi >= 0)
+        {
+            let cgv: ScIrGlobal = self.globals->get(cgi)
+            let cgt: int = self->resolve_type(cgv.type_idx)
+            if (self->type_kind(cgt) == ScTypeKind.TY_FUNC)
+            {
+                let fptr: int = self->load_typed(self->global_addr(cgv), cgt)
+                return self->invoke_indirect(fptr, cgt, args)
+            }
+        }
+
         // 8. User or extern function (instantiated on demand when generic)
         let fidx: int = self.prog->find_func(name)
         let target_sym: string = name
@@ -569,6 +758,7 @@ imp ScIrLower
         while (i < vals->len())
         {
             self.fn.args->push(vals->get(i))
+            self.fn.arg_kinds->push(0)
             i = i + 1
         }
         let d: int = self->nv()
@@ -874,6 +1064,7 @@ imp ScIrLower
             cv = self->ext_to(cv, ScIrExt.EXT_ZX32)
             let start: int = self.fn.args->len()
             self.fn.args->push(cv)
+            self.fn.arg_kinds->push(0)
             let res: int = self->nv()
             self.fn->emit(ScIrOp.IR_INTRIN, res, 0 - 1, 0 - 1, 1, ScBuiltinKind.BI_ALLEGREX_CLZ, start)
             self.vnorm->set(res, 63)

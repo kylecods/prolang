@@ -40,7 +40,8 @@ namespace ProLang.Tests.Compiler
 
         /// <summary>
         /// Builds the <c>ide</c> package with the Stage-2 compiler and verifies that the
-        /// resulting PE32+ executable imports the exact expected Win32 and OpenGL DLL set.
+        /// resulting PE32+ executable imports the exact expected Win32 (including the
+        /// <c>comdlg32</c>, <c>shell32</c>, and <c>ole32</c> dialog libraries) and OpenGL DLL set.
         /// </summary>
         [Fact]
         public void Build_IdePackage_ProducesPeImportingExpectedLibraries()
@@ -58,7 +59,7 @@ namespace ProLang.Tests.Compiler
             Array.Sort(imported, StringComparer.OrdinalIgnoreCase);
 
             Assert.Equal(
-                (string[])["gdi32.dll", "kernel32.dll", "opengl32.dll", "user32.dll"],
+                (string[])["comdlg32.dll", "gdi32.dll", "kernel32.dll", "ole32.dll", "opengl32.dll", "shell32.dll", "user32.dll"],
                 imported);
         }
 
@@ -116,14 +117,14 @@ namespace ProLang.Tests.Compiler
             Assert.Equal(
                 string.Join(
                     "\n",
-                    "    17 ok   gfx/f32",
+                    "    23 ok   gfx/f32",
                     "    19 ok   os/wstr",
                     "    17 ok   gfx/window",
                     "    45 ok   gfx/canvas",
                     "    42 ok   gfx/text",
-                    "    46 ok   gfx/events",
+                    "    50 ok   gfx/events",
                     "",
-                    "passed 186 of 186"),
+                    "passed 196 of 196"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 
@@ -149,25 +150,29 @@ namespace ProLang.Tests.Compiler
             Assert.Equal(
                 string.Join(
                     "\n",
-                    "    36 ok   gui/layout",
+                    "    51 ok   gui/layout",
                     "    18 ok   gui/routing",
                     "    11 ok   gui/focus",
                     "    31 ok   gui/widgets",
                     "    25 ok   gui/paint",
+                    "    34 ok   gui/icons",
+                    "    24 ok   gui/themes",
                     "     4 ok   os/clipboard",
                     "    44 ok   gui/code",
                     "    22 ok   gui/tabs",
                     "    23 ok   gui/tree",
-                    "    18 ok   os/fs",
-                    "    17 ok   os/process",
+                    "    38 ok   os/fs",
+                    "    65 ok   os/process",
                     "",
-                    "passed 249 of 249"),
+                    "passed 390 of 390"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 
         /// <summary>
         /// Builds and runs the <c>tests/ide</c> package with the Stage-2 compiler and asserts
-        /// exit code 0 along with its complete deterministic stdout.
+        /// exit code 0 along with its complete deterministic stdout. The repository root and
+        /// the Stage-2 compiler path are passed as arguments; the <c>ide/solution</c> checks use
+        /// that compiler to build and run a freshly created solution.
         /// </summary>
         [Fact]
         public void BuildAndRun_IdeUnitTestPackage_PassesAllChecks()
@@ -181,17 +186,19 @@ namespace ProLang.Tests.Compiler
             Assert.True(build.Succeeded, build.Describe() + Environment.NewLine + build.StandardOutput);
             Assert.True(File.Exists(exePath), $"Expected built executable at {exePath}.");
 
-            RunResult run = PackageBuildTests.Run(exePath, [TestPaths.RepoRoot]);
+            RunResult run = PackageBuildTests.Run(exePath, [TestPaths.RepoRoot, _fixture.Stage2Exe]);
 
             Assert.Equal(0, run.ExitCode);
             Assert.Equal(
                 string.Join(
                     "\n",
                     "     9 ok   ide/main-detect",
-                    "    29 ok   ide/project",
+                    "    34 ok   ide/project",
                     "    18 ok   ide/diagnostics",
+                    "    65 ok   ide/solution",
+                    "    15 ok   ide/save",
                     "",
-                    "passed 56 of 56"),
+                    "passed 141 of 141"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 

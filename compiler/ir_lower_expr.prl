@@ -25,7 +25,7 @@ imp ScIrLower
         let flag: int = self.assign_flags->get(expr_idx)
         if (flag != 0) { return flag == 2 }
         let root: ScExprNode = self.prog.exprs->get(expr_idx)
-        if (root.kind == ScExprKind.EX_INT || root.kind == ScExprKind.EX_BOOL || root.kind == ScExprKind.EX_CHAR
+        if (root.kind == ScExprKind.EX_INT || root.kind == ScExprKind.EX_FLOAT || root.kind == ScExprKind.EX_BOOL || root.kind == ScExprKind.EX_CHAR
             || root.kind == ScExprKind.EX_NULL || root.kind == ScExprKind.EX_IDENT || root.kind == ScExprKind.EX_STR)
         {
             self.assign_flags->set(expr_idx, 1)
@@ -133,6 +133,11 @@ imp ScIrLower
         {
             return self->e_const_u32(e.u32_val)
         }
+        if (e.kind == ScExprKind.EX_FLOAT)
+        {
+            let fidx: int = e.u32_val
+            return self->e_const64(self.prog.float_consts->get(fidx))
+        }
         if (e.kind == ScExprKind.EX_STR) { return self->str_literal(e.text) }
         if (e.kind == ScExprKind.EX_IDENT) { return self->lower_ident(e) }
         if (e.kind == ScExprKind.EX_STRUCT_LIT) { return self->lower_struct_lit(e) }
@@ -146,6 +151,37 @@ imp ScIrLower
             {
                 return self->rt_call1("__prl_str_from_cstr", cv)
             }
+            let sk: int = self->type_kind(src_tid)
+            let dk: int = self->type_kind(dst_tid)
+            let src_flt: bool = (sk == ScTypeKind.TY_FLOAT32 || sk == ScTypeKind.TY_FLOAT64)
+            let dst_flt: bool = (dk == ScTypeKind.TY_FLOAT32 || dk == ScTypeKind.TY_FLOAT64)
+            if (src_flt && dst_flt)
+            {
+                return self->coerce_typed(cv, src_tid, dst_tid)
+            }
+            if (!src_flt && dst_flt)
+            {
+                let fkind: int = self->float_abi_kind(dst_tid)
+                let t: int = self->nv()
+                if (sc_is_unsigned_kind(sk) || sk == ScTypeKind.TY_BOOL || sk == ScTypeKind.TY_CHAR)
+                {
+                    let uv: int = self->coerce(cv, src_tid)
+                    self.fn->emit(ScIrOp.IR_U2F, t, uv, 0 - 1, 0, fkind, 0)
+                }
+                else
+                {
+                    let sv: int = self->coerce(cv, src_tid)
+                    self.fn->emit(ScIrOp.IR_I2F, t, sv, 0 - 1, 0, fkind, 0)
+                }
+                return t
+            }
+            if (src_flt && !dst_flt)
+            {
+                let fkind: int = self->float_abi_kind(src_tid)
+                let t: int = self->nv()
+                self.fn->emit(ScIrOp.IR_F2I, t, cv, 0 - 1, 0, fkind, 0)
+                return self->coerce(t, dst_tid)
+            }
             return self->coerce(cv, dst_tid)
         }
 
@@ -154,9 +190,17 @@ imp ScIrLower
             let uv: int = self->lower_expr(e.lhs)
             if (e.op == TokKind.MINUS)
             {
+                let uk: int = self->type_kind(self->infer_expr_type(e.lhs))
+                if (uk == ScTypeKind.TY_FLOAT32 || uk == ScTypeKind.TY_FLOAT64)
+                {
+                    let fneg: int = self->nv()
+                    let fk: int = 2
+                    if (uk == ScTypeKind.TY_FLOAT32) { fk = 1 }
+                    self.fn->emit(ScIrOp.IR_FNEG, fneg, uv, 0 - 1, 0, fk, 0)
+                    return fneg
+                }
                 let neg: int = self->nv()
                 self.fn->emit(ScIrOp.IR_NEG, neg, uv, 0 - 1, 0, 0, 0)
-                let uk: int = self->type_kind(self->infer_expr_type(e.lhs))
                 if (uk == ScTypeKind.TY_INT64 || uk == ScTypeKind.TY_UINT64) { return neg }
                 if (uk == ScTypeKind.TY_UINT32) { return self->coerce(neg, self.ty_u32) }
                 return self->coerce(neg, self.ty_int)
@@ -212,6 +256,7 @@ imp ScIrLower
         if (e.kind == ScExprKind.EX_STATIC_CALL) { return self->lower_static_call(e) }
         if (e.kind == ScExprKind.EX_METHOD_CALL) { return self->lower_method_call(e) }
         if (e.kind == ScExprKind.EX_CALL) { return self->lower_call(e) }
+        if (e.kind == ScExprKind.EX_CALL_EXPR) { return self->lower_call_expr(e) }
         if (e.kind == ScExprKind.EX_SLICE)
         {
             let spair: ScIrPair = self->lower_slice_pair(expr_idx)
@@ -255,6 +300,15 @@ imp ScIrLower
                 return gpair.a
             }
             return self->load_typed(ga, gv.type_idx)
+        }
+        let fi: int = self.prog->find_func(e.text)
+        if (fi >= 0)
+        {
+            let fd: ScFuncDecl = self.prog.funcs->get(fi)
+            if (!fd.is_extern && fd.type_param == "")
+            {
+                return self->e_lea_func(fd.name)
+            }
         }
         self->report("undefined identifier '" + e.text + "'")
         return self->e_const(0)
@@ -335,7 +389,8 @@ imp ScIrLower
             }
             else
             {
-                let fv: int = self->lower_expr(vals->get(i))
+                let fsrc_ty: int = self->infer_expr_type(vals->get(i))
+                let fv: int = self->coerce_typed(self->lower_expr(vals->get(i)), fsrc_ty, ftype)
                 self->store_typed(fplace, fv, ftype)
             }
             i = i + 1
@@ -394,7 +449,8 @@ imp ScIrLower
                 }
                 else
                 {
-                    let ev: int = self->lower_expr(elems->get(i))
+                    let esrc_ty: int = self->infer_expr_type(elems->get(i))
+                    let ev: int = self->coerce_typed(self->lower_expr(elems->get(i)), esrc_ty, etid)
                     self->store_typed(eplace, ev, etid)
                 }
                 i = i + 1
@@ -411,7 +467,8 @@ imp ScIrLower
                 self->report("fixed array length mismatch: expected " + string(tn.fixed_len) + " element(s), got " + string(e.extra))
                 return
             }
-            let rv: int = self->lower_expr(e.lhs)
+            let rv_src_ty: int = self->infer_expr_type(e.lhs)
+            let rv: int = self->coerce_typed(self->lower_expr(e.lhs), rv_src_ty, etid)
             if (tn.fixed_len > 0)
             {
                 // One compact store loop regardless of the element count
@@ -832,7 +889,8 @@ imp ScIrLower
     {
         if (op == TokKind.EQ)
         {
-            return self->lower_expr(rhs)
+            let rsrc_ty: int = self->infer_expr_type(rhs)
+            return self->coerce_typed(self->lower_expr(rhs), rsrc_ty, tid)
         }
         if (mode == 1)
         {
@@ -841,6 +899,19 @@ imp ScIrLower
             let cur_s: int = cur_v
             if (cur_s < 0) { cur_s = self->load_typed(place, tid) }
             return self->rt_call2("__prl_str_concat", cur_s, sv)
+        }
+        if (self->is_float_type(tid))
+        {
+            let fk: int = self->float_abi_kind(tid)
+            let fop: int = ScIrOp.IR_FADD
+            if (op == TokKind.MINUSEQ) { fop = ScIrOp.IR_FSUB }
+            let rty: int = self->infer_expr_type(rhs)
+            let rv: int = self->coerce_typed(self->lower_expr(rhs), rty, tid)
+            let cur_f: int = cur_v
+            if (cur_f < 0) { cur_f = self->load_typed(place, tid) }
+            let ft: int = self->nv()
+            self.fn->emit(fop, ft, cur_f, rv, 0, fk, 0)
+            return ft
         }
         let ir_op: int = ScIrOp.IR_ADD
         if (op == TokKind.MINUSEQ) { ir_op = ScIrOp.IR_SUB }
@@ -916,7 +987,8 @@ imp ScIrLower
             let gnew: int = 0 - 1
             if (e.op == TokKind.EQ)
             {
-                gnew = self->lower_expr(e.rhs)
+                let gr_ty: int = self->infer_expr_type(e.rhs)
+                gnew = self->coerce_typed(self->lower_expr(e.rhs), gr_ty, gv.type_idx)
             }
             else
             {
@@ -1019,6 +1091,22 @@ imp ScIrLower
     func lower_dot_call(self: ScIrLower, e: ScExprNode) : int
     {
         let args: List<int> = self.prog->get_expr_list(e.list_idx)
+        let dlt: int = self->infer_expr_type(e.lhs)
+        let dltn: ScTypeNode = self.prog.types->get(dlt)
+        if (dltn.kind == ScTypeKind.TY_NAMED)
+        {
+            let dsidx: int = self.prog->find_struct(dltn.name)
+            if (dsidx >= 0 && self->has_struct_field(dsidx, e.text))
+            {
+                let dfty: int = self->resolve_type(self->struct_field_type(dsidx, e.text, dltn.type_arg, dltn.type_arg2))
+                if (self->type_kind(dfty) == ScTypeKind.TY_FUNC)
+                {
+                    let dfoff: int = self->struct_field_offset(dsidx, e.text, dltn.type_arg, dltn.type_arg2)
+                    let fcallee: int = self->load_typed(self->addr_add(self->object_base(e.lhs, dlt), dfoff), dfty)
+                    return self->invoke_indirect(fcallee, dfty, args)
+                }
+            }
+        }
         let sv: int = self->lower_expr(e.lhs)
 
         if (e.text == "length")
@@ -1260,6 +1348,42 @@ imp ScIrLower
             return lv
         }
 
+        // 2c. Floating-point arithmetic and comparisons
+        if (self->is_float_type(lt) || self->is_float_type(rt))
+        {
+            let f_tid: int = self.ty_f32
+            if (self->type_kind(lt) == ScTypeKind.TY_FLOAT64 || self->type_kind(rt) == ScTypeKind.TY_FLOAT64)
+            {
+                f_tid = self.ty_f64
+            }
+            let fkind: int = self->float_abi_kind(f_tid)
+            let fl: int = self->hold(self->coerce_typed(lv, lt, f_tid), e.rhs)
+            let fr: int = self->coerce_typed(self->lower_expr(e.rhs), rt, f_tid)
+            if (self->is_compare_op(e.op))
+            {
+                self.bin_ty = self.ty_bool
+                let fcc: int = self->signed_cc(e.op, false)
+                let cres: int = self->nv()
+                self.fn->emit(ScIrOp.IR_FCMP, cres, fl, fr, 0, fcc, fkind)
+                self.vnorm->set(cres, 63)
+                return cres
+            }
+            self.bin_ty = f_tid
+            let fop: int = 0 - 1
+            if (e.op == TokKind.PLUS) { fop = ScIrOp.IR_FADD }
+            else if (e.op == TokKind.MINUS) { fop = ScIrOp.IR_FSUB }
+            else if (e.op == TokKind.STAR) { fop = ScIrOp.IR_FMUL }
+            else if (e.op == TokKind.SLASH) { fop = ScIrOp.IR_FDIV }
+            if (fop >= 0)
+            {
+                let fres: int = self->nv()
+                self.fn->emit(fop, fres, fl, fr, 0, fkind, 0)
+                return fres
+            }
+            self->report("binary operator is not defined for floating-point types")
+            return fl
+        }
+
         // 3. Numeric and pointer arithmetic
         let ptr_scale: int = 1
         let ltn: ScTypeNode = self.prog.types->get(self->resolve_type(lt))
@@ -1418,6 +1542,7 @@ imp ScIrLower
                 let lt: int = self->infer_expr_type(e.lhs)
                 let rt: int = self->infer_expr_type(e.rhs)
                 if (!self->is_string_type(lt) && !self->is_string_type(rt)
+                    && !self->is_float_type(lt) && !self->is_float_type(rt)
                     && !(self->is_class_type(lt) && self->is_class_type(rt))
                     && !(self->is_value_struct_type(lt) && self->is_value_struct_type(rt)))
                 {

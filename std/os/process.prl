@@ -105,15 +105,30 @@ func os_proc_build_cmdline(exe: string, args: List<string>) : string
     return sb->to_string()
 }
 
+// Reads everything currently buffered in `h_pipe` into `out` without blocking. Loops until
+// `PeekNamedPipe` reports an empty pipe, so a writer that keeps the pipe full keeps it reading;
+// use `os_proc_drain_pipe_max` where the caller must regain control.
 func os_proc_drain_pipe(h_pipe: uint64, chunk: mut [uint8], avail_buf: mut [uint32], read_buf: mut [uint32], out: ByteBuffer)
 {
+    os_proc_drain_pipe_max(h_pipe, chunk, avail_buf, read_buf, out, 0)
+}
+
+// Like `os_proc_drain_pipe`, but stops once `max_bytes` bytes have been read in this call
+// (`max_bytes <= 0` means no limit). Returns the number of bytes appended to `out`.
+func os_proc_drain_pipe_max(h_pipe: uint64, chunk: mut [uint8], avail_buf: mut [uint32], read_buf: mut [uint32], out: ByteBuffer, max_bytes: int) : int
+{
+    let total: int = 0
     while (true)
     {
+        if (max_bytes > 0 && total >= max_bytes)
+        {
+            return total
+        }
         avail_buf[0] = 0
         let pok: int = win32_peek_named_pipe(h_pipe, 0 as *mut uint8, 0, 0 as *mut uint32, &mut avail_buf[0], 0 as *mut uint32)
         if (pok == 0 || avail_buf[0] == 0)
         {
-            return
+            return total
         }
         let want: uint32 = avail_buf[0]
         let max_want: uint32 = chunk.len as uint32
@@ -121,11 +136,19 @@ func os_proc_drain_pipe(h_pipe: uint64, chunk: mut [uint8], avail_buf: mut [uint
         {
             want = max_want
         }
+        if (max_bytes > 0)
+        {
+            let left: uint32 = (max_bytes - total) as uint32
+            if (want > left)
+            {
+                want = left
+            }
+        }
         read_buf[0] = 0
         let rok: int = win32_read_file(h_pipe, &mut chunk[0], want, &mut read_buf[0], 0 as *uint8)
         if (rok == 0 || read_buf[0] == 0)
         {
-            return
+            return total
         }
         let got: int = read_buf[0] as int
         out->reserve(out->len() + got)
@@ -135,7 +158,9 @@ func os_proc_drain_pipe(h_pipe: uint64, chunk: mut [uint8], avail_buf: mut [uint
             out->push_u8(chunk[i])
             i = i + 1
         }
+        total = total + got
     }
+    return total
 }
 
 func os_proc_bytes_to_string(buf: ByteBuffer) : string
@@ -282,5 +307,357 @@ func os_proc_run(exe: string, args: List<string>, cwd: string) : OsProcessResult
         stdout: os_proc_bytes_to_string(out_buf),
         stderr: os_proc_bytes_to_string(err_buf),
         error: ""
+    }
+}
+
+// ── Non-blocking child process with Job Object process-tree kill ─────────────
+
+// The most bytes `OsChildProcess.poll` reads from each pipe per call while the child runs, so a
+// child that writes faster than the caller reads cannot keep `poll` from returning.
+func os_proc_poll_budget() : int
+{
+    return 65536
+}
+
+// A child process started by `os_proc_start` that runs while the caller keeps going. The child
+// and everything it starts belong to a Job Object, so `kill` (or closing the last job handle when
+// the caller exits) ends the whole process tree. `poll` streams stdout/stderr as lines.
+class OsChildProcess
+{
+    ok: bool;
+    running: bool;
+    exit_code: int;
+    killed: bool;
+    error: string;
+    h_proc: uint64;
+    h_job: uint64;
+    out_rd: uint64;
+    err_rd: uint64;
+    out_partial: string;
+    err_partial: string;
+    chunk: mut [uint8];
+    avail_buf: mut [uint32];
+    read_buf: mut [uint32];
+}
+
+func os_proc_failed_child(err: string) : OsChildProcess
+{
+    return OsChildProcess {
+        ok: false,
+        running: false,
+        exit_code: 0 - 1,
+        killed: false,
+        error: err,
+        h_proc: 0,
+        h_job: 0,
+        out_rd: 0,
+        err_rd: 0,
+        out_partial: "",
+        err_partial: "",
+        chunk: slice_alloc<uint8>(1),
+        avail_buf: slice_alloc<uint32>(1),
+        read_buf: slice_alloc<uint32>(1)
+    }
+}
+
+func os_proc_split_lines(partial: string, text: string, out_lines: List<string>) : string
+{
+    let combined: string = partial + text
+    let n: int = combined.length()
+    let start: int = 0
+    let i: int = 0
+    while (i < n)
+    {
+        if (combined.charCode(i) == 10)
+        {
+            let stop: int = i
+            if (stop > start && combined.charCode(stop - 1) == 13)
+            {
+                stop = stop - 1
+            }
+            out_lines->push(combined.substring(start, stop))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if (start < n)
+    {
+        let rest: string = combined.substring(start, n)
+        if (rest.length() > os_proc_poll_budget())
+        {
+            // A line longer than one poll budget is emitted as is, so a child that never writes
+            // a newline cannot grow the partial line without bound.
+            out_lines->push(rest)
+            return ""
+        }
+        return rest
+    }
+    return ""
+}
+
+// Starts `exe` with `args` in `cwd` ("" for the caller's directory) without waiting for it.
+// On failure the result has `ok == false`, `running == false` and `error` set.
+func os_proc_start(exe: string, args: List<string>, cwd: string) : OsChildProcess
+{
+    let h_job: uint64 = win32_create_job_object(0 as *uint8, 0 as *uint16)
+    if (h_job != 0)
+    {
+        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (144 bytes on x64):
+        // BasicLimitInformation.LimitFlags sits at offset 16.
+        let jinfo: mut [uint8] = slice_alloc<uint8>(144)
+        win32_write_u32(jinfo, 16, win32_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        win32_set_information_job_object(h_job, win32_JOB_OBJECT_EXTENDED_LIMIT_INFO, &jinfo[0], 144)
+    }
+
+    let sa: mut [uint8] = slice_alloc<uint8>(24)
+    win32_write_u32(sa, 0, 24)
+    win32_write_u64(sa, 8, 0)
+    win32_write_i32(sa, 16, 1)
+
+    let out_rd: mut [uint64] = slice_alloc<uint64>(1)
+    let out_wr: mut [uint64] = slice_alloc<uint64>(1)
+    let err_rd: mut [uint64] = slice_alloc<uint64>(1)
+    let err_wr: mut [uint64] = slice_alloc<uint64>(1)
+
+    if (win32_create_pipe(&mut out_rd[0], &mut out_wr[0], &sa[0], 0) == 0)
+    {
+        let e: uint32 = win32_get_last_error()
+        if (h_job != 0) { win32_close_handle(h_job) }
+        return os_proc_failed_child("CreatePipe(stdout) failed (" + string(e as int) + ")")
+    }
+    if (win32_create_pipe(&mut err_rd[0], &mut err_wr[0], &sa[0], 0) == 0)
+    {
+        let e: uint32 = win32_get_last_error()
+        win32_close_handle(out_rd[0])
+        win32_close_handle(out_wr[0])
+        if (h_job != 0) { win32_close_handle(h_job) }
+        return os_proc_failed_child("CreatePipe(stderr) failed (" + string(e as int) + ")")
+    }
+
+    win32_set_handle_information(out_rd[0], win32_HANDLE_FLAG_INHERIT, 0)
+    win32_set_handle_information(err_rd[0], win32_HANDLE_FLAG_INHERIT, 0)
+
+    let si: mut [uint8] = slice_alloc<uint8>(104)
+    win32_write_u32(si, 0, 104)
+    win32_write_u32(si, 60, win32_STARTF_USESTDHANDLES)
+    win32_write_u64(si, 80, 0)
+    win32_write_u64(si, 88, out_wr[0])
+    win32_write_u64(si, 96, err_wr[0])
+
+    let pi: mut [uint8] = slice_alloc<uint8>(24)
+    let cmdline: string = os_proc_build_cmdline(exe, args)
+    let wcmd: mut [uint16] = win32_to_wstr(cmdline)
+    let flags: uint32 = win32_CREATE_NO_WINDOW | win32_CREATE_SUSPENDED
+
+    let ok_cp: int = 0
+    if (cwd.length() > 0)
+    {
+        let wcwd: mut [uint16] = win32_to_wstr(cwd)
+        ok_cp = win32_create_process(
+            0 as *uint16,
+            &mut wcmd[0],
+            0 as *uint8,
+            0 as *uint8,
+            1,
+            flags,
+            0 as *uint8,
+            &wcwd[0],
+            &si[0],
+            &mut pi[0])
+    }
+    else
+    {
+        ok_cp = win32_create_process(
+            0 as *uint16,
+            &mut wcmd[0],
+            0 as *uint8,
+            0 as *uint8,
+            1,
+            flags,
+            0 as *uint8,
+            0 as *uint16,
+            &si[0],
+            &mut pi[0])
+    }
+
+    if (ok_cp == 0)
+    {
+        let e: uint32 = win32_get_last_error()
+        win32_close_handle(out_rd[0])
+        win32_close_handle(out_wr[0])
+        win32_close_handle(err_rd[0])
+        win32_close_handle(err_wr[0])
+        if (h_job != 0) { win32_close_handle(h_job) }
+        return os_proc_failed_child("CreateProcessW failed (" + string(e as int) + ")")
+    }
+
+    win32_close_handle(out_wr[0])
+    win32_close_handle(err_wr[0])
+
+    let h_proc: uint64 = win32_read_u64(pi, 0)
+    let h_thread: uint64 = win32_read_u64(pi, 8)
+
+    if (h_job != 0)
+    {
+        win32_assign_process_to_job_object(h_job, h_proc)
+    }
+    win32_resume_thread(h_thread)
+    win32_close_handle(h_thread)
+
+    return OsChildProcess {
+        ok: true,
+        running: true,
+        exit_code: 0,
+        killed: false,
+        error: "",
+        h_proc: h_proc,
+        h_job: h_job,
+        out_rd: out_rd[0],
+        err_rd: err_rd[0],
+        out_partial: "",
+        err_partial: "",
+        chunk: slice_alloc<uint8>(4096),
+        avail_buf: slice_alloc<uint32>(1),
+        read_buf: slice_alloc<uint32>(1)
+    }
+}
+
+imp OsChildProcess
+{
+    func is_running(self: OsChildProcess) : bool
+    {
+        return self.running
+    }
+
+    func close_handles(self: OsChildProcess)
+    {
+        if (self.out_rd != 0)
+        {
+            win32_close_handle(self.out_rd)
+            self.out_rd = 0
+        }
+        if (self.err_rd != 0)
+        {
+            win32_close_handle(self.err_rd)
+            self.err_rd = 0
+        }
+        if (self.h_proc != 0)
+        {
+            win32_close_handle(self.h_proc)
+            self.h_proc = 0
+        }
+        if (self.h_job != 0)
+        {
+            win32_close_handle(self.h_job)
+            self.h_job = 0
+        }
+    }
+
+    // Moves buffered pipe output into `out_lines` / `err_lines` as complete lines, keeping a
+    // trailing partial line for the next call. Reads at most `max_bytes` bytes per pipe
+    // (`max_bytes <= 0` reads until the pipe is empty).
+    func drain_into_lines(self: OsChildProcess, out_lines: List<string>, err_lines: List<string>, max_bytes: int)
+    {
+        if (self.out_rd != 0)
+        {
+            let ob: ByteBuffer = ByteBuffer->new()
+            os_proc_drain_pipe_max(self.out_rd, self.chunk, self.avail_buf, self.read_buf, ob, max_bytes)
+            if (ob->len() > 0)
+            {
+                self.out_partial = os_proc_split_lines(self.out_partial, os_proc_bytes_to_string(ob), out_lines)
+            }
+        }
+        if (self.err_rd != 0)
+        {
+            let eb: ByteBuffer = ByteBuffer->new()
+            os_proc_drain_pipe_max(self.err_rd, self.chunk, self.avail_buf, self.read_buf, eb, max_bytes)
+            if (eb->len() > 0)
+            {
+                self.err_partial = os_proc_split_lines(self.err_partial, os_proc_bytes_to_string(eb), err_lines)
+            }
+        }
+    }
+
+    // Non-blocking: appends newly completed output lines and returns true while the child
+    // runs. When the child has exited it drains the rest, flushes partial lines, records
+    // `exit_code`, closes every handle and returns false.
+    func poll(self: OsChildProcess, out_lines: List<string>, err_lines: List<string>) : bool
+    {
+        if (!self.running)
+        {
+            return false
+        }
+
+        self->drain_into_lines(out_lines, err_lines, os_proc_poll_budget())
+
+        let wr: uint32 = win32_wait_for_single_object(self.h_proc, 0)
+        if (wr == win32_WAIT_TIMEOUT)
+        {
+            return true
+        }
+
+        // Process exited: unbounded final drain (the write ends are closed, so it ends) and
+        // flush any trailing partial lines.
+        self->drain_into_lines(out_lines, err_lines, 0)
+        if (self.out_partial.length() > 0)
+        {
+            let p: string = self.out_partial
+            if (p.charCode(p.length() - 1) == 13)
+            {
+                p = p.substring(0, p.length() - 1)
+            }
+            out_lines->push(p)
+            self.out_partial = ""
+        }
+        if (self.err_partial.length() > 0)
+        {
+            let p: string = self.err_partial
+            if (p.charCode(p.length() - 1) == 13)
+            {
+                p = p.substring(0, p.length() - 1)
+            }
+            err_lines->push(p)
+            self.err_partial = ""
+        }
+
+        let code_buf: mut [uint32] = slice_alloc<uint32>(1)
+        win32_get_exit_code_process(self.h_proc, &mut code_buf[0])
+        self.exit_code = code_buf[0] as int
+        self.running = false
+        self->close_handles()
+        return false
+    }
+
+    // Terminates the child and all of its descendants. Returns false when it was not running.
+    func kill(self: OsChildProcess) : bool
+    {
+        if (!self.running)
+        {
+            return false
+        }
+        if (self.h_job != 0)
+        {
+            win32_terminate_job_object(self.h_job, 1)
+        }
+        if (self.h_proc != 0)
+        {
+            win32_terminate_process(self.h_proc, 1)
+            win32_wait_for_single_object(self.h_proc, 1000)
+        }
+        self.running = false
+        self.killed = true
+        self.exit_code = 1
+        self->close_handles()
+        return true
+    }
+
+    func close(self: OsChildProcess)
+    {
+        if (self.running)
+        {
+            self->kill()
+            return
+        }
+        self->close_handles()
     }
 }

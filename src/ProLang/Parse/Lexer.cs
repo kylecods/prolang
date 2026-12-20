@@ -592,13 +592,36 @@ namespace ProLang.Parse
                 _position++;
             }
 
-            // Detect float literal: digits '.' digits [suffix]
-            if (Current == '.' && char.IsDigit(Peek(1)))
+            // Detect float literal: digits '.' digits ([eE][+-]?digits)? [suffix]
+            // or digits [eE][+-]?digits [suffix]
+            bool hasDot = Current == '.' && char.IsDigit(Peek(1));
+            bool hasExp = !hasDot && (Current == 'e' || Current == 'E')
+                && (char.IsDigit(Peek(1)) || ((Peek(1) == '+' || Peek(1) == '-') && char.IsDigit(Peek(2))));
+
+            if (hasDot || hasExp)
             {
-                _position++; // consume '.'
-                while (char.IsDigit(Current))
+                if (hasDot)
                 {
-                    _position++;
+                    _position++; // consume '.'
+                    while (char.IsDigit(Current))
+                    {
+                        _position++;
+                    }
+                }
+
+                if ((Current == 'e' || Current == 'E')
+                    && (char.IsDigit(Peek(1)) || ((Peek(1) == '+' || Peek(1) == '-') && char.IsDigit(Peek(2)))))
+                {
+                    _position++; // consume 'e'/'E'
+                    if (Current == '+' || Current == '-')
+                    {
+                        _position++;
+                    }
+
+                    while (char.IsDigit(Current))
+                    {
+                        _position++;
+                    }
                 }
 
                 int numericEnd = _position; // end of numeric digits (before any suffix)

@@ -361,7 +361,7 @@ imp ScX64Backend
                 let rel_u: uint32 = rel
                 self.out.code->patch_u32_le(p.code_offset, rel_u)
             }
-            else if (p.kind == ScX64PatchKind.PATCH_CALL)
+            else if (p.kind == ScX64PatchKind.PATCH_CALL || p.kind == ScX64PatchKind.PATCH_FUNC_RIP)
             {
                 if (self.out.func_offsets->contains(p.target_name))
                 {
@@ -420,7 +420,7 @@ imp ScX64Backend
         while (i < fn.insts->len())
         {
             let ins: ScIrInst = fn.insts->get(i)
-            if (ins.op == ScIrOp.IR_CALL)
+            if (ins.op == ScIrOp.IR_CALL || ins.op == ScIrOp.IR_CALL_IND)
             {
                 has_call = true
                 let argc: int = fn.calls->get(ins.aux).arg_count
@@ -691,6 +691,8 @@ imp ScX64Backend
                 if (ins.b >= 0) { self->load_into(X64Reg.RDX, ins.b) }
                 if (ins.a >= 0) { self->load_into(X64Reg.RAX, ins.a) }
                 else { x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX) }
+                if (fn.ret_kind == 1) { x64_movd_xr(code, X64Xmm.XMM0, X64Reg.RAX) }
+                else if (fn.ret_kind == 2) { x64_movq_xr(code, X64Xmm.XMM0, X64Reg.RAX) }
             }
             if (p == final_ret)
             {
@@ -737,6 +739,23 @@ imp ScX64Backend
             return
         }
 
+        if (op == ScIrOp.IR_CONST64)
+        {
+            let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+            x64_mov_ri64(code, rd, self.mod.const64s->get(ins.aux))
+            self->def_done(ins.dst, rd)
+            return
+        }
+
+        if (op == ScIrOp.IR_LEA_FUNC)
+        {
+            let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+            let poff: int = x64_lea_rip(code, rd, 0)
+            self.out.patches->push(ScX64Patch { code_offset: poff, kind: ScX64PatchKind.PATCH_FUNC_RIP, label_id: 0 - 1, target_name: self.mod.func_refs->get(ins.aux), index: 0 })
+            self->def_done(ins.dst, rd)
+            return
+        }
+
         if (op == ScIrOp.IR_MOV)
         {
             let rs: int = self.alloc.v_reg->get(ins.a)
@@ -766,17 +785,72 @@ imp ScX64Backend
                 return
             }
             let slot: int = ins.imm
-            let nreg: int = self->reg_arg_count()
-            if (slot < nreg)
+            let pk: int = 0
+            if (slot < fn.param_kinds->len()) { pk = fn.param_kinds->get(slot) }
+
+            if (self.abi == ScX64Abi.ABI_SYSV)
             {
+                let int_idx: int = 0
+                let flt_idx: int = 0
+                let stk_idx: int = 0
+                let k: int = 0
+                while (k < slot)
+                {
+                    let kk: int = 0
+                    if (k < fn.param_kinds->len()) { kk = fn.param_kinds->get(k) }
+                    if (kk == 0)
+                    {
+                        if (int_idx < 6) { int_idx = int_idx + 1 }
+                        else { stk_idx = stk_idx + 1 }
+                    }
+                    else
+                    {
+                        if (flt_idx < 8) { flt_idx = flt_idx + 1 }
+                        else { stk_idx = stk_idx + 1 }
+                    }
+                    k = k + 1
+                }
+                if (pk == 0 && int_idx < 6)
+                {
+                    self->store_from(ins.dst, self->arg_reg(int_idx))
+                    return
+                }
+                if (pk != 0 && flt_idx < 8)
+                {
+                    let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+                    if (pk == 1) { x64_movd_rx(code, rd, flt_idx) }
+                    else { x64_movq_rx(code, rd, flt_idx) }
+                    self->def_done(ins.dst, rd)
+                    return
+                }
+                let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+                x64_mov_rm64(code, rd, X64Reg.RBP, 16 + 8 * stk_idx)
+                self->def_done(ins.dst, rd)
+                return
+            }
+
+            if (slot < 4)
+            {
+                if (pk == 1)
+                {
+                    let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+                    x64_movd_rx(code, rd, slot)
+                    self->def_done(ins.dst, rd)
+                    return
+                }
+                if (pk == 2)
+                {
+                    let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+                    x64_movq_rx(code, rd, slot)
+                    self->def_done(ins.dst, rd)
+                    return
+                }
                 self->store_from(ins.dst, self->arg_reg(slot))
                 return
             }
-            // Stack arguments sit above the return address (and the Win64 shadow space)
-            let disp: int = 16 + 8 * slot
-            if (self.abi == ScX64Abi.ABI_SYSV) { disp = 16 + 8 * (slot - nreg) }
+            // Stack arguments sit above the return address and Win64 shadow space
             let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
-            x64_mov_rm64(code, rd, X64Reg.RBP, disp)
+            x64_mov_rm64(code, rd, X64Reg.RBP, 16 + 8 * slot)
             self->def_done(ins.dst, rd)
             return
         }
@@ -902,9 +976,15 @@ imp ScX64Backend
             return
         }
 
-        if (op == ScIrOp.IR_CALL)
+        if (op == ScIrOp.IR_CALL || op == ScIrOp.IR_CALL_IND)
         {
             self->emit_call(ins)
+            return
+        }
+
+        if (op >= ScIrOp.IR_FADD && op <= ScIrOp.IR_F64_TO_F32)
+        {
+            self->emit_float_op(ins)
             return
         }
 
@@ -1272,49 +1352,358 @@ imp ScX64Backend
         let code: ByteBuffer = self.out.code
         let fn: ScIrFunc = self.fn
         let c: ScIrCall = fn.calls->get(ins.aux)
-        let nreg: int = self->reg_arg_count()
-        let shadow: int = 32
-        if (self.abi == ScX64Abi.ABI_SYSV) { shadow = 0 }
+        let is_ind: bool = (ins.op == ScIrOp.IR_CALL_IND)
 
-        // Values live in callee-saved registers, R10/R11 or the frame, never in an argument
-        // register, so arguments can be placed in any order.
-        let i: int = nreg
-        while (i < c.arg_count)
+        if (self.abi == ScX64Abi.ABI_SYSV)
         {
-            let sv: int = fn.args->get(c.arg_start + i)
-            if (sv >= 0)
+            let int_idx: int = 0
+            let flt_idx: int = 0
+            let stk_idx: int = 0
+            let i: int = 0
+            while (i < c.arg_count)
             {
-                let sr: int = self->use_reg(sv, X64Reg.RAX)
-                x64_mov_mr64(code, X64Reg.RSP, shadow + 8 * (i - nreg), sr)
+                let av: int = fn.args->get(c.arg_start + i)
+                let ak: int = 0
+                if (c.arg_start + i < fn.arg_kinds->len()) { ak = fn.arg_kinds->get(c.arg_start + i) }
+                if (ak == 0)
+                {
+                    if (int_idx < 6)
+                    {
+                        if (av >= 0) { self->load_into(self->arg_reg(int_idx), av) }
+                        int_idx = int_idx + 1
+                    }
+                    else
+                    {
+                        if (av >= 0)
+                        {
+                            let sr: int = self->use_reg(av, X64Reg.RAX)
+                            x64_mov_mr64(code, X64Reg.RSP, 8 * stk_idx, sr)
+                        }
+                        stk_idx = stk_idx + 1
+                    }
+                }
+                else
+                {
+                    if (flt_idx < 8)
+                    {
+                        if (av >= 0)
+                        {
+                            let fr: int = self->use_reg(av, X64Reg.RAX)
+                            if (ak == 1) { x64_movd_xr(code, flt_idx, fr) }
+                            else { x64_movq_xr(code, flt_idx, fr) }
+                        }
+                        flt_idx = flt_idx + 1
+                    }
+                    else
+                    {
+                        if (av >= 0)
+                        {
+                            let sr: int = self->use_reg(av, X64Reg.RAX)
+                            x64_mov_mr64(code, X64Reg.RSP, 8 * stk_idx, sr)
+                        }
+                        stk_idx = stk_idx + 1
+                    }
+                }
+                i = i + 1
             }
-            i = i + 1
-        }
-        i = 0
-        while (i < c.arg_count && i < nreg)
-        {
-            let av: int = fn.args->get(c.arg_start + i)
-            if (av >= 0) { self->load_into(self->arg_reg(i), av) }
-            i = i + 1
-        }
 
-        if (c.kind == ScIrCallKind.CALL_EXTERN)
-        {
-            // System V: AL = number of vector registers used by a variadic call
-            if (self.abi == ScX64Abi.ABI_SYSV) { x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX) }
-            self->emit_call_import(self.extern_imports->get(c.import_idx))
+            if (is_ind)
+            {
+                self->load_into(X64Reg.RAX, ins.a)
+                x64_call_r(code, X64Reg.RAX)
+            }
+            else if (c.kind == ScIrCallKind.CALL_EXTERN)
+            {
+                if (flt_idx == 0) { x64_xor_rr(code, X64Reg.RAX, X64Reg.RAX) }
+                else { x64_mov_ri32z(code, X64Reg.RAX, flt_idx) }
+                self->emit_call_import(self.extern_imports->get(c.import_idx))
+            }
+            else
+            {
+                self->emit_call_func(c.name)
+            }
         }
         else
         {
-            self->emit_call_func(c.name)
+            // Win64 ABI: values live in callee-saved registers, R10/R11 or the frame, never in
+            // an argument register, so arguments can be placed in any order.
+            let i: int = 4
+            while (i < c.arg_count)
+            {
+                let sv: int = fn.args->get(c.arg_start + i)
+                if (sv >= 0)
+                {
+                    let sr: int = self->use_reg(sv, X64Reg.RAX)
+                    x64_mov_mr64(code, X64Reg.RSP, 32 + 8 * (i - 4), sr)
+                }
+                i = i + 1
+            }
+            i = 0
+            while (i < c.arg_count && i < 4)
+            {
+                let av: int = fn.args->get(c.arg_start + i)
+                let ak: int = 0
+                if (c.arg_start + i < fn.arg_kinds->len()) { ak = fn.arg_kinds->get(c.arg_start + i) }
+                if (av >= 0)
+                {
+                    if (ak == 1)
+                    {
+                        let fr: int = self->use_reg(av, X64Reg.RAX)
+                        x64_movd_xr(code, i, fr)
+                    }
+                    else if (ak == 2)
+                    {
+                        let fr: int = self->use_reg(av, X64Reg.RAX)
+                        x64_movq_xr(code, i, fr)
+                    }
+                    else
+                    {
+                        self->load_into(self->arg_reg(i), av)
+                    }
+                }
+                i = i + 1
+            }
+
+            if (is_ind)
+            {
+                self->load_into(X64Reg.RAX, ins.a)
+                x64_call_r(code, X64Reg.RAX)
+            }
+            else if (c.kind == ScIrCallKind.CALL_EXTERN)
+            {
+                self->emit_call_import(self.extern_imports->get(c.import_idx))
+            }
+            else
+            {
+                self->emit_call_func(c.name)
+            }
         }
 
         if (ins.dst >= 0)
         {
-            if (self.alloc.v_uses->get(ins.dst) > 0) { self->store_from(ins.dst, X64Reg.RAX) }
+            if (self.alloc.v_uses->get(ins.dst) > 0)
+            {
+                if (c.ret_kind == 1) { x64_movd_rx(code, X64Reg.RAX, X64Xmm.XMM0) }
+                else if (c.ret_kind == 2) { x64_movq_rx(code, X64Reg.RAX, X64Xmm.XMM0) }
+                self->store_from(ins.dst, X64Reg.RAX)
+            }
         }
         if (ins.aux2 >= 0)
         {
             if (self.alloc.v_uses->get(ins.aux2) > 0) { self->store_from(ins.aux2, X64Reg.RDX) }
+        }
+    }
+
+    func emit_float_op(self: ScX64Backend, ins: ScIrInst)
+    {
+        let code: ByteBuffer = self.out.code
+        let op: int = ins.op
+
+        if (op == ScIrOp.IR_FADD || op == ScIrOp.IR_FSUB || op == ScIrOp.IR_FMUL || op == ScIrOp.IR_FDIV)
+        {
+            let is_f32: bool = (ins.aux == 1)
+            let ra: int = self->use_reg(ins.a, X64Reg.RAX)
+            let rb: int = self->use_reg(ins.b, X64Reg.RCX)
+            if (is_f32)
+            {
+                x64_movd_xr(code, X64Xmm.XMM0, ra)
+                x64_movd_xr(code, X64Xmm.XMM1, rb)
+                if (op == ScIrOp.IR_FADD) { x64_addss(code, X64Xmm.XMM0, X64Xmm.XMM1) }
+                else if (op == ScIrOp.IR_FSUB) { x64_subss(code, X64Xmm.XMM0, X64Xmm.XMM1) }
+                else if (op == ScIrOp.IR_FMUL) { x64_mulss(code, X64Xmm.XMM0, X64Xmm.XMM1) }
+                else { x64_divss(code, X64Xmm.XMM0, X64Xmm.XMM1) }
+                let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+                x64_movd_rx(code, rd, X64Xmm.XMM0)
+                self->def_done(ins.dst, rd)
+            }
+            else
+            {
+                x64_movq_xr(code, X64Xmm.XMM0, ra)
+                x64_movq_xr(code, X64Xmm.XMM1, rb)
+                if (op == ScIrOp.IR_FADD) { x64_addsd(code, X64Xmm.XMM0, X64Xmm.XMM1) }
+                else if (op == ScIrOp.IR_FSUB) { x64_subsd(code, X64Xmm.XMM0, X64Xmm.XMM1) }
+                else if (op == ScIrOp.IR_FMUL) { x64_mulsd(code, X64Xmm.XMM0, X64Xmm.XMM1) }
+                else { x64_divsd(code, X64Xmm.XMM0, X64Xmm.XMM1) }
+                let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+                x64_movq_rx(code, rd, X64Xmm.XMM0)
+                self->def_done(ins.dst, rd)
+            }
+            return
+        }
+
+        if (op == ScIrOp.IR_FNEG)
+        {
+            let is_f32: bool = (ins.aux == 1)
+            let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+            self->load_into(rd, ins.a)
+            let one64: uint64 = 1
+            if (is_f32)
+            {
+                let sign32: uint64 = one64 << 31
+                x64_mov_ri64(code, X64Reg.RCX, sign32)
+            }
+            else
+            {
+                let sign64: uint64 = one64 << 63
+                x64_mov_ri64(code, X64Reg.RCX, sign64)
+            }
+            x64_xor_rr(code, rd, X64Reg.RCX)
+            self->def_done(ins.dst, rd)
+            return
+        }
+
+        if (op == ScIrOp.IR_FCMP)
+        {
+            let cc: int = ins.aux
+            let is_f32: bool = (ins.aux2 == 1)
+            let swap: bool = (cc == ScIrCc.CC_LT || cc == ScIrCc.CC_LE)
+            let ra: int = self->use_reg(ins.a, X64Reg.RAX)
+            let rb: int = self->use_reg(ins.b, X64Reg.RCX)
+            if (is_f32)
+            {
+                if (swap)
+                {
+                    x64_movd_xr(code, X64Xmm.XMM0, rb)
+                    x64_movd_xr(code, X64Xmm.XMM1, ra)
+                }
+                else
+                {
+                    x64_movd_xr(code, X64Xmm.XMM0, ra)
+                    x64_movd_xr(code, X64Xmm.XMM1, rb)
+                }
+                x64_ucomiss(code, X64Xmm.XMM0, X64Xmm.XMM1)
+            }
+            else
+            {
+                if (swap)
+                {
+                    x64_movq_xr(code, X64Xmm.XMM0, rb)
+                    x64_movq_xr(code, X64Xmm.XMM1, ra)
+                }
+                else
+                {
+                    x64_movq_xr(code, X64Xmm.XMM0, ra)
+                    x64_movq_xr(code, X64Xmm.XMM1, rb)
+                }
+                x64_ucomisd(code, X64Xmm.XMM0, X64Xmm.XMM1)
+            }
+            if (cc == ScIrCc.CC_EQ)
+            {
+                x64_setcc(code, X64Cc.E, X64Reg.RAX)
+                x64_setcc(code, X64Cc.NP, X64Reg.RCX)
+                x64_and_rr(code, X64Reg.RAX, X64Reg.RCX)
+            }
+            else if (cc == ScIrCc.CC_NE)
+            {
+                x64_setcc(code, X64Cc.NE, X64Reg.RAX)
+                x64_setcc(code, X64Cc.P, X64Reg.RCX)
+                x64_or_rr(code, X64Reg.RAX, X64Reg.RCX)
+            }
+            else if (cc == ScIrCc.CC_GT || cc == ScIrCc.CC_LT)
+            {
+                x64_setcc(code, X64Cc.A, X64Reg.RAX)
+            }
+            else
+            {
+                x64_setcc(code, X64Cc.AE, X64Reg.RAX)
+            }
+            x64_movzx_rr8(code, X64Reg.RAX, X64Reg.RAX)
+            self->store_from(ins.dst, X64Reg.RAX)
+            return
+        }
+
+        if (op == ScIrOp.IR_I2F)
+        {
+            let is_f32: bool = (ins.aux == 1)
+            let ra: int = self->use_reg(ins.a, X64Reg.RAX)
+            let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+            if (is_f32)
+            {
+                x64_cvtsi2ss_r64(code, X64Xmm.XMM0, ra)
+                x64_movd_rx(code, rd, X64Xmm.XMM0)
+            }
+            else
+            {
+                x64_cvtsi2sd_r64(code, X64Xmm.XMM0, ra)
+                x64_movq_rx(code, rd, X64Xmm.XMM0)
+            }
+            self->def_done(ins.dst, rd)
+            return
+        }
+
+        if (op == ScIrOp.IR_U2F)
+        {
+            let is_f32: bool = (ins.aux == 1)
+            self->load_into(X64Reg.RAX, ins.a)
+            let lbl_hi: int = self->new_label()
+            let lbl_done: int = self->new_label()
+            x64_test_rr(code, X64Reg.RAX, X64Reg.RAX)
+            self->emit_jcc(X64Cc.S, lbl_hi)
+            if (is_f32) { x64_cvtsi2ss_r64(code, X64Xmm.XMM0, X64Reg.RAX) }
+            else { x64_cvtsi2sd_r64(code, X64Xmm.XMM0, X64Reg.RAX) }
+            self->emit_jmp(lbl_done)
+            self->bind_label(lbl_hi)
+            x64_mov_rr(code, X64Reg.RCX, X64Reg.RAX)
+            x64_shr_imm(code, X64Reg.RAX, 1)
+            x64_alu_ri(code, 4, X64Reg.RCX, 1)
+            x64_or_rr(code, X64Reg.RAX, X64Reg.RCX)
+            if (is_f32)
+            {
+                x64_cvtsi2ss_r64(code, X64Xmm.XMM0, X64Reg.RAX)
+                x64_addss(code, X64Xmm.XMM0, X64Xmm.XMM0)
+            }
+            else
+            {
+                x64_cvtsi2sd_r64(code, X64Xmm.XMM0, X64Reg.RAX)
+                x64_addsd(code, X64Xmm.XMM0, X64Xmm.XMM0)
+            }
+            self->bind_label(lbl_done)
+            let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+            if (is_f32) { x64_movd_rx(code, rd, X64Xmm.XMM0) }
+            else { x64_movq_rx(code, rd, X64Xmm.XMM0) }
+            self->def_done(ins.dst, rd)
+            return
+        }
+
+        if (op == ScIrOp.IR_F2I)
+        {
+            let is_f32: bool = (ins.aux == 1)
+            let ra: int = self->use_reg(ins.a, X64Reg.RAX)
+            let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+            if (is_f32)
+            {
+                x64_movd_xr(code, X64Xmm.XMM0, ra)
+                x64_cvttss2si_r64(code, rd, X64Xmm.XMM0)
+            }
+            else
+            {
+                x64_movq_xr(code, X64Xmm.XMM0, ra)
+                x64_cvttsd2si_r64(code, rd, X64Xmm.XMM0)
+            }
+            self->def_done(ins.dst, rd)
+            return
+        }
+
+        if (op == ScIrOp.IR_F32_TO_F64)
+        {
+            let ra: int = self->use_reg(ins.a, X64Reg.RAX)
+            let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+            x64_movd_xr(code, X64Xmm.XMM0, ra)
+            x64_cvtss2sd(code, X64Xmm.XMM0, X64Xmm.XMM0)
+            x64_movq_rx(code, rd, X64Xmm.XMM0)
+            self->def_done(ins.dst, rd)
+            return
+        }
+
+        if (op == ScIrOp.IR_F64_TO_F32)
+        {
+            let ra: int = self->use_reg(ins.a, X64Reg.RAX)
+            let rd: int = self->def_reg(ins.dst, X64Reg.RAX)
+            x64_movq_xr(code, X64Xmm.XMM0, ra)
+            x64_cvtsd2ss(code, X64Xmm.XMM0, X64Xmm.XMM0)
+            x64_movd_rx(code, rd, X64Xmm.XMM0)
+            self->def_done(ins.dst, rd)
+            return
         }
     }
 

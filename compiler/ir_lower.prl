@@ -118,6 +118,8 @@ class ScIrLower
     ty_u8: int;
     ty_str: int;
     ty_char: int;
+    ty_f32: int;
+    ty_f64: int;
 }
 
 func sc_ir_prim_type(prog: ScProgram, kind: int, name: string) : int
@@ -169,7 +171,12 @@ func sc_ir_can_retarget(op: int) : bool
 {
     if (op == ScIrOp.IR_CONST || op == ScIrOp.IR_MOV || op == ScIrOp.IR_LEA_FRAME || op == ScIrOp.IR_LEA_STR
         || op == ScIrOp.IR_LEA_DATA || op == ScIrOp.IR_NEG || op == ScIrOp.IR_NOT || op == ScIrOp.IR_EXT
-        || op == ScIrOp.IR_SETCC || op == ScIrOp.IR_LOAD || op == ScIrOp.IR_LOADF || op == ScIrOp.IR_CALL)
+        || op == ScIrOp.IR_SETCC || op == ScIrOp.IR_LOAD || op == ScIrOp.IR_LOADF || op == ScIrOp.IR_CALL
+        || op == ScIrOp.IR_CONST64 || op == ScIrOp.IR_LEA_FUNC || op == ScIrOp.IR_CALL_IND)
+    {
+        return true
+    }
+    if (op >= ScIrOp.IR_FADD && op <= ScIrOp.IR_F64_TO_F32)
     {
         return true
     }
@@ -189,6 +196,8 @@ imp ScIrLower
         let tu8: int = sc_ir_prim_type(prog, ScTypeKind.TY_UINT8, "uint8")
         let ts: int = sc_ir_prim_type(prog, ScTypeKind.TY_STRING, "string")
         let tc: int = sc_ir_prim_type(prog, ScTypeKind.TY_CHAR, "char")
+        let tf32: int = sc_ir_prim_type(prog, ScTypeKind.TY_FLOAT32, "float32")
+        let tf64: int = sc_ir_prim_type(prog, ScTypeKind.TY_FLOAT64, "float64")
 
         return ScIrLower {
             prog: prog,
@@ -234,7 +243,9 @@ imp ScIrLower
             ty_bool: tb,
             ty_u8: tu8,
             ty_str: ts,
-            ty_char: tc
+            ty_char: tc,
+            ty_f32: tf32,
+            ty_f64: tf64
         }
     }
 
@@ -297,6 +308,32 @@ imp ScIrLower
                 })
             }
         }
+        if (tn.kind == ScTypeKind.TY_FUNC)
+        {
+            let nr: int = self->subst_type(tn.elem_type, tp1, c1, tp2, c2)
+            let changed: bool = (nr != tn.elem_type)
+            let np: List<int> = List<int>->new()
+            if (tn.fixed_len >= 0)
+            {
+                let oldp: List<int> = self.prog->get_expr_list(tn.fixed_len)
+                let pi: int = 0
+                while (pi < oldp->len())
+                {
+                    let pt: int = oldp->get(pi)
+                    let npt: int = self->subst_type(pt, tp1, c1, tp2, c2)
+                    if (npt != pt) { changed = true }
+                    np->push(npt)
+                    pi = pi + 1
+                }
+            }
+            if (changed)
+            {
+                let nplid: int = self.prog->add_expr_list(np)
+                return self.prog->add_type(ScTypeNode {
+                    kind: ScTypeKind.TY_FUNC, name: "func", elem_type: nr, fixed_len: nplid, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
+                })
+            }
+        }
         return tid
     }
 
@@ -351,6 +388,37 @@ imp ScIrLower
         return self->type_kind(tid) == ScTypeKind.TY_STRING
     }
 
+    func is_float_type(self: ScIrLower, tid: int) : bool
+    {
+        let k: int = self->type_kind(tid)
+        return k == ScTypeKind.TY_FLOAT32 || k == ScTypeKind.TY_FLOAT64
+    }
+
+    func float_abi_kind(self: ScIrLower, tid: int) : int
+    {
+        let k: int = self->type_kind(tid)
+        if (k == ScTypeKind.TY_FLOAT32) { return 1 }
+        if (k == ScTypeKind.TY_FLOAT64) { return 2 }
+        return 0
+    }
+
+    func func_type_for_decl(self: ScIrLower, fidx: int) : int
+    {
+        let fd: ScFuncDecl = self.prog.funcs->get(fidx)
+        let ptypes: List<int> = List<int>->new()
+        let pi: int = 0
+        while (pi < fd.params->len())
+        {
+            ptypes->push(self->resolve_type(fd.params->get(pi).type_idx))
+            pi = pi + 1
+        }
+        let plid: int = self.prog->add_expr_list(ptypes)
+        return self.prog->add_type(ScTypeNode {
+            kind: ScTypeKind.TY_FUNC, name: "func", elem_type: self->resolve_type(fd.ret_type),
+            fixed_len: plid, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
+        })
+    }
+
     func is_primitive_scalar_type(self: ScIrLower, tid: int) : bool
     {
         let k: int = self->type_kind(tid)
@@ -359,6 +427,7 @@ imp ScIrLower
             || k == ScTypeKind.TY_INT8 || k == ScTypeKind.TY_UINT8
             || k == ScTypeKind.TY_INT16 || k == ScTypeKind.TY_UINT16
             || k == ScTypeKind.TY_BOOL || k == ScTypeKind.TY_CHAR
+            || k == ScTypeKind.TY_FLOAT32 || k == ScTypeKind.TY_FLOAT64
     }
 
     func type_display_name(self: ScIrLower, tid: int) : string
@@ -377,7 +446,7 @@ imp ScIrLower
         let ident_defined: bool = true
         if (en.kind == ScExprKind.EX_IDENT)
         {
-            ident_defined = (self->find_local(en.text) >= 0 || self->find_global_slot(en.text) >= 0)
+            ident_defined = (self->find_local(en.text) >= 0 || self->find_global_slot(en.text) >= 0 || self.prog->find_func(en.text) >= 0)
         }
         let v: int = self->resolve_type(self->infer_expr_type(expr_idx))
         sc_check_kind_compatible(self.prog, self.mod.errors, t, expr_idx, v, ident_defined, context)
@@ -406,6 +475,9 @@ imp ScIrLower
         if (tn.kind == ScTypeKind.TY_INT16) { return "i16" }
         if (tn.kind == ScTypeKind.TY_UINT16) { return "u16" }
         if (tn.kind == ScTypeKind.TY_STRING) { return "str" }
+        if (tn.kind == ScTypeKind.TY_FLOAT32) { return "f32" }
+        if (tn.kind == ScTypeKind.TY_FLOAT64) { return "f64" }
+        if (tn.kind == ScTypeKind.TY_FUNC) { return "fn" }
         if (tn.kind == ScTypeKind.TY_POINTER) { return "ptr_" + self->type_mangle(tn.elem_type) }
         if (tn.kind == ScTypeKind.TY_SLICE) { return "slice_" + self->type_mangle(tn.elem_type) }
         if (tn.kind == ScTypeKind.TY_NAMED)
@@ -426,9 +498,9 @@ imp ScIrLower
         let tn: ScTypeNode = self.prog.types->get(r)
         if (tn.kind == ScTypeKind.TY_INT8 || tn.kind == ScTypeKind.TY_UINT8 || tn.kind == ScTypeKind.TY_BOOL || tn.kind == ScTypeKind.TY_CHAR) { return 1 }
         if (tn.kind == ScTypeKind.TY_INT16 || tn.kind == ScTypeKind.TY_UINT16) { return 2 }
-        if (tn.kind == ScTypeKind.TY_INT || tn.kind == ScTypeKind.TY_UINT32) { return 4 }
-        if (tn.kind == ScTypeKind.TY_INT64 || tn.kind == ScTypeKind.TY_UINT64) { return 8 }
-        if (tn.kind == ScTypeKind.TY_POINTER || tn.kind == ScTypeKind.TY_STRING) { return self.tgt.ptr_size }
+        if (tn.kind == ScTypeKind.TY_INT || tn.kind == ScTypeKind.TY_UINT32 || tn.kind == ScTypeKind.TY_FLOAT32) { return 4 }
+        if (tn.kind == ScTypeKind.TY_INT64 || tn.kind == ScTypeKind.TY_UINT64 || tn.kind == ScTypeKind.TY_FLOAT64) { return 8 }
+        if (tn.kind == ScTypeKind.TY_POINTER || tn.kind == ScTypeKind.TY_STRING || tn.kind == ScTypeKind.TY_FUNC) { return self.tgt.ptr_size }
         if (tn.kind == ScTypeKind.TY_SLICE) { return self.tgt.ptr_size * 2 }
         if (tn.kind == ScTypeKind.TY_FIXED_ARRAY) { return self->type_byte_size(tn.elem_type) * tn.fixed_len }
         if (tn.kind == ScTypeKind.TY_NAMED)
@@ -537,6 +609,8 @@ imp ScIrLower
     {
         let k: int = self->type_kind(tid)
         if (k < 0) { return 2 }
+        if (k == ScTypeKind.TY_FLOAT64) { return 8 }
+        if (k == ScTypeKind.TY_FLOAT32) { return 7 }
         if (k == ScTypeKind.TY_POINTER) { return 6 }
         if (k == ScTypeKind.TY_UINT64) { return 5 }
         if (k == ScTypeKind.TY_INT64) { return 4 }
@@ -589,6 +663,11 @@ imp ScIrLower
         let e: ScExprNode = self.prog.exprs->get(expr_idx)
 
         if (e.kind == ScExprKind.EX_INT) { return self.ty_int }
+        if (e.kind == ScExprKind.EX_FLOAT)
+        {
+            if (e.op == 1) { return self.ty_f32 }
+            return self.ty_f64
+        }
         if (e.kind == ScExprKind.EX_BOOL) { return self.ty_bool }
         if (e.kind == ScExprKind.EX_CHAR) { return self.ty_char }
         if (e.kind == ScExprKind.EX_STR) { return self.ty_str }
@@ -601,6 +680,8 @@ imp ScIrLower
             if (li >= 0) { return self->resolve_type(self.locals->get(li).type_idx) }
             let gi: int = self->find_global_slot(e.text)
             if (gi >= 0) { return self->resolve_type(self.globals->get(gi).type_idx) }
+            let fi: int = self.prog->find_func(e.text)
+            if (fi >= 0) { return self->func_type_for_decl(fi) }
             return self.ty_int
         }
 
@@ -680,6 +761,30 @@ imp ScIrLower
         {
             if (e.text == "substring") { return self.ty_str }
             if (e.text == "charAt") { return self.ty_char }
+            let dlt: int = self->infer_expr_type(e.lhs)
+            let dltn: ScTypeNode = self.prog.types->get(dlt)
+            if (dltn.kind == ScTypeKind.TY_NAMED)
+            {
+                let dsidx: int = self.prog->find_struct(dltn.name)
+                if (dsidx >= 0 && self->has_struct_field(dsidx, e.text))
+                {
+                    let dfty: int = self->resolve_type(self->struct_field_type(dsidx, e.text, dltn.type_arg, dltn.type_arg2))
+                    if (self->type_kind(dfty) == ScTypeKind.TY_FUNC)
+                    {
+                        return self->resolve_type(self.prog.types->get(dfty).elem_type)
+                    }
+                }
+            }
+            return self.ty_int
+        }
+
+        if (e.kind == ScExprKind.EX_CALL_EXPR)
+        {
+            let ct: int = self->resolve_type(self->infer_expr_type(e.lhs))
+            if (self->type_kind(ct) == ScTypeKind.TY_FUNC)
+            {
+                return self->resolve_type(self.prog.types->get(ct).elem_type)
+            }
             return self.ty_int
         }
 
@@ -783,9 +888,31 @@ imp ScIrLower
                 })
             }
             if (bi == ScBuiltinKind.BI_ALLEGREX_EXT || bi == ScBuiltinKind.BI_ALLEGREX_INS || bi == ScBuiltinKind.BI_ALLEGREX_ROTR
-                || bi == ScBuiltinKind.BI_ALLEGREX_WSBW || bi == ScBuiltinKind.BI_ALLEGREX_WSBH || bi == ScBuiltinKind.BI_ALLEGREX_BITREV)
+                || bi == ScBuiltinKind.BI_ALLEGREX_WSBW || bi == ScBuiltinKind.BI_ALLEGREX_WSBH || bi == ScBuiltinKind.BI_ALLEGREX_BITREV
+                || bi == ScBuiltinKind.BI_F32_BITS)
             {
                 return self.ty_u32
+            }
+            if (bi == ScBuiltinKind.BI_F32_FROM_BITS) { return self.ty_f32 }
+            if (bi == ScBuiltinKind.BI_F64_BITS) { return self.ty_u64 }
+            if (bi == ScBuiltinKind.BI_F64_FROM_BITS) { return self.ty_f64 }
+            let cli: int = self->find_local(nm)
+            if (cli >= 0)
+            {
+                let clt: int = self->resolve_type(self.locals->get(cli).type_idx)
+                if (self->type_kind(clt) == ScTypeKind.TY_FUNC)
+                {
+                    return self->resolve_type(self.prog.types->get(clt).elem_type)
+                }
+            }
+            let cgi: int = self->find_global_slot(nm)
+            if (cgi >= 0)
+            {
+                let cgt: int = self->resolve_type(self.globals->get(cgi).type_idx)
+                if (self->type_kind(cgt) == ScTypeKind.TY_FUNC)
+                {
+                    return self->resolve_type(self.prog.types->get(cgt).elem_type)
+                }
             }
             let fidx: int = self.prog->find_func(nm)
             if (fidx >= 0)
@@ -874,6 +1001,24 @@ imp ScIrLower
         let t: int = self->nv()
         self.fn->emit(ScIrOp.IR_CONST, t, 0 - 1, 0 - 1, low, 1, 0)
         self.vnorm->set(t, 32)
+        return t
+    }
+
+    func e_const64(self: ScIrLower, bits: uint64) : int
+    {
+        let idx: int = self.mod.const64s->len()
+        self.mod.const64s->push(bits)
+        let t: int = self->nv()
+        self.fn->emit(ScIrOp.IR_CONST64, t, 0 - 1, 0 - 1, 0, idx, 0)
+        return t
+    }
+
+    func e_lea_func(self: ScIrLower, name: string) : int
+    {
+        let idx: int = self.mod.func_refs->len()
+        self.mod.func_refs->push(name)
+        let t: int = self->nv()
+        self.fn->emit(ScIrOp.IR_LEA_FUNC, t, 0 - 1, 0 - 1, 0, idx, 0)
         return t
     }
 
@@ -969,6 +1114,26 @@ imp ScIrLower
     func coerce(self: ScIrLower, v: int, tid: int) : int
     {
         return self->ext_to(v, self->type_ext_kind(tid))
+    }
+
+    // Converts `v` from `src_tid` to `dst_tid` (handling f32 <-> f64 implicit coercion for literals).
+    func coerce_typed(self: ScIrLower, v: int, src_tid: int, dst_tid: int) : int
+    {
+        let sk: int = self->type_kind(src_tid)
+        let dk: int = self->type_kind(dst_tid)
+        if (sk == ScTypeKind.TY_FLOAT64 && dk == ScTypeKind.TY_FLOAT32)
+        {
+            let t: int = self->nv()
+            self.fn->emit(ScIrOp.IR_F64_TO_F32, t, v, 0 - 1, 0, 0, 0)
+            return t
+        }
+        if (sk == ScTypeKind.TY_FLOAT32 && dk == ScTypeKind.TY_FLOAT64)
+        {
+            let t: int = self->nv()
+            self.fn->emit(ScIrOp.IR_F32_TO_F64, t, v, 0 - 1, 0, 0, 0)
+            return t
+        }
+        return self->coerce(v, dst_tid)
     }
 
     func scale(self: ScIrLower, v: int, esz: int) : int
@@ -1071,8 +1236,8 @@ imp ScIrLower
         let is_signed: int = 0
         if (k == ScTypeKind.TY_INT8 || k == ScTypeKind.TY_UINT8 || k == ScTypeKind.TY_BOOL || k == ScTypeKind.TY_CHAR) { size = 1 }
         else if (k == ScTypeKind.TY_UINT16 || k == ScTypeKind.TY_INT16) { size = 2 }
-        else if (k == ScTypeKind.TY_INT || k == ScTypeKind.TY_UINT32) { size = 4 }
-        else if (k == ScTypeKind.TY_INT64 || k == ScTypeKind.TY_UINT64) { size = 8 }
+        else if (k == ScTypeKind.TY_INT || k == ScTypeKind.TY_UINT32 || k == ScTypeKind.TY_FLOAT32) { size = 4 }
+        else if (k == ScTypeKind.TY_INT64 || k == ScTypeKind.TY_UINT64 || k == ScTypeKind.TY_FLOAT64) { size = 8 }
         if (k == ScTypeKind.TY_INT8 || k == ScTypeKind.TY_INT16 || k == ScTypeKind.TY_INT) { is_signed = 1 }
         let t: int = self->load_sized(addr, size, is_signed)
         self.vnorm->set(t, sc_ir_ext_mask(self->type_ext_kind(tid)))
@@ -1083,7 +1248,8 @@ imp ScIrLower
     {
         let sz: int = self->type_byte_size(tid)
         if (sz != 1 && sz != 2 && sz != 4) { sz = 8 }
-        if (sz > self.tgt.ptr_size && self->type_kind(tid) != ScTypeKind.TY_INT64 && self->type_kind(tid) != ScTypeKind.TY_UINT64)
+        let tk: int = self->type_kind(tid)
+        if (sz > self.tgt.ptr_size && tk != ScTypeKind.TY_INT64 && tk != ScTypeKind.TY_UINT64 && tk != ScTypeKind.TY_FLOAT64)
         {
             sz = self.tgt.ptr_size
         }
@@ -1372,7 +1538,8 @@ imp ScIrLower
             }
             else
             {
-                let v: int = self->coerce(self->lower_expr(gd.init_expr), gv.type_idx)
+                let gsrc_ty: int = self->infer_expr_type(gd.init_expr)
+                let v: int = self->coerce_typed(self->lower_expr(gd.init_expr), gsrc_ty, gv.type_idx)
                 self->store_typed(self->global_addr(gv), v, gv.type_idx)
             }
             gi = gi + 1
@@ -1481,10 +1648,15 @@ imp ScIrLower
         self->analyze_addr_taken(fn.body_stmt)
 
         // 1. Read every incoming argument slot before anything can clobber an argument register
+        if (!self->is_value_struct_type(self.cur_ret_type) && !self->is_slice_type(self.cur_ret_type))
+        {
+            self.fn.ret_kind = self->float_abi_kind(self.cur_ret_type)
+        }
         let slot: int = 0
         if (self->is_value_struct_type(self.cur_ret_type))
         {
             self.sret_vreg = self->new_raw_var()
+            self.fn.param_kinds->push(0)
             self.fn->emit(ScIrOp.IR_PARAM, self.sret_vreg, 0 - 1, 0 - 1, slot, 0, 0)
             slot = 1
         }
@@ -1501,6 +1673,8 @@ imp ScIrLower
             {
                 let pa: int = self->new_raw_var()
                 let pb: int = self->new_raw_var()
+                self.fn.param_kinds->push(0)
+                self.fn.param_kinds->push(0)
                 self.fn->emit(ScIrOp.IR_PARAM, pa, 0 - 1, 0 - 1, slot, 0, 0)
                 self.fn->emit(ScIrOp.IR_PARAM, pb, 0 - 1, 0 - 1, slot + 1, 0, 0)
                 slot = slot + 2
@@ -1512,6 +1686,7 @@ imp ScIrLower
                 let pv: int = 0
                 if (self->is_aggregate_type(tid)) { pv = self->new_raw_var() }
                 else { pv = self->new_var(tid) }
+                self.fn.param_kinds->push(self->float_abi_kind(tid))
                 self.fn->emit(ScIrOp.IR_PARAM, pv, 0 - 1, 0 - 1, slot, 0, 0)
                 slot = slot + 1
                 in_a->push(pv)
@@ -1735,7 +1910,8 @@ imp ScIrLower
             self.fn->emit(ScIrOp.IR_RET, 0 - 1, self.sret_vreg, 0 - 1, 0, 0, 0)
             return
         }
-        let v: int = self->coerce(self->lower_expr(st.expr1), self.cur_ret_type)
+        let rsrc_ty: int = self->infer_expr_type(st.expr1)
+        let v: int = self->coerce_typed(self->lower_expr(st.expr1), rsrc_ty, self.cur_ret_type)
         self.fn->emit(ScIrOp.IR_RET, 0 - 1, v, 0 - 1, 0, 0, 0)
     }
 
@@ -1848,8 +2024,9 @@ imp ScIrLower
             return
         }
 
-        // 4. Scalar, pointer, string or class reference: one register
-        let v: int = self->coerce(self->lower_expr(st.expr1), tid)
+        // 4. Scalar, pointer, string, float, func or class reference: one register
+        let lsrc_ty: int = self->infer_expr_type(st.expr1)
+        let v: int = self->coerce_typed(self->lower_expr(st.expr1), lsrc_ty, tid)
         if (self.addr_taken->contains(st.text))
         {
             let obj: int = self.fn->new_frame_object(8)
