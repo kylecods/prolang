@@ -31,10 +31,18 @@ func main()
 
 ## Quick Start (Native `prolangc`)
 
-Build the self-hosted compiler (rebuilds itself twice and verifies a bit-for-bit SHA-256 fixpoint — **zero .NET required**):
+Build the self-hosted compiler from source (**zero `.NET` required**, **zero binary blobs in git**):
 
 ```powershell
 pwsh -NoProfile -File compiler/build.ps1
+```
+
+On a fresh clone with no native binary yet, `compiler/build.ps1` automatically compiles the checked-in portable C99 bootstrap artifact (`compiler/bootstrap/prolangc_bootstrap.c`) with any available C99 compiler (`zig cc`, `clang`, `gcc`, `cc`, or MSVC `cl`), bootstraps native **Stage-A** and **Stage-B** PE32+ binaries, and verifies `SHA-256(Stage-A) === SHA-256(Stage-B)`. Subsequent builds self-host directly from `artifacts/prolangc/prolangc-native.exe`.
+
+Refresh the portable C99 bootstrap artifact after compiler edits:
+
+```powershell
+pwsh -NoProfile -File compiler/build.ps1 -UpdateBootstrapC
 ```
 
 Compile and run a ProLang program natively:
