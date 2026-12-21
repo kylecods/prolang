@@ -156,7 +156,7 @@ namespace ProLang.Tests.Compiler
             SyntaxTree tree = SyntaxTree.Parse(SourceText.From(source, "bad_target.prl"));
             Diagnostic diagnostic = Assert.Single(tree.Diagnostics);
             Assert.Equal(
-                "Attribute list cannot precede 'import'; expected a function, struct, class, enum, imp, or global declaration.",
+                "Attribute list cannot precede 'import'; expected a function, struct, class, enum, imp, global, or attribute declaration.",
                 diagnostic.Message);
         }
 
@@ -504,7 +504,7 @@ namespace ProLang.Tests.Compiler
                 .ToList();
 
             Assert.Equal(
-                ["align", "deprecated", "export", "extern", "inline", "naked", "noinline", "offset", "packed", "psp_import", "section", "unused"],
+                ["align", "attribute_usage", "deprecated", "export", "extern", "inline", "naked", "noinline", "offset", "packed", "psp_import", "section", "unused"],
                 labels);
         }
 
@@ -522,7 +522,7 @@ namespace ProLang.Tests.Compiler
                 .ToList();
 
             Assert.Equal(
-                ["align", "deprecated", "export", "extern", "inline", "naked", "noinline", "offset", "packed", "psp_import", "section", "unused"],
+                ["align", "attribute_usage", "deprecated", "export", "extern", "inline", "naked", "noinline", "offset", "packed", "psp_import", "section", "unused"],
                 labels);
         }
 
@@ -611,6 +611,186 @@ namespace ProLang.Tests.Compiler
 
             Diagnostic diagnostic = Assert.Single(BindDiagnostics(source));
             Assert.Equal("Positional argument cannot follow a named argument in attribute '@[custom]'.", diagnostic.Message);
+        }
+
+        [Fact]
+        public void CustomAttributeDeclaration_ValidatesTargetsRepeatabilityDefaultsAndQueries()
+        {
+            const string source = """
+                import "io"
+
+                enum HttpMethod
+                {
+                    Get = 0,
+                    Post = 1
+                }
+
+                // Marks an HTTP endpoint handler.
+                @[attribute_usage(targets = "func", repeatable = false)]
+                attribute Route(path: string, method: int = HttpMethod.Get, version: int = 1, auth: bool = false)
+
+                @[attribute_usage(targets = "func|struct|field|enum|enum_member|global", repeatable = true)]
+                attribute Tag(name: string, weight: int = 10)
+
+                @[attribute_usage(targets = "func")]
+                attribute Marker
+
+                @[Route("/users", method = HttpMethod.Post, auth = true)]
+                @[Tag("api")]
+                @[Tag("public", weight = 25)]
+                @[Marker]
+                func create_user() : int
+                {
+                    return 201
+                }
+
+                @[Tag("model", weight = 5)]
+                struct User
+                {
+                    @[Tag("pk")]
+                    id: int
+                }
+
+                func check_dynamic(target: string, attr: string, field: string, idx: int) : string
+                {
+                    return string(has_attr(target, attr)) + ":" + string(attr_count(target, attr)) + ":" + attr_get(target, attr, field, idx)
+                }
+
+                func main()
+                {
+                    // Compile-time folded queries
+                    print("const_route:" + string(has_attr("create_user", "Route")) + "," + attr_get_string("create_user", "Route", "path")
+                        + "," + string(attr_get_int("create_user", "Route", "method"))
+                        + "," + string(attr_get_int("create_user", "Route", "version"))
+                        + "," + string(attr_get_bool("create_user", "Route", "auth")))
+
+                    print("const_tags:" + string(attr_count("create_user", "Tag"))
+                        + "," + attr_get("create_user", "Tag", "name", 0) + ":" + string(attr_get_int("create_user", "Tag", "weight", 0))
+                        + "," + attr_get("create_user", "Tag", "name", 1) + ":" + string(attr_get_int("create_user", "Tag", "weight", 1)))
+
+                    print("const_marker:" + string(has_attr("create_user", "Marker")) + "," + string(has_attr("User", "Marker")))
+                    print("const_field:" + string(has_attr("User.id", "Tag")) + "," + attr_get("User.id", "Tag", "name"))
+
+                    // Runtime dynamic queries (reflection-free static dispatch)
+                    let t: string = "create_user"
+                    print("dyn0:" + check_dynamic(t, "Tag", "name", 0))
+                    print("dyn1:" + check_dynamic(t, "Tag", "name", 1))
+                    print("dyn_def:" + check_dynamic(t, "Route", "version", 0))
+                    print("dyn_miss:" + check_dynamic("missing", "Route", "path", 0))
+                }
+                """;
+
+            using ScratchDirectory scratch = ScratchDirectory.Create("custom-attr-dotnet");
+            CompileResult compiled = CompilerHarness.CompileSource(scratch.Path, source, "custom_attr_demo");
+            Assert.True(compiled.Succeeded, compiled.DiagnosticText);
+
+            RunResult run = ProgramRunner.Run(compiled.AssemblyPath!);
+            Assert.True(run.Succeeded, run.Describe());
+            Assert.Equal(
+                string.Join(
+                    "\n",
+                    "const_route:True,/users,1,1,True",
+                    "const_tags:2,api:10,public:25",
+                    "const_marker:True,False",
+                    "const_field:True,pk",
+                    "dyn0:True:2:api",
+                    "dyn1:True:2:public",
+                    "dyn_def:True:1:1",
+                    "dyn_miss:False:0:"),
+                PackageBuildTests.Normalize(run.StandardOutput));
+        }
+
+        [Fact]
+        public void CustomAttributeDeclaration_ReportsSchemaTargetRepeatabilityAndUsageDiagnostics()
+        {
+            const string source = """
+                @[attribute_usage(targets = "func", repeatable = false)]
+                attribute OnlyFunc(name: string, level: int = 1)
+
+                attribute inline(x: int)
+
+                @[OnlyFunc("a")]
+                struct BadTarget
+                {
+                    x: int
+                }
+
+                @[OnlyFunc("a")]
+                @[OnlyFunc("b")]
+                func dup_attr()
+                {
+                }
+
+                @[OnlyFunc()]
+                func missing_req()
+                {
+                }
+
+                @[OnlyFunc(123)]
+                func bad_type()
+                {
+                }
+
+                @[OnlyFunc("ok", bogus = 1)]
+                func bad_named()
+                {
+                }
+
+                func main()
+                {
+                }
+                """;
+
+            ImmutableArray<Diagnostic> diagnostics = BindDiagnostics(source);
+            Assert.Equal(6, diagnostics.Length);
+            Assert.Equal("Cannot declare custom attribute 'inline': name is reserved for a built-in compiler attribute.", diagnostics[0].Message);
+            Assert.Equal("Attribute '@[OnlyFunc]' is not valid on a struct.", diagnostics[1].Message);
+            Assert.Equal("Duplicate attribute '@[OnlyFunc]' is not allowed on the same declaration.", diagnostics[2].Message);
+            Assert.Equal("Invalid argument for attribute '@[OnlyFunc]': missing required argument 'name'.", diagnostics[3].Message);
+            Assert.Equal("Invalid argument for attribute '@[OnlyFunc]': parameter 'name' expects 'string', got 'int'.", diagnostics[4].Message);
+            Assert.Equal("Invalid argument for attribute '@[OnlyFunc]': unknown named argument 'bogus'.", diagnostics[5].Message);
+        }
+
+        [Fact]
+        public void Lsp_CustomAttribute_SupportsCompletionHoverAndGoToDefinition()
+        {
+            LspTestHost host = new LspTestHost();
+            host.Open("""
+                // Tags a service endpoint.
+                @[attribute_usage(targets = "func")]
+                attribute Endpoint(path: string, version: int = 1)
+
+                @[End|point("/health")]
+                func health()
+                {
+                }
+
+                func main()
+                {
+                }
+                """);
+
+            ProLang.Lsp.Protocol.Hover? hover = NavigationHandlers.Hover(host.Analysis, host.Cursor);
+            Assert.NotNull(hover);
+            Assert.Equal(
+                "```prolang\n@[attribute_usage(targets = \"func\")]\nattribute Endpoint(path: string, version: int = 1)\n```\n\nTags a service endpoint.",
+                hover!.Contents.Value);
+
+            List<ProLang.Lsp.Protocol.Location> defs = NavigationHandlers.Definition(host.Analysis, host.Cursor);
+            ProLang.Lsp.Protocol.Location def = Assert.Single(defs);
+            Assert.Equal(2, def.Range.Start.Line);
+
+            LspTestHost compHost = new LspTestHost();
+            compHost.Open("""
+                attribute CustomTag(name: string)
+
+                @[|]
+                func f() { }
+                """);
+            List<string> labels = CompletionHandler.Complete(compHost.Analysis, compHost.Cursor)
+                .Select(static i => i.Label)
+                .ToList();
+            Assert.Contains("CustomTag", labels);
         }
 
         [Fact]

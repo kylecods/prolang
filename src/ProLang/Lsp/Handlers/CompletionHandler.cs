@@ -26,6 +26,7 @@ namespace ProLang.Lsp.Handlers
         private static readonly (string Name, string Detail)[] KnownAttributeCompletions =
         [
             ("align", "align(N) — minimum alignment in bytes (power of two)"),
+            ("attribute_usage", "attribute_usage(targets = \"...\", repeatable = false) — custom attribute rules"),
             ("deprecated", "deprecated(\"reason\") — marks a declaration as deprecated"),
             ("export", "export(\"symbol\") — exports a function or global symbol"),
             ("extern", "extern(lib = \"...\", symbol = \"...\", abi = \"c\") — native FFI binding"),
@@ -41,7 +42,7 @@ namespace ProLang.Lsp.Handlers
 
         private static readonly string[] Keywords =
         [
-            "let", "func", "struct", "class", "imp", "enum", "import", "return",
+            "let", "func", "struct", "class", "imp", "enum", "attribute", "import", "return",
             "if", "elif", "else", "while", "for", "to", "break", "continue",
             "true", "false", "null", "as", "void",
         ];
@@ -58,7 +59,7 @@ namespace ProLang.Lsp.Handlers
             return context.Kind switch
             {
                 CompletionKind.None => [],
-                CompletionKind.Attribute => Attributes(),
+                CompletionKind.Attribute => Attributes(analysis),
                 CompletionKind.ImportPath => ImportPaths(analysis, context),
                 CompletionKind.Member => Members(analysis, context),
                 CompletionKind.Type => Types(analysis),
@@ -70,12 +71,14 @@ namespace ProLang.Lsp.Handlers
 
         #region Private Methods
 
-        private static List<CompletionItem> Attributes()
+        private static List<CompletionItem> Attributes(Analysis analysis)
         {
             List<CompletionItem> items = new List<CompletionItem>(KnownAttributeCompletions.Length);
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
 
             foreach ((string name, string detail) in KnownAttributeCompletions)
             {
+                seen.Add(name);
                 items.Add(new CompletionItem
                 {
                     Label = name,
@@ -83,6 +86,26 @@ namespace ProLang.Lsp.Handlers
                     Detail = detail,
                     SortText = "1" + name,
                 });
+            }
+
+            if (analysis.Compilation is not null)
+            {
+                foreach (AttributeSymbol customAttr in analysis.Compilation.AttributeTypes)
+                {
+                    if (!seen.Add(customAttr.Name))
+                    {
+                        continue;
+                    }
+
+                    items.Add(new CompletionItem
+                    {
+                        Label = customAttr.Name,
+                        Kind = Protocol.CompletionItemKind.Struct,
+                        Detail = LspConversions.Signature(customAttr),
+                        Documentation = Documentation(customAttr),
+                        SortText = "0" + customAttr.Name,
+                    });
+                }
             }
 
             return items;

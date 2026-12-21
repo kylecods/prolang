@@ -342,6 +342,37 @@ namespace ProLang.Parse
             return new SeparatedSyntaxList<AttributeArgumentSyntax>(nodesAndSeparators.ToImmutable());
         }
 
+        private AttributeDeclarationSyntax ParseAttributeDeclaration(ImmutableArray<AttributeListSyntax> attributes)
+        {
+            SyntaxToken keyword = Match(SyntaxKind.AttributeKeyword);
+            SyntaxToken identifier = Match(SyntaxKind.IdentifierToken);
+
+            SyntaxToken? openParen = null;
+            SeparatedSyntaxList<ParameterSyntax> parameters = new SeparatedSyntaxList<ParameterSyntax>(ImmutableArray<SyntaxNode>.Empty);
+            SyntaxToken? closeParen = null;
+
+            if (Current.Kind == SyntaxKind.LeftParenthesisToken)
+            {
+                openParen = Match(SyntaxKind.LeftParenthesisToken);
+                parameters = ParseParameterList();
+                closeParen = Match(SyntaxKind.RightParenthesisToken);
+            }
+
+            SyntaxToken? semicolon = Current.Kind == SyntaxKind.SemiColonToken
+                ? Match(SyntaxKind.SemiColonToken)
+                : null;
+
+            return new AttributeDeclarationSyntax(
+                _syntaxTree,
+                attributes,
+                keyword,
+                identifier,
+                openParen,
+                parameters,
+                closeParen,
+                semicolon);
+        }
+
         private AttributeListSyntax ParseAttributeList()
         {
             SyntaxToken atToken = Match(SyntaxKind.AtToken);
@@ -812,6 +843,11 @@ namespace ProLang.Parse
             if (Current.Kind == SyntaxKind.GlobalKeyword)
             {
                 return ParseGlobalVariableDeclaration(attributes);
+            }
+
+            if (Current.Kind == SyntaxKind.AttributeKeyword)
+            {
+                return ParseAttributeDeclaration(attributes);
             }
 
             if (attributes.Length > 0)

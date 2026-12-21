@@ -39,6 +39,8 @@ namespace ProLang.Compiler
         #region Properties
 
         /// <summary>The enums declared anywhere in this program's import graph.</summary>
+        public ImmutableArray<AttributeSymbol> AttributeTypes => GlobalScope.AttributeTypes;
+
         public ImmutableArray<EnumSymbol> EnumTypes => GlobalScope.EnumTypes;
 
         public ImmutableArray<FunctionSymbol> Functions => GlobalScope.Functions;
@@ -537,6 +539,14 @@ namespace ProLang.Compiler
                     if (seenSymbols.Add(enumType.Name))
                     {
                         yield return enumType;
+                    }
+                }
+
+                foreach (AttributeSymbol attributeType in submission.AttributeTypes)
+                {
+                    if (seenSymbols.Add(attributeType.Name))
+                    {
+                        yield return attributeType;
                     }
                 }
 

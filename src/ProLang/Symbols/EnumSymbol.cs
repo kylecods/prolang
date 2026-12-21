@@ -20,7 +20,7 @@ namespace ProLang.Symbols
 
         public override SymbolKind Kind => SymbolKind.Enum;
 
-        public ImmutableArray<EnumMember> Members { get; }
+        public ImmutableArray<EnumMember> Members { get; private set; }
 
         #endregion
 
@@ -37,6 +37,16 @@ namespace ProLang.Symbols
 
         public EnumMember? FindMember(string name)
             => Members.FirstOrDefault(m => m.Name == name);
+
+        #endregion
+
+        #region Internal Methods
+
+        internal void CompleteAttributes(ImmutableArray<AttributeData> enumAttributes, ImmutableArray<EnumMember> members)
+        {
+            Attributes = enumAttributes.IsDefault ? ImmutableArray<AttributeData>.Empty : enumAttributes;
+            Members = members;
+        }
 
         #endregion
 

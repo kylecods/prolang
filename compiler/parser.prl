@@ -132,6 +132,23 @@ imp ScParser
         return tok
     }
 
+    // Consumes a closing `>` in generic type/argument lists, splitting `>>` (`SHR`) when nested.
+    func expect_gt(self: ScParser)
+    {
+        let tok: ScToken = self->cur()
+        if (tok.kind == TokKind.GT)
+        {
+            self->advance()
+            return
+        }
+        if (tok.kind == TokKind.SHR)
+        {
+            self.tokens->set(self.pos, ScToken { kind: TokKind.GT, text: ">", int_val: 0, line: tok.line })
+            return
+        }
+        self->report_error("line " + string(tok.line) + ": expected '>', got '" + tok.text + "'")
+    }
+
     // ── Attributes: @[name] or @[name(k = v, ...)] ────────────────────────────
 
     func parse_attributes(self: ScParser) : List<ScAttr>
@@ -143,7 +160,8 @@ imp ScParser
             while (self->cur().kind != TokKind.RBRACKET && self->cur().kind != TokKind.EOF)
             {
                 let name_tok: ScToken = self->cur()
-                if (name_tok.kind == TokKind.IDENT || name_tok.kind == TokKind.KW_EXTERN)
+                let name_ok: bool = (name_tok.kind == TokKind.IDENT || name_tok.kind == TokKind.KW_EXTERN)
+                if (name_ok)
                 {
                     self->advance()
                 }
@@ -154,34 +172,48 @@ imp ScParser
                 let str1: string = ""
                 let str2: string = ""
                 let u32v: uint32 = 0
+                let arg_list: List<ScAttrArg> = List<ScAttrArg>->new()
 
                 if (self->match_tok(TokKind.LPAREN))
                 {
                     let arg_idx: int = 0
                     while (self->cur().kind != TokKind.RPAREN && self->cur().kind != TokKind.EOF)
                     {
+                        let arg_line: int = self->cur().line
                         let arg_key: string = ""
-                        if (self->cur().kind == TokKind.IDENT && self->peek(1).kind == TokKind.EQ)
+                        let is_named_key: bool = false
+                        let ck: int = self->cur().kind
+                        if (ck == TokKind.IDENT || (ck >= TokKind.KW_FUNC && ck <= TokKind.KW_AWAIT))
+                        {
+                            if (self->peek(1).kind == TokKind.EQ)
+                            {
+                                is_named_key = true
+                            }
+                        }
+                        if (is_named_key)
                         {
                             arg_key = self->advance().text
                             self->advance() // =
                         }
 
-                        let val_tok: ScToken = self->advance()
-                        if (val_tok.kind == TokKind.STR_LIT)
+                        let expr_id: int = self->parse_expr()
+                        arg_list->push(ScAttrArg { name: arg_key, expr_idx: expr_id, line: arg_line })
+
+                        let en: ScExprNode = self.prog.exprs->get(expr_id)
+                        if (en.kind == ScExprKind.EX_STR)
                         {
                             if (arg_key == "lib" || arg_key == "module" || (arg_key == "" && arg_idx == 0))
                             {
-                                str1 = val_tok.text
+                                str1 = en.text
                             }
                             else if (arg_key == "symbol" || arg_key == "abi" || (arg_key == "" && arg_idx == 1))
                             {
-                                str2 = val_tok.text
+                                str2 = en.text
                             }
                         }
-                        else if (val_tok.kind == TokKind.INT_LIT)
+                        else if (en.kind == ScExprKind.EX_INT)
                         {
-                            u32v = val_tok.int_val
+                            u32v = en.u32_val
                         }
 
                         arg_idx = arg_idx + 1
@@ -193,7 +225,7 @@ imp ScParser
                     self->expect(TokKind.RPAREN, "')'")
                 }
 
-                attrs->push(ScAttr { name: name_tok.text, str_arg1: str1, str_arg2: str2, u32_arg: u32v })
+                attrs->push(ScAttr { name: name_tok.text, str_arg1: str1, str_arg2: str2, u32_arg: u32v, args: arg_list, line: name_tok.line })
                 if (!self->match_tok(TokKind.COMMA))
                 {
                     break
@@ -312,7 +344,7 @@ imp ScParser
             {
                 targ2 = self->parse_type()
             }
-            self->expect(TokKind.GT, "'>'")
+            self->expect_gt()
         }
         return self.prog->add_type(ScTypeNode {
             kind: ScTypeKind.TY_NAMED, name: nm, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: targ, type_arg2: targ2
@@ -341,11 +373,15 @@ imp ScParser
 
             if (tok.kind == TokKind.KW_ENUM)
             {
-                self->parse_enum()
+                self->parse_enum(attrs)
             }
             else if (tok.kind == TokKind.KW_GLOBAL)
             {
-                self->parse_global()
+                self->parse_global(attrs)
+            }
+            else if (tok.kind == TokKind.KW_ATTRIBUTE)
+            {
+                self->parse_attr_decl(attrs)
             }
             else if (tok.kind == TokKind.KW_STRUCT || tok.kind == TokKind.KW_CLASS)
             {
@@ -353,9 +389,9 @@ imp ScParser
             }
             else if (tok.kind == TokKind.KW_IMP)
             {
-                self->parse_imp()
+                self->parse_imp(attrs)
             }
-            else if (tok.kind == TokKind.KW_EXTERN || tok.kind == TokKind.KW_FUNC)
+            else if (tok.kind == TokKind.KW_EXTERN || tok.kind == TokKind.KW_ASYNC || tok.kind == TokKind.KW_FUNC)
             {
                 self->parse_func_owned(attrs, "", "", "")
             }
@@ -368,7 +404,49 @@ imp ScParser
         return self.prog
     }
 
-    func parse_global(self: ScParser)
+    func parse_attr_decl(self: ScParser, attrs: List<ScAttr>)
+    {
+        let aline: int = self->expect(TokKind.KW_ATTRIBUTE, "'attribute'").line
+        let aname: string = self->expect(TokKind.IDENT, "attribute name").text
+        let params: List<ScAttrParam> = List<ScAttrParam>->new()
+        if (self->match_tok(TokKind.LPAREN))
+        {
+            while (self->cur().kind != TokKind.RPAREN && self->cur().kind != TokKind.EOF)
+            {
+                let pline: int = self->cur().line
+                let pname: string = self->expect(TokKind.IDENT, "attribute parameter name").text
+                self->expect(TokKind.COLON, "':'")
+                let ptype: int = self->parse_type()
+                let def_e: int = 0 - 1
+                if (self->match_tok(TokKind.EQ))
+                {
+                    def_e = self->parse_expr()
+                }
+                params->push(ScAttrParam { name: pname, type_idx: ptype, default_expr: def_e, line: pline })
+                if (!self->match_tok(TokKind.COMMA))
+                {
+                    break
+                }
+            }
+            self->expect(TokKind.RPAREN, "')'")
+        }
+        self->match_tok(TokKind.SEMI)
+        if (self.prog->find_attr_decl(aname) >= 0)
+        {
+            self->report_error("line " + string(aline) + ": Attribute '" + aname + "' is already declared.")
+            return
+        }
+        self.prog.attr_decls->push(ScAttrDecl {
+            name: aname,
+            params: params,
+            attrs: attrs,
+            valid_targets: ScAttrTarget.AT_ALL,
+            repeatable: false,
+            line: aline
+        })
+    }
+
+    func parse_global(self: ScParser, attrs: List<ScAttr>)
     {
         let gline: int = self->expect(TokKind.KW_GLOBAL, "'global'").line
         let gname: string = self->expect(TokKind.IDENT, "global name").text
@@ -385,12 +463,12 @@ imp ScParser
             self->report_error("line " + string(gline) + ": duplicate global '" + gname + "'")
             return
         }
-        self.prog.globals->push(ScGlobalDecl { name: gname, type_idx: gtype, init_expr: init_e })
+        self.prog.globals->push(ScGlobalDecl { name: gname, type_idx: gtype, init_expr: init_e, attrs: attrs })
         self.prog.global_files->push(self.prog.cur_file)
         self.prog.global_lines->push(gline)
     }
 
-    func parse_enum(self: ScParser)
+    func parse_enum(self: ScParser, attrs: List<ScAttr>)
     {
         let eline: int = self->expect(TokKind.KW_ENUM, "'enum'").line
         let name: string = self->expect(TokKind.IDENT, "enum name").text
@@ -399,6 +477,7 @@ imp ScParser
         let next_val: int = 0
         while (self->cur().kind != TokKind.RBRACE && self->cur().kind != TokKind.EOF)
         {
+            let iattrs: List<ScAttr> = self->parse_attributes()
             let iname: string = self->expect(TokKind.IDENT, "enum variant").text
             let val: int = next_val
             if (self->match_tok(TokKind.EQ))
@@ -409,7 +488,7 @@ imp ScParser
                 if (neg) { val = 0 - iv }
                 else { val = iv }
             }
-            items->push(ScEnumItem { name: iname, value: val })
+            items->push(ScEnumItem { name: iname, value: val, attrs: iattrs })
             next_val = val + 1
             self->match_tok(TokKind.COMMA)
         }
@@ -419,10 +498,10 @@ imp ScParser
             self->report_error("line " + string(eline) + ": duplicate enum '" + name + "'")
             return
         }
-        self.prog.enums->push(ScEnumDecl { name: name, items: items })
+        self.prog.enums->push(ScEnumDecl { name: name, items: items, attrs: attrs })
     }
 
-    func parse_imp(self: ScParser)
+    func parse_imp(self: ScParser, attrs: List<ScAttr>)
     {
         self->expect(TokKind.KW_IMP, "'imp'")
         let tp1: string = ""
@@ -437,6 +516,10 @@ imp ScParser
             self->expect(TokKind.GT, "'>'")
         }
         let owner: string = self->expect(TokKind.IDENT, "imp target type").text
+        if (attrs->len() > 0)
+        {
+            self.prog.imp_attrs->push(ScImpAttrs { owner_type: owner, attrs: attrs })
+        }
         if (self->match_tok(TokKind.LT))
         {
             let depth: int = 1
@@ -444,6 +527,7 @@ imp ScParser
             {
                 if (self->cur().kind == TokKind.LT) { depth = depth + 1 }
                 else if (self->cur().kind == TokKind.GT) { depth = depth - 1 }
+                else if (self->cur().kind == TokKind.SHR) { depth = depth - 2 }
                 self->advance()
             }
         }
@@ -489,12 +573,13 @@ imp ScParser
         let fields: List<ScFieldDecl> = List<ScFieldDecl>->new()
         while (self->cur().kind != TokKind.RBRACE && self->cur().kind != TokKind.EOF)
         {
+            let fattrs: List<ScAttr> = self->parse_attributes()
             let fname: string = self->expect(TokKind.IDENT, "field name").text
             self->expect(TokKind.COLON, "':'")
             let ftype: int = self->parse_type()
             self->match_tok(TokKind.SEMI)
             self->match_tok(TokKind.COMMA)
-            fields->push(ScFieldDecl { name: fname, type_idx: ftype })
+            fields->push(ScFieldDecl { name: fname, type_idx: ftype, attrs: fattrs })
         }
         self->expect(TokKind.RBRACE, "'}'")
 
@@ -510,8 +595,17 @@ imp ScParser
 
     func parse_func_owned(self: ScParser, attrs: List<ScAttr>, owner: string, owner_tp1: string, owner_tp2: string)
     {
+        let is_async: bool = self->match_tok(TokKind.KW_ASYNC)
         let is_extern: bool = self->match_tok(TokKind.KW_EXTERN)
+        if (!is_async && self->match_tok(TokKind.KW_ASYNC))
+        {
+            is_async = true
+        }
         let fline: int = self->expect(TokKind.KW_FUNC, "'func'").line
+        if (is_async && is_extern)
+        {
+            self->report_error("line " + string(fline) + ": 'extern' functions cannot be 'async'")
+        }
         let raw_name: string = self->expect(TokKind.IDENT, "function name").text
         let name: string = raw_name
         if (owner != "")
@@ -535,10 +629,11 @@ imp ScParser
         let params: List<ScParam> = List<ScParam>->new()
         while (self->cur().kind != TokKind.RPAREN && self->cur().kind != TokKind.EOF)
         {
+            let pattrs: List<ScAttr> = self->parse_attributes()
             let pname: string = self->expect(TokKind.IDENT, "parameter name").text
             self->expect(TokKind.COLON, "':'")
             let ptype: int = self->parse_type()
-            params->push(ScParam { name: pname, type_idx: ptype })
+            params->push(ScParam { name: pname, type_idx: ptype, attrs: pattrs })
             if (!self->match_tok(TokKind.COMMA))
             {
                 break
@@ -546,12 +641,25 @@ imp ScParser
         }
         self->expect(TokKind.RPAREN, "')'")
 
-        let ret_type: int = self.prog->add_type(ScTypeNode {
-            kind: ScTypeKind.TY_VOID, name: "void", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
-        })
+        let ret_type: int = 0 - 1
         if (self->match_tok(TokKind.COLON))
         {
             ret_type = self->parse_type()
+        }
+        else if (is_async)
+        {
+            let void_ty: int = self.prog->add_type(ScTypeNode {
+                kind: ScTypeKind.TY_VOID, name: "void", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
+            })
+            ret_type = self.prog->add_type(ScTypeNode {
+                kind: ScTypeKind.TY_NAMED, name: "Task", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: void_ty, type_arg2: 0 - 1
+            })
+        }
+        else
+        {
+            ret_type = self.prog->add_type(ScTypeNode {
+                kind: ScTypeKind.TY_VOID, name: "void", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
+            })
         }
 
         let body: int = 0 - 1
@@ -570,7 +678,7 @@ imp ScParser
             return
         }
         self.prog.funcs->push(ScFuncDecl {
-            name: name, owner_type: owner, is_extern: is_extern, type_param: tparam, type_param2: tparam2,
+            name: name, owner_type: owner, is_extern: is_extern, is_async: is_async, type_param: tparam, type_param2: tparam2,
             params: params, ret_type: ret_type, body_stmt: body, attrs: attrs
         })
         self.prog.func_files->push(self.prog.cur_file)
@@ -935,6 +1043,15 @@ imp ScParser
                 lhs: operand, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: is_mut, list_idx: 0 - 1
             })
         }
+        else if (k == TokKind.KW_AWAIT && 10 >= parent_prec)
+        {
+            self->advance()
+            let operand: int = self->parse_binary(10)
+            left = self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_AWAIT, op: 0, u32_val: 0, text: "",
+                lhs: operand, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
         else if (k == TokKind.STAR && 10 >= parent_prec)
         {
             self->advance()
@@ -1156,6 +1273,19 @@ imp ScParser
                     return after == TokKind.LPAREN || after == TokKind.LBRACE || after == TokKind.ARROW
                 }
             }
+            else if (k == TokKind.SHR)
+            {
+                depth = depth - 2
+                if (depth == 0)
+                {
+                    let after: int = self->peek(i + 1).kind
+                    return after == TokKind.LPAREN || after == TokKind.LBRACE || after == TokKind.ARROW
+                }
+                if (depth < 0)
+                {
+                    return false
+                }
+            }
             else if (k == TokKind.SEMI || k == TokKind.RBRACE || k == TokKind.EOF)
             {
                 return false
@@ -1270,7 +1400,7 @@ imp ScParser
                 {
                     targ2 = self->parse_type()
                 }
-                self->expect(TokKind.GT, "'>'")
+                self->expect_gt()
             }
 
             // Generic static method call: Type<T>->method(args...) or Type<K, V>->method(args...)

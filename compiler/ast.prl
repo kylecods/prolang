@@ -72,7 +72,18 @@ enum ScBuiltinKind
     BI_F32_BITS = 37,
     BI_F32_FROM_BITS = 38,
     BI_F64_BITS = 39,
-    BI_F64_FROM_BITS = 40
+    BI_F64_FROM_BITS = 40,
+    BI_HAS_ATTR = 41,
+    BI_ATTR_COUNT = 42,
+    BI_ATTR_GET = 43,
+    BI_ATTR_GET_STRING = 44,
+    BI_ATTR_GET_INT = 45,
+    BI_ATTR_GET_BOOL = 46,
+    BI_BLOCK_ON = 47,
+    BI_SPAWN = 48,
+    BI_YIELD_NOW = 49,
+    BI_TASK_READY = 50,
+    BI_TASK_IS_READY = 51
 }
 
 enum ScExprKind
@@ -104,7 +115,8 @@ enum ScExprKind
     EX_STATIC_CALL = 25,
     EX_CHAR = 26,
     EX_FLOAT = 27,
-    EX_CALL_EXPR = 28
+    EX_CALL_EXPR = 28,
+    EX_AWAIT = 29
 }
 
 enum ScStmtKind
@@ -121,12 +133,83 @@ enum ScStmtKind
     ST_ASM = 10
 }
 
+enum ScAttrValKind
+{
+    AV_NONE = 0,
+    AV_INT = 1,
+    AV_BOOL = 2,
+    AV_STR = 3,
+    AV_CHAR = 4,
+    AV_FLOAT = 5
+}
+
+enum ScAttrTarget
+{
+    AT_NONE = 0,
+    AT_FUNC = 1,
+    AT_STRUCT = 2,
+    AT_CLASS = 4,
+    AT_FIELD = 8,
+    AT_ENUM = 16,
+    AT_ENUM_MEMBER = 32,
+    AT_GLOBAL = 64,
+    AT_IMP = 128,
+    AT_PARAM = 256,
+    AT_ATTRIBUTE = 512,
+    AT_ALL = 511
+}
+
+struct ScAttrArg
+{
+    name: string;       // "" for positional, else named argument key
+    expr_idx: int;      // AST expression index into prog.exprs
+    line: int;
+}
+
 struct ScAttr
 {
     name: string;
     str_arg1: string;   // lib (extern) or module (psp_import)
     str_arg2: string;   // symbol (extern) or abi
     u32_arg: uint32;    // nid (psp_import) or align value
+    args: List<ScAttrArg>;
+    line: int;
+}
+
+struct ScAttrParam
+{
+    name: string;
+    type_idx: int;
+    default_expr: int;  // -1 if required, else AST expr index
+    line: int;
+}
+
+struct ScAttrDecl
+{
+    name: string;
+    params: List<ScAttrParam>;
+    attrs: List<ScAttr>;
+    valid_targets: int;
+    repeatable: bool;
+    line: int;
+}
+
+struct ScAttrMeta
+{
+    target_key: string;
+    attr_name: string;
+    occ_idx: int;
+    field_name: string;
+    val_kind: int;
+    str_val: string;
+    int_val: int;
+    bool_val: bool;
+}
+
+struct ScImpAttrs
+{
+    owner_type: string;
+    attrs: List<ScAttr>;
 }
 
 struct ScTypeNode
@@ -144,12 +227,14 @@ struct ScEnumItem
 {
     name: string;
     value: int;
+    attrs: List<ScAttr>;
 }
 
 struct ScEnumDecl
 {
     name: string;
     items: List<ScEnumItem>;
+    attrs: List<ScAttr>;
 }
 
 struct ScGlobalDecl
@@ -157,18 +242,21 @@ struct ScGlobalDecl
     name: string;
     type_idx: int;
     init_expr: int;
+    attrs: List<ScAttr>;
 }
 
 struct ScParam
 {
     name: string;
     type_idx: int;
+    attrs: List<ScAttr>;
 }
 
 struct ScFieldDecl
 {
     name: string;
     type_idx: int;
+    attrs: List<ScAttr>;
 }
 
 struct ScStructDecl
@@ -187,6 +275,7 @@ struct ScFuncDecl
     name: string;
     owner_type: string;  // "" for free funcs, else e.g. "List", "ByteBuffer"
     is_extern: bool;
+    is_async: bool;
     type_param: string;  // "" if non-generic, else e.g. "T" or "K"
     type_param2: string; // "" if <=1 type param, else e.g. "V"
     params: List<ScParam>;
@@ -244,6 +333,9 @@ class ScProgram
     structs: List<ScStructDecl>;
     funcs: List<ScFuncDecl>;
     globals: List<ScGlobalDecl>;
+    attr_decls: List<ScAttrDecl>;
+    imp_attrs: List<ScImpAttrs>;
+    attr_meta: List<ScAttrMeta>;
     imports: List<string>;
     errors: List<string>;
     // Index of the first global declared by a `runtime/` module, or -1 when none is loaded.
@@ -278,6 +370,9 @@ imp ScProgram
             structs: List<ScStructDecl>->new(),
             funcs: List<ScFuncDecl>->new(),
             globals: List<ScGlobalDecl>->new(),
+            attr_decls: List<ScAttrDecl>->new(),
+            imp_attrs: List<ScImpAttrs>->new(),
+            attr_meta: List<ScAttrMeta>->new(),
             imports: List<string>->new(),
             errors: List<string>->new(),
             runtime_globals_from: 0 - 1,
@@ -435,6 +530,20 @@ imp ScProgram
         return 0 - 1
     }
 
+    func find_attr_decl(self: ScProgram, name: string) : int
+    {
+        let i: int = 0
+        while (i < self.attr_decls->len())
+        {
+            if (self.attr_decls->get(i).name == name)
+            {
+                return i
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
     func find_func(self: ScProgram, name: string) : int
     {
         let i: int = 0
@@ -492,6 +601,17 @@ func sc_lookup_builtin(name: string) : int
     if (name == "f32_from_bits") { return ScBuiltinKind.BI_F32_FROM_BITS }
     if (name == "f64_bits") { return ScBuiltinKind.BI_F64_BITS }
     if (name == "f64_from_bits") { return ScBuiltinKind.BI_F64_FROM_BITS }
+    if (name == "has_attr") { return ScBuiltinKind.BI_HAS_ATTR }
+    if (name == "attr_count") { return ScBuiltinKind.BI_ATTR_COUNT }
+    if (name == "attr_get") { return ScBuiltinKind.BI_ATTR_GET }
+    if (name == "attr_get_string") { return ScBuiltinKind.BI_ATTR_GET_STRING }
+    if (name == "attr_get_int") { return ScBuiltinKind.BI_ATTR_GET_INT }
+    if (name == "attr_get_bool") { return ScBuiltinKind.BI_ATTR_GET_BOOL }
+    if (name == "block_on") { return ScBuiltinKind.BI_BLOCK_ON }
+    if (name == "spawn") { return ScBuiltinKind.BI_SPAWN }
+    if (name == "yield_now") { return ScBuiltinKind.BI_YIELD_NOW }
+    if (name == "task_ready") { return ScBuiltinKind.BI_TASK_READY }
+    if (name == "task_is_ready") { return ScBuiltinKind.BI_TASK_IS_READY }
     return ScBuiltinKind.BI_NONE
 }
 
@@ -850,8 +970,40 @@ func sc_validate_stmt_types(prog: ScProgram, root_stmt: int, tp1: string, tp2: s
     }
 }
 
+// Registers the built-in generic reference class `Task<T>` when not already declared.
+// Every async state-machine frame shares its exact prefix layout:
+//   offset 0:  __poll    : uint64 (function pointer to poll(frame) : int)
+//   offset 8:  __state   : int    (0 = start, 1..N = resume points, -1 = completed)
+//   offset 12: __spawned : int    (0 = inline-polled, 1 = scheduled on executor queue)
+//   offset 16: __result  : T      (completed value)
+func sc_ensure_task_decl(prog: ScProgram)
+{
+    if (prog->find_struct("Task") >= 0)
+    {
+        return
+    }
+    let ty_u64: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_UINT64, name: "uint64", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+    let ty_i32: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_INT, name: "int", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+    let ty_t: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_NAMED, name: "T", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+    let fields: List<ScFieldDecl> = List<ScFieldDecl>->new()
+    fields->push(ScFieldDecl { name: "__poll", type_idx: ty_u64, attrs: List<ScAttr>->new() })
+    fields->push(ScFieldDecl { name: "__state", type_idx: ty_i32, attrs: List<ScAttr>->new() })
+    fields->push(ScFieldDecl { name: "__spawned", type_idx: ty_i32, attrs: List<ScAttr>->new() })
+    fields->push(ScFieldDecl { name: "__result", type_idx: ty_t, attrs: List<ScAttr>->new() })
+    prog.structs->push(ScStructDecl {
+        name: "Task",
+        is_packed: false,
+        is_class: true,
+        type_param: "T",
+        type_param2: "",
+        fields: fields,
+        attrs: List<ScAttr>->new()
+    })
+}
+
 func sc_validate_program_types(prog: ScProgram, errors: List<string>)
 {
+    sc_ensure_task_decl(prog)
     let gi: int = 0
     while (gi < prog.globals->len())
     {
@@ -859,6 +1011,19 @@ func sc_validate_program_types(prog: ScProgram, errors: List<string>)
         if (gd.type_idx >= 0) { sc_validate_type_node(prog, gd.type_idx, "", "", errors) }
         if (gd.init_expr >= 0) { sc_validate_expr_types(prog, gd.init_expr, "", "", errors) }
         gi = gi + 1
+    }
+
+    let adi: int = 0
+    while (adi < prog.attr_decls->len())
+    {
+        let ad: ScAttrDecl = prog.attr_decls->get(adi)
+        let api: int = 0
+        while (api < ad.params->len())
+        {
+            sc_validate_type_node(prog, ad.params->get(api).type_idx, "", "", errors)
+            api = api + 1
+        }
+        adi = adi + 1
     }
 
     let si: int = 0

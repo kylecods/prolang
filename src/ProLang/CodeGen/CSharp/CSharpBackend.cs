@@ -503,7 +503,7 @@ namespace ProLang.CodeGen.CSharp
 
             foreach (var (function, body) in _program.Functions)
             {
-                if (function.Declaration is null)
+                if (function.Declaration is null && !AttributeMetadataBuilder.IsGeneratedHelper(function))
                 {
                     continue;
                 }

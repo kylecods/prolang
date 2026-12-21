@@ -12,6 +12,7 @@ import "collections/list"
 import "collections/hashmap"
 import "token.prl"
 import "ast.prl"
+import "attr_check.prl"
 import "ir.prl"
 
 imp ScIrLower
@@ -664,6 +665,20 @@ imp ScIrLower
             return self->e_setcc(ScIrCc.CC_EQ, qa, qb, 0)
         }
 
+        // 5b. Reflection-free custom attribute metadata query builtins
+        if (bi == ScBuiltinKind.BI_HAS_ATTR || bi == ScBuiltinKind.BI_ATTR_COUNT
+            || bi == ScBuiltinKind.BI_ATTR_GET || bi == ScBuiltinKind.BI_ATTR_GET_STRING
+            || bi == ScBuiltinKind.BI_ATTR_GET_INT || bi == ScBuiltinKind.BI_ATTR_GET_BOOL)
+        {
+            return self->lower_attr_query(bi, name, args)
+        }
+
+        // 5c. Async/await cooperative executor builtins
+        if (bi >= ScBuiltinKind.BI_BLOCK_ON && bi <= ScBuiltinKind.BI_TASK_IS_READY)
+        {
+            return self->lower_async_builtin(bi, name, args, e.type_idx)
+        }
+
         // 6. Files: fileExists, readFile, readFileBytes, writeFileBytes
         if (bi == ScBuiltinKind.BI_FILE_EXISTS && args->len() == 1)
         {
@@ -698,7 +713,7 @@ imp ScIrLower
             if (self->type_kind(clt) == ScTypeKind.TY_FUNC)
             {
                 let fptr: int = clv.vreg
-                if (clv.slot >= 0) { fptr = self->load_typed(self->addr_frame(clv.slot, 0), clt) }
+                if (self->local_in_mem(clv)) { fptr = self->load_typed(self->local_addr(clv), clt) }
                 return self->invoke_indirect(fptr, clt, args)
             }
         }
@@ -1090,5 +1105,271 @@ imp ScIrLower
         let prod: int = self->e_bin(ScIrOp.IR_MUL, fa, fb)
         if (bi == ScBuiltinKind.BI_ALLEGREX_MADD) { return self->e_bin(ScIrOp.IR_ADD, acc, prod) }
         return self->e_bin(ScIrOp.IR_SUB, acc, prod)
+    }
+
+    // ── Reflection-free custom attribute metadata queries ─────────────────────
+
+    func lower_attr_query(self: ScIrLower, bi: int, name: string, args: List<int>) : int
+    {
+        if (bi == ScBuiltinKind.BI_HAS_ATTR || bi == ScBuiltinKind.BI_ATTR_COUNT)
+        {
+            if (args->len() != 2)
+            {
+                self->report("builtin '" + name + "' expects 2 arguments, got " + string(args->len()))
+                return self->e_const(0)
+            }
+            let c0: ScAttrConst = sc_eval_attr_const(self.prog, args->get(0))
+            let c1: ScAttrConst = sc_eval_attr_const(self.prog, args->get(1))
+            if (c0.ok && c1.ok && c0.kind == ScAttrValKind.AV_STR && c1.kind == ScAttrValKind.AV_STR)
+            {
+                if (bi == ScBuiltinKind.BI_HAS_ATTR)
+                {
+                    if (sc_attr_meta_has(self.prog, c0.str_val, c1.str_val)) { return self->e_const(1) }
+                    return self->e_const(0)
+                }
+                return self->e_const(sc_attr_meta_count(self.prog, c0.str_val, c1.str_val))
+            }
+            let t_v: int = self->hold(self->lower_expr(args->get(0)), args->get(1))
+            let a_v: int = self->lower_expr(args->get(1))
+            if (bi == ScBuiltinKind.BI_HAS_ATTR)
+            {
+                self.need_attr_has = true
+                return self->coerce(self->rt_call2("__prl_attr_has", t_v, a_v), self.ty_bool)
+            }
+            self.need_attr_count = true
+            return self->coerce(self->rt_call2("__prl_attr_count", t_v, a_v), self.ty_int)
+        }
+
+        if (args->len() != 3 && args->len() != 4)
+        {
+            self->report("builtin '" + name + "' expects 3 or 4 arguments, got " + string(args->len()))
+            if (bi == ScBuiltinKind.BI_ATTR_GET || bi == ScBuiltinKind.BI_ATTR_GET_STRING) { return self->str_literal("") }
+            return self->e_const(0)
+        }
+
+        let gc0: ScAttrConst = sc_eval_attr_const(self.prog, args->get(0))
+        let gc1: ScAttrConst = sc_eval_attr_const(self.prog, args->get(1))
+        let gc2: ScAttrConst = sc_eval_attr_const(self.prog, args->get(2))
+        let gc3_ok: bool = true
+        let gc3_idx: int = 0
+        if (args->len() == 4)
+        {
+            let gc3: ScAttrConst = sc_eval_attr_const(self.prog, args->get(3))
+            if (gc3.ok && gc3.kind == ScAttrValKind.AV_INT)
+            {
+                gc3_idx = gc3.int_val
+            }
+            else
+            {
+                gc3_ok = false
+            }
+        }
+
+        if (gc0.ok && gc1.ok && gc2.ok && gc3_ok
+            && gc0.kind == ScAttrValKind.AV_STR && gc1.kind == ScAttrValKind.AV_STR && gc2.kind == ScAttrValKind.AV_STR)
+        {
+            let midx: int = sc_attr_meta_find(self.prog, gc0.str_val, gc1.str_val, gc2.str_val, gc3_idx)
+            if (bi == ScBuiltinKind.BI_ATTR_GET_INT)
+            {
+                if (midx < 0) { return self->e_const(0) }
+                return self->e_const(self.prog.attr_meta->get(midx).int_val)
+            }
+            if (bi == ScBuiltinKind.BI_ATTR_GET_BOOL)
+            {
+                if (midx < 0) { return self->e_const(0) }
+                if (self.prog.attr_meta->get(midx).bool_val) { return self->e_const(1) }
+                return self->e_const(0)
+            }
+            if (midx < 0) { return self->str_literal("") }
+            return self->str_literal(self.prog.attr_meta->get(midx).str_val)
+        }
+
+        let gt: int = self->hold_args(self->lower_expr(args->get(0)), args, 1)
+        let ga: int = self->hold_args(self->lower_expr(args->get(1)), args, 2)
+        let gf: int = self->hold_args(self->lower_expr(args->get(2)), args, 3)
+        let gi: int = 0 - 1
+        if (args->len() == 4) { gi = self->coerce(self->lower_expr(args->get(3)), self.ty_int) }
+        else { gi = self->e_const(0) }
+
+        let qvals: List<int> = List<int>->new()
+        qvals->push(gt)
+        qvals->push(ga)
+        qvals->push(gf)
+        qvals->push(gi)
+
+        if (bi == ScBuiltinKind.BI_ATTR_GET_INT)
+        {
+            self.need_attr_get_int = true
+            return self->coerce(self->rt_call("__prl_attr_get_int", qvals, false), self.ty_int)
+        }
+        if (bi == ScBuiltinKind.BI_ATTR_GET_BOOL)
+        {
+            self.need_attr_get_bool = true
+            return self->coerce(self->rt_call("__prl_attr_get_bool", qvals, false), self.ty_bool)
+        }
+        self.need_attr_get_str = true
+        return self->rt_call("__prl_attr_get_str", qvals, false)
+    }
+
+    func emit_attr_target_check(self: ScIrLower, target_v: int, target_key: string, fail_lbl: int)
+    {
+        let eq1: int = self->rt_call2("__prl_str_eq", target_v, self->str_literal(target_key))
+        let arrow: string = sc_attr_arrow_form(target_key)
+        if (arrow == "")
+        {
+            self->e_bri(ScIrCc.CC_EQ, eq1, 0, fail_lbl)
+            return
+        }
+        let ok_lbl: int = self.fn->new_label()
+        self->e_bri(ScIrCc.CC_NE, eq1, 0, ok_lbl)
+        let eq2: int = self->rt_call2("__prl_str_eq", target_v, self->str_literal(arrow))
+        self->e_bri(ScIrCc.CC_EQ, eq2, 0, fail_lbl)
+        self->e_label(ok_lbl)
+    }
+
+    func emit_attr_query_helpers(self: ScIrLower)
+    {
+        if (self.need_attr_has)
+        {
+            self->begin_function("__prl_attr_has", false)
+            self.func_seen->set("__prl_attr_has", 1)
+            let p_tgt: int = self->new_raw_var()
+            let p_attr: int = self->new_raw_var()
+            self.fn.param_kinds->push(0)
+            self.fn.param_kinds->push(0)
+            self.fn.param_slots = 2
+            self.fn->emit(ScIrOp.IR_PARAM, p_tgt, 0 - 1, 0 - 1, 0, 0, 0)
+            self.fn->emit(ScIrOp.IR_PARAM, p_attr, 0 - 1, 0 - 1, 1, 0, 0)
+
+            let seen: HashMap<string, int> = HashMap<string, int>->new()
+            let i: int = 0
+            while (i < self.prog.attr_meta->len())
+            {
+                let m: ScAttrMeta = self.prog.attr_meta->get(i)
+                let pk: string = m.target_key + "|" + m.attr_name
+                if (!seen->contains(pk))
+                {
+                    seen->set(pk, 1)
+                    let next_lbl: int = self.fn->new_label()
+                    self->emit_attr_target_check(p_tgt, m.target_key, next_lbl)
+                    let eq_a: int = self->rt_call2("__prl_str_eq", p_attr, self->str_literal(m.attr_name))
+                    self->e_bri(ScIrCc.CC_EQ, eq_a, 0, next_lbl)
+                    self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(1), 0 - 1, 0, 0, 0)
+                    self->e_label(next_lbl)
+                }
+                i = i + 1
+            }
+            self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(0), 0 - 1, 0, 0, 0)
+            self->end_function()
+        }
+
+        if (self.need_attr_count)
+        {
+            self->begin_function("__prl_attr_count", false)
+            self.func_seen->set("__prl_attr_count", 1)
+            let p_tgt: int = self->new_raw_var()
+            let p_attr: int = self->new_raw_var()
+            self.fn.param_kinds->push(0)
+            self.fn.param_kinds->push(0)
+            self.fn.param_slots = 2
+            self.fn->emit(ScIrOp.IR_PARAM, p_tgt, 0 - 1, 0 - 1, 0, 0, 0)
+            self.fn->emit(ScIrOp.IR_PARAM, p_attr, 0 - 1, 0 - 1, 1, 0, 0)
+
+            let seen: HashMap<string, int> = HashMap<string, int>->new()
+            let i: int = 0
+            while (i < self.prog.attr_meta->len())
+            {
+                let m: ScAttrMeta = self.prog.attr_meta->get(i)
+                let pk: string = m.target_key + "|" + m.attr_name
+                if (!seen->contains(pk))
+                {
+                    seen->set(pk, 1)
+                    let cnt: int = sc_attr_meta_count(self.prog, m.target_key, m.attr_name)
+                    let next_lbl: int = self.fn->new_label()
+                    self->emit_attr_target_check(p_tgt, m.target_key, next_lbl)
+                    let eq_a: int = self->rt_call2("__prl_str_eq", p_attr, self->str_literal(m.attr_name))
+                    self->e_bri(ScIrCc.CC_EQ, eq_a, 0, next_lbl)
+                    self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(cnt), 0 - 1, 0, 0, 0)
+                    self->e_label(next_lbl)
+                }
+                i = i + 1
+            }
+            self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(0), 0 - 1, 0, 0, 0)
+            self->end_function()
+        }
+
+        if (self.need_attr_get_str)
+        {
+            self->emit_attr_get_helper("__prl_attr_get_str", 0)
+        }
+        if (self.need_attr_get_int)
+        {
+            self->emit_attr_get_helper("__prl_attr_get_int", 1)
+        }
+        if (self.need_attr_get_bool)
+        {
+            self->emit_attr_get_helper("__prl_attr_get_bool", 2)
+        }
+    }
+
+    // mode: 0 = string, 1 = int, 2 = bool
+    func emit_attr_get_helper(self: ScIrLower, fn_name: string, mode: int)
+    {
+        self->begin_function(fn_name, false)
+        self.func_seen->set(fn_name, 1)
+        let p_tgt: int = self->new_raw_var()
+        let p_attr: int = self->new_raw_var()
+        let p_fld: int = self->new_raw_var()
+        let p_idx: int = self->new_raw_var()
+        self.fn.param_kinds->push(0)
+        self.fn.param_kinds->push(0)
+        self.fn.param_kinds->push(0)
+        self.fn.param_kinds->push(0)
+        self.fn.param_slots = 4
+        self.fn->emit(ScIrOp.IR_PARAM, p_tgt, 0 - 1, 0 - 1, 0, 0, 0)
+        self.fn->emit(ScIrOp.IR_PARAM, p_attr, 0 - 1, 0 - 1, 1, 0, 0)
+        self.fn->emit(ScIrOp.IR_PARAM, p_fld, 0 - 1, 0 - 1, 2, 0, 0)
+        self.fn->emit(ScIrOp.IR_PARAM, p_idx, 0 - 1, 0 - 1, 3, 0, 0)
+
+        let i: int = 0
+        while (i < self.prog.attr_meta->len())
+        {
+            let m: ScAttrMeta = self.prog.attr_meta->get(i)
+            if (m.field_name != "")
+            {
+                let next_lbl: int = self.fn->new_label()
+                self->e_bri(ScIrCc.CC_NE, p_idx, m.occ_idx, next_lbl)
+                self->emit_attr_target_check(p_tgt, m.target_key, next_lbl)
+                let eq_a: int = self->rt_call2("__prl_str_eq", p_attr, self->str_literal(m.attr_name))
+                self->e_bri(ScIrCc.CC_EQ, eq_a, 0, next_lbl)
+                let eq_f: int = self->rt_call2("__prl_str_eq", p_fld, self->str_literal(m.field_name))
+                self->e_bri(ScIrCc.CC_EQ, eq_f, 0, next_lbl)
+                if (mode == 0)
+                {
+                    self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->str_literal(m.str_val), 0 - 1, 0, 0, 0)
+                }
+                else if (mode == 1)
+                {
+                    self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(m.int_val), 0 - 1, 0, 0, 0)
+                }
+                else
+                {
+                    let bv: int = 0
+                    if (m.bool_val) { bv = 1 }
+                    self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(bv), 0 - 1, 0, 0, 0)
+                }
+                self->e_label(next_lbl)
+            }
+            i = i + 1
+        }
+        if (mode == 0)
+        {
+            self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->str_literal(""), 0 - 1, 0, 0, 0)
+        }
+        else
+        {
+            self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(0), 0 - 1, 0, 0, 0)
+        }
+        self->end_function()
     }
 }

@@ -38,6 +38,9 @@ namespace ProLang.Symbols
                 case SymbolKind.EnumMember:
                     WriteEnumMemberTo((EnumMemberSymbol)symbol, writer);
                     break;
+                case SymbolKind.Attribute:
+                    WriteAttributeTo((AttributeSymbol)symbol, writer);
+                    break;
                 default:
                     throw new Exception($"Unexpected symbol: {symbol.Kind}");
             }
@@ -57,6 +60,34 @@ namespace ProLang.Symbols
             '\0' => "\\0",
             _ => c.ToString(),
         };
+
+        private static void WriteAttributeTo(AttributeSymbol symbol, TextWriter writer)
+        {
+            writer.WriteKeyword("attribute ");
+            writer.WriteIdentifier(symbol.Name);
+            writer.WritePunctuation("(");
+
+            for (int i = 0; i < symbol.Parameters.Length; i++)
+            {
+                if (i > 0)
+                {
+                    writer.WritePunctuation(", ");
+                }
+
+                ParameterSymbol parameter = symbol.Parameters[i];
+                writer.WriteIdentifier(parameter.Name);
+                writer.WritePunctuation(": ");
+                WriteTypeReferenceTo(parameter.Type, writer);
+
+                if (parameter.DefaultValue is not null)
+                {
+                    writer.WritePunctuation(" = ");
+                    WriteConstantTo(parameter.DefaultValue, writer);
+                }
+            }
+
+            writer.WritePunctuation(")");
+        }
 
         private static void WriteConstantTo(object value, TextWriter writer)
         {

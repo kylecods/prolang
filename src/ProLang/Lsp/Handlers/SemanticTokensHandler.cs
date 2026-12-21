@@ -135,6 +135,7 @@ namespace ProLang.Lsp.Handlers
             SymbolKind.Struct => Struct,
             SymbolKind.Enum => Enum,
             SymbolKind.Type => Type,
+            SymbolKind.Attribute => Struct,
             _ => Variable,
         };
 
@@ -157,7 +158,7 @@ namespace ProLang.Lsp.Handlers
 
             foreach (DeclarationSyntax declaration in analysis.SyntaxTree.Root.Declarations)
             {
-                if (declaration is not (FunctionDeclarationSyntax or StructDeclarationSyntax or EnumDeclarationSyntax or ImpDeclarationSyntax))
+                if (declaration is not (FunctionDeclarationSyntax or StructDeclarationSyntax or EnumDeclarationSyntax or ImpDeclarationSyntax or AttributeDeclarationSyntax))
                 {
                     continue;
                 }

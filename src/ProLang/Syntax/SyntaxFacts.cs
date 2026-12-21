@@ -59,6 +59,7 @@ namespace ProLang.Syntax
                 { "mut", SyntaxKind.MutKeyword },
                 { "extern", SyntaxKind.ExternKeyword },
                 { "asm", SyntaxKind.AsmKeyword },
+                { "attribute", SyntaxKind.AttributeKeyword },
             }.ToFrozenDictionary(StringComparer.Ordinal);
 
         private static readonly FrozenDictionary<string, SyntaxKind>.AlternateLookup<ReadOnlySpan<char>> KeywordSpanLookup =
@@ -217,6 +218,8 @@ namespace ProLang.Syntax
                     return "extern";
                 case SyntaxKind.AsmKeyword:
                     return "asm";
+                case SyntaxKind.AttributeKeyword:
+                    return "attribute";
                 default:
                     return null;
             }

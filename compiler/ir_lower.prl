@@ -18,10 +18,12 @@ import "collections/list"
 import "collections/hashmap"
 import "token.prl"
 import "ast.prl"
+import "attr_check.prl"
 import "ir.prl"
 import "ir_lower_expr.prl"
 import "ir_lower_call.prl"
 import "ir_lower_debug.prl"
+import "ir_lower_async.prl"
 
 // What lowering needs to know about the target. Everything else is the backend's business.
 struct ScIrTarget
@@ -41,6 +43,7 @@ struct ScIrLocal
     vreg: int;              // value (scalar) or pointer half (slice); -1 when in memory
     vreg2: int;             // length half of a slice; -1 otherwise
     slot: int;              // frame object id when in memory; -1 otherwise
+    async_off: int;         // byte offset in heap async frame when in async poll; -1 otherwise
 }
 
 struct ScIrGlobal
@@ -126,6 +129,21 @@ class ScIrLower
     ty_char: int;
     ty_f32: int;
     ty_f64: int;
+    need_attr_has: bool;
+    need_attr_count: bool;
+    need_attr_get_str: bool;
+    need_attr_get_int: bool;
+    need_attr_get_bool: bool;
+    in_async: bool;
+    async_frame_vreg: int;
+    async_frame_size: int;
+    async_resume_labels: List<int>;
+    async_tmp_counter: int;
+    has_async_queue: bool;
+    need_async_runtime: bool;
+    async_q_ptr_off: int;
+    async_q_len_off: int;
+    async_q_cap_off: int;
 }
 
 func sc_ir_prim_type(prog: ScProgram, kind: int, name: string) : int
@@ -255,7 +273,22 @@ imp ScIrLower
             ty_str: ts,
             ty_char: tc,
             ty_f32: tf32,
-            ty_f64: tf64
+            ty_f64: tf64,
+            need_attr_has: false,
+            need_attr_count: false,
+            need_attr_get_str: false,
+            need_attr_get_int: false,
+            need_attr_get_bool: false,
+            in_async: false,
+            async_frame_vreg: 0 - 1,
+            async_frame_size: 0,
+            async_resume_labels: List<int>->new(),
+            async_tmp_counter: 0,
+            has_async_queue: false,
+            need_async_runtime: false,
+            async_q_ptr_off: 0,
+            async_q_len_off: 0,
+            async_q_cap_off: 0
         }
     }
 
@@ -684,6 +717,16 @@ imp ScIrLower
         if (e.kind == ScExprKind.EX_NULL) { return self.ty_i64 }
         if (e.kind == ScExprKind.EX_CAST) { return self->resolve_type(e.type_idx) }
 
+        if (e.kind == ScExprKind.EX_AWAIT)
+        {
+            let aw_ty: int = self->resolve_type(self->infer_expr_type(e.lhs))
+            if (self->is_task_type(aw_ty))
+            {
+                return self->task_inner_type(aw_ty)
+            }
+            return self.ty_void
+        }
+
         if (e.kind == ScExprKind.EX_IDENT)
         {
             let li: int = self->find_local(e.text)
@@ -879,9 +922,40 @@ imp ScIrLower
         {
             let nm: string = e.text
             let bi: int = sc_lookup_builtin(nm)
-            if (bi == ScBuiltinKind.BI_STRING || bi == ScBuiltinKind.BI_READ_FILE || bi == ScBuiltinKind.BI_STRING_FROM_CHARS) { return self.ty_str }
-            if (bi == ScBuiltinKind.BI_FILE_EXISTS || bi == ScBuiltinKind.BI_PROLANG_EQUALS || bi == ScBuiltinKind.BI_CONSOLE_KEY_AVAILABLE) { return self.ty_bool }
-            if (bi == ScBuiltinKind.BI_PROLANG_HASH || bi == ScBuiltinKind.BI_CONSOLE_READ_KEY || bi == ScBuiltinKind.BI_REGION_BEGIN) { return self.ty_int }
+            if (bi == ScBuiltinKind.BI_STRING || bi == ScBuiltinKind.BI_READ_FILE || bi == ScBuiltinKind.BI_STRING_FROM_CHARS
+                || bi == ScBuiltinKind.BI_ATTR_GET || bi == ScBuiltinKind.BI_ATTR_GET_STRING) { return self.ty_str }
+            if (bi == ScBuiltinKind.BI_FILE_EXISTS || bi == ScBuiltinKind.BI_PROLANG_EQUALS || bi == ScBuiltinKind.BI_CONSOLE_KEY_AVAILABLE
+                || bi == ScBuiltinKind.BI_HAS_ATTR || bi == ScBuiltinKind.BI_ATTR_GET_BOOL || bi == ScBuiltinKind.BI_TASK_IS_READY) { return self.ty_bool }
+            if (bi == ScBuiltinKind.BI_PROLANG_HASH || bi == ScBuiltinKind.BI_CONSOLE_READ_KEY || bi == ScBuiltinKind.BI_REGION_BEGIN
+                || bi == ScBuiltinKind.BI_ATTR_COUNT || bi == ScBuiltinKind.BI_ATTR_GET_INT) { return self.ty_int }
+            if (bi == ScBuiltinKind.BI_YIELD_NOW) { return self->make_task_type(self.ty_void) }
+            if (bi == ScBuiltinKind.BI_BLOCK_ON)
+            {
+                let bargs: List<int> = self.prog->get_expr_list(e.list_idx)
+                if (bargs->len() >= 1)
+                {
+                    let bty: int = self->resolve_type(self->infer_expr_type(bargs->get(0)))
+                    if (self->is_task_type(bty)) { return self->task_inner_type(bty) }
+                }
+                return self.ty_void
+            }
+            if (bi == ScBuiltinKind.BI_SPAWN)
+            {
+                let sargs: List<int> = self.prog->get_expr_list(e.list_idx)
+                if (sargs->len() >= 1) { return self->resolve_type(self->infer_expr_type(sargs->get(0))) }
+                return self->make_task_type(self.ty_void)
+            }
+            if (bi == ScBuiltinKind.BI_TASK_READY)
+            {
+                let tr_ty: int = self->resolve_type(e.type_idx)
+                if (tr_ty < 0)
+                {
+                    let tr_args: List<int> = self.prog->get_expr_list(e.list_idx)
+                    if (tr_args->len() >= 1) { tr_ty = self->resolve_type(self->infer_expr_type(tr_args->get(0))) }
+                    else { tr_ty = self.ty_void }
+                }
+                return self->make_task_type(tr_ty)
+            }
             if (bi == ScBuiltinKind.BI_GC_COLLECT || bi == ScBuiltinKind.BI_REGION_END) { return self.ty_void }
             if (bi == ScBuiltinKind.BI_READ_FILE_BYTES)
             {
@@ -1182,6 +1256,17 @@ imp ScIrLower
         self->e_mov(dst_var, src)
     }
 
+    func local_in_mem(self: ScIrLower, lv: ScIrLocal) : bool
+    {
+        return lv.slot >= 0 || lv.async_off >= 0
+    }
+
+    func local_addr(self: ScIrLower, lv: ScIrLocal) : ScIrAddr
+    {
+        if (lv.async_off >= 0) { return self->addr_vreg(self.async_frame_vreg, lv.async_off) }
+        return self->addr_frame(lv.slot, 0)
+    }
+
     // ── Places (memory addresses) ─────────────────────────────────────────────
 
     func addr_vreg(self: ScIrLower, base: int, off: int) : ScIrAddr
@@ -1359,11 +1444,22 @@ imp ScIrLower
     {
         self.user_global_count = user_global_count
         let next_data_off: int = self.tgt.data_base
+        let uses_async: bool = self->program_uses_async()
+        let placed_async_q: bool = false
         let gi: int = 0
         while (gi < self.prog.globals->len())
         {
             if (gi == user_global_count)
             {
+                if (uses_async && !self.tgt.is_mips)
+                {
+                    self.async_q_ptr_off = next_data_off
+                    self.async_q_len_off = next_data_off + 8
+                    self.async_q_cap_off = next_data_off + 16
+                    next_data_off = next_data_off + 24
+                    self.has_async_queue = true
+                    placed_async_q = true
+                }
                 self.mod.user_data_end = next_data_off
             }
             let gd: ScGlobalDecl = self.prog.globals->get(gi)
@@ -1380,6 +1476,14 @@ imp ScIrLower
         self->dbg_globals()
         if (user_global_count >= self.prog.globals->len())
         {
+            if (!placed_async_q && uses_async && !self.tgt.is_mips)
+            {
+                self.async_q_ptr_off = next_data_off
+                self.async_q_len_off = next_data_off + 8
+                self.async_q_cap_off = next_data_off + 16
+                next_data_off = next_data_off + 24
+                self.has_async_queue = true
+            }
             self.mod.user_data_end = next_data_off
         }
         self.mod.data_size = next_data_off
@@ -1452,6 +1556,11 @@ imp ScIrLower
         }
 
         self->register_externs()
+        sc_validate_and_collect_attrs(self.prog, self.mod.errors)
+        if (self.tgt.is_mips && self->program_uses_async())
+        {
+            self->report("async functions and Task<T> are supported on the x86_64 target")
+        }
 
         if (self.mod.has_init_globals)
         {
@@ -1494,6 +1603,12 @@ imp ScIrLower
             self->lower_function(gfn, req.mangled_name, req.tp1, req.c1, req.tp2, req.c2)
             qi = qi + 1
         }
+
+        // Synthesize reflection-free static lookup helpers for any dynamic attribute queries used
+        self->emit_attr_query_helpers()
+
+        // Synthesize cooperative async executor helpers when async/await is used
+        self->emit_async_runtime_helpers()
     }
 
     // ── Functions ─────────────────────────────────────────────────────────────
@@ -1656,6 +1771,11 @@ imp ScIrLower
 
     func lower_function(self: ScIrLower, fn: ScFuncDecl, emit_name: string, tp1: string, c1: int, tp2: string, c2: int)
     {
+        if (fn.is_async)
+        {
+            self->lower_async_function(fn, emit_name, tp1, c1, tp2, c2)
+            return
+        }
         self.cur_tp1 = tp1
         self.cur_c1 = c1
         self.cur_tp2 = tp2
@@ -1733,7 +1853,7 @@ imp ScIrLower
                 let sz: int = self->type_byte_size(tid)
                 let obj: int = self.fn->new_frame_object(sz)
                 self->copy_bytes(self->addr_frame(obj, 0), pa, sz)
-                self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, tid, true)
+                self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj, async_off: 0 - 1 }, tid, true)
             }
             else if (self->is_slice_type(tid))
             {
@@ -1741,11 +1861,11 @@ imp ScIrLower
                 {
                     let obj: int = self.fn->new_frame_object(self.tgt.ptr_size * 2)
                     self->store_slice(self->addr_frame(obj, 0), ScIrPair { a: pa, b: in_b->get(pi) })
-                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, tid, true)
+                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj, async_off: 0 - 1 }, tid, true)
                 }
                 else
                 {
-                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: pa, vreg2: in_b->get(pi), slot: 0 - 1 }, tid, true)
+                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: pa, vreg2: in_b->get(pi), slot: 0 - 1, async_off: 0 - 1 }, tid, true)
                 }
             }
             else
@@ -1759,11 +1879,11 @@ imp ScIrLower
                 {
                     let obj: int = self.fn->new_frame_object(8)
                     self->store_typed(self->addr_frame(obj, 0), pa, tid)
-                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, tid, true)
+                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj, async_off: 0 - 1 }, tid, true)
                 }
                 else
                 {
-                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: pa, vreg2: 0 - 1, slot: 0 - 1 }, tid, true)
+                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: pa, vreg2: 0 - 1, slot: 0 - 1, async_off: 0 - 1 }, tid, true)
                 }
             }
             pi = pi + 1
@@ -1920,6 +2040,38 @@ imp ScIrLower
 
     func lower_return(self: ScIrLower, st: ScStmtNode)
     {
+        if (self.in_async)
+        {
+            if (st.expr1 >= 0)
+            {
+                if (self->type_kind(self.cur_ret_type) == ScTypeKind.TY_VOID)
+                {
+                    self->report("cannot return a value from void async function")
+                }
+                else
+                {
+                    self->check_kind_compatible(self.cur_ret_type, st.expr1, "return statement")
+                    let rdest: ScIrAddr = self->addr_vreg(self.async_frame_vreg, self->async_result_off())
+                    if (self->is_slice_type(self.cur_ret_type))
+                    {
+                        self->store_slice(rdest, self->lower_slice_pair(st.expr1))
+                    }
+                    else if (self->is_aggregate_type(self.cur_ret_type))
+                    {
+                        self->lower_aggregate_into(st.expr1, rdest, self.cur_ret_type, true)
+                    }
+                    else
+                    {
+                        let rsrc_ty: int = self->infer_expr_type(st.expr1)
+                        let rv: int = self->coerce_typed(self->lower_expr(st.expr1), rsrc_ty, self.cur_ret_type)
+                        self->store_typed(rdest, rv, self.cur_ret_type)
+                    }
+                }
+            }
+            self->store_sized(self->addr_vreg(self.async_frame_vreg, self->async_state_off()), self->e_const(0 - 1), 4)
+            self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(1), 0 - 1, 0, 0, 0)
+            return
+        }
         if (st.expr1 < 0)
         {
             self.fn->emit(ScIrOp.IR_RET, 0 - 1, 0 - 1, 0 - 1, 0, 0, 0)
@@ -1954,6 +2106,41 @@ imp ScIrLower
     func lower_for(self: ScIrLower, st: ScStmtNode, line: int)
     {
         let saved: int = self.locals->len()
+        if (self.in_async)
+        {
+            let i_off: int = self->async_alloc_field(8)
+            let end_off: int = self->async_alloc_field(8)
+            let start_a: int = self->coerce(self->lower_expr(st.expr1), self.ty_int)
+            self->store_typed(self->addr_vreg(self.async_frame_vreg, i_off), start_a, self.ty_int)
+            let end_a: int = self->coerce(self->lower_expr(st.expr2), self.ty_int)
+            self->store_typed(self->addr_vreg(self.async_frame_vreg, end_off), end_a, self.ty_int)
+            self->push_local(ScIrLocal { name: st.text, type_idx: self.ty_int, vreg: 0 - 1, vreg2: 0 - 1, slot: 0 - 1, async_off: i_off }, self.ty_int, false)
+
+            let loop_lbl: int = self.fn->new_label()
+            let step_lbl: int = self.fn->new_label()
+            let exit_lbl: int = self.fn->new_label()
+            let prev_b: int = self.break_label
+            let prev_c: int = self.continue_label
+            self.break_label = exit_lbl
+            self.continue_label = step_lbl
+
+            self->e_label(loop_lbl)
+            let cur_a: int = self->load_typed(self->addr_vreg(self.async_frame_vreg, i_off), self.ty_int)
+            let lim_a: int = self->load_typed(self->addr_vreg(self.async_frame_vreg, end_off), self.ty_int)
+            self->e_br(ScIrCc.CC_GT, cur_a, lim_a, exit_lbl)
+            self->lower_stmt(st.body1)
+            self->e_label(step_lbl)
+            self->dbg_position(ScIrDbg.DBG_CONT, self.fn_file, line)
+            let cur_s: int = self->load_typed(self->addr_vreg(self.async_frame_vreg, i_off), self.ty_int)
+            let nxt_s: int = self->e_bini(ScIrOp.IR_ADD, cur_s, 1)
+            self->store_typed(self->addr_vreg(self.async_frame_vreg, i_off), nxt_s, self.ty_int)
+            self->e_jmp(loop_lbl)
+            self->e_label(exit_lbl)
+            self.break_label = prev_b
+            self.continue_label = prev_c
+            self->pop_locals(saved)
+            return
+        }
         let in_mem: bool = self->in_memory(st.text)
         let i_var: int = 0 - 1
         let i_slot: int = 0 - 1
@@ -1971,7 +2158,7 @@ imp ScIrLower
         // The bound is evaluated once, before the first iteration
         let end_v: int = self->new_raw_var()
         self->assign_var(end_v, self->lower_expr(st.expr2))
-        self->push_local(ScIrLocal { name: st.text, type_idx: self.ty_int, vreg: i_var, vreg2: 0 - 1, slot: i_slot }, self.ty_int, false)
+        self->push_local(ScIrLocal { name: st.text, type_idx: self.ty_int, vreg: i_var, vreg2: 0 - 1, slot: i_slot, async_off: 0 - 1 }, self.ty_int, false)
 
         let loop_lbl: int = self.fn->new_label()
         let step_lbl: int = self.fn->new_label()
@@ -2017,7 +2204,40 @@ imp ScIrLower
         if (tid < 0) { tid = self->infer_expr_type(st.expr1) }
         else { self->check_kind_compatible(tid, st.expr1, "initializer") }
         let tn: ScTypeNode = self.prog.types->get(tid)
+        if (tn.kind == ScTypeKind.TY_VOID)
+        {
+            self->report("cannot bind 'void' value to local variable '" + st.text + "'")
+            return
+        }
         let dbg_tid: int = self->dbg_declared_type(st.type_idx, st.expr1, tid)
+
+        // Inside an async poll function, every local lives in the heap frame so it survives suspension
+        if (self.in_async)
+        {
+            if (tn.kind == ScTypeKind.TY_FIXED_ARRAY && tn.fixed_len < 0)
+            {
+                self->report("invalid fixed array length")
+                return
+            }
+            let aoff: int = self->async_alloc_field(self->type_byte_size(tid))
+            let adest: ScIrAddr = self->addr_vreg(self.async_frame_vreg, aoff)
+            if (tn.kind == ScTypeKind.TY_FIXED_ARRAY || self->is_value_struct_type(tid))
+            {
+                self->lower_aggregate_into(st.expr1, adest, tid, true)
+            }
+            else if (tn.kind == ScTypeKind.TY_SLICE)
+            {
+                self->store_slice(adest, self->lower_slice_pair(st.expr1))
+            }
+            else
+            {
+                let asrc_ty: int = self->infer_expr_type(st.expr1)
+                let av: int = self->coerce_typed(self->lower_expr(st.expr1), asrc_ty, tid)
+                self->store_typed(adest, av, tid)
+            }
+            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: 0 - 1, async_off: aoff }, dbg_tid, false)
+            return
+        }
 
         // 1. Fixed-size array [T; N]: a frame object
         if (tn.kind == ScTypeKind.TY_FIXED_ARRAY)
@@ -2030,7 +2250,7 @@ imp ScIrLower
             let total_bytes: int = self->type_byte_size(tid)
             let obj: int = self.fn->new_frame_object(total_bytes)
             self->lower_aggregate_into(st.expr1, self->addr_frame(obj, 0), tid, true)
-            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, dbg_tid, false)
+            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj, async_off: 0 - 1 }, dbg_tid, false)
             return
         }
 
@@ -2042,14 +2262,14 @@ imp ScIrLower
             {
                 let obj: int = self.fn->new_frame_object(self.tgt.ptr_size * 2)
                 self->store_slice(self->addr_frame(obj, 0), pair)
-                self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, dbg_tid, false)
+                self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj, async_off: 0 - 1 }, dbg_tid, false)
                 return
             }
             let pv: int = self->new_raw_var()
             let lv: int = self->new_raw_var()
             self->e_mov(pv, pair.a)
             self->e_mov(lv, pair.b)
-            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: pv, vreg2: lv, slot: 0 - 1 }, dbg_tid, false)
+            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: pv, vreg2: lv, slot: 0 - 1, async_off: 0 - 1 }, dbg_tid, false)
             return
         }
 
@@ -2058,7 +2278,7 @@ imp ScIrLower
         {
             let obj: int = self.fn->new_frame_object(self->type_byte_size(tid))
             self->lower_aggregate_into(st.expr1, self->addr_frame(obj, 0), tid, true)
-            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, dbg_tid, false)
+            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj, async_off: 0 - 1 }, dbg_tid, false)
             return
         }
 
@@ -2069,11 +2289,11 @@ imp ScIrLower
         {
             let obj: int = self.fn->new_frame_object(8)
             self->store_typed(self->addr_frame(obj, 0), v, tid)
-            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, dbg_tid, false)
+            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj, async_off: 0 - 1 }, dbg_tid, false)
             return
         }
         let lvar: int = self->new_var(tid)
         self->assign_var(lvar, v)
-        self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: lvar, vreg2: 0 - 1, slot: 0 - 1 }, dbg_tid, false)
+        self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: lvar, vreg2: 0 - 1, slot: 0 - 1, async_off: 0 - 1 }, dbg_tid, false)
     }
 }

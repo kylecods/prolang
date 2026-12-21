@@ -1090,7 +1090,7 @@ namespace ProLang.CodeGen.ZeroPsp
                     continue;
                 }
 
-                if (function.Declaration is null && function.OriginalGeneric is null)
+                if (function.Declaration is null && function.OriginalGeneric is null && !AttributeMetadataBuilder.IsGeneratedHelper(function))
                 {
                     continue;
                 }
