@@ -27,6 +27,8 @@ import "diagnostics.prl"
 import "build.prl"
 import "commands.prl"
 import "workbench.prl"
+import "debug.prl"
+import "debug/engine"
 
 // Snapshot of everything `ide_cmd_enabled` needs.
 func ide_cmd_state(app: IdeApp) : IdeCmdState
@@ -34,6 +36,7 @@ func ide_cmd_state(app: IdeApp) : IdeCmdState
     let has_doc: bool = app.active_doc >= 0 && app.active_doc < app.docs->len()
     let doc_mod: bool = false
     let is_prl: bool = false
+    let can_break: bool = false
     let can_undo: bool = false
     let can_redo: bool = false
     let has_sel: bool = false
@@ -42,6 +45,7 @@ func ide_cmd_state(app: IdeApp) : IdeCmdState
         let doc: IdeDoc = app.docs->get(app.active_doc)
         doc_mod = doc.editor.hist->is_modified()
         is_prl = path_has_extension(doc.name, ".prl")
+        can_break = ide_doc_can_break(doc)
     }
     let foc: GuiWidget = app.form->find_widget(app.form->focused_id_value())
     let focus_text: bool = foc != null && foc.editor != null && (foc.kind == GuiKind.CODE || foc.kind == GuiKind.TEXTBOX)
@@ -69,6 +73,12 @@ func ide_cmd_state(app: IdeApp) : IdeCmdState
         doc_is_prl: is_prl,
         is_library: app.project.kind == IdePackageKind.LIBRARY,
         running: ide_is_running(app),
+        debugging: ide_is_debugging(app),
+        debug_running: app.dbg.live && !app.dbg.showing,
+        debug_stopped: app.dbg.showing,
+        debug_can_step: app.dbg.showing && app.dbg.stop_state == DbgState.STOPPED,
+        can_break: can_break,
+        has_breakpoints: app.dbg.points->count() > 0,
         problem_count: app.diagnostics->len(),
         multi_project: app.solution.projects->len() > 1,
         can_undo: can_undo,
@@ -100,6 +110,15 @@ func ide_refresh_commands(app: IdeApp)
     ide_set_btn_enabled(app, app.btn_build, IdeCmd.BUILD, st)
     ide_set_btn_enabled(app, app.btn_run, IdeCmd.RUN, st)
     ide_set_btn_enabled(app, app.btn_stop, IdeCmd.STOP, st)
+    // Once a session is active, Continue in the debug group takes over from Start Debugging
+    app.form->set_enabled(app.btn_debug, !st.debugging && ide_cmd_enabled(IdeCmd.DEBUG, st))
+    let i: int = 0
+    while (i < app.dbg_group->len())
+    {
+        let b: GuiWidget = app.dbg_group->get(i)
+        if (b.tag != 0) { ide_set_btn_enabled(app, b, b.tag, st) }
+        i = i + 1
+    }
 }
 
 // File > Exit, Alt+F4 and the window's close button: asks about unsaved changes first.
@@ -327,7 +346,37 @@ func ide_exec(app: IdeApp, id: int)
     }
     elif (id == IdeCmd.STOP)
     {
-        ide_do_stop(app)
+        if (st.debugging) { ide_dbg_stop(app) }
+        else { ide_do_stop(app) }
+    }
+    elif (id == IdeCmd.DEBUG)
+    {
+        if (st.debugging) { ide_dbg_continue(app) }
+        else { ide_dbg_start(app) }
+    }
+    elif (id == IdeCmd.PAUSE)
+    {
+        ide_dbg_pause(app)
+    }
+    elif (id == IdeCmd.STEP_OVER)
+    {
+        ide_dbg_step(app, IdeDbgStep.OVER)
+    }
+    elif (id == IdeCmd.STEP_INTO)
+    {
+        ide_dbg_step(app, IdeDbgStep.INTO)
+    }
+    elif (id == IdeCmd.STEP_OUT)
+    {
+        ide_dbg_step(app, IdeDbgStep.OUT)
+    }
+    elif (id == IdeCmd.TOGGLE_BREAKPOINT)
+    {
+        ide_toggle_breakpoint(app, app.code_view.editor.caret.line)
+    }
+    elif (id == IdeCmd.CLEAR_BREAKPOINTS)
+    {
+        ide_clear_breakpoints(app)
     }
     elif (id == IdeCmd.NEXT_PROJECT)
     {
@@ -457,14 +506,26 @@ func ide_hover_lines(app: IdeApp, line: int, col: int) : List<GuiCardLine>
     return lines
 }
 
-// Answers a `HOVER` event of the editor with a hover card.
+// Answers a `HOVER` event of the editor with a hover card. While a program is stopped, the value
+// of the variable under the pointer comes first.
 func ide_show_hover(app: IdeApp, ev: GuiEvent)
 {
     if (ev.widget != app.code_view.id || app.active_doc < 0)
     {
         return
     }
-    let lines: List<GuiCardLine> = ide_hover_lines(app, ev.y, ev.x)
+    let lines: List<GuiCardLine> = ide_dbg_hover(app, ev.y, ev.x)
+    let more: List<GuiCardLine> = ide_hover_lines(app, ev.y, ev.x)
+    if (lines->len() > 0 && more->len() > 0)
+    {
+        lines->push(GuiCardLine { kind: GuiCardKind.RULE, text: "" })
+    }
+    let i: int = 0
+    while (i < more->len())
+    {
+        lines->push(more->get(i))
+        i = i + 1
+    }
     if (lines->len() > 0)
     {
         app.form->show_hover_card(app.code_view, lines)

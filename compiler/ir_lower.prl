@@ -7,10 +7,11 @@
  * target-independent `ScIrModule` (`compiler/ir.prl`); backends only allocate registers and
  * encode instructions. See `docs/architecture/native-ir.md`.
  *
- * Split across three files that all extend `ScIrLower`:
+ * Split across four files that all extend `ScIrLower`:
  *   - `ir_lower.prl`       types, layout, inference, IR emit helpers, program/function/statements
  *   - `ir_lower_expr.prl`  expressions, places, assignments, binary operators, conditions
  *   - `ir_lower_call.prl`  calls, monomorphization requests, builtins and intrinsics
+ *   - `ir_lower_debug.prl` source positions, variable scopes and types for `--debug`
  */
 
 import "collections/list"
@@ -20,6 +21,7 @@ import "ast.prl"
 import "ir.prl"
 import "ir_lower_expr.prl"
 import "ir_lower_call.prl"
+import "ir_lower_debug.prl"
 
 // What lowering needs to know about the target. Everything else is the backend's business.
 struct ScIrTarget
@@ -109,6 +111,9 @@ class ScIrLower
     hint_off: int;
     wide_reported: bool;        // the "no 64-bit integers on a 32-bit target" error was reported
     user_global_count: int;
+    dbg_on: bool;               // the current function carries debug information
+    dbg_fn: ScDbgFunc;          // its record, while `dbg_on`
+    dbg_open: List<int>;        // variable ids of the locals in scope, parallel to `locals`
     ty_void: int;
     ty_int: int;
     ty_u32: int;
@@ -235,6 +240,9 @@ imp ScIrLower
             hint_off: 0,
             wide_reported: false,
             user_global_count: 0,
+            dbg_on: false,
+            dbg_fn: ScDbgFunc->new("", "", 0, 0),
+            dbg_open: List<int>->new(),
             ty_void: tv,
             ty_int: ti,
             ty_u32: tu,
@@ -1331,6 +1339,16 @@ imp ScIrLower
         self.fn->emit(ScIrOp.IR_TRAP, 0 - 1, 0 - 1, 0 - 1, 0, kind, 0)
     }
 
+    // One cold block for each kind of failure asked for so far.
+    func emit_traps(self: ScIrLower)
+    {
+        self->emit_trap(self.bounds_fail_label, ScIrTrap.TRAP_BOUNDS)
+        self->emit_trap(self.slice_fail_label, ScIrTrap.TRAP_SLICE)
+        self->emit_trap(self.str_index_fail_label, ScIrTrap.TRAP_STR_INDEX)
+        self->emit_trap(self.div_zero_label, ScIrTrap.TRAP_DIV_ZERO)
+        self->emit_trap(self.div_ovf_label, ScIrTrap.TRAP_DIV_OVERFLOW)
+    }
+
     // ── Whole program ─────────────────────────────────────────────────────────
 
     // Lays out global data: the first `user_global_count` globals are GC roots; anything after
@@ -1357,6 +1375,7 @@ imp ScIrLower
             next_data_off = next_data_off + gsz
             gi = gi + 1
         }
+        self->dbg_globals()
         if (user_global_count >= self.prog.globals->len())
         {
             self.mod.user_data_end = next_data_off
@@ -1481,6 +1500,8 @@ imp ScIrLower
     {
         self.fn = ScIrFunc->new(name, is_global)
         self.locals->clear()
+        self.dbg_on = false
+        self.dbg_open->clear()
         self.vnorm->clear()
         self.vlocal->clear()
         self.addr_taken = HashMap<string, int>->new()
@@ -1499,11 +1520,7 @@ imp ScIrLower
     func end_function(self: ScIrLower)
     {
         self.fn->emit(ScIrOp.IR_RET, 0 - 1, 0 - 1, 0 - 1, 0, 0, 0)
-        self->emit_trap(self.bounds_fail_label, ScIrTrap.TRAP_BOUNDS)
-        self->emit_trap(self.slice_fail_label, ScIrTrap.TRAP_SLICE)
-        self->emit_trap(self.str_index_fail_label, ScIrTrap.TRAP_STR_INDEX)
-        self->emit_trap(self.div_zero_label, ScIrTrap.TRAP_DIV_ZERO)
-        self->emit_trap(self.div_ovf_label, ScIrTrap.TRAP_DIV_OVERFLOW)
+        self->emit_traps()
         self.mod.funcs->push(self.fn)
     }
 
@@ -1515,6 +1532,7 @@ imp ScIrLower
         self.cur_c2 = 0 - 1
         self.cur_ret_type = self.ty_void
         self->begin_function("__prl_init_globals", false)
+        self->dbg_begin_init_globals()
         self.func_seen->set("__prl_init_globals", 1)
 
         let gi: int = 0
@@ -1522,6 +1540,7 @@ imp ScIrLower
         {
             let gd: ScGlobalDecl = self.prog.globals->get(gi)
             let gv: ScIrGlobal = self.globals->get(gi)
+            self->dbg_mark(ScIrDbg.DBG_LINE, self.prog.global_lines->get(gi), self.prog.global_files->get(gi))
             if (gd.type_idx >= 0)
             {
                 self->check_kind_compatible(gv.type_idx, gd.init_expr, "global initializer")
@@ -1645,6 +1664,7 @@ imp ScIrLower
         }
         self.func_seen->set(emit_name, 1)
         self->begin_function(emit_name, true)
+        self->dbg_begin(fn, emit_name)
         self->analyze_addr_taken(fn.body_stmt)
 
         // 1. Read every incoming argument slot before anything can clobber an argument register
@@ -1708,19 +1728,19 @@ imp ScIrLower
                 let sz: int = self->type_byte_size(tid)
                 let obj: int = self.fn->new_frame_object(sz)
                 self->copy_bytes(self->addr_frame(obj, 0), pa, sz)
-                self.locals->push(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj })
+                self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, tid, true)
             }
             else if (self->is_slice_type(tid))
             {
-                if (self.addr_taken->contains(p.name))
+                if (self->in_memory(p.name))
                 {
                     let obj: int = self.fn->new_frame_object(self.tgt.ptr_size * 2)
                     self->store_slice(self->addr_frame(obj, 0), ScIrPair { a: pa, b: in_b->get(pi) })
-                    self.locals->push(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj })
+                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, tid, true)
                 }
                 else
                 {
-                    self.locals->push(ScIrLocal { name: p.name, type_idx: tid, vreg: pa, vreg2: in_b->get(pi), slot: 0 - 1 })
+                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: pa, vreg2: in_b->get(pi), slot: 0 - 1 }, tid, true)
                 }
             }
             else
@@ -1730,20 +1750,21 @@ imp ScIrLower
                 {
                     self.fn->emit(ScIrOp.IR_EXT, pa, pa, 0 - 1, 0, ScIrExt.EXT_SX32, 0)
                 }
-                if (self.addr_taken->contains(p.name))
+                if (self->in_memory(p.name))
                 {
                     let obj: int = self.fn->new_frame_object(8)
                     self->store_typed(self->addr_frame(obj, 0), pa, tid)
-                    self.locals->push(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj })
+                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, tid, true)
                 }
                 else
                 {
-                    self.locals->push(ScIrLocal { name: p.name, type_idx: tid, vreg: pa, vreg2: 0 - 1, slot: 0 - 1 })
+                    self->push_local(ScIrLocal { name: p.name, type_idx: tid, vreg: pa, vreg2: 0 - 1, slot: 0 - 1 }, tid, true)
                 }
             }
             pi = pi + 1
         }
 
+        self->dbg_mark(ScIrDbg.DBG_BODY, 0, 0)
         if (fn.body_stmt >= 0)
         {
             self->lower_stmt(fn.body_stmt)
@@ -1757,6 +1778,14 @@ imp ScIrLower
     {
         let st: ScStmtNode = self.prog.stmts->get(stmt_idx)
 
+        // A loop's condition is its first code and runs again on every pass, so the statement
+        // starts after the label the loop comes back to; every arm of an `if` chain has its own
+        // start. Both are marked where they are lowered.
+        if (st.kind != ScStmtKind.ST_BLOCK && st.kind != ScStmtKind.ST_IF && st.kind != ScStmtKind.ST_WHILE)
+        {
+            self->dbg_line(stmt_idx)
+        }
+
         if (st.kind == ScStmtKind.ST_BLOCK)
         {
             let items: List<int> = self.prog->get_stmt_list(st.list_idx)
@@ -1767,7 +1796,7 @@ imp ScIrLower
                 self->lower_stmt(items->get(i))
                 i = i + 1
             }
-            while (self.locals->len() > saved) { self.locals->pop() }
+            self->pop_locals(saved)
             return
         }
 
@@ -1802,6 +1831,7 @@ imp ScIrLower
                     self->lower_stmt(cur_idx)
                     break
                 }
+                self->dbg_line(cur_idx)
                 let next_lbl: int = end_lbl
                 if (cur_st.body2 >= 0)
                 {
@@ -1829,6 +1859,7 @@ imp ScIrLower
             self.break_label = exit_lbl
             self.continue_label = cond_lbl
             self->e_label(cond_lbl)
+            self->dbg_line(stmt_idx)
             self->lower_cond_false(st.expr1, exit_lbl)
             self->lower_stmt(st.body1)
             self->e_jmp(cond_lbl)
@@ -1840,7 +1871,7 @@ imp ScIrLower
 
         if (st.kind == ScStmtKind.ST_FOR)
         {
-            self->lower_for(st)
+            self->lower_for(st, self.prog.stmt_lines->get(stmt_idx))
             return
         }
 
@@ -1915,10 +1946,10 @@ imp ScIrLower
         self.fn->emit(ScIrOp.IR_RET, 0 - 1, v, 0 - 1, 0, 0, 0)
     }
 
-    func lower_for(self: ScIrLower, st: ScStmtNode)
+    func lower_for(self: ScIrLower, st: ScStmtNode, line: int)
     {
         let saved: int = self.locals->len()
-        let in_mem: bool = self.addr_taken->contains(st.text)
+        let in_mem: bool = self->in_memory(st.text)
         let i_var: int = 0 - 1
         let i_slot: int = 0 - 1
         let start: int = self->coerce(self->lower_expr(st.expr1), self.ty_int)
@@ -1935,7 +1966,7 @@ imp ScIrLower
         // The bound is evaluated once, before the first iteration
         let end_v: int = self->new_raw_var()
         self->assign_var(end_v, self->lower_expr(st.expr2))
-        self.locals->push(ScIrLocal { name: st.text, type_idx: self.ty_int, vreg: i_var, vreg2: 0 - 1, slot: i_slot })
+        self->push_local(ScIrLocal { name: st.text, type_idx: self.ty_int, vreg: i_var, vreg2: 0 - 1, slot: i_slot }, self.ty_int, false)
 
         let loop_lbl: int = self.fn->new_label()
         let step_lbl: int = self.fn->new_label()
@@ -1957,6 +1988,7 @@ imp ScIrLower
         }
         self->lower_stmt(st.body1)
         self->e_label(step_lbl)
+        self->dbg_mark(ScIrDbg.DBG_CONT, line, self.dbg_fn.file)
         if (in_mem)
         {
             let cur: int = self->load_typed(self->addr_frame(i_slot, 0), self.ty_int)
@@ -1971,7 +2003,7 @@ imp ScIrLower
         self->e_label(exit_lbl)
         self.break_label = prev_b
         self.continue_label = prev_c
-        while (self.locals->len() > saved) { self.locals->pop() }
+        self->pop_locals(saved)
     }
 
     func lower_let(self: ScIrLower, st: ScStmtNode)
@@ -1980,6 +2012,7 @@ imp ScIrLower
         if (tid < 0) { tid = self->infer_expr_type(st.expr1) }
         else { self->check_kind_compatible(tid, st.expr1, "initializer") }
         let tn: ScTypeNode = self.prog.types->get(tid)
+        let dbg_tid: int = self->dbg_declared_type(st.type_idx, st.expr1, tid)
 
         // 1. Fixed-size array [T; N]: a frame object
         if (tn.kind == ScTypeKind.TY_FIXED_ARRAY)
@@ -1992,7 +2025,7 @@ imp ScIrLower
             let total_bytes: int = self->type_byte_size(tid)
             let obj: int = self.fn->new_frame_object(total_bytes)
             self->lower_aggregate_into(st.expr1, self->addr_frame(obj, 0), tid, true)
-            self.locals->push(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj })
+            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, dbg_tid, false)
             return
         }
 
@@ -2000,18 +2033,18 @@ imp ScIrLower
         if (tn.kind == ScTypeKind.TY_SLICE)
         {
             let pair: ScIrPair = self->lower_slice_pair(st.expr1)
-            if (self.addr_taken->contains(st.text))
+            if (self->in_memory(st.text))
             {
                 let obj: int = self.fn->new_frame_object(self.tgt.ptr_size * 2)
                 self->store_slice(self->addr_frame(obj, 0), pair)
-                self.locals->push(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj })
+                self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, dbg_tid, false)
                 return
             }
             let pv: int = self->new_raw_var()
             let lv: int = self->new_raw_var()
             self->e_mov(pv, pair.a)
             self->e_mov(lv, pair.b)
-            self.locals->push(ScIrLocal { name: st.text, type_idx: tid, vreg: pv, vreg2: lv, slot: 0 - 1 })
+            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: pv, vreg2: lv, slot: 0 - 1 }, dbg_tid, false)
             return
         }
 
@@ -2020,22 +2053,22 @@ imp ScIrLower
         {
             let obj: int = self.fn->new_frame_object(self->type_byte_size(tid))
             self->lower_aggregate_into(st.expr1, self->addr_frame(obj, 0), tid, true)
-            self.locals->push(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj })
+            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, dbg_tid, false)
             return
         }
 
         // 4. Scalar, pointer, string, float, func or class reference: one register
         let lsrc_ty: int = self->infer_expr_type(st.expr1)
         let v: int = self->coerce_typed(self->lower_expr(st.expr1), lsrc_ty, tid)
-        if (self.addr_taken->contains(st.text))
+        if (self->in_memory(st.text))
         {
             let obj: int = self.fn->new_frame_object(8)
             self->store_typed(self->addr_frame(obj, 0), v, tid)
-            self.locals->push(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj })
+            self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: 0 - 1, vreg2: 0 - 1, slot: obj }, dbg_tid, false)
             return
         }
         let lvar: int = self->new_var(tid)
         self->assign_var(lvar, v)
-        self.locals->push(ScIrLocal { name: st.text, type_idx: tid, vreg: lvar, vreg2: 0 - 1, slot: 0 - 1 })
+        self->push_local(ScIrLocal { name: st.text, type_idx: tid, vreg: lvar, vreg2: 0 - 1, slot: 0 - 1 }, dbg_tid, false)
     }
 }

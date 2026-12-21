@@ -4,7 +4,7 @@
  * Subcommands:
  *   prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]
  *                  [--format elf|pe|coff|obj|bin] [--abi win64|sysv] [--base <HEX>]
- *                  [--disasm] [--run] [--emit-ir]
+ *                  [--disasm] [--run] [--emit-ir] [--debug]
  *   prolangc build [<package-dir>|<manifest.json>] [the same options]
  *   prolangc deps [<package-dir>|<manifest.json>] [--std <dir>]
  *   prolangc disasm <file.o|file.bin|HEX...> [--base <HEX>] [--validate]
@@ -27,6 +27,7 @@ import "loader.prl"
 import "target.prl"
 import "x64_backend.prl"
 import "pe_writer.prl"
+import "debug_writer.prl"
 import "coff_writer.prl"
 import "elf64_writer.prl"
 
@@ -77,13 +78,16 @@ func cli_print_help()
     print("Usage:")
     print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]")
     print("                 [--format elf|pe|coff|obj|bin] [--abi win64|sysv] [--base <HEX>] [--disasm] [--run]")
-    print("                 [--emit-ir] [--std <dir>]")
+    print("                 [--emit-ir] [--std <dir>] [--debug]")
     print("  prolangc build [<package-dir>|<manifest.json>] [the same options]")
     print("  prolangc deps [<package-dir>|<manifest.json>] [--std <dir>]")
     print("  prolangc disasm <file.exe|file.obj|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
     print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
     print("  prolangc version")
     print("  prolangc help")
+    print("")
+    print("--debug builds an x86-64 .exe for the debugger and writes its metadata to <output>.prldbg;")
+    print("a single .prl file then targets x86_64 unless --target says otherwise.")
     print("")
     print("A package is a directory with a prolang.json naming it, its version, its entry module and")
     print("its dependencies (ProLang packages and native libraries). With no input, build and deps")
@@ -296,6 +300,7 @@ func cli_cmd_build(args: [string])
     let show_disasm: bool = false
     let run_vm: bool = false
     let emit_ir: bool = false
+    let debug: bool = false
 
     let i: int = 1
     while (i < args.len)
@@ -304,6 +309,10 @@ func cli_cmd_build(args: [string])
         if (arg == "--emit-ir")
         {
             emit_ir = true
+        }
+        else if (arg == "--debug")
+        {
+            debug = true
         }
         else if (arg == "-o" && i + 1 < args.len)
         {
@@ -401,10 +410,25 @@ func cli_cmd_build(args: [string])
         assert(false, "prolangc build: missing input .prl file (or a package: a directory with a prolang.json)")
     }
 
+    // Only an x86-64 executable can be debugged, so that is what `--debug` builds by default
+    if (debug && !is_package && !target_explicit) { target_str = "x86_64" }
+
     let target: int = sc_parse_target(target_str)
     if (target != ScTargetArch.TARGET_MIPS_ALLEGREX && target != ScTargetArch.TARGET_X86_64)
     {
         assert(false, "prolangc build: unknown target '" + target_str + "' (expected mips, psp, allegrex, or x86_64)")
+    }
+
+    if (debug)
+    {
+        if (target != ScTargetArch.TARGET_X86_64 || cli_x64_format(format_explicit, format_str, target_str, output_path) != "pe")
+        {
+            assert(false, "prolangc build: --debug supports only x86_64 executables (--target x86_64 --format pe)")
+        }
+        if (output_path == "")
+        {
+            assert(false, "prolangc build: --debug needs an output file (-o <out.exe>)")
+        }
     }
 
     if (!fileExists(input_path))
@@ -439,6 +463,7 @@ func cli_cmd_build(args: [string])
         }
         assert(false, "prolangc build: parsing failed with " + string(prog.errors->len()) + " error(s)")
     }
+    prog.debug = debug
 
     if (target == ScTargetArch.TARGET_X86_64)
     {
@@ -545,6 +570,12 @@ func cli_cmd_build(args: [string])
             {
                 writeFileBytes(output_path, container->as_slice())
                 print("wrote " + string(container->len()) + " bytes (" + kind_label + ") -> " + output_path)
+                if (debug)
+                {
+                    let sidecar: ByteBuffer = sc_dbg_render(prog, x64_out)
+                    writeFileBytes(output_path + ".prldbg", sidecar->as_slice())
+                    print("wrote " + string(sidecar->len()) + " bytes (debug info) -> " + output_path + ".prldbg")
+                }
             }
             if (is_package && with_runtime)
             {

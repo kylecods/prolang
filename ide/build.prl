@@ -33,6 +33,10 @@ import "lsp/service"
 import "project.prl"
 import "solution.prl"
 import "diagnostics.prl"
+import "debug/stack"
+import "debug/engine"
+import "breakpoints.prl"
+import "debug_model.prl"
 
 class IdeDoc
 {
@@ -42,23 +46,34 @@ class IdeDoc
     syntax: EditSyntax;
     scroll_x: int;
     scroll_y: int;
+    seen_revision: int;     // the editor's `revision` the debugger last looked at
 }
 
-// Severity of a status-bar message; picks the icon beside it (`ide_status_icon`).
-enum IdeStatusKind
-{
-    OK = 0,
-    INFO = 1,
-    WARN = 2,
-    ERROR = 3,
-    RUNNING = 4
-}
-
-// A status-bar message and its severity.
+// A status-bar message and its severity, an `IdeStatusKind`.
 class IdeStatus
 {
     kind: int;
     text: string;
+}
+
+// The debugger's side of the IDE (`ide/debug`).
+class IdeDebug
+{
+    session: DbgSession;        // null when nothing is being debugged
+    points: IdeBpStore;
+    status: IdeStatus;          // what the session is doing; null when there is none
+    stale: bool;                // a source file has changed since the program was built
+    showing: bool;              // the panels and markers show a stop
+    stop_state: int;            // the DbgState of that stop
+    live: bool;                 // the program runs, as far as the IDE has seen
+    waiting: bool;              // a step or a pause is under way
+    waiting_since: uint64;
+    had_output: bool;           // the last poll brought output
+    stops: int;                 // stops of this session so far
+    frames: List<DbgFrame>;
+    frame: int;                 // the frame selected in Call Stack
+    first_frame: int;           // the one the program stopped in
+    vars: IdeVarModel;
 }
 
 class IdeApp
@@ -135,6 +150,13 @@ class IdeApp
     welcome_rows: int;
     problem_cursor: int;
     quit_requested: bool;
+
+    // Debugger
+    dbg: IdeDebug;
+    btn_debug: GuiWidget;
+    dbg_group: List<GuiWidget>;     // the toolbar buttons shown while a program is debugged
+    stack_list: GuiWidget;
+    locals_tree: GuiWidget;
 }
 
 // Writes `text` (UTF-8 bytes) to `file_path`. Returns false when the file cannot be written
@@ -299,6 +321,17 @@ func ide_status_icon(kind: int) : int
     return GuiIcon.SUCCESS
 }
 
+// What the status bar shows of a debug session whose state is `st`: with `stale`, also that the
+// source has changed since the program was built.
+func ide_debug_status(st: IdeStatus, stale: bool) : IdeStatus
+{
+    if (!stale)
+    {
+        return st
+    }
+    return IdeStatus { kind: st.kind, text: ide_dbg_stale_text(st.text) }
+}
+
 // Fills an empty note with the idle state: `Running <project>` while a program runs, otherwise
 // `Ready` (OK when there are no errors, INFO when errors are still listed). A non-empty note keeps
 // the kind its caller gave it.
@@ -393,6 +426,10 @@ func ide_show_status(app: IdeApp, st: IdeStatus)
 func ide_set_status(app: IdeApp, kind: int, note: string)
 {
     let st: IdeStatus = ide_status_resolve(kind, note, ide_is_running(app), ide_count_severity(app.diagnostics, "error"), app.project.name)
+    if (note.length() == 0 && app.dbg.status != null)
+    {
+        st = ide_debug_status(app.dbg.status, app.dbg.stale)
+    }
     let text: string = st.text
     let icon: int = ide_status_icon(st.kind)
     if (app.status_icon.icon != icon)
@@ -480,17 +517,48 @@ func ide_refresh_welcome(app: IdeApp)
     app.form->set_visible(app.code_view, !show)
 }
 
+// Whether a program started without the debugger runs.
 func ide_is_running(app: IdeApp) : bool
 {
     return app.running_proc != null && app.running_proc->is_running()
 }
 
-// Run is available for runnable packages while nothing runs; Stop only while something runs.
-func ide_update_run_buttons(app: IdeApp)
+// Whether a program is being debugged.
+func ide_is_debugging(app: IdeApp) : bool
 {
-    let running: bool = ide_is_running(app)
-    app.form->set_enabled(app.btn_run, app.project.kind != IdePackageKind.LIBRARY && !running)
-    app.form->set_enabled(app.btn_stop, running)
+    return app.dbg.session != null
+}
+
+// Shows what the debugger has to say about the file in the editor: the breakpoint column of a
+// `.prl` file on disk, and the line the program is stopped at or called from.
+func ide_refresh_exec_marker(app: IdeApp)
+{
+    let code: GuiWidget = app.code_view
+    let marks: bool = false
+    let line: int = 0 - 1
+    if (app.active_doc >= 0 && app.active_doc < app.docs->len())
+    {
+        let doc: IdeDoc = app.docs->get(app.active_doc)
+        marks = ide_doc_can_break(doc)
+        if (app.dbg.showing && app.dbg.frame < app.dbg.frames->len())
+        {
+            let f: DbgFrame = app.dbg.frames->get(app.dbg.frame)
+            if (f.line > 0 && ide_paths_match(f.file, doc.path))
+            {
+                line = app.dbg.points->file(doc.path)->shown_line(f.line - 1)
+                code.exec_kind = ide_dbg_exec_kind(app.dbg.stop_state, app.dbg.frame == app.dbg.first_frame)
+            }
+        }
+    }
+    code.gutter_marks = marks
+    code.exec_line = line
+    app.form->invalidate()
+}
+
+// Whether lines of `doc` can have breakpoints: it is a `.prl` file on disk.
+func ide_doc_can_break(doc: IdeDoc) : bool
+{
+    return doc.path.length() > 0 && path_has_extension(doc.path, ".prl")
 }
 
 // The most Output lines kept while a program runs; older lines are dropped first.
@@ -532,6 +600,8 @@ func ide_output_trim(app: IdeApp, max_lines: int)
 func ide_output_at_end(app: IdeApp) : bool
 {
     let lb: GuiWidget = app.output_list
+    // Behind another tab it has no height: it goes to the end once it is shown again
+    if (!lb.visible) { return true }
     return lb.scroll_y + app.form->theme().row_height >= gui_listbox_max_scroll(lb, app.form->theme())
 }
 
@@ -810,6 +880,7 @@ func ide_switch_tab(app: IdeApp, index: int)
         app.code_view.scroll_x = 0
         app.code_view.scroll_y = 0
         app.code_view.diag_lines->clear()
+        ide_refresh_exec_marker(app)
         app.outline_syms->clear()
         app.outline_list.items->clear()
         app.outline_list.item_icons->clear()
@@ -831,10 +902,14 @@ func ide_switch_tab(app: IdeApp, index: int)
     app.code_view.scroll_x = doc.scroll_x
     app.code_view.scroll_y = doc.scroll_y
     ide_refresh_diag_markers(app)
+    ide_refresh_exec_marker(app)
     ide_refresh_welcome(app)
     ide_update_title(app)
     ide_sync_lsp_active(app)
-    ide_set_status(app, IdeStatusKind.INFO, doc.name)
+    // While a program is debugged, the status bar keeps saying what it is doing
+    let note: string = doc.name
+    if (ide_is_debugging(app)) { note = "" }
+    ide_set_status(app, IdeStatusKind.INFO, note)
     app.form->invalidate()
 }
 
@@ -860,7 +935,15 @@ func ide_open_buffer(app: IdeApp, file_path: string, display_name: string, text:
         editor: EditEditor->create(text, false),
         syntax: EditSyntax->new(),
         scroll_x: 0,
-        scroll_y: 0
+        scroll_y: 0,
+        seen_revision: 0
+    }
+    if (ide_doc_can_break(doc))
+    {
+        let points: IdeBpFile = app.dbg.points->file(file_path)
+        points->attach(doc.editor)
+        if (ide_is_debugging(app) && !points.has_built) { points->set_built(text) }
+        points->set_shown(text)
     }
     let idx: int = app.docs->len()
     app.docs->push(doc)
@@ -891,6 +974,23 @@ func ide_open_file(app: IdeApp, file_path: string) : bool
     return true
 }
 
+// `doc` is about to be closed, with any unsaved changes: its breakpoints stay with the lines the
+// file on disk has.
+func ide_doc_keep_marks(app: IdeApp, doc: IdeDoc)
+{
+    if (!ide_doc_can_break(doc))
+    {
+        return
+    }
+    let text: string = doc.editor.buf->to_text()
+    let disk: string = text
+    if (doc.editor.hist->is_modified() && os_fs_exists(doc.path))
+    {
+        disk = readFile(doc.path)
+    }
+    app.dbg.points->file(doc.path)->close_text(text, disk)
+}
+
 func ide_close_tab(app: IdeApp, index: int)
 {
     let n: int = app.docs->len()
@@ -898,6 +998,7 @@ func ide_close_tab(app: IdeApp, index: int)
     {
         return
     }
+    ide_doc_keep_marks(app, app.docs->get(index))
     let closed_path: string = app.docs->get(index).path
     if (closed_path.length() > 0 && app.ws != null)
     {
@@ -1010,11 +1111,20 @@ func ide_select_side_tab(app: IdeApp, idx: int)
 
 func ide_select_bottom_tab(app: IdeApp, idx: int)
 {
+    let to_end: bool = idx == 0 && !app.output_list.visible
     app.bottom_tabs.selected_index = idx
     app.form->set_visible(app.output_list, idx == 0)
     app.form->set_visible(app.problems_list, idx == 1)
     app.form->set_visible(app.refs_list, idx == 2)
+    app.form->set_visible(app.stack_list, idx == 3)
+    app.form->set_visible(app.locals_tree, idx == 4)
     app.form->invalidate_layout()
+    if (to_end)
+    {
+        // Lines may have come while it was hidden, when it could not be scrolled
+        app.form->run_layout()
+        app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
+    }
 }
 
 func ide_append_output_lines(list: GuiWidget, text: string)
@@ -1045,7 +1155,21 @@ func ide_append_output_lines(list: GuiWidget, text: string)
     }
 }
 
+// Where the debug build of the program built to `output_path` goes, so that neither build
+// replaces the other.
+func ide_debug_output_path(output_path: string) : string
+{
+    return path_join(path_join(path_dir_of(output_path), "debug"), path_file_name(output_path))
+}
+
 func ide_do_build(app: IdeApp) : bool
+{
+    return ide_build_to(app, app.project.output_path, false)
+}
+
+// Saves modified files and builds the active project into `output_path`, with `debug` for the
+// debugger. Problems go to the Problems list. Returns true when the build succeeded.
+func ide_build_to(app: IdeApp, output_path: string, debug: bool) : bool
 {
     if (ide_is_running(app) && app.project.kind != IdePackageKind.LIBRARY)
     {
@@ -1085,11 +1209,11 @@ func ide_do_build(app: IdeApp) : bool
 
     if (app.project.kind == IdePackageKind.EXECUTABLE)
     {
-        ide_ensure_dir_chain(path_dir_of(app.project.output_path))
+        ide_ensure_dir_chain(path_dir_of(output_path))
         args->push("build")
         args->push(app.project.root_dir)
         args->push("-o")
-        args->push(app.project.output_path)
+        args->push(output_path)
     }
     elif (app.project.kind == IdePackageKind.LIBRARY)
     {
@@ -1106,7 +1230,7 @@ func ide_do_build(app: IdeApp) : bool
             ide_set_status(app, IdeStatusKind.ERROR, "Build failed: no file")
             return false
         }
-        ide_ensure_dir_chain(path_dir_of(app.project.output_path))
+        ide_ensure_dir_chain(path_dir_of(output_path))
         args->push("build")
         args->push(default_file)
         args->push("--target")
@@ -1118,9 +1242,13 @@ func ide_do_build(app: IdeApp) : bool
             args->push(std_dir)
         }
         args->push("-o")
-        args->push(app.project.output_path)
+        args->push(output_path)
     }
 
+    if (debug)
+    {
+        args->push("--debug")
+    }
     app.output_list.items->push("$ " + os_proc_build_cmdline(comp, args))
     let res: OsProcessResult = os_proc_run(comp, args, app.project.root_dir)
     if (!res.ok)
@@ -1202,9 +1330,31 @@ func ide_do_run(app: IdeApp)
         app.running_proc = proc
         ide_show_status(app, ide_running_status(path_file_name(app.project.output_path)))
     }
-    ide_update_run_buttons(app)
     ide_select_bottom_tab(app, 0)
     if (app.output_list.items->len() > 0)
+    {
+        app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
+    }
+    app.form->invalidate()
+}
+
+// Adds `lines` to Output.
+func ide_output_push(app: IdeApp, lines: List<string>)
+{
+    let i: int = 0
+    while (i < lines->len())
+    {
+        app.output_list.items->push(lines->get(i))
+        i = i + 1
+    }
+}
+
+// After lines were added to Output: drops the oldest beyond the limit and, with `follow`, scrolls
+// to the end.
+func ide_output_settle(app: IdeApp, follow: bool)
+{
+    ide_output_trim(app, ide_output_max_lines())
+    if (follow && app.output_list.items->len() > 0)
     {
         app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
     }
@@ -1223,36 +1373,20 @@ func ide_poll_running(app: IdeApp) : bool
     let out_lines: List<string> = List<string>->new()
     let err_lines: List<string> = List<string>->new()
     let still: bool = app.running_proc->poll(out_lines, err_lines)
-    let i: int = 0
-    while (i < out_lines->len())
-    {
-        app.output_list.items->push(out_lines->get(i))
-        i = i + 1
-    }
-    i = 0
-    while (i < err_lines->len())
-    {
-        app.output_list.items->push(err_lines->get(i))
-        i = i + 1
-    }
+    ide_output_push(app, out_lines)
+    ide_output_push(app, err_lines)
     let changed: bool = out_lines->len() > 0 || err_lines->len() > 0
     if (!still)
     {
         let code: int = app.running_proc.exit_code
         app.output_list.items->push("exit code: " + string(code))
         app.running_proc = null
-        ide_update_run_buttons(app)
         ide_show_status(app, ide_run_finished_status(code))
         changed = true
     }
     if (changed)
     {
-        ide_output_trim(app, ide_output_max_lines())
-        if (follow && app.output_list.items->len() > 0)
-        {
-            app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
-        }
-        app.form->invalidate()
+        ide_output_settle(app, follow)
     }
     return still
 }
@@ -1274,7 +1408,6 @@ func ide_do_stop(app: IdeApp)
         ide_output_trim(app, ide_output_max_lines())
         ide_set_status(app, IdeStatusKind.INFO, "Process stopped")
     }
-    ide_update_run_buttons(app)
     ide_select_bottom_tab(app, 0)
     if (app.output_list.items->len() > 0)
     {

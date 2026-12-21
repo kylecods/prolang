@@ -25,6 +25,7 @@ import "gfx/window"
 import "os/win32"
 import "edit/editor"
 import "edit/syntax"
+import "debugger.prl"
 
 func test_ide_write_file(file_path: string, text: string)
 {
@@ -443,6 +444,12 @@ func ide_test_state() : IdeCmdState
         doc_is_prl: true,
         is_library: false,
         running: false,
+        debugging: false,
+        debug_running: false,
+        debug_stopped: false,
+        debug_can_step: false,
+        can_break: false,
+        has_breakpoints: false,
         problem_count: 0,
         multi_project: false,
         can_undo: false,
@@ -498,7 +505,7 @@ func test_ide_commands()
     // Menus: exact titles, items, shortcuts and order.
     let bar: GuiMenuBar = GuiMenuBar->new()
     ide_build_menus(bar, table)
-    t_eq_int("menu count", bar->menu_count(), 6)
+    t_eq_int("menu count", bar->menu_count(), 7)
     let titles: string = ""
     let k: int = 0
     while (k < bar->menu_count())
@@ -506,13 +513,14 @@ func test_ide_commands()
         titles = titles + bar->menu_at(k).title + ";"
         k = k + 1
     }
-    t_eq_str("menu titles", titles, "File;Edit;View;Go;Build;Help;")
+    t_eq_str("menu titles", titles, "File;Edit;View;Go;Build;Debug;Help;")
     t_eq_str("File menu", ide_test_menu_text(bar, bar->menu_at(0)), "New Solution...[Ctrl+N]|Open...[Ctrl+O]|-|Save[Ctrl+S]|Save All[Ctrl+Shift+S]|-|Close Tab[Ctrl+W]|-|Exit[Alt+F4]")
     t_eq_str("Edit menu", ide_test_menu_text(bar, bar->menu_at(1)), "Undo[Ctrl+Z]|Redo[Ctrl+Y]|-|Cut[Ctrl+X]|Copy[Ctrl+C]|Paste[Ctrl+V]|Select All[Ctrl+A]|-|Find[Ctrl+F]|Find Next[F3]|-|Format Document[Shift+Alt+F]")
     t_eq_str("View menu", ide_test_menu_text(bar, bar->menu_at(2)), "Explorer[Ctrl+Shift+E]|Outline|-|Output[Ctrl+Shift+U]|Problems[Ctrl+Shift+M]|References|-|Toggle Sidebar[Ctrl+Alt+B]|Toggle Bottom Panel[Ctrl+J]|-|>Theme")
     t_eq_str("Go menu", ide_test_menu_text(bar, bar->menu_at(3)), "Go to Definition[F12]|Find References[Shift+F12]|-|Next Problem[F8]|Previous Problem[Shift+F8]")
-    t_eq_str("Build menu", ide_test_menu_text(bar, bar->menu_at(4)), "Build[Ctrl+B]|Run[F5]|Stop[Shift+F5]|-|Next Project")
-    t_eq_str("Help menu", ide_test_menu_text(bar, bar->menu_at(5)), "Keyboard Shortcuts[F1]|-|About ProLang IDE")
+    t_eq_str("Build menu", ide_test_menu_text(bar, bar->menu_at(4)), "Build[Ctrl+B]|-|Next Project")
+    t_eq_str("Debug menu", ide_test_menu_text(bar, bar->menu_at(5)), "Start Debugging[F5]|Run Without Debugging[Ctrl+F5]|Stop[Shift+F5]|Pause[F6]|-|Step Over[F10]|Step Into[F11]|Step Out[Shift+F11]|-|Toggle Breakpoint[F9]|Remove All Breakpoints")
+    t_eq_str("Help menu", ide_test_menu_text(bar, bar->menu_at(6)), "Keyboard Shortcuts[F1]|-|About ProLang IDE")
     let view: GuiMenu = bar->menu_at(2)
     let theme_sub: GuiMenu = bar.menus->get(view.items->get(view.items->len() - 1).submenu)
     t_eq_str("Theme submenu", ide_test_menu_text(bar, theme_sub), "Catppuccin Mocha|Light|Nord|Monokai|Gruvbox|Tokyo Night")
@@ -546,19 +554,28 @@ func test_ide_commands()
     t_eq_int("Ctrl+Alt+B", ide_cmd_for_key(table, 'B', gfx_MOD_CTRL | gfx_MOD_ALT), IdeCmd.TOGGLE_SIDEBAR)
     t_eq_int("Ctrl+B", ide_cmd_for_key(table, 'B', gfx_MOD_CTRL), IdeCmd.BUILD)
     t_eq_int("F7", ide_cmd_for_key(table, win32_VK_F7, 0), IdeCmd.BUILD)
-    t_eq_int("F5", ide_cmd_for_key(table, win32_VK_F5, 0), IdeCmd.RUN)
+    t_eq_int("F5", ide_cmd_for_key(table, win32_VK_F5, 0), IdeCmd.DEBUG)
+    t_eq_int("Ctrl+F5", ide_cmd_for_key(table, win32_VK_F5, gfx_MOD_CTRL), IdeCmd.RUN)
     t_eq_int("Shift+F5", ide_cmd_for_key(table, win32_VK_F5, gfx_MOD_SHIFT), IdeCmd.STOP)
+    t_eq_int("F6", ide_cmd_for_key(table, win32_VK_F6, 0), IdeCmd.PAUSE)
+    t_eq_int("F9", ide_cmd_for_key(table, win32_VK_F9, 0), IdeCmd.TOGGLE_BREAKPOINT)
+    t_eq_int("F10", ide_cmd_for_key(table, win32_VK_F10, 0), IdeCmd.STEP_OVER)
+    t_eq_int("F11", ide_cmd_for_key(table, win32_VK_F11, 0), IdeCmd.STEP_INTO)
+    t_eq_int("Shift+F11", ide_cmd_for_key(table, win32_VK_F11, gfx_MOD_SHIFT), IdeCmd.STEP_OUT)
     t_eq_int("Ctrl+J", ide_cmd_for_key(table, 'J', gfx_MOD_CTRL), IdeCmd.TOGGLE_PANEL)
     t_eq_int("Esc", ide_cmd_for_key(table, win32_VK_ESCAPE, 0), IdeCmd.ESCAPE)
     t_eq_int("unbound key", ide_cmd_for_key(table, 'Q', gfx_MOD_CTRL), 0)
     t_eq_int("no key", ide_cmd_for_key(table, 0, 0), 0)
 
     // Tooltips: label without mnemonic and ellipsis, plus the shortcut.
-    t_eq_str("tooltip Open", ide_cmd_tooltip(table, IdeCmd.OPEN), "Open (Ctrl+O)")
-    t_eq_str("tooltip New Solution", ide_cmd_tooltip(table, IdeCmd.NEW_SOLUTION), "New Solution (Ctrl+N)")
-    t_eq_str("tooltip Save All", ide_cmd_tooltip(table, IdeCmd.SAVE_ALL), "Save All (Ctrl+Shift+S)")
-    t_eq_str("tooltip Next Project", ide_cmd_tooltip(table, IdeCmd.NEXT_PROJECT), "Next Project")
-    t_eq_str("tooltip unknown", ide_cmd_tooltip(table, 999), "")
+    t_eq_str("tooltip Open", ide_cmd_tooltip(table, IdeCmd.OPEN, false), "Open (Ctrl+O)")
+    t_eq_str("tooltip New Solution", ide_cmd_tooltip(table, IdeCmd.NEW_SOLUTION, false), "New Solution (Ctrl+N)")
+    t_eq_str("tooltip Save All", ide_cmd_tooltip(table, IdeCmd.SAVE_ALL, true), "Save All (Ctrl+Shift+S)")
+    t_eq_str("tooltip Next Project", ide_cmd_tooltip(table, IdeCmd.NEXT_PROJECT, false), "Next Project")
+    t_eq_str("tooltip unknown", ide_cmd_tooltip(table, 999, false), "")
+    t_eq_str("tooltip Start Debugging", ide_cmd_tooltip(table, IdeCmd.DEBUG, false), "Start Debugging (F5)")
+    t_eq_str("tooltip Continue", ide_cmd_tooltip(table, IdeCmd.DEBUG, true), "Continue (F5)")
+    t_eq_str("tooltip Run", ide_cmd_tooltip(table, IdeCmd.RUN, false), "Run Without Debugging (Ctrl+F5)")
 
     // Enable rules.
     let st: IdeCmdState = ide_test_state()
@@ -605,13 +622,23 @@ func test_ide_commands()
     t_true("running changes items", ide_menus_apply_state(bar, table, st2))
     t_true("Stop item enabled while running", bar->find_item(IdeCmd.STOP).enabled)
     t_false("Run item disabled while running", bar->find_item(IdeCmd.RUN).enabled)
+    st2.running = false
+    st2.debugging = true
+    t_true("debugging changes items", ide_menus_apply_state(bar, table, st2))
+    t_eq_str("F5 continues", bar->find_item(IdeCmd.DEBUG).label, "Continue")
+    t_false("same debugging state changes nothing", ide_menus_apply_state(bar, table, st2))
+    st2.debugging = false
+    t_true("ending the session changes items", ide_menus_apply_state(bar, table, st2))
+    t_eq_str("F5 starts again", bar->find_item(IdeCmd.DEBUG).label, "Start Debugging")
 
     // Keyboard Shortcuts view lists every bound command.
     let help: string = ide_shortcuts_text(table)
     let head: string = "ProLang IDE keyboard shortcuts\n\nCtrl+N            New Solution...\nCtrl+O            Open...\nCtrl+S            Save\nCtrl+Shift+S      Save All\n"
     t_eq_str("shortcuts first rows", help.substring(0, head.length()), head)
-    let tail: string = "Ctrl+B, F7        Build\nF5                Run\nShift+F5          Stop\n"
-    t_true("shortcuts list Build with F7", help.indexOf(tail) > 0)
+    let keys: string = "Ctrl+B, F7        Build\nF5                Start Debugging / Continue\nCtrl+F5           Run Without Debugging\nShift+F5          Stop\nF6                Pause\nF10               Step Over\nF11               Step Into\nShift+F11         Step Out\nF9                Toggle Breakpoint\n"
+    t_true("shortcuts list the build and debug keys", help.indexOf(keys) > 0)
+    let last: string = "\n\nAlt               Focus the menu bar (Alt+letter opens a menu)\nCtrl+Click        Go to Definition\nGutter click      Toggle Breakpoint\n"
+    t_eq_str("shortcuts last rows", help.substring(help.length() - last.length(), help.length()), last)
 }
 
 func test_ide_status()
@@ -770,6 +797,35 @@ func main(args: [string])
     t_begin_module()
     test_ide_welcome()
     t_end_module("ide/welcome")
+
+    t_begin_module()
+    test_ide_line_map()
+    t_end_module("ide/line-map")
+
+    t_begin_module()
+    test_ide_breakpoint_store()
+    test_ide_breakpoint_session(repo, compiler)
+    t_end_module("ide/breakpoints")
+
+    t_begin_module()
+    test_ide_debug_commands()
+    t_end_module("ide/debug-commands")
+
+    t_begin_module()
+    test_ide_debug_status()
+    t_end_module("ide/debug-status")
+
+    t_begin_module()
+    test_ide_call_stack()
+    t_end_module("ide/call-stack")
+
+    t_begin_module()
+    test_ide_locals()
+    t_end_module("ide/locals")
+
+    t_begin_module()
+    test_ide_debug_hover()
+    t_end_module("ide/debug-hover")
 
     t_report()
 }

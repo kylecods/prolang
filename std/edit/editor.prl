@@ -11,6 +11,7 @@ import "text/builder"
 import "text/utf8"
 import "edit/buffer"
 import "edit/history"
+import "edit/marks"
 
 func edit_strip_newlines(text: string) : string
 {
@@ -90,6 +91,8 @@ class EditEditor
     pref_cells: int;
     single_line: bool;
     read_only: bool;
+    marks: List<EditMark>;      // marked lines; they follow edits (see `edit/marks`)
+    revision: int;              // goes up whenever the text changes
 }
 
 imp EditEditor
@@ -108,7 +111,9 @@ imp EditEditor
             anchor: edit_pos(0, 0),
             pref_cells: 0,
             single_line: single_line,
-            read_only: false
+            read_only: false,
+            marks: List<EditMark>->new(),
+            revision: 0
         }
     }
 
@@ -121,6 +126,8 @@ imp EditEditor
         }
         self.buf = EditBuffer->from_text(clean_text)
         self.hist->clear()
+        self.marks->clear()
+        self.revision = self.revision + 1
         self.caret = edit_pos(0, 0)
         self.anchor = edit_pos(0, 0)
         self.pref_cells = 0
@@ -175,6 +182,23 @@ imp EditEditor
         self.hist->break_coalesce()
     }
 
+    // Moves the marks after the text `removed` at `start` has become `added`, ending at `end_pos`.
+    // Returns where the marks on the lines it touched were.
+    func adjust_marks(self: EditEditor, start: EditPos, end_pos: EditPos, removed: string, added: string) : List<EditMarkPlace>
+    {
+        let first: string = self.buf->line(start.line)
+        let last: string = self.buf->line(end_pos.line)
+        return edit_marks_adjust(self.marks, start.line, first.substring(0, start.col), removed, added, last.substring(end_pos.col, last.length()))
+    }
+
+    // After an undo or redo of `entry`: puts the marks it touched back where they had been.
+    func restore_marks(self: EditEditor, entry: EditUndoEntry, end_pos: EditPos, removed: string, added: string)
+    {
+        let back: List<EditMarkPlace> = entry.mark_places
+        entry.mark_places = self->adjust_marks(entry.start, end_pos, removed, added)
+        edit_marks_restore(self.marks, back)
+    }
+
     func apply_edit(self: EditEditor, op_kind: int, start: EditPos, end_pos: EditPos, insert_str: string, can_coalesce: bool) : bool
     {
         if (self.read_only)
@@ -217,8 +241,10 @@ imp EditEditor
             anchor_before: anchor_before,
             caret_after: self.caret,
             anchor_after: self.anchor,
-            can_coalesce: can_coalesce
+            can_coalesce: can_coalesce,
+            mark_places: self->adjust_marks(a, end_after, deleted, insert_str)
         })
+        self.revision = self.revision + 1
         return true
     }
 
@@ -863,6 +889,8 @@ imp EditEditor
         {
             self.buf->insert(entry.start, entry.deleted_text)
         }
+        self->restore_marks(entry, entry.end_before, entry.inserted_text, entry.deleted_text)
+        self.revision = self.revision + 1
         self.caret = self.buf->clamp(entry.caret_before)
         self.anchor = self.buf->clamp(entry.anchor_before)
         self->update_pref_cells()
@@ -884,6 +912,8 @@ imp EditEditor
         {
             self.buf->insert(entry.start, entry.inserted_text)
         }
+        self->restore_marks(entry, entry.end_after, entry.deleted_text, entry.inserted_text)
+        self.revision = self.revision + 1
         self.caret = self.buf->clamp(entry.caret_after)
         self.anchor = self.buf->clamp(entry.anchor_after)
         self->update_pref_cells()

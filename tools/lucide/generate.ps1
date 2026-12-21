@@ -70,7 +70,7 @@ $names = $entries | Where-Object { $_.Name -ne '-' } | ForEach-Object { $_.Name 
 
 if ($Fetch)
 {
-    $headers = @{ 'User-Agent' = 'prolang-lucide-generator' }
+    $headers = @{ 'User-Agent' = 'icon-geometry-generator' }
     $base = "https://raw.githubusercontent.com/lucide-icons/lucide/$version"
     New-Item -ItemType Directory -Force $svgDir | Out-Null
     foreach ($n in $names)

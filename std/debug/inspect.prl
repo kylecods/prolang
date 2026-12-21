@@ -1,0 +1,375 @@
+/*
+ * Values of a stopped program (`debug/inspect`)
+ *
+ * Native x86-64 only. Turns a variable's type and address into text, and expands structures one
+ * level at a time, so a cyclic object graph is only ever followed as far as somebody asks. Every
+ * read is checked; memory that cannot be read gives an `<unreadable 0x...>` value.
+ */
+
+import "collections/list"
+import "text/builder"
+import "os/win32"
+import "debug/info"
+import "debug/target"
+import "debug/stack"
+
+class DbgValue
+{
+    name: string;
+    type_name: string;
+    text: string;
+    type_id: int;
+    addr: uint64;           // where the value is
+    readable: bool;
+    child_count: int;       // fields, elements, or 1 for the target of a pointer
+}
+
+// The most characters of a string a value shows.
+func dbg_max_string() : int
+{
+    return 200
+}
+
+// The most children one request returns.
+func dbg_max_children() : int
+{
+    return 256
+}
+
+func dbg_hex(value: uint64) : string
+{
+    if (value == 0) { return "0x0" }
+    let digits: string = "0123456789abcdef"
+    let res: string = ""
+    let v: uint64 = value
+    while (v != 0)
+    {
+        let d: int = (v & 15) as int
+        res = digits.substring(d, d + 1) + res
+        v = v >> 4
+    }
+    return "0x" + res
+}
+
+// `addr + disp` for a signed displacement.
+func dbg_offset(addr: uint64, disp: int) : uint64
+{
+    if (disp < 0) { return addr - ((0 - disp) as uint64) }
+    return addr + (disp as uint64)
+}
+
+// Appends one byte of text the way source spells it between `quote` characters.
+func dbg_append_escaped(sb: StringBuilder, ch: int, quote: int)
+{
+    let hex: string = "0123456789abcdef"
+    if (ch == quote || ch == 92)
+    {
+        sb->append_char(92 as char)
+        sb->append_char(ch as char)
+    }
+    else if (ch == 10) { sb->append("\\n") }
+    else if (ch == 13) { sb->append("\\r") }
+    else if (ch == 9) { sb->append("\\t") }
+    else if (ch == 0) { sb->append("\\0") }
+    else if (ch < 32 || ch == 127)
+    {
+        sb->append("\\x")
+        sb->append(hex.substring(ch >> 4, (ch >> 4) + 1))
+        sb->append(hex.substring(ch & 15, (ch & 15) + 1))
+    }
+    else { sb->append_char(ch as char) }
+}
+
+class DbgInspector
+{
+    target: DbgTarget;
+    buf: mut [uint8];
+}
+
+func dbg_inspector_new(target: DbgTarget) : DbgInspector
+{
+    return DbgInspector { target: target, buf: slice_alloc<uint8>(dbg_max_string() + 16) }
+}
+
+imp DbgInspector
+{
+    func unreadable(self: DbgInspector, v: DbgValue, addr: uint64)
+    {
+        v.text = "<unreadable " + dbg_hex(addr) + ">"
+        v.readable = false
+        v.child_count = 0
+    }
+
+    // The integer of `size` bytes in `buf`, sign-extended when `is_signed`.
+    func load_int(self: DbgInspector, size: int, is_signed: bool) : int64
+    {
+        if (size == 1)
+        {
+            let b: int = self.buf[0] as int
+            if (is_signed && b >= 128) { b = b - 256 }
+            return b as int64
+        }
+        if (size == 2)
+        {
+            let w: int = win32_read_u16(self.buf, 0) as int
+            if (is_signed && w >= 32768) { w = w - 65536 }
+            return w as int64
+        }
+        if (size == 4)
+        {
+            if (is_signed) { return win32_read_i32(self.buf, 0) as int64 }
+            return win32_read_u32(self.buf, 0) as int64
+        }
+        return win32_read_u64(self.buf, 0) as int64
+    }
+
+    // Formats the string whose characters start at `ptr`; its length is the 8 bytes before them.
+    func format_string(self: DbgInspector, v: DbgValue, ptr: uint64)
+    {
+        if (ptr == 0)
+        {
+            v.text = "null"
+            return
+        }
+        if (!self.target->read(ptr - 8, self.buf, 8))
+        {
+            self->unreadable(v, ptr)
+            return
+        }
+        let len: uint64 = win32_read_u64(self.buf, 0)
+        let shown: int = dbg_max_string()
+        if (len < (shown as uint64)) { shown = len as int }
+        if (len > 0x7FFFFFFF || !self.target->read(ptr, self.buf, shown))
+        {
+            self->unreadable(v, ptr)
+            return
+        }
+        let sb: StringBuilder = StringBuilder->new()
+        sb->append_char(34 as char)
+        let i: int = 0
+        while (i < shown)
+        {
+            dbg_append_escaped(sb, self.buf[i] as int, 34)
+            i = i + 1
+        }
+        sb->append_char(34 as char)
+        if (len > (shown as uint64)) { sb->append("...") }
+        v.text = sb->to_string()
+    }
+
+    // Formats a class reference, slice or pointer whose target has `size` bytes.
+    func format_reference(self: DbgInspector, v: DbgValue, ptr: uint64, size: int, text: string, children: int)
+    {
+        if (ptr == 0)
+        {
+            v.text = "null"
+            return
+        }
+        // Touch the first and the last byte, so the children are known to be there
+        if (!self.target->read(ptr, self.buf, 1) || (size > 1 && !self.target->read(ptr + ((size - 1) as uint64), self.buf, 1)))
+        {
+            self->unreadable(v, ptr)
+            return
+        }
+        v.text = text
+        v.child_count = children
+    }
+
+    // A function value shows the function's name.
+    func format_func(self: DbgInspector, v: DbgValue, ptr: uint64)
+    {
+        if (ptr == 0)
+        {
+            v.text = "null"
+            return
+        }
+        v.text = dbg_hex(ptr)
+        if (self.target->is_code(ptr))
+        {
+            let rva: int = self.target->rva(ptr)
+            let idx: int = self.target.info->func_at(rva)
+            if (idx >= 0 && self.target.info.funcs->get(idx).start == rva)
+            {
+                v.text = self.target.info.funcs->get(idx).name
+            }
+        }
+    }
+
+    // A slice shows its length. One with a length but nowhere to keep it is broken, not null.
+    func format_slice(self: DbgInspector, v: DbgValue, ptr: uint64, len: uint64)
+    {
+        if (len == 0)
+        {
+            v.text = "[0]"
+            return
+        }
+        if (len > 0x7FFFFFFF || ptr == 0)
+        {
+            self->unreadable(v, ptr)
+            return
+        }
+        self->format_reference(v, ptr, 1, "[" + string(len as int) + "]", len as int)
+    }
+
+    // The value of type `type_id` stored at `addr`.
+    func value(self: DbgInspector, name: string, type_id: int, addr: uint64) : DbgValue
+    {
+        let info: DbgInfo = self.target.info
+        let ty: DbgType = info.types->get(type_id)
+        let v: DbgValue = DbgValue {
+            name: name, type_name: ty.name, text: "", type_id: type_id, addr: addr, readable: true, child_count: 0
+        }
+        if (ty.kind == "struct" || ty.kind == "array")
+        {
+            // Lives in place: its parts are read when they are asked for
+            if (!self.target->read(addr, self.buf, 1))
+            {
+                self->unreadable(v, addr)
+                return v
+            }
+            v.child_count = ty.count
+            if (ty.kind == "array") { v.text = "[" + string(ty.count) + "]" }
+            else { v.text = "{...}" }
+            return v
+        }
+
+        let size: int = self->stored_size(type_id)
+        if (size < 1 || size > 16 || !self.target->read(addr, self.buf, size))
+        {
+            self->unreadable(v, addr)
+            return v
+        }
+        if (ty.kind == "int") { v.text = string(self->load_int(size, true)) }
+        else if (ty.kind == "uint") { v.text = string(self->load_int(size, false) as uint64) }
+        else if (ty.kind == "bool")
+        {
+            // As in source; `string()` would give `True`
+            v.text = "false"
+            if (self.buf[0] != 0) { v.text = "true" }
+        }
+        else if (ty.kind == "char")
+        {
+            let sb: StringBuilder = StringBuilder->new()
+            sb->append_char(39 as char)
+            dbg_append_escaped(sb, self.buf[0] as int, 39)
+            sb->append_char(39 as char)
+            v.text = sb->to_string()
+        }
+        else if (ty.kind == "float")
+        {
+            if (size == 4) { v.text = string(f32_from_bits(win32_read_u32(self.buf, 0))) }
+            else { v.text = string(f64_from_bits(win32_read_u64(self.buf, 0))) }
+        }
+        else if (ty.kind == "enum")
+        {
+            let n: int = win32_read_i32(self.buf, 0)
+            v.text = info->enum_member(type_id, n)
+            if (v.text == "") { v.text = string(n) }
+        }
+        else
+        {
+            let ptr: uint64 = win32_read_u64(self.buf, 0)
+            if (ty.kind == "string") { self->format_string(v, ptr) }
+            else if (ty.kind == "func") { self->format_func(v, ptr) }
+            else if (ty.kind == "class") { self->format_reference(v, ptr, ty.size, "{...}", ty.count) }
+            else if (ty.kind == "slice") { self->format_slice(v, ptr, win32_read_u64(self.buf, 8)) }
+            else if (ty.kind == "pointer") { self->format_reference(v, ptr, self->stored_size(ty.elem), dbg_hex(ptr), 1) }
+            else { self->unreadable(v, addr) }
+        }
+        return v
+    }
+
+    // The bytes a variable, field or element of a type takes. A class is stored as a reference.
+    func stored_size(self: DbgInspector, type_id: int) : int
+    {
+        let ty: DbgType = self.target.info.types->get(type_id)
+        if (ty.kind == "class") { return 8 }
+        return ty.size
+    }
+
+    // Children `start` .. `start + max - 1` of `v`, at most `dbg_max_children()` of them.
+    func children(self: DbgInspector, v: DbgValue, start: int, max: int) : List<DbgValue>
+    {
+        let res: List<DbgValue> = List<DbgValue>->new()
+        if (!v.readable || start < 0) { return res }
+        let ty: DbgType = self.target.info.types->get(v.type_id)
+
+        // Everything but a struct or a fixed array refers to storage elsewhere
+        let base: uint64 = v.addr
+        if (ty.kind != "struct" && ty.kind != "array")
+        {
+            if (!self.target->read_word(v.addr)) { return res }
+            base = self.target->word()
+        }
+        let limit: int = max
+        if (limit > dbg_max_children()) { limit = dbg_max_children() }
+        let i: int = start
+        while (i < v.child_count && res->len() < limit)
+        {
+            if (ty.kind == "struct" || ty.kind == "class")
+            {
+                let m: DbgMember = ty.members->get(i)
+                res->push(self->value(m.name, m.type_id, base + (m.offset as uint64)))
+            }
+            else if (ty.kind == "pointer") { res->push(self->value("*", ty.elem, base)) }
+            else
+            {
+                let at: uint64 = base + (i as uint64) * (self->stored_size(ty.elem) as uint64)
+                res->push(self->value("[" + string(i) + "]", ty.elem, at))
+            }
+            i = i + 1
+        }
+        return res
+    }
+
+    // The parameters and locals in scope where `frame` is, in order of declaration. A variable
+    // hidden by a later one of the same name is left out.
+    func locals(self: DbgInspector, frame: DbgFrame) : List<DbgValue>
+    {
+        let res: List<DbgValue> = List<DbgValue>->new()
+        if (frame.func_idx < 0 || frame.base == 0) { return res }
+        let vars: List<DbgVar> = self.target.info.funcs->get(frame.func_idx).vars
+        let i: int = 0
+        while (i < vars->len())
+        {
+            let v: DbgVar = vars->get(i)
+            if (self->in_scope(v, frame.lookup_rva) && !self->is_hidden(vars, i, frame.lookup_rva))
+            {
+                res->push(self->value(v.name, v.type_id, dbg_offset(frame.base, v.disp)))
+            }
+            i = i + 1
+        }
+        return res
+    }
+
+    func in_scope(self: DbgInspector, v: DbgVar, rva: int) : bool
+    {
+        return rva >= v.from_rva && rva < v.to_rva
+    }
+
+    func is_hidden(self: DbgInspector, vars: List<DbgVar>, idx: int, rva: int) : bool
+    {
+        let i: int = idx + 1
+        while (i < vars->len())
+        {
+            if (vars->get(i).name == vars->get(idx).name && self->in_scope(vars->get(i), rva)) { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    // The globals the program and its libraries declare; the runtime's own are left out.
+    func globals(self: DbgInspector) : List<DbgValue>
+    {
+        let res: List<DbgValue> = List<DbgValue>->new()
+        let list: List<DbgGlobal> = self.target.info.globals
+        let i: int = 0
+        while (i < list->len())
+        {
+            let g: DbgGlobal = list->get(i)
+            if (g.file != 0) { res->push(self->value(g.name, g.type_id, self.target->address(g.rva))) }
+            i = i + 1
+        }
+        return res
+    }
+}

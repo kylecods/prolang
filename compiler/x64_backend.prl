@@ -79,6 +79,7 @@ class ScX64Backend
     saved_regs: List<int>;
     spill_base: int;
     frame_size: int;
+    dbg_func: int;              // debug record of the current function, or -1
     last_was_terminator: bool;
 }
 
@@ -119,6 +120,7 @@ imp ScX64Backend
             saved_regs: List<int>->new(),
             spill_base: 0,
             frame_size: 0,
+            dbg_func: 0 - 1,
             last_was_terminator: false
         }
     }
@@ -321,6 +323,7 @@ imp ScX64Backend
 
         lw->lower_program()
         self.mod = lw.mod
+        self.out.dbg = lw.mod.dbg
     }
 
     // Back half: machine code for every IR function, then label and call resolution.
@@ -598,6 +601,8 @@ imp ScX64Backend
             x64_mov_mr64(code, X64Reg.RBP, 0 - 8 * (si + 1), self.saved_regs->get(si))
             si = si + 1
         }
+        let dbg: ScDebugInfo = self.mod.dbg
+        self.dbg_func = dbg->begin_code(fn.name, func_start, code->len())
 
         let n: int = fn.insts->len()
         let final_ret: int = 0 - 1
@@ -620,9 +625,31 @@ imp ScX64Backend
             p = p + 1
         }
 
+        if (self.dbg_func >= 0) { dbg->end_code(self.dbg_func, code->len()) }
         self.out.defined_funcs->push(ScX64FuncSym {
             name: fn.name, offset: func_start, size: code->len() - func_start, is_global: fn.is_global
         })
+    }
+
+    // Records what a debug marker says about the code offset reached. Two lines never share an
+    // address: a statement that would start where the line before it did (it compiled to nothing)
+    // gets a `nop` in front of it, so each can be stopped at.
+    func emit_debug_marker(self: ScX64Backend, ins: ScIrInst)
+    {
+        let dbg: ScDebugInfo = self.mod.dbg
+        let code: ByteBuffer = self.out.code
+        if (self.dbg_func < 0)
+        {
+            return
+        }
+        if (ins.aux == ScIrDbg.DBG_LINE || ins.aux == ScIrDbg.DBG_CONT)
+        {
+            if (dbg->last_line_offset() == code->len()) { x64_nop(code) }
+            dbg->add_line(code->len(), ins.aux == ScIrDbg.DBG_LINE, ins.aux2, ins.imm)
+        }
+        else if (ins.aux == ScIrDbg.DBG_BODY) { dbg->set_body(self.dbg_func, code->len()) }
+        else if (ins.aux == ScIrDbg.DBG_VAR_ON) { dbg->var_on(self.dbg_func, ins.aux2, code->len(), self.frame_disp->get(ins.imm)) }
+        else if (ins.aux == ScIrDbg.DBG_VAR_OFF) { dbg->var_off(self.dbg_func, ins.aux2, code->len()) }
     }
 
     func emit_epilogue(self: ScX64Backend)
@@ -647,6 +674,12 @@ imp ScX64Backend
         let ins: ScIrInst = fn.insts->get(p)
         let op: int = ins.op
         let code: ByteBuffer = self.out.code
+        if (op == ScIrOp.IR_DBG)
+        {
+            self->emit_debug_marker(ins)
+            return
+        }
+
         let was_terminator: bool = self.last_was_terminator
         self.last_was_terminator = false
 

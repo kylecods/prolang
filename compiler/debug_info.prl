@@ -1,0 +1,186 @@
+/*
+ * Debug Metadata Collected While Compiling (`compiler/debug_info.prl`).
+ *
+ * `prolangc build --debug` fills one `ScDebugInfo`: lowering registers the types, functions and
+ * variables, and the x86-64 backend fills in code offsets as it emits them. `debug_writer.prl`
+ * turns the result into the `.prldbg` file described in `docs/architecture/debugger.md`.
+ * All offsets here are relative to the start of the code (`.text`) or of `.data`.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+
+// An enum member (offset = its value) or a struct/class field.
+struct ScDbgMember
+{
+    name: string;
+    type_id: int;
+    offset: int;
+}
+
+struct ScDbgType
+{
+    kind: string;       // int, uint, bool, char, float, string, enum, struct, class, slice, array, pointer, func
+    size: int;          // bytes a value takes in a variable; for a class, bytes of the object
+    elem: int;          // element or pointee type, or -1
+    count: int;         // fixed array length
+    name: string;
+    members: List<ScDbgMember>;
+}
+
+struct ScDbgVar
+{
+    name: string;
+    type_id: int;
+    is_param: bool;
+    disp: int;          // rbp-relative
+    from_off: int;
+    to_off: int;            // -1 while open
+}
+
+struct ScDbgLine
+{
+    offset: int;
+    is_stmt: bool;
+    file: int;
+    line: int;
+}
+
+struct ScDbgGlobal
+{
+    name: string;
+    type_id: int;
+    data_off: int;
+    file: int;
+    line: int;
+}
+
+class ScDbgFunc
+{
+    symbol: string;     // the backend's name for the function
+    name: string;       // the name to show
+    file: int;
+    line: int;
+    start: int;
+    end: int;
+    body: int;          // end of the prologue: every parameter is home
+    vars: List<ScDbgVar>;
+}
+
+imp ScDbgFunc
+{
+    func new(symbol: string, name: string, file: int, line: int) : ScDbgFunc
+    {
+        return ScDbgFunc { symbol: symbol, name: name, file: file, line: line, start: 0, end: 0, body: 0, vars: List<ScDbgVar>->new() }
+    }
+}
+
+class ScDebugInfo
+{
+    enabled: bool;
+    types: List<ScDbgType>;
+    type_ids: HashMap<string, int>;     // display name -> index into types
+    funcs: List<ScDbgFunc>;
+    func_ids: HashMap<string, int>;     // symbol -> index into funcs
+    lines: List<ScDbgLine>;             // in address order
+    globals: List<ScDbgGlobal>;
+}
+
+imp ScDebugInfo
+{
+    func new() : ScDebugInfo
+    {
+        return ScDebugInfo {
+            enabled: false,
+            types: List<ScDbgType>->new(),
+            type_ids: HashMap<string, int>->new(),
+            funcs: List<ScDbgFunc>->new(),
+            func_ids: HashMap<string, int>->new(),
+            lines: List<ScDbgLine>->new(),
+            globals: List<ScDbgGlobal>->new()
+        }
+    }
+
+    func add_func(self: ScDebugInfo, fn: ScDbgFunc)
+    {
+        self.func_ids->set(fn.symbol, self.funcs->len())
+        self.funcs->push(fn)
+    }
+
+    // The function `symbol` starts at `start` and its prologue ends at `body`. Returns its
+    // record's index, or -1 when it has none.
+    func begin_code(self: ScDebugInfo, symbol: string, start: int, body: int) : int
+    {
+        if (!self.enabled || !self.func_ids->contains(symbol)) { return 0 - 1 }
+        let id: int = self.func_ids->get_or(symbol, 0)
+        let fn: ScDbgFunc = self.funcs->get(id)
+        fn.start = start
+        fn.body = body
+        return id
+    }
+
+    func set_body(self: ScDebugInfo, id: int, offset: int)
+    {
+        let fn: ScDbgFunc = self.funcs->get(id)
+        fn.body = offset
+        let i: int = 0
+        while (i < fn.vars->len())
+        {
+            let v: ScDbgVar = fn.vars->get(i)
+            if (v.is_param)
+            {
+                v.from_off = offset
+                fn.vars->set(i, v)
+            }
+            i = i + 1
+        }
+    }
+
+    // The function ends at `offset`, and with it every variable still open: the parameters.
+    func end_code(self: ScDebugInfo, id: int, offset: int)
+    {
+        let fn: ScDbgFunc = self.funcs->get(id)
+        fn.end = offset
+        let i: int = 0
+        while (i < fn.vars->len())
+        {
+            let v: ScDbgVar = fn.vars->get(i)
+            if (v.to_off < 0)
+            {
+                v.to_off = offset
+                fn.vars->set(i, v)
+            }
+            i = i + 1
+        }
+    }
+
+    func var_on(self: ScDebugInfo, id: int, var_id: int, offset: int, disp: int)
+    {
+        let vars: List<ScDbgVar> = self.funcs->get(id).vars
+        let v: ScDbgVar = vars->get(var_id)
+        v.from_off = offset
+        v.disp = disp
+        vars->set(var_id, v)
+    }
+
+    func var_off(self: ScDebugInfo, id: int, var_id: int, offset: int)
+    {
+        let vars: List<ScDbgVar> = self.funcs->get(id).vars
+        let v: ScDbgVar = vars->get(var_id)
+        v.to_off = offset
+        vars->set(var_id, v)
+    }
+
+    // The offset of the last line entry, or -1.
+    func last_line_offset(self: ScDebugInfo) : int
+    {
+        let n: int = self.lines->len()
+        if (n == 0) { return 0 - 1 }
+        return self.lines->get(n - 1).offset
+    }
+
+    func add_line(self: ScDebugInfo, offset: int, is_stmt: bool, file: int, line: int)
+    {
+        self.lines->push(ScDbgLine { offset: offset, is_stmt: is_stmt, file: file, line: line })
+    }
+}

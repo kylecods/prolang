@@ -1,17 +1,25 @@
 /*
- * ProLang IDE (workspace, solutions, packages, tabs, tree, build/run, diagnostics, std/lsp)
+ * ProLang IDE (workspace, solutions, packages, tabs, tree, build/run/debug, diagnostics, std/lsp)
  *
  * Usage: `ide.exe [path]`
  * Opens a solution (`*.sln.json` or a directory with `prolang.sln.json`), a package directory,
  * `prolang.json`, or `.prl` file (or the current directory's `prolang.json` / an embedded
  * sample when omitted).
  *
- * Chrome: a menu bar (File, Edit, View, Go, Build, Help; Alt/F10 and Alt+mnemonic from the
- * keyboard) above a quick-action toolbar (Open, New Solution, Save, Save All, Build, Run, Stop,
- * project badge and switcher, Find box, theme switcher). Every action is an `IdeCmd`
+ * Chrome: a menu bar (File, Edit, View, Go, Build, Debug, Help; Alt and Alt+mnemonic from the
+ * keyboard) above a quick-action toolbar (Open, New Solution, Save, Save All, Build, Debug, Run,
+ * Stop, project badge and switcher, Find box, theme switcher). Every action is an `IdeCmd`
  * (`ide/commands`) reachable from a menu, and from the keyboard where a shortcut is listed.
- * Run is non-blocking: output streams into Output while the IDE stays responsive; Stop kills
- * the program's whole process tree. Explorer/Outline sidebar, closable editor tabs, a
+ * Run (Ctrl+F5) is non-blocking: output streams into Output while the IDE stays responsive; Stop
+ * (Shift+F5) kills the program's whole process tree.
+ *
+ * Debugging (`ide/debug`): F5 builds with `--debug` and starts the program under the debugger;
+ * F9 or a click in the gutter sets a breakpoint. While it is stopped, F5 continues, F10 / F11 /
+ * Shift+F11 step over / into / out, Call Stack and Locals show where it is and what it holds, and
+ * resting on a variable shows its value. F6 pauses it. The Continue, Pause and Step buttons join
+ * the toolbar, and the two tabs the bottom panel, while a program is debugged.
+ *
+ * Explorer/Outline sidebar, closable editor tabs, a
  * syntax-highlighted editor with diagnostic markers, an LSP hover card (signature, docs,
  * definition preview) after resting on an identifier, Ctrl+hover link underline, F12 /
  * Ctrl+Click Go to Definition, Shift+F12 Find References, completion, and Allman formatting.
@@ -46,6 +54,9 @@ import "dialogs.prl"
 import "workbench.prl"
 import "commands.prl"
 import "actions.prl"
+import "breakpoints.prl"
+import "debug_model.prl"
+import "debug.prl"
 import "titlebar.prl"
 
 func ide_sample_source() : string
@@ -128,7 +139,7 @@ func ide_tool_button(form: GuiForm, parent: GuiWidget, cmds: List<IdeCmdDef>, cm
     b.icon = icon
     b.ghost = true
     b.tag = cmd
-    b.tooltip = ide_cmd_tooltip(cmds, cmd)
+    b.tooltip = ide_cmd_tooltip(cmds, cmd, false)
     b.w = b->preferred_width(theme)
     if (text.length() == 0)
     {
@@ -296,9 +307,27 @@ func main(args: [string])
     let btn_save_all: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.SAVE_ALL, "", GuiIcon.SAVE_ALL, theme)
     ide_tool_separator(form, toolbar, dpi)
     let btn_build: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.BUILD, "Build", GuiIcon.BUILD, theme)
+    let btn_debug: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.DEBUG, "Debug", GuiIcon.DEBUG, theme)
     let btn_run: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.RUN, "Run", GuiIcon.RUN, theme)
     let btn_stop: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.STOP, "Stop", GuiIcon.STOP, theme)
     form->set_enabled(btn_stop, false)
+
+    // Shown while a program is debugged
+    let dbg_group: List<GuiWidget> = List<GuiWidget>->new()
+    dbg_group->push(ide_tool_separator(form, toolbar, dpi))
+    let btn_continue: GuiWidget = ide_tool_button(form, toolbar, cmds, IdeCmd.DEBUG, "", GuiIcon.CONTINUE, theme)
+    btn_continue.tooltip = ide_cmd_tooltip(cmds, IdeCmd.DEBUG, true)
+    dbg_group->push(btn_continue)
+    dbg_group->push(ide_tool_button(form, toolbar, cmds, IdeCmd.PAUSE, "", GuiIcon.PAUSE, theme))
+    dbg_group->push(ide_tool_button(form, toolbar, cmds, IdeCmd.STEP_OVER, "", GuiIcon.STEP_OVER, theme))
+    dbg_group->push(ide_tool_button(form, toolbar, cmds, IdeCmd.STEP_INTO, "", GuiIcon.STEP_INTO, theme))
+    dbg_group->push(ide_tool_button(form, toolbar, cmds, IdeCmd.STEP_OUT, "", GuiIcon.STEP_OUT, theme))
+    let gi: int = 0
+    while (gi < dbg_group->len())
+    {
+        form->set_visible(dbg_group->get(gi), false)
+        gi = gi + 1
+    }
     ide_tool_separator(form, toolbar, dpi)
 
     let pkg_lbl: GuiWidget = form->add_label(toolbar, "", GuiDock.LEFT)
@@ -312,10 +341,13 @@ func main(args: [string])
     let find_gap: GuiWidget = form->add_panel(toolbar, GuiDock.LEFT)
     find_gap.surface = GuiSurface.NONE
     find_gap.w = gfx_scale(8, dpi)
-    let find_box: GuiWidget = form->add_textbox(toolbar, "Find  (Ctrl+F, Enter for next)", GuiDock.LEFT)
+    let find_box: GuiWidget = form->add_textbox(toolbar, "Find  (Ctrl+F)", GuiDock.LEFT)
     find_box.icon = GuiIcon.SEARCH
     find_box.w = gfx_scale(260, dpi)
-    find_box.tooltip = "Find in the current file (Ctrl+F)"
+    // Gives up width while the debug buttons are there
+    find_box.shrink = true
+    find_box.min_w = gfx_scale(120, dpi)
+    find_box.tooltip = "Find in the current file (Ctrl+F, Enter for next)"
 
     // New Solution bar (hidden until Ctrl+N / New)
     let new_bar: GuiWidget = form->add_panel(root, GuiDock.TOP)
@@ -401,7 +433,8 @@ func main(args: [string])
 
     let side_splitter: GuiWidget = form->add_splitter(root, GuiDock.LEFT)
 
-    // Bottom Output / Problems / References panel + horizontal splitter
+    // Bottom Output / Problems / References panel, joined by Call Stack and Locals while a program
+    // is debugged, + horizontal splitter
     let bottom_panel: GuiWidget = form->add_panel(root, GuiDock.BOTTOM)
     bottom_panel.surface = GuiSurface.PANEL
     bottom_panel.h = gfx_scale(190, dpi)
@@ -416,11 +449,18 @@ func main(args: [string])
     let output_list: GuiWidget = form->add_listbox(bottom_panel, GuiDock.FILL)
     let problems_list: GuiWidget = form->add_listbox(bottom_panel, GuiDock.FILL)
     let refs_list: GuiWidget = form->add_listbox(bottom_panel, GuiDock.FILL)
+    let stack_list: GuiWidget = form->add_listbox(bottom_panel, GuiDock.FILL)
+    let locals_tree: GuiWidget = form->add_tree(bottom_panel, GuiDock.FILL)
     output_list.draw_border = false
     problems_list.draw_border = false
     refs_list.draw_border = false
+    stack_list.draw_border = false
+    locals_tree.draw_border = false
+    locals_tree.indent_guides = true
     form->set_visible(problems_list, false)
     form->set_visible(refs_list, false)
+    form->set_visible(stack_list, false)
+    form->set_visible(locals_tree, false)
 
     let bottom_splitter: GuiWidget = form->add_splitter(root, GuiDock.BOTTOM)
 
@@ -503,7 +543,12 @@ func main(args: [string])
         welcome_row_h: 0,
         welcome_rows: 0,
         problem_cursor: 0 - 1,
-        quit_requested: false
+        quit_requested: false,
+        dbg: ide_dbg_new(),
+        btn_debug: btn_debug,
+        dbg_group: dbg_group,
+        stack_list: stack_list,
+        locals_tree: locals_tree
     }
     ide_refresh_project_ui(app)
 
@@ -557,11 +602,16 @@ func main(args: [string])
         {
             form->wake_in(30)
         }
+        if (app.dbg.session != null)
+        {
+            form->wake_in(ide_dbg_wake_ms(app))
+        }
         form->update()
         if (app.running_proc != null)
         {
             ide_poll_running(app)
         }
+        ide_dbg_poll(app)
 
         while (!app.quit_requested && form->has_event())
         {
@@ -581,6 +631,23 @@ func main(args: [string])
             elif (ev.kind == GuiEventKind.MENU)
             {
                 ide_exec(app, ev.value)
+            }
+            elif (ev.kind == GuiEventKind.GUTTER && ev.widget == code_view.id)
+            {
+                ide_toggle_breakpoint(app, ev.value)
+            }
+            elif ((ev.kind == GuiEventKind.SELECT || ev.kind == GuiEventKind.ACTIVATE) && ev.widget == stack_list.id)
+            {
+                ide_dbg_select_frame(app, ev.value)
+            }
+            elif (ev.kind == GuiEventKind.TOGGLE && ev.widget == locals_tree.id)
+            {
+                ide_dbg_toggle_local(app, ev.value)
+            }
+            elif (ev.widget == locals_tree.id && (ev.kind == GuiEventKind.ACTIVATE || (ev.kind == GuiEventKind.SELECT && ev.key == 0)))
+            {
+                // Passing over "more" with the arrow keys must not load anything
+                ide_dbg_activate_local(app, ev.value)
             }
             elif (ev.kind == GuiEventKind.HOVER)
             {
@@ -742,6 +809,7 @@ func main(args: [string])
 
         if (!app.quit_requested)
         {
+            ide_dbg_watch_edits(app)
             ide_refresh_commands(app)
         }
 

@@ -1,0 +1,414 @@
+/*
+ * ProLang IDE breakpoints (`ide/breakpoints`)
+ *
+ * No window. An `IdeBpStore` keeps the breakpoints of every file by path, for as long as the IDE
+ * runs: across debug sessions and across closing and opening the file's tab. A breakpoint is an
+ * `EditMark`; the editor of an open file shares the file's list, so the marks follow every edit.
+ *
+ * While a program is debugged it runs the text that was built, not the text in the editor. Each
+ * mark then carries the line it has in the built text in `tag` (1-based, 0 when it has none), and
+ * `ide_line_map` translates between the two.
+ */
+
+import "collections/list"
+import "edit/editor"
+import "edit/marks"
+import "debug/info"
+import "debug/engine"
+
+class IdeBpFile
+{
+    path: string;
+    key: string;            // `path` in the form paths are compared in
+    marks: List<EditMark>;
+    has_built: bool;        // `built` is the text of this file the running program was built from
+    built: string;
+    shown: string;          // the text `to_shown` and `to_built` were made for
+    to_shown: mut [int];
+    to_built: mut [int];
+}
+
+class IdeBpStore
+{
+    files: List<IdeBpFile>;
+}
+
+// ── Lines of two versions of a text ──────────────────────────────────────────
+
+// The most cells of the table that compares the changed parts of two texts.
+func ide_line_map_max_cells() : int
+{
+    return 1000000
+}
+
+// Pairs lines `a0..a1` with lines `b0..b1` when there are as many of both: they are the same
+// lines with changes in them. Otherwise it cannot be told which became which.
+func ide_line_map_gap(map: mut [int], a0: int, a1: int, b0: int, b1: int)
+{
+    if (a1 - a0 != b1 - b0) { return }
+    let i: int = 0
+    while (a0 + i < a1)
+    {
+        map[a0 + i] = b0 + i
+        i = i + 1
+    }
+}
+
+// For each line of `from`, the line of `into` it has become, or -1 when it is gone.
+func ide_line_map(from: string, into: string) : mut [int]
+{
+    let a: List<string> = edit_mark_lines(from)
+    let b: List<string> = edit_mark_lines(into)
+    let map: mut [int] = slice_alloc<int>(a->len())
+    let i: int = 0
+    while (i < a->len())
+    {
+        map[i] = 0 - 1
+        i = i + 1
+    }
+
+    // Almost always one place has changed: everything before and after it is the same
+    let head: int = 0
+    while (head < a->len() && head < b->len() && a->get(head) == b->get(head))
+    {
+        map[head] = head
+        head = head + 1
+    }
+    let a_end: int = a->len()
+    let b_end: int = b->len()
+    while (a_end > head && b_end > head && a->get(a_end - 1) == b->get(b_end - 1))
+    {
+        a_end = a_end - 1
+        b_end = b_end - 1
+        map[a_end] = b_end
+    }
+
+    let rows: int = a_end - head
+    let cols: int = b_end - head
+    if (rows == 0 || cols == 0) { return map }
+    if (rows >= ide_line_map_max_cells() / (cols + 1))
+    {
+        ide_line_map_gap(map, head, a_end, head, b_end)
+        return map
+    }
+
+    // same[r, c]: how many lines the parts from row r and column c on have in common, in order
+    let width: int = cols + 1
+    let same: mut [int] = slice_alloc<int>((rows + 1) * width)
+    let r: int = rows - 1
+    while (r >= 0)
+    {
+        let c: int = cols - 1
+        while (c >= 0)
+        {
+            let best: int = same[(r + 1) * width + c]
+            if (same[r * width + c + 1] > best) { best = same[r * width + c + 1] }
+            if (a->get(head + r) == b->get(head + c)) { best = same[(r + 1) * width + c + 1] + 1 }
+            same[r * width + c] = best
+            c = c - 1
+        }
+        r = r - 1
+    }
+    let ra: int = 0
+    let cb: int = 0
+    let gap_a: int = 0
+    let gap_b: int = 0
+    while (ra < rows && cb < cols)
+    {
+        if (a->get(head + ra) == b->get(head + cb))
+        {
+            ide_line_map_gap(map, head + gap_a, head + ra, head + gap_b, head + cb)
+            map[head + ra] = head + cb
+            ra = ra + 1
+            cb = cb + 1
+            gap_a = ra
+            gap_b = cb
+        }
+        elif (same[(ra + 1) * width + cb] >= same[ra * width + cb + 1]) { ra = ra + 1 }
+        else { cb = cb + 1 }
+    }
+    ide_line_map_gap(map, head + gap_a, a_end, head + gap_b, b_end)
+    return map
+}
+
+// Line `line` (0-based) through `map`; -1 when it is gone or was never there.
+func ide_line_map_get(map: mut [int], line: int) : int
+{
+    if (line < 0 || line >= map.len) { return 0 - 1 }
+    return map[line]
+}
+
+// ── Files ────────────────────────────────────────────────────────────────────
+
+imp IdeBpFile
+{
+    // The text of the file in its editor has become `text`.
+    func set_shown(self: IdeBpFile, text: string)
+    {
+        if (!self.has_built || text == self.shown) { return }
+        self.shown = text
+        self.to_shown = ide_line_map(self.built, text)
+        self.to_built = ide_line_map(text, self.built)
+    }
+
+    // Whether the text shown differs from the text the running program was built from.
+    func is_edited(self: IdeBpFile) : bool
+    {
+        return self.has_built && self.shown != self.built
+    }
+
+    // Where line `line` (0-based) of the built text is now, or -1.
+    func shown_line(self: IdeBpFile, line: int) : int
+    {
+        if (!self->is_edited()) { return line }
+        return ide_line_map_get(self.to_shown, line)
+    }
+
+    // Where line `line` (0-based) of the text shown was when the program was built, or -1.
+    func built_line(self: IdeBpFile, line: int) : int
+    {
+        if (!self->is_edited()) { return line }
+        return ide_line_map_get(self.to_built, line)
+    }
+
+    // Records `text` as what the program was built from, or what a file not opened until now
+    // still holds.
+    func set_built(self: IdeBpFile, text: string)
+    {
+        self.has_built = true
+        self.built = text
+        self.shown = text
+    }
+
+    // Adds a breakpoint at line `line` (0-based), or removes the one there. True when added.
+    func toggle(self: IdeBpFile, line: int) : bool
+    {
+        let m: EditMark = edit_mark_toggle(self.marks, line)
+        if (m == null) { return false }
+        m.tag = self->built_line(line) + 1
+        return true
+    }
+
+    // The breakpoint at line `tag` of the built text stops at line `bound`, or nowhere when that
+    // is 0. It moves there, unless another one already has that line.
+    func bind(self: IdeBpFile, tag: int, bound: int)
+    {
+        let i: int = 0
+        while (i < self.marks->len())
+        {
+            let m: EditMark = self.marks->get(i)
+            let drop: bool = false
+            if (m.tag == tag)
+            {
+                m.hollow = bound == 0
+                if (bound != 0 && bound != tag)
+                {
+                    let line: int = self->shown_line(bound - 1)
+                    let other: int = 0 - 1
+                    if (line >= 0) { other = edit_mark_find(self.marks, line) }
+                    if (other >= 0 && other != i) { drop = true }
+                    else
+                    {
+                        m.tag = bound
+                        if (line >= 0) { m.line = line }
+                    }
+                }
+            }
+            if (drop) { self.marks->swap_remove(i) }
+            else { i = i + 1 }
+        }
+    }
+
+    // Makes the breakpoints of `s` in this file the ones shown.
+    func sync(self: IdeBpFile, s: DbgSession)
+    {
+        // A list of its own: `bind` changes the marks
+        let tags: List<int> = List<int>->new()
+        let i: int = 0
+        while (i < self.marks->len())
+        {
+            let m: EditMark = self.marks->get(i)
+            if (m.tag == 0) { m.hollow = true }
+            elif (!tags->contains(m.tag)) { tags->push(m.tag) }
+            i = i + 1
+        }
+        i = 0
+        while (i < tags->len())
+        {
+            let bp: DbgBreakpoint = s->set_breakpoint(self.path, tags->get(i))
+            self->bind(bp.line, bp.bound_line)
+            if (bp.bound_line != 0) { s->set_breakpoint(self.path, bp.bound_line) }
+            i = i + 1
+        }
+
+        // What no mark stands for any longer goes, once what took its place is there
+        i = s.breakpoints->len() - 1
+        while (i >= 0)
+        {
+            let bp: DbgBreakpoint = s.breakpoints->get(i)
+            if (dbg_path_key(bp.file) == self.key && !self->has_tag(bp.line)) { s->clear_breakpoint(bp.file, bp.line) }
+            i = i - 1
+        }
+    }
+
+    func has_tag(self: IdeBpFile, tag: int) : bool
+    {
+        let i: int = 0
+        while (i < self.marks->len())
+        {
+            if (self.marks->get(i).tag == tag) { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    // The file is closed with the text `disk` on disk and `text` in the editor: the marks go
+    // where their lines are on disk.
+    func close_text(self: IdeBpFile, text: string, disk: string)
+    {
+        if (text != disk && self.marks->len() > 0)
+        {
+            let map: mut [int] = ide_line_map(text, disk)
+            let i: int = 0
+            while (i < self.marks->len())
+            {
+                let m: EditMark = self.marks->get(i)
+                let line: int = ide_line_map_get(map, m.line)
+                if (line < 0) { self.marks->swap_remove(i) }
+                else
+                {
+                    m.line = line
+                    i = i + 1
+                }
+            }
+        }
+        self->set_shown(disk)
+    }
+
+    // The file is opened: `editor` keeps its marks from now on. Marks past the end of a file that
+    // has become shorter go.
+    func attach(self: IdeBpFile, editor: EditEditor)
+    {
+        let i: int = 0
+        while (i < self.marks->len())
+        {
+            if (self.marks->get(i).line >= editor.buf->line_count()) { self.marks->swap_remove(i) }
+            else { i = i + 1 }
+        }
+        editor.marks = self.marks
+    }
+}
+
+imp IdeBpStore
+{
+    func new() : IdeBpStore
+    {
+        return IdeBpStore { files: List<IdeBpFile>->new() }
+    }
+
+    // The breakpoints of file `path`, which is added when it is not known yet.
+    func file(self: IdeBpStore, path: string) : IdeBpFile
+    {
+        let found: IdeBpFile = self->find(path)
+        if (found != null) { return found }
+        let f: IdeBpFile = IdeBpFile {
+            path: path,
+            key: dbg_path_key(path),
+            marks: List<EditMark>->new(),
+            has_built: false,
+            built: "",
+            shown: "",
+            to_shown: slice_alloc<int>(0),
+            to_built: slice_alloc<int>(0)
+        }
+        self.files->push(f)
+        return f
+    }
+
+    // The breakpoints of file `path` (any case, either slash), or null.
+    func find(self: IdeBpStore, path: string) : IdeBpFile
+    {
+        let key: string = dbg_path_key(path)
+        let i: int = 0
+        while (i < self.files->len())
+        {
+            if (self.files->get(i).key == key) { return self.files->get(i) }
+            i = i + 1
+        }
+        return null
+    }
+
+    // How many breakpoints there are in all files.
+    func count(self: IdeBpStore) : int
+    {
+        let n: int = 0
+        let i: int = 0
+        while (i < self.files->len())
+        {
+            n = n + self.files->get(i).marks->len()
+            i = i + 1
+        }
+        return n
+    }
+
+    // Removes every breakpoint.
+    func clear(self: IdeBpStore)
+    {
+        let i: int = 0
+        while (i < self.files->len())
+        {
+            self.files->get(i).marks->clear()
+            i = i + 1
+        }
+    }
+
+    // A program has just been built and is about to be debugged: the lines of the breakpoints are
+    // the built ones.
+    func begin(self: IdeBpStore)
+    {
+        let i: int = 0
+        while (i < self.files->len())
+        {
+            let marks: List<EditMark> = self.files->get(i).marks
+            let k: int = 0
+            while (k < marks->len())
+            {
+                marks->get(k).tag = marks->get(k).line + 1
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+
+    // Makes the breakpoints of `s` the ones shown.
+    func sync(self: IdeBpStore, s: DbgSession)
+    {
+        let i: int = 0
+        while (i < self.files->len())
+        {
+            self.files->get(i)->sync(s)
+            i = i + 1
+        }
+    }
+
+    // The debug session is over: every breakpoint is a plain one again.
+    func end(self: IdeBpStore)
+    {
+        let i: int = 0
+        while (i < self.files->len())
+        {
+            let f: IdeBpFile = self.files->get(i)
+            f.has_built = false
+            f.built = ""
+            f.shown = ""
+            let k: int = 0
+            while (k < f.marks->len())
+            {
+                f.marks->get(k).tag = 0
+                f.marks->get(k).hollow = false
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+}

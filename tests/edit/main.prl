@@ -11,6 +11,7 @@ import "text/builder"
 import "text/utf8"
 import "edit/buffer"
 import "edit/history"
+import "edit/marks"
 import "edit/syntax"
 import "edit/editor"
 
@@ -402,6 +403,28 @@ func test_edit_editor_commands()
     t_eq_int("out redo caret col", u2.caret.col, 3)
 }
 
+// `revision` tells whether the text may have changed: moving the caret leaves it alone.
+func test_edit_revision()
+{
+    let ed: EditEditor = EditEditor->create("one", false)
+    let r: int = ed.revision
+    ed->move_right(false)
+    t_eq_int("caret move", ed.revision, r)
+    t_false("nothing to undo", ed->undo())
+    t_eq_int("empty undo", ed.revision, r)
+    ed->insert_text("x")
+    t_true("typing", ed.revision > r)
+    r = ed.revision
+    t_true("undone", ed->undo())
+    t_true("undo", ed.revision > r)
+    r = ed.revision
+    t_true("redone", ed->redo())
+    t_true("redo", ed.revision > r)
+    r = ed.revision
+    ed->set_text("two")
+    t_true("new text", ed.revision > r)
+}
+
 func test_edit_large_buffer()
 {
     let lines: List<string> = List<string>->with_capacity(100000)
@@ -439,6 +462,213 @@ func test_edit_large_buffer()
     t_true("100k retokenize bounded to cached prefix", scanned <= 26 && big_syn.last_retok_lines <= 26)
 }
 
+// The marked lines of `ed` in order, as "2 two|5 five" (1-based line and its text).
+func edit_test_marks(ed: EditEditor) : string
+{
+    let res: string = ""
+    let ln: int = 0
+    while (ln < ed.buf->line_count())
+    {
+        if (edit_mark_find(ed.marks, ln) >= 0)
+        {
+            if (res != "") { res = res + "|" }
+            res = res + string(ln + 1) + " " + ed.buf->line(ln)
+        }
+        ln = ln + 1
+    }
+    return res
+}
+
+// An editor on `text` with the 1-based lines `a` and `b` marked (0 for none).
+func edit_test_marked(text: string, a: int, b: int) : EditEditor
+{
+    let ed: EditEditor = EditEditor->create(text, false)
+    if (a > 0) { edit_mark_toggle(ed.marks, a - 1) }
+    if (b > 0) { edit_mark_toggle(ed.marks, b - 1) }
+    return ed
+}
+
+func edit_test_select(ed: EditEditor, l0: int, c0: int, l1: int, c1: int)
+{
+    ed->move_to(edit_pos(l0 - 1, c0), false)
+    ed->move_to(edit_pos(l1 - 1, c1), true)
+}
+
+// Checks the marks after an edit, after undoing it and after redoing it.
+func edit_test_marks_round(name: string, ed: EditEditor, before: string, after: string)
+{
+    t_eq_str(name, edit_test_marks(ed), after)
+    ed->undo()
+    t_eq_str(name + ", undone", edit_test_marks(ed), before)
+    ed->redo()
+    t_eq_str(name + ", redone", edit_test_marks(ed), after)
+}
+
+func test_edit_marks()
+{
+    let five: string = "one\ntwo\nthree\nfour\nfive"
+
+    let ed: EditEditor = edit_test_marked(five, 2, 4)
+    t_eq_str("marks set", edit_test_marks(ed), "2 two|4 four")
+    t_eq_int("find", edit_mark_find(ed.marks, 3), 1)
+    t_eq_int("find none", edit_mark_find(ed.marks, 2), 0 - 1)
+    t_true("toggle off", edit_mark_toggle(ed.marks, 1) == null)
+    t_eq_str("one left", edit_test_marks(ed), "4 four")
+    let m: EditMark = edit_mark_toggle(ed.marks, 0)
+    t_eq_int("toggle on", m.line, 0)
+    t_eq_int("no tag", m.tag, 0)
+    t_false("filled", m.hollow)
+
+    // Typing in a line, or above the first mark, moves nothing
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(1, 1), false)
+    ed->insert_text("x")
+    edit_test_marks_round("typing", ed, "2 two|4 four", "2 txwo|4 four")
+
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(0, 3), false)
+    ed->insert_newline()
+    edit_test_marks_round("newline above", ed, "2 two|4 four", "3 two|5 four")
+
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(1, 0), false)
+    ed->insert_newline()
+    edit_test_marks_round("newline before the text", ed, "2 two|4 four", "3 two|5 four")
+
+    ed = edit_test_marked("one\n    two\nthree", 2, 0)
+    ed->move_to(edit_pos(1, 4), false)
+    ed->insert_newline()
+    edit_test_marks_round("newline after the indent", ed, "2     two", "3     two")
+
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(1, 2), false)
+    ed->insert_newline()
+    edit_test_marks_round("line split", ed, "2 two|4 four", "2 tw|5 four")
+
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(1, 3), false)
+    ed->insert_newline()
+    edit_test_marks_round("newline after the text", ed, "2 two|4 four", "2 two|5 four")
+
+    // Joining: the surviving line keeps one mark
+    ed = edit_test_marked(five, 2, 3)
+    ed->move_to(edit_pos(2, 0), false)
+    ed->backspace()
+    t_eq_str("joined", edit_test_marks(ed), "2 twothree")
+    t_eq_int("one mark", ed.marks->len(), 1)
+    ed = edit_test_marked(five, 3, 0)
+    ed->move_to(edit_pos(2, 0), false)
+    ed->backspace()
+    edit_test_marks_round("joined to the line above", ed, "3 three", "2 twothree")
+
+    // Deleting lines
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(1, 1), false)
+    ed->delete_line()
+    edit_test_marks_round("marked line deleted", ed, "2 two|4 four", "3 four")
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(0, 1), false)
+    ed->delete_line()
+    edit_test_marks_round("line above deleted", ed, "2 two|4 four", "1 two|3 four")
+    ed = edit_test_marked(five, 4, 5)
+    ed->move_to(edit_pos(4, 1), false)
+    ed->delete_line()
+    edit_test_marks_round("last line deleted", ed, "4 four|5 five", "4 four")
+
+    ed = edit_test_marked(five, 3, 5)
+    edit_test_select(ed, 2, 0, 4, 0)
+    ed->backspace()
+    edit_test_marks_round("selection over a marked line", ed, "3 three|5 five", "3 five")
+    ed = edit_test_marked(five, 2, 3)
+    edit_test_select(ed, 2, 1, 4, 2)
+    ed->backspace()
+    edit_test_marks_round("selection from inside a marked line", ed, "2 two|3 three", "2 tur")
+    ed = edit_test_marked(five, 2, 4)
+    edit_test_select(ed, 1, 1, 4, 2)
+    ed->cut()
+    edit_test_marks_round("cut into a marked line", ed, "2 two|4 four", "1 our")
+    ed = edit_test_marked(five, 3, 0)
+    edit_test_select(ed, 3, 0, 3, 5)
+    ed->backspace()
+    edit_test_marks_round("line emptied, not deleted", ed, "3 three", "3 ")
+
+    // Pasting several lines
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(2, 0), false)
+    ed->paste("p\r\nq\r\n")
+    edit_test_marks_round("lines pasted between", ed, "2 two|4 four", "2 two|6 four")
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(1, 0), false)
+    ed->paste("p\nq\n")
+    edit_test_marks_round("lines pasted above a marked line", ed, "2 two|4 four", "4 two|6 four")
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(1, 1), false)
+    ed->paste("p\nq")
+    edit_test_marks_round("lines pasted inside a marked line", ed, "2 two|4 four", "2 tp|5 four")
+    ed = edit_test_marked(five, 3, 5)
+    edit_test_select(ed, 2, 0, 5, 0)
+    ed->paste("p\nq\nr\ns\n")
+    edit_test_marks_round("lines pasted over a marked line", ed, "3 three|5 five", "6 five")
+
+    // Whole-line commands: the mark stays with its line
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(1, 0), false)
+    ed->move_line_down()
+    edit_test_marks_round("line moved down", ed, "2 two|4 four", "3 two|4 four")
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(4, 0), false)
+    ed->move_line_up()
+    edit_test_marks_round("line moved up past a marked one", ed, "2 two|4 four", "2 two|5 four")
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(1, 0), false)
+    ed->duplicate_line()
+    edit_test_marks_round("line duplicated", ed, "2 two|4 four", "2 two|5 four")
+    ed = edit_test_marked(five, 2, 3)
+    edit_test_select(ed, 1, 0, 4, 2)
+    ed->insert_tab()
+    edit_test_marks_round("indented", ed, "2 two|3 three", "2     two|3     three")
+    ed->outdent()
+    edit_test_marks_round("outdented", ed, "2     two|3     three", "2 two|3 three")
+    ed = edit_test_marked("one\n// two\n\nthree", 2, 3)
+    edit_test_select(ed, 1, 0, 4, 2)
+    ed->toggle_line_comment()
+    edit_test_marks_round("commented out", ed, "2 // two|3 ", "2 // // two|3 // ")
+
+    // A formatter replaces the whole text, moving a brace to its own line
+    let loose: string = "func f()\n{\nif (a) {\nb()\n}\n}"
+    let tidy: string = "func f()\n{\n    if (a)\n    {\n        b()\n    }\n}"
+    ed = edit_test_marked(loose, 3, 4)
+    ed->apply_edit(EditOpKind.REPLACE, edit_pos(0, 0), edit_pos(5, 1), tidy, false)
+    edit_test_marks_round("formatted", ed, "3 if (a) {|4 b()", "3     if (a)|5         b()")
+
+    // Tags travel with the mark, also through a delete and its undo
+    ed = edit_test_marked(five, 3, 0)
+    ed.marks->get(0).tag = 42
+    ed->move_to(edit_pos(2, 0), false)
+    ed->delete_line()
+    t_eq_int("no marks", ed.marks->len(), 0)
+    ed->undo()
+    t_eq_int("tag kept", ed.marks->get(0).tag, 42)
+
+    // A mark removed by hand after an edit stays removed when the edit is undone
+    ed = edit_test_marked(five, 2, 4)
+    ed->move_to(edit_pos(1, 2), false)
+    ed->insert_newline()
+    edit_mark_toggle(ed.marks, 1)
+    ed->undo()
+    t_eq_str("removed by hand", edit_test_marks(ed), "4 four")
+
+    // A mark set after the deletion is not doubled by the undo
+    ed = edit_test_marked(five, 3, 0)
+    ed->move_to(edit_pos(2, 0), false)
+    ed->delete_line()
+    edit_mark_toggle(ed.marks, 2)
+    ed->undo()
+    t_eq_str("both lines marked", edit_test_marks(ed), "3 three|4 four")
+    ed->set_text("other")
+    t_eq_int("new text has no marks", ed.marks->len(), 0)
+}
+
 func main()
 {
     t_reset()
@@ -457,7 +687,12 @@ func main()
 
     t_begin_module()
     test_edit_editor_commands()
+    test_edit_revision()
     t_end_module("edit/editor")
+
+    t_begin_module()
+    test_edit_marks()
+    t_end_module("edit/marks")
 
     t_begin_module()
     test_edit_large_buffer()

@@ -89,10 +89,11 @@ namespace ProLang.Tests.Compiler
                     "    39 ok   edit/buffer",
                     "    17 ok   edit/history",
                     "    30 ok   edit/syntax",
-                    "    76 ok   edit/editor",
+                    "    85 ok   edit/editor",
+                    "    90 ok   edit/marks",
                     "     6 ok   edit/large",
                     "",
-                    "passed 168 of 168"),
+                    "passed 267 of 267"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 
@@ -164,15 +165,16 @@ namespace ProLang.Tests.Compiler
                     "    18 ok   gui/tooltips",
                     "    50 ok   gui/hover",
                     "    38 ok   gui/icon-cache",
-                    "    62 ok   gui/theme-fields",
+                    "    74 ok   gui/theme-fields",
+                    "    45 ok   gui/gutter",
                     "     4 ok   os/clipboard",
                     "    51 ok   gui/code",
                     "    22 ok   gui/tabs",
-                    "    24 ok   gui/tree",
+                    "    28 ok   gui/tree",
                     "    38 ok   os/fs",
                     "    65 ok   os/process",
                     "",
-                    "passed 720 of 720"),
+                    "passed 781 of 781"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 
@@ -196,7 +198,6 @@ namespace ProLang.Tests.Compiler
 
             RunResult run = PackageBuildTests.Run(exePath, [TestPaths.RepoRoot, _fixture.Stage2Exe]);
 
-            Assert.Equal(0, run.ExitCode);
             Assert.Equal(
                 string.Join(
                     "\n",
@@ -205,12 +206,20 @@ namespace ProLang.Tests.Compiler
                     "    18 ok   ide/diagnostics",
                     "    65 ok   ide/solution",
                     "    15 ok   ide/save",
-                    "    62 ok   ide/commands",
+                    "    78 ok   ide/commands",
                     "    33 ok   ide/status",
                     "    24 ok   ide/welcome",
+                    "    12 ok   ide/line-map",
+                    "    38 ok   ide/breakpoints",
+                    "    10 ok   ide/debug-commands",
+                    "    37 ok   ide/debug-status",
+                    "     6 ok   ide/call-stack",
+                    "    33 ok   ide/locals",
+                    "    22 ok   ide/debug-hover",
                     "",
-                    "passed 260 of 260"),
+                    "passed 434 of 434"),
                 PackageBuildTests.Normalize(run.StandardOutput));
+            Assert.Equal(0, run.ExitCode);
         }
 
         /// <summary>

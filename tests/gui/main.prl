@@ -17,6 +17,7 @@ import "path"
 import "gfx/window"
 import "gfx/canvas"
 import "edit/buffer"
+import "edit/marks"
 import "edit/editor"
 import "gui/theme"
 import "gui/icons"
@@ -2398,6 +2399,12 @@ func test_gui_theme_fields()
         s->push(th.text)
         s->push(th.text_dim)
         s->push(th.text_disabled)
+        s->push(th.breakpoint)
+        s->push(th.exec_line)
+        s->push(th.exec_arrow)
+        s->push(th.exec_outer)
+        s->push(th.exec_outer_arrow)
+        s->push(th.exec_error)
         let unset: int = 0
         let dup: int = 0
         let dup_names: string = ""
@@ -2418,6 +2425,12 @@ func test_gui_theme_fields()
         names->push("text")
         names->push("text_dim")
         names->push("text_disabled")
+        names->push("breakpoint")
+        names->push("exec_line")
+        names->push("exec_arrow")
+        names->push("exec_outer")
+        names->push("exec_outer_arrow")
+        names->push("exec_error")
         let a: int = 0
         while (a < s->len())
         {
@@ -2441,6 +2454,8 @@ func test_gui_theme_fields()
         t_eq_str(nm + " new fields distinct", dup_names, "")
         t_true(nm + " shadow translucent", (th.shadow >> 24) > 0 && (th.shadow >> 24) < 255)
         t_true(nm + " accent_soft translucent", (th.accent_soft >> 24) > 0 && (th.accent_soft >> 24) < 255)
+        t_true(nm + " current line translucent", (th.exec_line >> 24) < 255 && (th.exec_outer >> 24) < 255 && (th.exec_error >> 24) < 255)
+        t_true(nm + " gutter marks opaque", (th.breakpoint >> 24) == 255 && (th.exec_arrow >> 24) == 255 && (th.exec_outer_arrow >> 24) == 255)
         t_eq_int(nm + " radius", th.radius, 6)
         t_eq_int(nm + " popup radius", th.popup_radius, 8)
         let want_row: int = th.ui_font->line_height() + 6
@@ -2461,6 +2476,175 @@ func test_gui_theme_fields()
     let ratio: int = gui_code_line_height(th0) * 100 / th0.code_font->line_height()
     t_true("editor line spacing 1.35-1.45x", ratio >= 135 && ratio <= 145)
     th0->destroy()
+}
+
+// Paints `form` and returns the colour at `(x, y)`.
+func gui_test_painted(form: GuiForm, x: int, y: int) : uint32
+{
+    form->invalidate()
+    form->begin_paint()
+    form->flush_paint()
+    let c: uint32 = form->canvas()->read_pixel(x, y)
+    form->end_paint()
+    return c
+}
+
+func gui_test_click(form: GuiForm, x: int, y: int)
+{
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, x, y, gfx_MOUSE_LEFT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, x, y, gfx_MOUSE_LEFT, 0, 0))
+}
+
+func test_gui_gutter()
+{
+    let form: GuiForm = GuiForm->create_hidden("Gutter Test", 500, 320)
+    let theme: GuiTheme = form->theme()
+    let code: GuiWidget = form->add_code(form->root(), "one\ntwo\nthree\nfour\nfive", GuiDock.FILL)
+    form->run_layout()
+    let m: mut [int] = slice_alloc<int>(10)
+    let last: mut [int] = slice_alloc<int>(5)
+
+    // Without `gutter_marks` there is no column and no event
+    gui_code_layout_metrics(code, theme, m)
+    let plain_gutter: int = m[8]
+    t_eq_int("no column", gui_code_mark_width(code, theme), 0)
+    t_eq_int("no line at it", gui_code_mark_line_at(code, theme, m[0] - m[8] + 2, m[1] + theme.padding + 2, m), 0 - 1)
+
+    code.gutter_marks = true
+    gui_code_layout_metrics(code, theme, m)
+    let mw: int = gui_code_mark_width(code, theme)
+    t_eq_int("column width", mw, gfx_scale(20, theme.dpi))
+    t_eq_int("gutter wider by the column", m[8], plain_gutter + mw)
+    let gx: int = m[0] - m[8]
+    let lh: int = m[9]
+    let top: int = m[1] + theme.padding
+    t_eq_int("first line, first pixel", gui_code_mark_line_at(code, theme, gx, top, m), 0)
+    t_eq_int("above the first line", gui_code_mark_line_at(code, theme, gx, top - 1, m), 0 - 1)
+    t_eq_int("first line, last pixel", gui_code_mark_line_at(code, theme, gx + mw - 1, top + lh - 1, m), 0)
+    t_eq_int("on the numbers", gui_code_mark_line_at(code, theme, gx + mw, top, m), 0 - 1)
+    t_eq_int("last line", gui_code_mark_line_at(code, theme, gx + 3, top + lh * 4 + 1, m), 4)
+    t_eq_int("below the text", gui_code_mark_line_at(code, theme, gx + 3, top + lh * 5, m), 0 - 1)
+
+    // A click in the column is an event, not a caret move; on the numbers it is as before
+    code.editor->move_to(edit_pos(4, 2), false)
+    gui_drain_events(form)
+    gui_test_click(form, gx + mw / 2, top + lh * 2 + lh / 2)
+    t_eq_int("one gutter event", gui_test_count_kind(form, GuiEventKind.GUTTER, last), 1)
+    t_eq_int("of the widget", last[0], code.id)
+    t_eq_int("at the line", last[1], 2)
+    t_eq_int("caret stays", code.editor.caret.line, 4)
+    t_false("nothing selected", code.editor->has_selection())
+    gui_test_click(form, gx + mw + 2, top + lh + lh / 2)
+    t_eq_int("no event from the numbers", gui_test_count_kind(form, GuiEventKind.GUTTER, last), 0)
+    t_eq_int("caret moves", code.editor.caret.line, 1)
+
+    // Dots: filled, hollow, and none
+    code.editor->move_to(edit_pos(4, 0), false)
+    let cx: int = gx + mw / 2
+    let size: int = gfx_scale(12, theme.dpi)
+    let mid: int = top + lh / 2
+    gui_test_eq_rgb("no dot", gui_test_painted(form, cx, mid), theme.gutter_bg)
+    let mark: EditMark = edit_mark_toggle(code.editor.marks, 0)
+    gui_test_eq_rgb("dot", gui_test_painted(form, cx, mid), theme.breakpoint)
+    let edge_y: int = top + (lh - size) / 2
+    gui_test_eq_rgb("dot ends", gui_test_painted(form, cx, edge_y - 1), theme.gutter_bg)
+    mark.hollow = true
+    gui_test_eq_rgb("hollow inside", gui_test_painted(form, cx, mid), theme.gutter_bg)
+    gui_test_eq_rgb("hollow outline", gui_test_painted(form, cx, edge_y + 1), theme.breakpoint)
+
+    // The current line: background over gutter and text, arrow in the column, dot inside it
+    let text_x: int = m[0] + m[2] - 4
+    let y1: int = top + lh
+    code.exec_line = 1
+    gui_test_eq_rgb("current line", gui_test_painted(form, text_x, y1 + 1), gfx_blend_over(theme.exec_line, theme.bg_editor))
+    gui_test_eq_rgb("current line in the gutter", gui_test_painted(form, gx + mw + 1, y1 + 1), gfx_blend_over(theme.exec_line, theme.gutter_bg))
+    gui_test_eq_rgb("line above", gui_test_painted(form, text_x, y1 - 1), theme.bg_editor)
+    gui_test_eq_rgb("line below", gui_test_painted(form, text_x, y1 + lh), theme.bg_editor)
+    gui_test_eq_rgb("arrow", gui_test_painted(form, cx, y1 + lh / 2), theme.exec_arrow)
+    edit_mark_toggle(code.editor.marks, 1)
+    let inner: int = gx + (mw - gfx_scale(4, theme.dpi)) / 2
+    gui_test_eq_rgb("dot in the arrow", gui_test_painted(form, inner, y1 + lh / 2), theme.breakpoint)
+    gui_test_eq_rgb("arrow around it", gui_test_painted(form, inner + gfx_scale(5, theme.dpi), y1 + lh / 2), theme.exec_arrow)
+    edit_mark_toggle(code.editor.marks, 1)
+    code.exec_kind = GuiExecKind.OUTER
+    gui_test_eq_rgb("outer line", gui_test_painted(form, text_x, y1 + 1), gfx_blend_over(theme.exec_outer, theme.bg_editor))
+    gui_test_eq_rgb("outer arrow", gui_test_painted(form, cx, y1 + lh / 2), theme.exec_outer_arrow)
+    code.exec_kind = GuiExecKind.FAILED
+    gui_test_eq_rgb("failed line", gui_test_painted(form, text_x, y1 + 1), gfx_blend_over(theme.exec_error, theme.bg_editor))
+    gui_test_eq_rgb("failed arrow", gui_test_painted(form, cx, y1 + lh / 2), theme.syn_error)
+    // Over the caret line's own highlight
+    code.editor->move_to(edit_pos(1, 0), false)
+    gui_test_eq_rgb("caret line too", gui_test_painted(form, text_x, y1 + 1),
+        gfx_blend_over(theme.exec_error, gfx_blend_over(theme.line_highlight, theme.bg_editor)))
+    code.exec_line = 0 - 1
+    gui_test_eq_rgb("no current line", gui_test_painted(form, text_x, y1 + 1), gfx_blend_over(theme.line_highlight, theme.bg_editor))
+    form->close()
+}
+
+// How many pixels of a tree row's label, at the top level, have exactly `color`.
+func gui_test_tree_label_count(form: GuiForm, tree: GuiWidget, row: int, color: uint32) : int
+{
+    let theme: GuiTheme = form->theme()
+    form->invalidate()
+    form->begin_paint()
+    form->flush_paint()
+    let count: int = 0
+    let x0: int = tree.abs_x + gfx_scale(30, theme.dpi)
+    let y0: int = tree.abs_y + theme.border_width + row * theme.row_height
+    for (let y = y0 to y0 + theme.row_height - 1)
+    {
+        for (let x = x0 to x0 + gfx_scale(60, theme.dpi))
+        {
+            if ((form->canvas()->read_pixel(x, y) & 0x00FFFFFF) == (color & 0x00FFFFFF)) { count = count + 1 }
+        }
+    }
+    form->end_paint()
+    return count
+}
+
+func test_gui_tree_dim()
+{
+    let form: GuiForm = GuiForm->create_hidden("gui-tree-dim", 320, 140)
+    let theme: GuiTheme = form->theme()
+    let tree: GuiWidget = form->add_tree(form->root(), GuiDock.FILL)
+    tree.tree_nodes->push(GuiTreeNode { label: "HHHH", parent: 0 - 1, is_dir: false, expanded: false, tag: 0 })
+    tree.tree_nodes->push(GuiTreeNode { label: "HHHH", parent: 0 - 1, is_dir: false, expanded: false, tag: 1, dim: true })
+    tree.selected_index = 0 - 1
+    form->run_layout()
+    t_true("plain label in the text colour", gui_test_tree_label_count(form, tree, 0, theme.text) > 0)
+    t_eq_int("plain label not dimmed", gui_test_tree_label_count(form, tree, 0, theme.text_dim), 0)
+    t_true("dim label in the dimmed colour", gui_test_tree_label_count(form, tree, 1, theme.text_dim) > 0)
+    t_eq_int("dim label not in the text colour", gui_test_tree_label_count(form, tree, 1, theme.text), 0)
+    form->close()
+}
+
+// An application that uses F10 gets it; the bar keeps Alt, and F10 while it is active.
+func test_gui_f10()
+{
+    let form: GuiForm = GuiForm->create_hidden("F10 Test", 400, 200)
+    let bar: GuiMenuBar = form->add_menubar(form->root()).menubar
+    let menu: int = bar->add_menu("&File")
+    bar->add_item(menu, "&Open", "", 7, 0)
+    form->register_shortcut(win32_VK_F10, 0)
+    form->run_layout()
+    let last: mut [int] = slice_alloc<int>(5)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_F10, 0, 0))
+    form->inject(gui_ev(GfxEventKind.KEY_UP, 0, 0, win32_VK_F10, 0, 0))
+    t_false("F10 leaves the bar alone", form->menu_active())
+    t_eq_int("F10 reaches the application", gui_test_count_kind(form, GuiEventKind.KEY, last), 1)
+    t_eq_int("as F10", last[4], win32_VK_F10)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_MENU, gfx_MOD_ALT, 0))
+    form->inject(gui_ev(GfxEventKind.KEY_UP, 0, 0, win32_VK_MENU, 0, 0))
+    t_true("Alt still focuses the bar", bar.kb_active)
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_F10, 0, 0))
+    t_false("F10 leaves an active bar", form->menu_active())
+    t_eq_int("without reaching the application", gui_test_count_kind(form, GuiEventKind.KEY, last), 0)
+
+    t_true("label changed", bar->set_label(7, "&Continue"))
+    t_eq_str("new label", bar->find_item(7).label, "Continue")
+    t_eq_int("new mnemonic", bar->find_item(7).mnemonic, 'C')
+    t_false("same label again", bar->set_label(7, "&Continue"))
+    form->close()
 }
 
 func main()
@@ -2519,6 +2703,11 @@ func main()
     t_end_module("gui/theme-fields")
 
     t_begin_module()
+    test_gui_gutter()
+    test_gui_f10()
+    t_end_module("gui/gutter")
+
+    t_begin_module()
     test_gui_clipboard()
     t_end_module("os/clipboard")
 
@@ -2532,6 +2721,7 @@ func main()
 
     t_begin_module()
     test_gui_tree()
+    test_gui_tree_dim()
     t_end_module("gui/tree")
 
     t_begin_module()

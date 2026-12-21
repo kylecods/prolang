@@ -55,8 +55,15 @@ enum IdeCmd
     RUN = 51,
     STOP = 52,
     NEXT_PROJECT = 53,
+    DEBUG = 54,             // Start Debugging, or Continue while a program is debugged
+    PAUSE = 55,
+    STEP_OVER = 56,
+    STEP_INTO = 57,
+    STEP_OUT = 58,
+    TOGGLE_BREAKPOINT = 59,
     SHORTCUTS = 60,
     ABOUT = 61,
+    CLEAR_BREAKPOINTS = 62,
     COMPLETE = 70,
     SIGNATURE = 71,
     ESCAPE = 72
@@ -66,6 +73,7 @@ class IdeCmdDef
 {
     id: int;
     label: string;
+    debug_label: string;    // the label while a program is debugged, "" when it is the same
     icon: int;
     shortcut: string;
     key: int;
@@ -83,7 +91,13 @@ class IdeCmdState
     any_modified: bool;
     doc_is_prl: bool;
     is_library: bool;
-    running: bool;
+    running: bool;              // a program started without the debugger runs
+    debugging: bool;            // a debug session is active; the next three are about it
+    debug_running: bool;
+    debug_stopped: bool;        // at a breakpoint, after a step, crashed or failed
+    debug_can_step: bool;       // stopped, and able to run on
+    can_break: bool;            // the active document is a `.prl` file on disk
+    has_breakpoints: bool;
     problem_count: int;
     multi_project: bool;
     can_undo: bool;
@@ -97,6 +111,7 @@ func ide_cmd_def(id: int, label: string, icon: int, shortcut: string, key: int, 
     return IdeCmdDef {
         id: id,
         label: label,
+        debug_label: "",
         icon: icon,
         shortcut: shortcut,
         key: key,
@@ -150,9 +165,18 @@ func ide_cmd_table() : List<IdeCmdDef>
     build.key2 = win32_VK_F7
     build.mods2 = 0
     t->push(build)
-    t->push(ide_cmd_def(IdeCmd.RUN, "&Run", GuiIcon.RUN, "F5", win32_VK_F5, 0, false))
-    t->push(ide_cmd_def(IdeCmd.STOP, "&Stop", GuiIcon.STOP, "Shift+F5", win32_VK_F5, s, false))
     t->push(ide_cmd_def(IdeCmd.NEXT_PROJECT, "&Next Project", GuiIcon.NEXT_PROJECT, "", 0, 0, false))
+    let debug: IdeCmdDef = ide_cmd_def(IdeCmd.DEBUG, "Start &Debugging", GuiIcon.DEBUG, "F5", win32_VK_F5, 0, false)
+    debug.debug_label = "&Continue"
+    t->push(debug)
+    t->push(ide_cmd_def(IdeCmd.RUN, "&Run Without Debugging", GuiIcon.RUN, "Ctrl+F5", win32_VK_F5, c, false))
+    t->push(ide_cmd_def(IdeCmd.STOP, "&Stop", GuiIcon.STOP, "Shift+F5", win32_VK_F5, s, false))
+    t->push(ide_cmd_def(IdeCmd.PAUSE, "&Pause", GuiIcon.PAUSE, "F6", win32_VK_F6, 0, false))
+    t->push(ide_cmd_def(IdeCmd.STEP_OVER, "Step &Over", GuiIcon.STEP_OVER, "F10", win32_VK_F10, 0, false))
+    t->push(ide_cmd_def(IdeCmd.STEP_INTO, "Step &Into", GuiIcon.STEP_INTO, "F11", win32_VK_F11, 0, false))
+    t->push(ide_cmd_def(IdeCmd.STEP_OUT, "Step O&ut", GuiIcon.STEP_OUT, "Shift+F11", win32_VK_F11, s, false))
+    t->push(ide_cmd_def(IdeCmd.TOGGLE_BREAKPOINT, "Toggle &Breakpoint", GuiIcon.CIRCLE_DOT, "F9", win32_VK_F9, 0, false))
+    t->push(ide_cmd_def(IdeCmd.CLEAR_BREAKPOINTS, "Remove &All Breakpoints", GuiIcon.BREAKPOINTS_OFF, "", 0, 0, false))
     t->push(ide_cmd_def(IdeCmd.SHORTCUTS, "&Keyboard Shortcuts", GuiIcon.KEYBOARD, "F1", win32_VK_F1, 0, false))
     t->push(ide_cmd_def(IdeCmd.ABOUT, "&About ProLang IDE", GuiIcon.ABOUT, "", 0, 0, false))
     t->push(ide_cmd_def(IdeCmd.COMPLETE, "Trigger Completion", GuiIcon.NONE, "Ctrl+Space", win32_VK_SPACE, c, false))
@@ -213,9 +237,19 @@ func ide_cmd_for_key(table: List<IdeCmdDef>, key: int, mods: int) : int
     return 0
 }
 
+// The label of `d`, which some commands change while a program is debugged.
+func ide_cmd_label(d: IdeCmdDef, debugging: bool) : string
+{
+    if (debugging && d.debug_label.length() > 0)
+    {
+        return d.debug_label
+    }
+    return d.label
+}
+
 // Tooltip text for a toolbar button: the label without the mnemonic marker and ellipsis, plus
 // the shortcut in parentheses (e.g. `Open (Ctrl+O)`).
-func ide_cmd_tooltip(table: List<IdeCmdDef>, id: int) : string
+func ide_cmd_tooltip(table: List<IdeCmdDef>, id: int, debugging: bool) : string
 {
     let d: IdeCmdDef = ide_cmd_find(table, id)
     if (d == null)
@@ -223,7 +257,7 @@ func ide_cmd_tooltip(table: List<IdeCmdDef>, id: int) : string
         return ""
     }
     let mn: mut [int] = slice_alloc<int>(2)
-    let text: string = gui_menu_parse_label(d.label, mn)
+    let text: string = gui_menu_parse_label(ide_cmd_label(d, debugging), mn)
     let el: string = ide_ellipsis()
     if (text.length() >= el.length() && text.substring(text.length() - el.length(), text.length()) == el)
     {
@@ -249,9 +283,18 @@ func ide_cmd_enabled(id: int, st: IdeCmdState) : bool
     if (id == IdeCmd.FIND || id == IdeCmd.FIND_NEXT) { return st.has_doc }
     if (id == IdeCmd.FORMAT || id == IdeCmd.GOTO_DEF || id == IdeCmd.FIND_REFS || id == IdeCmd.COMPLETE || id == IdeCmd.SIGNATURE) { return st.has_doc && st.doc_is_prl }
     if (id == IdeCmd.NEXT_PROBLEM || id == IdeCmd.PREV_PROBLEM) { return st.problem_count > 0 }
-    if (id == IdeCmd.BUILD) { return !st.running }
-    if (id == IdeCmd.RUN) { return !st.is_library && !st.running }
-    if (id == IdeCmd.STOP) { return st.running }
+    if (id == IdeCmd.BUILD) { return !st.running && !st.debugging }
+    if (id == IdeCmd.RUN) { return !st.is_library && !st.running && !st.debugging }
+    if (id == IdeCmd.DEBUG)
+    {
+        if (st.debugging) { return st.debug_stopped }
+        return !st.is_library && !st.running
+    }
+    if (id == IdeCmd.STOP) { return st.running || st.debugging }
+    if (id == IdeCmd.PAUSE) { return st.debug_running }
+    if (id == IdeCmd.STEP_OVER || id == IdeCmd.STEP_INTO || id == IdeCmd.STEP_OUT) { return st.debug_can_step }
+    if (id == IdeCmd.TOGGLE_BREAKPOINT) { return st.can_break }
+    if (id == IdeCmd.CLEAR_BREAKPOINTS) { return st.has_breakpoints }
     if (id == IdeCmd.NEXT_PROJECT) { return st.multi_project && !st.running }
     return true
 }
@@ -265,7 +308,7 @@ func ide_menu_add(bar: GuiMenuBar, table: List<IdeCmdDef>, menu: int, id: int)
     }
 }
 
-// Fills `bar` with the File, Edit, View, Go, Build and Help menus.
+// Fills `bar` with the File, Edit, View, Go, Build, Debug and Help menus.
 func ide_build_menus(bar: GuiMenuBar, table: List<IdeCmdDef>)
 {
     let file: int = bar->add_menu("&File")
@@ -321,10 +364,21 @@ func ide_build_menus(bar: GuiMenuBar, table: List<IdeCmdDef>)
 
     let bld: int = bar->add_menu("&Build")
     ide_menu_add(bar, table, bld, IdeCmd.BUILD)
-    ide_menu_add(bar, table, bld, IdeCmd.RUN)
-    ide_menu_add(bar, table, bld, IdeCmd.STOP)
     bar->add_separator(bld)
     ide_menu_add(bar, table, bld, IdeCmd.NEXT_PROJECT)
+
+    let dbg: int = bar->add_menu("&Debug")
+    ide_menu_add(bar, table, dbg, IdeCmd.DEBUG)
+    ide_menu_add(bar, table, dbg, IdeCmd.RUN)
+    ide_menu_add(bar, table, dbg, IdeCmd.STOP)
+    ide_menu_add(bar, table, dbg, IdeCmd.PAUSE)
+    bar->add_separator(dbg)
+    ide_menu_add(bar, table, dbg, IdeCmd.STEP_OVER)
+    ide_menu_add(bar, table, dbg, IdeCmd.STEP_INTO)
+    ide_menu_add(bar, table, dbg, IdeCmd.STEP_OUT)
+    bar->add_separator(dbg)
+    ide_menu_add(bar, table, dbg, IdeCmd.TOGGLE_BREAKPOINT)
+    ide_menu_add(bar, table, dbg, IdeCmd.CLEAR_BREAKPOINTS)
 
     let help: int = bar->add_menu("&Help")
     ide_menu_add(bar, table, help, IdeCmd.SHORTCUTS)
@@ -332,7 +386,8 @@ func ide_build_menus(bar: GuiMenuBar, table: List<IdeCmdDef>)
     ide_menu_add(bar, table, help, IdeCmd.ABOUT)
 }
 
-// Applies `ide_cmd_enabled` to every menu item; returns true when anything changed.
+// Applies `ide_cmd_enabled` and `ide_cmd_label` to every menu item; returns true when anything
+// changed.
 func ide_menus_apply_state(bar: GuiMenuBar, table: List<IdeCmdDef>, st: IdeCmdState) : bool
 {
     let changed: bool = false
@@ -341,6 +396,10 @@ func ide_menus_apply_state(bar: GuiMenuBar, table: List<IdeCmdDef>, st: IdeCmdSt
     {
         let d: IdeCmdDef = table->get(i)
         if (bar->set_enabled(d.id, ide_cmd_enabled(d.id, st)))
+        {
+            changed = true
+        }
+        if (d.debug_label.length() > 0 && bar->set_label(d.id, ide_cmd_label(d, st.debugging)))
         {
             changed = true
         }
@@ -369,11 +428,16 @@ func ide_shortcuts_text(table: List<IdeCmdDef>) : string
             {
                 key = key + " "
             }
-            rows = rows + key + gui_menu_parse_label(d.label, mn) + "\n"
+            rows = rows + key + gui_menu_parse_label(d.label, mn)
+            if (d.debug_label.length() > 0)
+            {
+                rows = rows + " / " + gui_menu_parse_label(d.debug_label, mn)
+            }
+            rows = rows + "\n"
         }
         i = i + 1
     }
-    rows = rows + "\nAlt or F10         Focus the menu bar (Alt+letter opens a menu)\n"
-    rows = rows + "Ctrl+Click         Go to Definition\n"
+    rows = rows + "\nAlt               Focus the menu bar (Alt+letter opens a menu)\n"
+    rows = rows + "Ctrl+Click        Go to Definition\nGutter click      Toggle Breakpoint\n"
     return rows
 }

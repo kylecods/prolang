@@ -1,0 +1,374 @@
+/*
+ * The process being debugged (`debug/target`)
+ *
+ * Native x86-64 only. Memory, code patches, thread contexts and loaded modules of a debuggee.
+ * Every read is checked: it either returns all the bytes asked for or reports failure.
+ *
+ * Breakpoints are `int3` bytes written over the program's code. `DbgTarget` keeps the byte each
+ * one replaced and puts it back into whatever `read` returns, so no caller ever sees a 0xCC the
+ * program does not contain.
+ */
+
+import "collections/list"
+import "os/win32"
+import "debug/win32"
+import "debug/info"
+
+// A thread's registers. The CONTEXT structure must be 16-byte aligned; rather than rely on how
+// the allocator happens to align a slice, the buffer has 16 bytes to spare and the structure
+// starts at the first aligned byte. The collector never moves objects, so it stays aligned.
+class DbgContext
+{
+    buf: mut [uint8];
+    off: int;
+}
+
+func dbg_context_new() : DbgContext
+{
+    let buf: mut [uint8] = slice_alloc<uint8>(dbg_context_size() + 16)
+    let start: uint64 = (&buf[0]) as uint64
+    let off: int = ((16 - (start & 15)) & 15) as int
+    return DbgContext { buf: buf, off: off }
+}
+
+imp DbgContext
+{
+    func address(self: DbgContext) : uint64
+    {
+        let buf: mut [uint8] = self.buf
+        return ((&buf[0]) as uint64) + (self.off as uint64)
+    }
+
+    // Reads the integer and control registers of `thread`, which must be stopped at a debug event.
+    func load(self: DbgContext, thread: uint64) : bool
+    {
+        win32_write_u32(self.buf, self.off + DbgContextOffset.CONTEXT_FLAGS, dbg_CONTEXT_CONTROL_INTEGER)
+        return dbg_os_get_context(thread, self->address()) != 0
+    }
+
+    func store(self: DbgContext, thread: uint64) : bool
+    {
+        win32_write_u32(self.buf, self.off + DbgContextOffset.CONTEXT_FLAGS, dbg_CONTEXT_CONTROL_INTEGER)
+        return dbg_os_set_context(thread, self->address()) != 0
+    }
+
+    // General register `r`, numbered as in `X64Reg`.
+    func reg(self: DbgContext, r: int) : uint64
+    {
+        return win32_read_u64(self.buf, self.off + DbgContextOffset.RAX + r * 8)
+    }
+
+    func rip(self: DbgContext) : uint64
+    {
+        return win32_read_u64(self.buf, self.off + DbgContextOffset.RIP)
+    }
+
+    func set_rip(self: DbgContext, addr: uint64)
+    {
+        win32_write_u64(self.buf, self.off + DbgContextOffset.RIP, addr)
+    }
+
+    // With the trap flag set the thread runs one instruction and stops.
+    func set_trap(self: DbgContext)
+    {
+        let flags: uint32 = win32_read_u32(self.buf, self.off + DbgContextOffset.EFLAGS)
+        win32_write_u32(self.buf, self.off + DbgContextOffset.EFLAGS, flags | dbg_TRAP_FLAG)
+    }
+}
+
+class DbgThread
+{
+    tid: uint32;
+    handle: uint64;     // owned by the debug subsystem, which closes it when the thread exits
+}
+
+class DbgModule
+{
+    base: uint64;
+    size: uint64;
+    unwind_rva: int;    // its exception directory; 0 when it has none
+    unwind_count: int;
+}
+
+// An `int3` over a byte of the program.
+class DbgPatch
+{
+    addr: uint64;
+    orig: uint8;
+    users: int;         // breakpoints set here
+    temp: bool;         // also the target of a step in progress
+    failure: int;       // the runtime failure (a DbgFailure) that begins here, or 0
+    inserted: bool;     // the 0xCC is in memory now
+}
+
+class DbgTarget
+{
+    info: DbgInfo;
+    process: uint64;
+    base: uint64;                   // where the executable is loaded
+    main_tid: uint32;
+    threads: List<DbgThread>;
+    modules: List<DbgModule>;
+    patches: List<DbgPatch>;
+    word_buf: mut [uint8];
+    done_buf: mut [uint64];
+}
+
+func dbg_target_new(info: DbgInfo) : DbgTarget
+{
+    return DbgTarget {
+        info: info, process: 0, base: 0, main_tid: 0,
+        threads: List<DbgThread>->new(), modules: List<DbgModule>->new(), patches: List<DbgPatch>->new(),
+        word_buf: slice_alloc<uint8>(8), done_buf: slice_alloc<uint64>(1)
+    }
+}
+
+imp DbgTarget
+{
+    // ── Addresses ────────────────────────────────────────────────────────────
+
+    func address(self: DbgTarget, rva: int) : uint64
+    {
+        return self.base + (rva as uint64)
+    }
+
+    // True when `addr` is in the executable's own code.
+    func is_code(self: DbgTarget, addr: uint64) : bool
+    {
+        let first: uint64 = self->address(self.info.text_rva)
+        return self.base != 0 && addr >= first && addr < first + (self.info.text_size as uint64)
+    }
+
+    // The RVA of an address inside the executable's code (see `is_code`).
+    func rva(self: DbgTarget, addr: uint64) : int
+    {
+        return (addr - self.base) as int
+    }
+
+    // ── Memory ───────────────────────────────────────────────────────────────
+
+    // Reads `count` bytes at `addr` into the start of `buf` exactly as they are in memory.
+    func read_raw(self: DbgTarget, addr: uint64, buf: mut [uint8], count: int) : bool
+    {
+        if (count == 0) { return true }
+        if (count < 0 || count > buf.len || self.process == 0) { return false }
+        let done: mut [uint64] = self.done_buf
+        done[0] = 0
+        if (dbg_os_read_memory(self.process, addr, &mut buf[0], count as uint64, &mut done[0]) == 0) { return false }
+        return done[0] == (count as uint64)
+    }
+
+    // Reads `count` bytes at `addr` into the start of `buf`, showing the program's own bytes
+    // where a breakpoint is. Returns false, with `buf` undefined, unless all could be read.
+    func read(self: DbgTarget, addr: uint64, buf: mut [uint8], count: int) : bool
+    {
+        if (!self->read_raw(addr, buf, count)) { return false }
+        let i: int = 0
+        while (i < self.patches->len())
+        {
+            let p: DbgPatch = self.patches->get(i)
+            if (p.inserted && p.addr >= addr && p.addr - addr < (count as uint64))
+            {
+                buf[(p.addr - addr) as int] = p.orig
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    // Reads the 8-byte word at `addr`, which `word` then returns.
+    func read_word(self: DbgTarget, addr: uint64) : bool
+    {
+        return self->read(addr, self.word_buf, 8)
+    }
+
+    // The word the last successful `read_word` read.
+    func word(self: DbgTarget) : uint64
+    {
+        return win32_read_u64(self.word_buf, 0)
+    }
+
+    func write_code_byte(self: DbgTarget, addr: uint64, value: uint8) : bool
+    {
+        let bytes: mut [uint8] = self.word_buf
+        let done: mut [uint64] = self.done_buf
+        bytes[0] = value
+        if (dbg_os_write_memory(self.process, addr, &bytes[0], 1, &mut done[0]) == 0) { return false }
+        dbg_os_flush_code(self.process, addr, 1)
+        return true
+    }
+
+    // ── Code patches ─────────────────────────────────────────────────────────
+
+    // The patch at `addr`, or null.
+    func find_patch(self: DbgTarget, addr: uint64) : DbgPatch
+    {
+        let i: int = 0
+        while (i < self.patches->len())
+        {
+            let p: DbgPatch = self.patches->get(i)
+            if (p.addr == addr) { return p }
+            i = i + 1
+        }
+        return null
+    }
+
+    func insert_patch(self: DbgTarget, p: DbgPatch) : bool
+    {
+        if (p.inserted) { return true }
+        if (!self->read_raw(p.addr, self.word_buf, 1)) { return false }
+        p.orig = self.word_buf[0]
+        p.inserted = self->write_code_byte(p.addr, 0xCC)
+        return p.inserted
+    }
+
+    func remove_patch(self: DbgTarget, p: DbgPatch)
+    {
+        if (p.inserted)
+        {
+            self->write_code_byte(p.addr, p.orig)
+            p.inserted = false
+        }
+    }
+
+    // Arms `addr` for one more breakpoint, or for the step in progress when `temp`.
+    func arm(self: DbgTarget, addr: uint64, temp: bool) : bool
+    {
+        let p: DbgPatch = self->find_patch(addr)
+        if (p == null)
+        {
+            p = DbgPatch { addr: addr, orig: 0, users: 0, temp: false, failure: 0, inserted: false }
+            self.patches->push(p)
+        }
+        if (temp) { p.temp = true }
+        else { p.users = p.users + 1 }
+        return self->insert_patch(p)
+    }
+
+    // Watches the runtime routine at `addr`, which the program enters when `failure` happens.
+    func arm_failure(self: DbgTarget, addr: uint64, failure: int) : bool
+    {
+        let ok: bool = self->arm(addr, true)
+        let p: DbgPatch = self->find_patch(addr)
+        p.temp = false
+        p.failure = failure
+        return ok
+    }
+
+    // Stops watching for failures.
+    func disarm_failures(self: DbgTarget)
+    {
+        let i: int = self.patches->len() - 1
+        while (i >= 0)
+        {
+            let p: DbgPatch = self.patches->get(i)
+            if (p.failure != 0)
+            {
+                p.failure = 0
+                // Takes the patch out unless a breakpoint needs it too
+                self->disarm(p.addr, true)
+            }
+            i = i - 1
+        }
+    }
+
+    // Undoes one `arm`; the original byte comes back when nothing needs the patch any more.
+    func disarm(self: DbgTarget, addr: uint64, temp: bool)
+    {
+        let i: int = 0
+        while (i < self.patches->len())
+        {
+            let p: DbgPatch = self.patches->get(i)
+            if (p.addr == addr)
+            {
+                if (temp) { p.temp = false }
+                else if (p.users > 0) { p.users = p.users - 1 }
+                if (p.users == 0 && !p.temp && p.failure == 0)
+                {
+                    self->remove_patch(p)
+                    self.patches->swap_remove(i)
+                }
+                return
+            }
+            i = i + 1
+        }
+    }
+
+    // ── Threads and modules ──────────────────────────────────────────────────
+
+    // The handle of thread `tid`, or 0.
+    func thread(self: DbgTarget, tid: uint32) : uint64
+    {
+        let i: int = 0
+        while (i < self.threads->len())
+        {
+            if (self.threads->get(i).tid == tid) { return self.threads->get(i).handle }
+            i = i + 1
+        }
+        return 0
+    }
+
+    func add_thread(self: DbgTarget, tid: uint32, handle: uint64)
+    {
+        self.threads->push(DbgThread { tid: tid, handle: handle })
+    }
+
+    func remove_thread(self: DbgTarget, tid: uint32)
+    {
+        let i: int = 0
+        while (i < self.threads->len())
+        {
+            if (self.threads->get(i).tid == tid)
+            {
+                self.threads->swap_remove(i)
+                return
+            }
+            i = i + 1
+        }
+    }
+
+    // Records the module loaded at `base`, reading its size and exception directory from its
+    // headers. A module whose headers cannot be read is not recorded.
+    func add_module(self: DbgTarget, base: uint64)
+    {
+        let head: mut [uint8] = slice_alloc<uint8>(264)
+        if (!self->read_raw(base, head, 64)) { return }
+        let pe: uint64 = base + (win32_read_u32(head, 60) as uint64)
+        if (!self->read_raw(pe, head, 264)) { return }
+        if (win32_read_u32(head, 0) != 0x00004550 || win32_read_u16(head, 24) != 0x020B) { return }
+        // Optional header at 24: SizeOfImage at +56, data directories (8 bytes each) from +112
+        self.modules->push(DbgModule {
+            base: base,
+            size: win32_read_u32(head, 24 + 56) as uint64,
+            unwind_rva: win32_read_i32(head, 24 + 112 + 3 * 8),
+            unwind_count: win32_read_i32(head, 24 + 112 + 3 * 8 + 4) / 12
+        })
+    }
+
+    func remove_module(self: DbgTarget, base: uint64)
+    {
+        let i: int = 0
+        while (i < self.modules->len())
+        {
+            if (self.modules->get(i).base == base)
+            {
+                self.modules->swap_remove(i)
+                return
+            }
+            i = i + 1
+        }
+    }
+
+    // The library containing `addr`, or null.
+    func module_at(self: DbgTarget, addr: uint64) : DbgModule
+    {
+        let i: int = 0
+        while (i < self.modules->len())
+        {
+            let m: DbgModule = self.modules->get(i)
+            if (addr >= m.base && addr - m.base < m.size) { return m }
+            i = i + 1
+        }
+        return null
+    }
+}

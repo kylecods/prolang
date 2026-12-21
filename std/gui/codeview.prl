@@ -15,6 +15,7 @@ import "gfx/window"
 import "gfx/canvas"
 import "gfx/font"
 import "edit/buffer"
+import "edit/marks"
 import "edit/syntax"
 import "edit/editor"
 import "gui/theme"
@@ -84,12 +85,20 @@ func gui_code_cell_width(theme: GuiTheme) : int
     return cw
 }
 
+// Width of the column left of the line numbers that shows `editor.marks` and the current line's
+// arrow; 0 unless the widget has `gutter_marks`.
+func gui_code_mark_width(w: GuiWidget, theme: GuiTheme) : int
+{
+    if (!w.gutter_marks) { return 0 }
+    return gfx_scale(20, theme.dpi)
+}
+
 func gui_code_gutter_width(w: GuiWidget, theme: GuiTheme) : int
 {
     let cw: int = gui_code_cell_width(theme)
     let digits: int = gui_code_digits(w.editor.buf->line_count())
     if (digits < 3) { digits = 3 }
-    return (digits + 1) * cw + theme.item_pad_x * 2
+    return gui_code_mark_width(w, theme) + (digits + 1) * cw + theme.item_pad_x * 2
 }
 
 // Computes layout metrics for a `CODE` widget into `out[0..9]`:
@@ -205,6 +214,47 @@ func gui_code_scroll_caret_into_view(w: GuiWidget, theme: GuiTheme, metrics_buf:
         w.scroll_x = cx + cw - text_w
     }
     if (w.scroll_x < 0) { w.scroll_x = 0 }
+}
+
+// The line whose mark column is at `(px, py)`, or -1.
+func gui_code_mark_line_at(w: GuiWidget, theme: GuiTheme, px: int, py: int, metrics_buf: mut [int]) : int
+{
+    if (!w.gutter_marks || w.editor == null) { return 0 - 1 }
+    gui_code_layout_metrics(w, theme, metrics_buf)
+    let gx: int = metrics_buf[0] - metrics_buf[8]
+    let top: int = metrics_buf[1]
+    if (px < gx || px >= gx + gui_code_mark_width(w, theme) || py < top || py >= top + metrics_buf[3]) { return 0 - 1 }
+    let y: int = py - top + w.scroll_y - theme.padding
+    if (y < 0 || y / metrics_buf[9] >= w.editor.buf->line_count()) { return 0 - 1 }
+    return y / metrics_buf[9]
+}
+
+// Paints the mark column of line `ln`, whose row starts at `y`: a dot for a mark, an outline for
+// a hollow one, and the arrow of the current line with the mark inside it.
+func gui_code_paint_mark(canvas: GfxCanvas, theme: GuiTheme, w: GuiWidget, ln: int, x: int, y: int, lh: int)
+{
+    let col_w: int = gui_code_mark_width(w, theme)
+    let at: int = edit_mark_find(w.editor.marks, ln)
+    let size: int = gfx_scale(12, theme.dpi)
+    if (ln == w.exec_line)
+    {
+        let color: uint32 = theme.exec_arrow
+        if (w.exec_kind == GuiExecKind.OUTER) { color = theme.exec_outer_arrow }
+        if (w.exec_kind == GuiExecKind.FAILED) { color = theme.syn_error }
+        let arrow: int = gfx_scale(16, theme.dpi)
+        gui_draw_exec_arrow(canvas, x + (col_w - arrow) / 2, y + (lh - arrow) / 2, arrow, color)
+        // The arrow is a few pixels wider than the dot it holds, and the dot sits in its body
+        size = gfx_scale(6, theme.dpi)
+        col_w = col_w - gfx_scale(4, theme.dpi)
+    }
+    if (at < 0) { return }
+    let dx: int = x + (col_w - size) / 2
+    let dy: int = y + (lh - size) / 2
+    if (w.editor.marks->get(at).hollow)
+    {
+        canvas->stroke_round_rect(dx, dy, size, size, size / 2, gfx_scale(2, theme.dpi), theme.breakpoint)
+    }
+    else { canvas->fill_round_rect(dx, dy, size, size, size / 2, theme.breakpoint) }
 }
 
 func gui_code_hit_pos(w: GuiWidget, theme: GuiTheme, px: int, py: int, metrics_buf: mut [int]) : EditPos
@@ -363,22 +413,36 @@ func gui_code_paint(
         canvas->pop_clip()
     }
 
+    // The line a program is stopped at, over the caret line's highlight.
+    if (w.exec_line >= first_ln && w.exec_line < last_ln && text_h > 0)
+    {
+        let ely: int = text_y + pad_y + w.exec_line * lh - w.scroll_y
+        let fill: uint32 = theme.exec_line
+        if (w.exec_kind == GuiExecKind.OUTER) { fill = theme.exec_outer }
+        if (w.exec_kind == GuiExecKind.FAILED) { fill = theme.exec_error }
+        canvas->push_clip(gx, text_y, gw + text_w, text_h)
+        canvas->fill_rect(gx, ely, gw + text_w, lh, fill)
+        canvas->pop_clip()
+    }
+
     // Gutter line numbers: dim, the caret line brighter; diagnostics get a coloured dot.
     if (gw > 0 && text_h > 0)
     {
         canvas->push_clip(gx, text_y, gw, text_h)
         let ln: int = first_ln
         let dot: int = gfx_scale(6, theme.dpi)
+        let mark_w: int = gui_code_mark_width(w, theme)
         while (ln < last_ln)
         {
             let ly: int = text_y + pad_y + ln * lh - w.scroll_y
+            if (mark_w > 0) { gui_code_paint_mark(canvas, theme, w, ln, gx, ly, lh) }
             let num_s: string = string(ln + 1)
             let num_w: int = theme.code_font->measure(num_s)
             let num_col: uint32 = theme.text_disabled
             if (ln == ed.caret.line) { num_col = theme.text_dim }
             if (gui_code_line_has_diag(w, ln))
             {
-                canvas->fill_round_rect(gx + gfx_scale(5, theme.dpi), ly + (lh - dot) / 2, dot, dot, dot / 2, theme.syn_error)
+                canvas->fill_round_rect(gx + mark_w + gfx_scale(5, theme.dpi), ly + (lh - dot) / 2, dot, dot, dot / 2, theme.syn_error)
                 num_col = theme.syn_error
             }
             canvas->draw_text(theme.code_font, gx + gw - theme.item_pad_x - gfx_scale(4, theme.dpi) - num_w, ly + dy, num_s, num_col)
