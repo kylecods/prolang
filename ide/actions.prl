@@ -28,7 +28,11 @@ import "build.prl"
 import "commands.prl"
 import "workbench.prl"
 import "debug.prl"
+import "explorer_ui.prl"
 import "debug/engine"
+import "debug/listing"
+import "listing_model.prl"
+import "listing.prl"
 
 // Snapshot of everything `ide_cmd_enabled` needs.
 func ide_cmd_state(app: IdeApp) : IdeCmdState
@@ -36,7 +40,10 @@ func ide_cmd_state(app: IdeApp) : IdeCmdState
     let has_doc: bool = app.active_doc >= 0 && app.active_doc < app.docs->len()
     let doc_mod: bool = false
     let is_prl: bool = false
+    let on_disk: bool = false
     let can_break: bool = false
+    let has_points: bool = app.dbg.points->count() > 0
+    if (app.dbg.session != null) { has_points = has_points || app.dbg.session.addr_breakpoints->len() > 0 }
     let can_undo: bool = false
     let can_redo: bool = false
     let has_sel: bool = false
@@ -45,7 +52,9 @@ func ide_cmd_state(app: IdeApp) : IdeCmdState
         let doc: IdeDoc = app.docs->get(app.active_doc)
         doc_mod = doc.editor.hist->is_modified()
         is_prl = path_has_extension(doc.name, ".prl")
-        can_break = ide_doc_can_break(doc)
+        on_disk = ide_doc_can_break(doc)
+        can_break = on_disk
+        if (doc.listing != null) { can_break = ide_list_is_live(app, doc.listing) }
     }
     let foc: GuiWidget = app.form->find_widget(app.form->focused_id_value())
     let focus_text: bool = foc != null && foc.editor != null && (foc.kind == GuiKind.CODE || foc.kind == GuiKind.TEXTBOX)
@@ -67,18 +76,22 @@ func ide_cmd_state(app: IdeApp) : IdeCmdState
         i = i + 1
     }
     return IdeCmdState {
+        has_folder: app.tree_paths->len() > 0,
         has_doc: has_doc,
         doc_modified: doc_mod,
         any_modified: any_mod,
         doc_is_prl: is_prl,
+        listing: ide_list_active_kind(app),
+        has_listing: ide_list_any_open(app),
         is_library: app.project.kind == IdePackageKind.LIBRARY,
         running: ide_is_running(app),
         debugging: ide_is_debugging(app),
         debug_running: app.dbg.live && !app.dbg.showing,
         debug_stopped: app.dbg.showing,
         debug_can_step: app.dbg.showing && app.dbg.stop_state == DbgState.STOPPED,
+        on_disk: on_disk,
         can_break: can_break,
-        has_breakpoints: app.dbg.points->count() > 0,
+        has_breakpoints: has_points,
         problem_count: app.diagnostics->len(),
         multi_project: app.solution.projects->len() > 1,
         can_undo: can_undo,
@@ -105,6 +118,7 @@ func ide_refresh_commands(app: IdeApp)
     {
         app.form->invalidate()
     }
+    ide_set_btn_enabled(app, app.btn_new_file, IdeCmd.NEW_FILE, st)
     ide_set_btn_enabled(app, app.btn_save, IdeCmd.SAVE, st)
     ide_set_btn_enabled(app, app.btn_save_all, IdeCmd.SAVE_ALL, st)
     ide_set_btn_enabled(app, app.btn_build, IdeCmd.BUILD, st)
@@ -220,7 +234,20 @@ func ide_exec(app: IdeApp, id: int)
     {
         return
     }
-    if (id == IdeCmd.NEW_SOLUTION)
+    if (id == IdeCmd.NEW_FILE || id == IdeCmd.NEW_FOLDER)
+    {
+        ide_new_item_begin(app, id == IdeCmd.NEW_FOLDER)
+    }
+    elif (id == IdeCmd.REFRESH_EXPLORER)
+    {
+        ide_explorer_refresh(app)
+        ide_set_status(app, IdeStatusKind.INFO, "Explorer refreshed")
+    }
+    elif (id == IdeCmd.REVEAL)
+    {
+        ide_explorer_reveal(app)
+    }
+    elif (id == IdeCmd.NEW_SOLUTION)
     {
         ide_show_new_bar(app, !app.new_bar.visible)
     }
@@ -304,6 +331,11 @@ func ide_exec(app: IdeApp, id: int)
         ide_show_bottom(app, true)
         ide_select_bottom_tab(app, id - IdeCmd.VIEW_OUTPUT)
     }
+    elif (id == IdeCmd.VIEW_IR) { ide_list_view(app, DbgListingKind.IR) }
+    elif (id == IdeCmd.VIEW_ASM) { ide_list_view(app, DbgListingKind.ASSEMBLY) }
+    elif (id == IdeCmd.SHOW_IR) { ide_list_show(app, DbgListingKind.IR) }
+    elif (id == IdeCmd.SHOW_ASM) { ide_list_show(app, DbgListingKind.ASSEMBLY) }
+    elif (id == IdeCmd.LIST_ALL || id == IdeCmd.LIST_BYTES) { ide_list_toggle(app, id) }
     elif (id == IdeCmd.TOGGLE_SIDEBAR)
     {
         ide_show_sidebar(app, !app.side_panel.visible)
@@ -403,6 +435,16 @@ func ide_exec(app: IdeApp, id: int)
         ide_escape(app)
     }
     ide_refresh_commands(app)
+}
+
+// Opens the context menu for a `CONTEXT` event of the editor.
+func ide_editor_context(app: IdeApp, ev: GuiEvent)
+{
+    if (app.active_doc < 0) { return }
+    let menu: int = app.editor_menu
+    if (ide_list_active(app) != null) { menu = app.listing_menu }
+    ide_refresh_commands(app)
+    app.form->show_context_menu(app.code_view, menu, ev.x, ev.y, ev.key != 0)
 }
 
 // Esc dismisses transient UI only (completion, hover card, New Solution bar, Find focus).

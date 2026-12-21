@@ -26,6 +26,8 @@ import "os/win32"
 import "edit/editor"
 import "edit/syntax"
 import "debugger.prl"
+import "explorer.prl"
+import "listing.prl"
 
 func test_ide_write_file(file_path: string, text: string)
 {
@@ -438,16 +440,20 @@ func ide_test_menu_text(bar: GuiMenuBar, m: GuiMenu) : string
 func ide_test_state() : IdeCmdState
 {
     return IdeCmdState {
+        has_folder: true,
         has_doc: true,
         doc_modified: false,
         any_modified: false,
         doc_is_prl: true,
+        listing: 0 - 1,
+        has_listing: false,
         is_library: false,
         running: false,
         debugging: false,
         debug_running: false,
         debug_stopped: false,
         debug_can_step: false,
+        on_disk: false,
         can_break: false,
         has_breakpoints: false,
         problem_count: 0,
@@ -514,13 +520,40 @@ func test_ide_commands()
         k = k + 1
     }
     t_eq_str("menu titles", titles, "File;Edit;View;Go;Build;Debug;Help;")
-    t_eq_str("File menu", ide_test_menu_text(bar, bar->menu_at(0)), "New Solution...[Ctrl+N]|Open...[Ctrl+O]|-|Save[Ctrl+S]|Save All[Ctrl+Shift+S]|-|Close Tab[Ctrl+W]|-|Exit[Alt+F4]")
+    t_eq_str("File menu", ide_test_menu_text(bar, bar->menu_at(0)), "New File...[Ctrl+N]|New Folder...|-|New Solution...[Ctrl+Shift+N]|Open...[Ctrl+O]|-|Save[Ctrl+S]|Save All[Ctrl+Shift+S]|-|Close Tab[Ctrl+W]|-|Exit[Alt+F4]")
     t_eq_str("Edit menu", ide_test_menu_text(bar, bar->menu_at(1)), "Undo[Ctrl+Z]|Redo[Ctrl+Y]|-|Cut[Ctrl+X]|Copy[Ctrl+C]|Paste[Ctrl+V]|Select All[Ctrl+A]|-|Find[Ctrl+F]|Find Next[F3]|-|Format Document[Shift+Alt+F]")
-    t_eq_str("View menu", ide_test_menu_text(bar, bar->menu_at(2)), "Explorer[Ctrl+Shift+E]|Outline|-|Output[Ctrl+Shift+U]|Problems[Ctrl+Shift+M]|References|-|Toggle Sidebar[Ctrl+Alt+B]|Toggle Bottom Panel[Ctrl+J]|-|>Theme")
-    t_eq_str("Go menu", ide_test_menu_text(bar, bar->menu_at(3)), "Go to Definition[F12]|Find References[Shift+F12]|-|Next Problem[F8]|Previous Problem[Shift+F8]")
+    t_eq_str("View menu", ide_test_menu_text(bar, bar->menu_at(2)), "Explorer[Ctrl+Shift+E]|Outline|Refresh Explorer|-|Output[Ctrl+Shift+U]|Problems[Ctrl+Shift+M]|References|-|IR[Ctrl+Shift+I]|Assembly[Ctrl+Shift+A]|Include Library and Runtime Code|Show Instruction Bytes|-|Toggle Sidebar[Ctrl+Alt+B]|Toggle Bottom Panel[Ctrl+J]|-|>Theme")
+    t_eq_str("Go menu", ide_test_menu_text(bar, bar->menu_at(3)), "Go to Definition[F12]|Find References[Shift+F12]|-|Show in IR|Show in Assembly|-|Next Problem[F8]|Previous Problem[Shift+F8]")
     t_eq_str("Build menu", ide_test_menu_text(bar, bar->menu_at(4)), "Build[Ctrl+B]|-|Next Project")
     t_eq_str("Debug menu", ide_test_menu_text(bar, bar->menu_at(5)), "Start Debugging[F5]|Run Without Debugging[Ctrl+F5]|Stop[Shift+F5]|Pause[F6]|-|Step Over[F10]|Step Into[F11]|Step Out[Shift+F11]|-|Toggle Breakpoint[F9]|Remove All Breakpoints")
     t_eq_str("Help menu", ide_test_menu_text(bar, bar->menu_at(6)), "Keyboard Shortcuts[F1]|-|About ProLang IDE")
+    let context: int = ide_build_explorer_menu(bar, table)
+    t_eq_str("Explorer context menu", ide_test_menu_text(bar, bar.menus->get(context)), "New File...[Ctrl+N]|New Folder...|-|Reveal in File Explorer|Refresh Explorer")
+    ide_build_editor_menu(bar, table, false)
+    ide_build_editor_menu(bar, table, true)
+    t_eq_int("which are not in the bar", bar->menu_count(), 7)
+    let clashes: string = ""
+    let ci: int = 0
+    while (ci < bar.menus->len())
+    {
+        let cm: GuiMenu = bar.menus->get(ci)
+        let ca: int = 0
+        while (ca < cm.items->len())
+        {
+            let cb: int = ca + 1
+            while (cb < cm.items->len())
+            {
+                if (cm.items->get(ca).mnemonic != 0 && cm.items->get(ca).mnemonic == cm.items->get(cb).mnemonic)
+                {
+                    clashes = clashes + " " + cm.items->get(ca).label + "=" + cm.items->get(cb).label
+                }
+                cb = cb + 1
+            }
+            ca = ca + 1
+        }
+        ci = ci + 1
+    }
+    t_eq_str("mnemonics unique in each menu", clashes, "")
     let view: GuiMenu = bar->menu_at(2)
     let theme_sub: GuiMenu = bar.menus->get(view.items->get(view.items->len() - 1).submenu)
     t_eq_str("Theme submenu", ide_test_menu_text(bar, theme_sub), "Catppuccin Mocha|Light|Nord|Monokai|Gruvbox|Tokyo Night")
@@ -548,6 +581,8 @@ func test_ide_commands()
     t_eq_str("menu items map to actions", missing, "")
 
     // Key lookup.
+    t_eq_int("Ctrl+N", ide_cmd_for_key(table, 'N', gfx_MOD_CTRL), IdeCmd.NEW_FILE)
+    t_eq_int("Ctrl+Shift+N", ide_cmd_for_key(table, 'N', gfx_MOD_CTRL | gfx_MOD_SHIFT), IdeCmd.NEW_SOLUTION)
     t_eq_int("Ctrl+O", ide_cmd_for_key(table, 'O', gfx_MOD_CTRL), IdeCmd.OPEN)
     t_eq_int("Ctrl+S", ide_cmd_for_key(table, 'S', gfx_MOD_CTRL), IdeCmd.SAVE)
     t_eq_int("Ctrl+Shift+S", ide_cmd_for_key(table, 'S', gfx_MOD_CTRL | gfx_MOD_SHIFT), IdeCmd.SAVE_ALL)
@@ -569,7 +604,11 @@ func test_ide_commands()
 
     // Tooltips: label without mnemonic and ellipsis, plus the shortcut.
     t_eq_str("tooltip Open", ide_cmd_tooltip(table, IdeCmd.OPEN, false), "Open (Ctrl+O)")
-    t_eq_str("tooltip New Solution", ide_cmd_tooltip(table, IdeCmd.NEW_SOLUTION, false), "New Solution (Ctrl+N)")
+    t_eq_str("tooltip New Solution", ide_cmd_tooltip(table, IdeCmd.NEW_SOLUTION, false), "New Solution (Ctrl+Shift+N)")
+    t_eq_str("tooltip New File", ide_cmd_tooltip(table, IdeCmd.NEW_FILE, false), "New File (Ctrl+N)")
+    t_eq_str("tooltip New Folder", ide_cmd_tooltip(table, IdeCmd.NEW_FOLDER, false), "New Folder")
+    t_eq_str("tooltip Refresh Explorer", ide_cmd_tooltip(table, IdeCmd.REFRESH_EXPLORER, false), "Refresh Explorer")
+    t_eq_str("tooltip Reveal", ide_cmd_tooltip(table, IdeCmd.REVEAL, false), "Reveal in File Explorer")
     t_eq_str("tooltip Save All", ide_cmd_tooltip(table, IdeCmd.SAVE_ALL, true), "Save All (Ctrl+Shift+S)")
     t_eq_str("tooltip Next Project", ide_cmd_tooltip(table, IdeCmd.NEXT_PROJECT, false), "Next Project")
     t_eq_str("tooltip unknown", ide_cmd_tooltip(table, 999, false), "")
@@ -601,6 +640,16 @@ func test_ide_commands()
     st.any_modified = true
     t_true("Save enabled when modified", ide_cmd_enabled(IdeCmd.SAVE, st))
     t_true("Save All enabled when modified", ide_cmd_enabled(IdeCmd.SAVE_ALL, st))
+    st.debugging = true
+    t_true("New File enabled while debugging", ide_cmd_enabled(IdeCmd.NEW_FILE, st))
+    t_true("New Folder enabled while debugging", ide_cmd_enabled(IdeCmd.NEW_FOLDER, st))
+    st.debugging = false
+    st.has_folder = false
+    t_false("New File disabled without a folder", ide_cmd_enabled(IdeCmd.NEW_FILE, st))
+    t_false("New Folder disabled without a folder", ide_cmd_enabled(IdeCmd.NEW_FOLDER, st))
+    t_false("Reveal disabled without a folder", ide_cmd_enabled(IdeCmd.REVEAL, st))
+    t_true("Refresh always enabled", ide_cmd_enabled(IdeCmd.REFRESH_EXPLORER, st))
+    st.has_folder = true
     st.has_doc = false
     t_false("Save disabled without a document", ide_cmd_enabled(IdeCmd.SAVE, st))
     t_false("Go to Definition disabled without a document", ide_cmd_enabled(IdeCmd.GOTO_DEF, st))
@@ -633,11 +682,11 @@ func test_ide_commands()
 
     // Keyboard Shortcuts view lists every bound command.
     let help: string = ide_shortcuts_text(table)
-    let head: string = "ProLang IDE keyboard shortcuts\n\nCtrl+N            New Solution...\nCtrl+O            Open...\nCtrl+S            Save\nCtrl+Shift+S      Save All\n"
+    let head: string = "ProLang IDE keyboard shortcuts\n\nCtrl+N            New File...\nCtrl+Shift+N      New Solution...\nCtrl+O            Open...\nCtrl+S            Save\nCtrl+Shift+S      Save All\n"
     t_eq_str("shortcuts first rows", help.substring(0, head.length()), head)
     let keys: string = "Ctrl+B, F7        Build\nF5                Start Debugging / Continue\nCtrl+F5           Run Without Debugging\nShift+F5          Stop\nF6                Pause\nF10               Step Over\nF11               Step Into\nShift+F11         Step Out\nF9                Toggle Breakpoint\n"
     t_true("shortcuts list the build and debug keys", help.indexOf(keys) > 0)
-    let last: string = "\n\nAlt               Focus the menu bar (Alt+letter opens a menu)\nCtrl+Click        Go to Definition\nGutter click      Toggle Breakpoint\n"
+    let last: string = "\n\nAlt               Focus the menu bar (Alt+letter opens a menu)\nCtrl+Click        Go to Definition, from IR and Assembly to the source\nGutter click      Toggle Breakpoint\nRight click       Context menu (also Shift+F10)\n\nWhile a program is stopped, F10 and F11 step by source line in a file, by machine\ninstruction in the Assembly tab and by IR instruction in the IR tab.\n"
     t_eq_str("shortcuts last rows", help.substring(help.length() - last.length(), help.length()), last)
 }
 
@@ -791,6 +840,10 @@ func main(args: [string])
     t_end_module("ide/commands")
 
     t_begin_module()
+    test_ide_explorer(repo)
+    t_end_module("ide/explorer")
+
+    t_begin_module()
     test_ide_status()
     t_end_module("ide/status")
 
@@ -826,6 +879,20 @@ func main(args: [string])
     t_begin_module()
     test_ide_debug_hover()
     t_end_module("ide/debug-hover")
+
+    t_begin_module()
+    test_ide_listing_model(repo, compiler)
+    test_ide_listing_texts()
+    t_end_module("ide/listing")
+
+    t_begin_module()
+    test_ide_listing_commands()
+    t_end_module("ide/listing-commands")
+
+    t_begin_module()
+    test_ide_registers()
+    test_ide_ir_values()
+    t_end_module("ide/registers")
 
     t_report()
 }

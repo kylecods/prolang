@@ -31,6 +31,7 @@ import "x64_gc.prl"
 import "ir.prl"
 import "ir_lower.prl"
 import "ir_regalloc.prl"
+import "ir_liveness.prl"
 
 func sc_x64b_cc(cc: int) : int
 {
@@ -80,6 +81,9 @@ class ScX64Backend
     spill_base: int;
     frame_size: int;
     dbg_func: int;              // debug record of the current function, or -1
+    ir_map: ScDbgIrMap;         // what its IR becomes, when that is to be described
+    line_file: int;             // the source position last recorded for it in a `--listing` build
+    line_no: int;
     last_was_terminator: bool;
 }
 
@@ -121,6 +125,9 @@ imp ScX64Backend
             spill_base: 0,
             frame_size: 0,
             dbg_func: 0 - 1,
+            ir_map: ScDbgIrMap { symbol: "", start: 0, sizes: List<int>->new(), live: List<ScDbgLive>->new() },
+            line_file: 0,
+            line_no: 0,
             last_was_terminator: false
         }
     }
@@ -618,17 +625,80 @@ imp ScX64Backend
         }
 
         self.last_was_terminator = false
+        if (dbg.enabled) { self->begin_description(code->len()) }
         p = 0
         while (p < n)
         {
+            let at: int = code->len()
             self->emit_inst(p, final_ret)
+            if (dbg.enabled) { self->describe_inst(p, at) }
             p = p + 1
         }
+        if (dbg.debug) { self->describe_vregs() }
 
         if (self.dbg_func >= 0) { dbg->end_code(self.dbg_func, code->len()) }
         self.out.defined_funcs->push(ScX64FuncSym {
             name: fn.name, offset: func_start, size: code->len() - func_start, is_global: fn.is_global
         })
+    }
+
+    // ── Describing the code (`--debug`, `--listing`) ──────────────────────────
+
+    func begin_description(self: ScX64Backend, offset: int)
+    {
+        self.ir_map = ScDbgIrMap { symbol: self.fn.name, start: offset, sizes: List<int>->new(), live: List<ScDbgLive>->new() }
+        self.mod.dbg.ir_maps->push(self.ir_map)
+        self.line_file = 0
+        self.line_no = 0
+    }
+
+    // Records the code from offset `at` on as that of the instruction at position `p`. Without
+    // `--debug` there are no markers, and the line table comes from the instructions' positions.
+    func describe_inst(self: ScX64Backend, p: int, at: int)
+    {
+        if (self.fn.insts->get(p).op == ScIrOp.IR_DBG)
+        {
+            // The `nop` a marker may put in counts as part of the instruction before it
+            let n: int = self.ir_map.sizes->len()
+            let extra: int = self.out.code->len() - at
+            if (n == 0) { self.ir_map.start = self.ir_map.start + extra }
+            else { self.ir_map.sizes->set(n - 1, self.ir_map.sizes->get(n - 1) + extra) }
+            return
+        }
+        let size: int = self.out.code->len() - at
+        self.ir_map.sizes->push(size)
+        if (self.mod.dbg.debug || size == 0)
+        {
+            return
+        }
+        let file: int = self.fn.inst_files->get(p)
+        let line: int = self.fn.inst_lines->get(p)
+        if (file != self.line_file || line != self.line_no)
+        {
+            self.mod.dbg->add_line(at, true, file, line)
+            self.line_file = file
+            self.line_no = line
+        }
+    }
+
+    // Records where the virtual registers of a function with debug information live, and when.
+    func describe_vregs(self: ScX64Backend)
+    {
+        if (self.dbg_func < 0)
+        {
+            return
+        }
+        let lv: ScIrLiveness = sc_live_new(self.fn)
+        lv->scan()
+        let v: int = 0
+        while (v < self.fn.vreg_count)
+        {
+            let reg: int = self.alloc.v_reg->get(v)
+            let disp: int = 0
+            if (reg < 0 && self.alloc.v_slot->get(v) >= 0) { disp = self->slot_disp(v) }
+            if (reg >= 0 || disp != 0) { lv->collect(v, reg, disp, self.ir_map.live) }
+            v = v + 1
+        }
     }
 
     // Records what a debug marker says about the code offset reached. Two lines never share an
@@ -1771,6 +1841,17 @@ func sc_compile_to_x64(prog: ScProgram, abi: int, emit_mode: int) : ScX64Output
     let be: ScX64Backend = ScX64Backend->new(abi, emit_mode)
     be->lower(prog)
     be->emit_module()
+    if (prog.listing)
+    {
+        let lines: List<string> = sc_ir_dump_module(be.mod, prog.source_files)
+        let i: int = 0
+        while (i < lines->len())
+        {
+            be.out.ir_text->push_ascii(lines->get(i))
+            be.out.ir_text->push_u8(10)
+            i = i + 1
+        }
+    }
     return be.out
 }
 
@@ -1779,7 +1860,7 @@ func sc_x64_ir_dump(prog: ScProgram, abi: int, emit_mode: int) : List<string>
 {
     let be: ScX64Backend = ScX64Backend->new(abi, emit_mode)
     be->lower(prog)
-    let lines: List<string> = sc_ir_dump_module(be.mod)
+    let lines: List<string> = sc_ir_dump_module(be.mod, prog.source_files)
     let i: int = 0
     while (i < be.out.errors->len())
     {

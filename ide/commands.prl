@@ -16,6 +16,7 @@ import "gfx/window"
 import "os/win32"
 import "gui/lucide"
 import "gui/menu"
+import "debug/listing"
 
 enum IdeCmd
 {
@@ -25,6 +26,8 @@ enum IdeCmd
     SAVE_ALL = 4,
     CLOSE_TAB = 5,
     EXIT = 6,
+    NEW_FILE = 7,
+    NEW_FOLDER = 8,
     UNDO = 10,
     REDO = 11,
     CUT = 12,
@@ -41,16 +44,24 @@ enum IdeCmd
     VIEW_REFERENCES = 24,
     TOGGLE_SIDEBAR = 25,
     TOGGLE_PANEL = 26,
+    REFRESH_EXPLORER = 27,
+    REVEAL = 28,
+    VIEW_IR = 29,
     THEME_0 = 30,
     THEME_1 = 31,
     THEME_2 = 32,
     THEME_3 = 33,
     THEME_4 = 34,
     THEME_5 = 35,
+    VIEW_ASM = 36,
+    SHOW_IR = 37,           // where the caret is, in the other view of the code
+    SHOW_ASM = 38,
+    LIST_ALL = 39,          // listings include the library and the runtime
     GOTO_DEF = 40,
     FIND_REFS = 41,
     NEXT_PROBLEM = 42,
     PREV_PROBLEM = 43,
+    LIST_BYTES = 44,        // assembly shows the instructions' bytes
     BUILD = 50,
     RUN = 51,
     STOP = 52,
@@ -86,17 +97,21 @@ class IdeCmdDef
 // Availability inputs for `ide_cmd_enabled`.
 class IdeCmdState
 {
+    has_folder: bool;           // Explorer shows the folder of a workspace
     has_doc: bool;
     doc_modified: bool;
     any_modified: bool;
     doc_is_prl: bool;
+    listing: int;               // the DbgListingKind of the active tab, -1 for a file
+    has_listing: bool;          // an IR or Assembly tab is open
     is_library: bool;
     running: bool;              // a program started without the debugger runs
     debugging: bool;            // a debug session is active; the next three are about it
     debug_running: bool;
     debug_stopped: bool;        // at a breakpoint, after a step, crashed or failed
     debug_can_step: bool;       // stopped, and able to run on
-    can_break: bool;            // the active document is a `.prl` file on disk
+    on_disk: bool;              // the active document is a `.prl` file on disk
+    can_break: bool;            // and so can have breakpoints, or a listing of the program debugged
     has_breakpoints: bool;
     problem_count: int;
     multi_project: bool;
@@ -129,7 +144,9 @@ func ide_cmd_table() : List<IdeCmdDef>
     let s: int = gfx_MOD_SHIFT
     let a: int = gfx_MOD_ALT
     let t: List<IdeCmdDef> = List<IdeCmdDef>->new()
-    t->push(ide_cmd_def(IdeCmd.NEW_SOLUTION, "&New Solution" + ide_ellipsis(), GuiIcon.NEW_SLN, "Ctrl+N", 'N', c, false))
+    t->push(ide_cmd_def(IdeCmd.NEW_FILE, "&New File" + ide_ellipsis(), GuiIcon.FILE_NEW, "Ctrl+N", 'N', c, false))
+    t->push(ide_cmd_def(IdeCmd.NEW_FOLDER, "New Fol&der" + ide_ellipsis(), GuiIcon.FOLDER_NEW, "", 0, 0, false))
+    t->push(ide_cmd_def(IdeCmd.NEW_SOLUTION, "New Sol&ution" + ide_ellipsis(), GuiIcon.NEW_SLN, "Ctrl+Shift+N", 'N', c | s, false))
     t->push(ide_cmd_def(IdeCmd.OPEN, "&Open" + ide_ellipsis(), GuiIcon.OPEN, "Ctrl+O", 'O', c, false))
     t->push(ide_cmd_def(IdeCmd.SAVE, "&Save", GuiIcon.SAVE, "Ctrl+S", 'S', c, false))
     t->push(ide_cmd_def(IdeCmd.SAVE_ALL, "Save A&ll", GuiIcon.SAVE_ALL, "Ctrl+Shift+S", 'S', c | s, false))
@@ -149,8 +166,14 @@ func ide_cmd_table() : List<IdeCmdDef>
     t->push(ide_cmd_def(IdeCmd.VIEW_OUTPUT, "&Output", GuiIcon.TERMINAL, "Ctrl+Shift+U", 'U', c | s, false))
     t->push(ide_cmd_def(IdeCmd.VIEW_PROBLEMS, "&Problems", GuiIcon.PROBLEMS, "Ctrl+Shift+M", 'M', c | s, false))
     t->push(ide_cmd_def(IdeCmd.VIEW_REFERENCES, "&References", GuiIcon.REFERENCES, "", 0, 0, false))
+    t->push(ide_cmd_def(IdeCmd.VIEW_IR, "&IR", GuiIcon.SYM_STRUCT, "Ctrl+Shift+I", 'I', c | s, false))
+    t->push(ide_cmd_def(IdeCmd.VIEW_ASM, "&Assembly", GuiIcon.SETTINGS, "Ctrl+Shift+A", 'A', c | s, false))
+    t->push(ide_cmd_def(IdeCmd.LIST_ALL, "Include &Library and Runtime Code", GuiIcon.NONE, "", 0, 0, false))
+    t->push(ide_cmd_def(IdeCmd.LIST_BYTES, "Show Instruction B&ytes", GuiIcon.NONE, "", 0, 0, false))
     t->push(ide_cmd_def(IdeCmd.TOGGLE_SIDEBAR, "Toggle &Sidebar", GuiIcon.PANEL_LEFT, "Ctrl+Alt+B", 'B', c | a, false))
     t->push(ide_cmd_def(IdeCmd.TOGGLE_PANEL, "Toggle &Bottom Panel", GuiIcon.PANEL_BOTTOM, "Ctrl+J", 'J', c, false))
+    t->push(ide_cmd_def(IdeCmd.REFRESH_EXPLORER, "Refres&h Explorer", GuiIcon.REFRESH, "", 0, 0, false))
+    t->push(ide_cmd_def(IdeCmd.REVEAL, "Re&veal in File Explorer", GuiIcon.REVEAL, "", 0, 0, false))
     let ti: int = 0
     while (ti < 6)
     {
@@ -159,6 +182,8 @@ func ide_cmd_table() : List<IdeCmdDef>
     }
     t->push(ide_cmd_def(IdeCmd.GOTO_DEF, "Go to &Definition", GuiIcon.GOTO, "F12", win32_VK_F12, 0, false))
     t->push(ide_cmd_def(IdeCmd.FIND_REFS, "Find &References", GuiIcon.REFERENCES, "Shift+F12", win32_VK_F12, s, false))
+    t->push(ide_cmd_def(IdeCmd.SHOW_IR, "Show in &IR", GuiIcon.SYM_STRUCT, "", 0, 0, false))
+    t->push(ide_cmd_def(IdeCmd.SHOW_ASM, "Show in &Assembly", GuiIcon.SETTINGS, "", 0, 0, false))
     t->push(ide_cmd_def(IdeCmd.NEXT_PROBLEM, "&Next Problem", GuiIcon.DIAG_WARN, "F8", win32_VK_F8, 0, false))
     t->push(ide_cmd_def(IdeCmd.PREV_PROBLEM, "&Previous Problem", GuiIcon.NONE, "Shift+F8", win32_VK_F8, s, false))
     let build: IdeCmdDef = ide_cmd_def(IdeCmd.BUILD, "&Build", GuiIcon.BUILD, "Ctrl+B", 'B', c, false)
@@ -247,6 +272,13 @@ func ide_cmd_label(d: IdeCmdDef, debugging: bool) : string
     return d.label
 }
 
+// The label of `d` in state `st`: what F12 goes to from a listing is the source.
+func ide_cmd_label_in(d: IdeCmdDef, st: IdeCmdState) : string
+{
+    if (d.id == IdeCmd.GOTO_DEF && st.listing >= 0) { return "Go to &Source" }
+    return ide_cmd_label(d, st.debugging)
+}
+
 // Tooltip text for a toolbar button: the label without the mnemonic marker and ellipsis, plus
 // the shortcut in parentheses (e.g. `Open (Ctrl+O)`).
 func ide_cmd_tooltip(table: List<IdeCmdDef>, id: int, debugging: bool) : string
@@ -273,6 +305,7 @@ func ide_cmd_tooltip(table: List<IdeCmdDef>, id: int, debugging: bool) : string
 // Whether command `id` is available in state `st`.
 func ide_cmd_enabled(id: int, st: IdeCmdState) : bool
 {
+    if (id == IdeCmd.NEW_FILE || id == IdeCmd.NEW_FOLDER || id == IdeCmd.REVEAL) { return st.has_folder }
     if (id == IdeCmd.SAVE) { return st.has_doc && st.doc_modified }
     if (id == IdeCmd.SAVE_ALL) { return st.any_modified }
     if (id == IdeCmd.CLOSE_TAB) { return st.has_doc }
@@ -281,6 +314,11 @@ func ide_cmd_enabled(id: int, st: IdeCmdState) : bool
     if (id == IdeCmd.CUT || id == IdeCmd.COPY) { return st.has_selection }
     if (id == IdeCmd.PASTE || id == IdeCmd.SELECT_ALL) { return st.focus_is_text }
     if (id == IdeCmd.FIND || id == IdeCmd.FIND_NEXT) { return st.has_doc }
+    if (id == IdeCmd.VIEW_IR || id == IdeCmd.VIEW_ASM) { return !st.is_library }
+    if (id == IdeCmd.SHOW_IR) { return !st.is_library && (st.on_disk || st.listing == DbgListingKind.ASSEMBLY) }
+    if (id == IdeCmd.SHOW_ASM) { return !st.is_library && (st.on_disk || st.listing == DbgListingKind.IR) }
+    if (id == IdeCmd.LIST_ALL || id == IdeCmd.LIST_BYTES) { return st.has_listing }
+    if (id == IdeCmd.GOTO_DEF && st.listing >= 0) { return true }
     if (id == IdeCmd.FORMAT || id == IdeCmd.GOTO_DEF || id == IdeCmd.FIND_REFS || id == IdeCmd.COMPLETE || id == IdeCmd.SIGNATURE) { return st.has_doc && st.doc_is_prl }
     if (id == IdeCmd.NEXT_PROBLEM || id == IdeCmd.PREV_PROBLEM) { return st.problem_count > 0 }
     if (id == IdeCmd.BUILD) { return !st.running && !st.debugging }
@@ -312,6 +350,9 @@ func ide_menu_add(bar: GuiMenuBar, table: List<IdeCmdDef>, menu: int, id: int)
 func ide_build_menus(bar: GuiMenuBar, table: List<IdeCmdDef>)
 {
     let file: int = bar->add_menu("&File")
+    ide_menu_add(bar, table, file, IdeCmd.NEW_FILE)
+    ide_menu_add(bar, table, file, IdeCmd.NEW_FOLDER)
+    bar->add_separator(file)
     ide_menu_add(bar, table, file, IdeCmd.NEW_SOLUTION)
     ide_menu_add(bar, table, file, IdeCmd.OPEN)
     bar->add_separator(file)
@@ -339,10 +380,16 @@ func ide_build_menus(bar: GuiMenuBar, table: List<IdeCmdDef>)
     let view: int = bar->add_menu("&View")
     ide_menu_add(bar, table, view, IdeCmd.VIEW_EXPLORER)
     ide_menu_add(bar, table, view, IdeCmd.VIEW_OUTLINE)
+    ide_menu_add(bar, table, view, IdeCmd.REFRESH_EXPLORER)
     bar->add_separator(view)
     ide_menu_add(bar, table, view, IdeCmd.VIEW_OUTPUT)
     ide_menu_add(bar, table, view, IdeCmd.VIEW_PROBLEMS)
     ide_menu_add(bar, table, view, IdeCmd.VIEW_REFERENCES)
+    bar->add_separator(view)
+    ide_menu_add(bar, table, view, IdeCmd.VIEW_IR)
+    ide_menu_add(bar, table, view, IdeCmd.VIEW_ASM)
+    ide_menu_add(bar, table, view, IdeCmd.LIST_ALL)
+    ide_menu_add(bar, table, view, IdeCmd.LIST_BYTES)
     bar->add_separator(view)
     ide_menu_add(bar, table, view, IdeCmd.TOGGLE_SIDEBAR)
     ide_menu_add(bar, table, view, IdeCmd.TOGGLE_PANEL)
@@ -358,6 +405,9 @@ func ide_build_menus(bar: GuiMenuBar, table: List<IdeCmdDef>)
     let go: int = bar->add_menu("&Go")
     ide_menu_add(bar, table, go, IdeCmd.GOTO_DEF)
     ide_menu_add(bar, table, go, IdeCmd.FIND_REFS)
+    bar->add_separator(go)
+    ide_menu_add(bar, table, go, IdeCmd.SHOW_IR)
+    ide_menu_add(bar, table, go, IdeCmd.SHOW_ASM)
     bar->add_separator(go)
     ide_menu_add(bar, table, go, IdeCmd.NEXT_PROBLEM)
     ide_menu_add(bar, table, go, IdeCmd.PREV_PROBLEM)
@@ -386,7 +436,39 @@ func ide_build_menus(bar: GuiMenuBar, table: List<IdeCmdDef>)
     ide_menu_add(bar, table, help, IdeCmd.ABOUT)
 }
 
-// Applies `ide_cmd_enabled` and `ide_cmd_label` to every menu item; returns true when anything
+// Adds the Explorer's context menu to `bar` and returns its index (`GuiForm.show_context_menu`).
+func ide_build_explorer_menu(bar: GuiMenuBar, table: List<IdeCmdDef>) : int
+{
+    let menu: int = bar->add_context_menu()
+    ide_menu_add(bar, table, menu, IdeCmd.NEW_FILE)
+    ide_menu_add(bar, table, menu, IdeCmd.NEW_FOLDER)
+    bar->add_separator(menu)
+    ide_menu_add(bar, table, menu, IdeCmd.REVEAL)
+    ide_menu_add(bar, table, menu, IdeCmd.REFRESH_EXPLORER)
+    return menu
+}
+
+// Adds the editor's context menu, or with `listing` that of the IR and Assembly tabs.
+func ide_build_editor_menu(bar: GuiMenuBar, table: List<IdeCmdDef>, listing: bool) : int
+{
+    let menu: int = bar->add_context_menu()
+    ide_menu_add(bar, table, menu, IdeCmd.GOTO_DEF)
+    if (!listing) { ide_menu_add(bar, table, menu, IdeCmd.FIND_REFS) }
+    bar->add_separator(menu)
+    ide_menu_add(bar, table, menu, IdeCmd.TOGGLE_BREAKPOINT)
+    bar->add_separator(menu)
+    ide_menu_add(bar, table, menu, IdeCmd.SHOW_IR)
+    ide_menu_add(bar, table, menu, IdeCmd.SHOW_ASM)
+    if (listing)
+    {
+        bar->add_separator(menu)
+        ide_menu_add(bar, table, menu, IdeCmd.LIST_ALL)
+        ide_menu_add(bar, table, menu, IdeCmd.LIST_BYTES)
+    }
+    return menu
+}
+
+// Applies `ide_cmd_enabled` and `ide_cmd_label_in` to every menu item; returns true when anything
 // changed.
 func ide_menus_apply_state(bar: GuiMenuBar, table: List<IdeCmdDef>, st: IdeCmdState) : bool
 {
@@ -399,7 +481,7 @@ func ide_menus_apply_state(bar: GuiMenuBar, table: List<IdeCmdDef>, st: IdeCmdSt
         {
             changed = true
         }
-        if (d.debug_label.length() > 0 && bar->set_label(d.id, ide_cmd_label(d, st.debugging)))
+        if ((d.debug_label.length() > 0 || d.id == IdeCmd.GOTO_DEF) && bar->set_label(d.id, ide_cmd_label_in(d, st)))
         {
             changed = true
         }
@@ -438,6 +520,9 @@ func ide_shortcuts_text(table: List<IdeCmdDef>) : string
         i = i + 1
     }
     rows = rows + "\nAlt               Focus the menu bar (Alt+letter opens a menu)\n"
-    rows = rows + "Ctrl+Click        Go to Definition\nGutter click      Toggle Breakpoint\n"
+    rows = rows + "Ctrl+Click        Go to Definition, from IR and Assembly to the source\n"
+    rows = rows + "Gutter click      Toggle Breakpoint\nRight click       Context menu (also Shift+F10)\n"
+    rows = rows + "\nWhile a program is stopped, F10 and F11 step by source line in a file, by machine\n"
+    rows = rows + "instruction in the Assembly tab and by IR instruction in the IR tab.\n"
     return rows
 }

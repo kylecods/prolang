@@ -37,6 +37,11 @@ import "debug/stack"
 import "debug/engine"
 import "breakpoints.prl"
 import "debug_model.prl"
+import "explorer_ui.prl"
+import "debug/machine"
+import "listing_model.prl"
+import "listing.prl"
+import "debug.prl"
 
 class IdeDoc
 {
@@ -47,6 +52,8 @@ class IdeDoc
     scroll_x: int;
     scroll_y: int;
     seen_revision: int;     // the editor's `revision` the debugger last looked at
+    list_revision: int;     // and the one the listings did
+    listing: IdeListView;   // what an IR or Assembly tab shows; null for a file
 }
 
 // A status-bar message and its severity, an `IdeStatusKind`.
@@ -74,6 +81,10 @@ class IdeDebug
     frame: int;                 // the frame selected in Call Stack
     first_frame: int;           // the one the program stopped in
     vars: IdeVarModel;
+    regs: DbgRegisters;         // at this stop, or the last one; null before the first
+    regs_before: DbgRegisters;
+    ir_shown: bool;             // Locals has had the node of the IR registers
+    reveal_due: bool;           // the source has not been scrolled to this stop
 }
 
 class IdeApp
@@ -98,6 +109,7 @@ class IdeApp
 
     btn_open: GuiWidget;
     btn_new: GuiWidget;
+    btn_new_file: GuiWidget;
     btn_build: GuiWidget;
     btn_run: GuiWidget;
     btn_stop: GuiWidget;
@@ -157,6 +169,12 @@ class IdeApp
     dbg_group: List<GuiWidget>;     // the toolbar buttons shown while a program is debugged
     stack_list: GuiWidget;
     locals_tree: GuiWidget;
+    regs_list: GuiWidget;
+
+    explorer: IdeExplorer;
+    lister: IdeLister;
+    editor_menu: int;               // context menus of the editor, and of listings in it
+    listing_menu: int;
 }
 
 // Writes `text` (UTF-8 bytes) to `file_path`. Returns false when the file cannot be written
@@ -211,6 +229,7 @@ func ide_first_line(text: string) : string
     return text
 }
 
+// The active document's path for the language service; "" for a listing, which is none of its.
 func ide_active_lsp_path(app: IdeApp) : string
 {
     if (app.active_doc < 0 || app.active_doc >= app.docs->len())
@@ -218,7 +237,7 @@ func ide_active_lsp_path(app: IdeApp) : string
         return ""
     }
     let doc: IdeDoc = app.docs->get(app.active_doc)
-    if (doc.path.length() > 0)
+    if (doc.path.length() > 0 || doc.listing != null)
     {
         return doc.path
     }
@@ -533,6 +552,12 @@ func ide_is_debugging(app: IdeApp) : bool
 // `.prl` file on disk, and the line the program is stopped at or called from.
 func ide_refresh_exec_marker(app: IdeApp)
 {
+    let view: IdeListView = ide_list_active(app)
+    if (view != null)
+    {
+        ide_list_refresh_marks(app, view)
+        return
+    }
     let code: GuiWidget = app.code_view
     let marks: bool = false
     let line: int = 0 - 1
@@ -898,14 +923,20 @@ func ide_switch_tab(app: IdeApp, index: int)
     app.code_view.editor = doc.editor
     app.code_view.syntax = doc.syntax
     // ProLang and JSON get syntax colours; About, Keyboard Shortcuts and other text stay plain.
-    app.code_view.plain_text = !(path_has_extension(doc.name, ".prl") || path_has_extension(doc.name, ".json"))
+    app.code_view.plain_text = doc.listing == null && !(path_has_extension(doc.name, ".prl") || path_has_extension(doc.name, ".json"))
     app.code_view.scroll_x = doc.scroll_x
     app.code_view.scroll_y = doc.scroll_y
     ide_refresh_diag_markers(app)
     ide_refresh_exec_marker(app)
     ide_refresh_welcome(app)
     ide_update_title(app)
-    ide_sync_lsp_active(app)
+    if (doc.listing != null)
+    {
+        ide_refresh_info_bar(app)
+        ide_list_outline(app, doc.listing)
+    }
+    else { ide_sync_lsp_active(app) }
+    ide_dbg_tab_changed(app)
     // While a program is debugged, the status bar keeps saying what it is doing
     let note: string = doc.name
     if (ide_is_debugging(app)) { note = "" }
@@ -936,7 +967,9 @@ func ide_open_buffer(app: IdeApp, file_path: string, display_name: string, text:
         syntax: EditSyntax->new(),
         scroll_x: 0,
         scroll_y: 0,
-        seen_revision: 0
+        seen_revision: 0,
+        list_revision: 0,
+        listing: null
     }
     if (ide_doc_can_break(doc))
     {
@@ -999,6 +1032,7 @@ func ide_close_tab(app: IdeApp, index: int)
         return
     }
     ide_doc_keep_marks(app, app.docs->get(index))
+    if (app.docs->get(index).listing != null) { ide_list_close(app.docs->get(index).listing) }
     let closed_path: string = app.docs->get(index).path
     if (closed_path.length() > 0 && app.ws != null)
     {
@@ -1118,6 +1152,7 @@ func ide_select_bottom_tab(app: IdeApp, idx: int)
     app.form->set_visible(app.refs_list, idx == 2)
     app.form->set_visible(app.stack_list, idx == 3)
     app.form->set_visible(app.locals_tree, idx == 4)
+    app.form->set_visible(app.regs_list, idx == 5)
     app.form->invalidate_layout()
     if (to_end)
     {
@@ -1167,6 +1202,80 @@ func ide_do_build(app: IdeApp) : bool
     return ide_build_to(app, app.project.output_path, false)
 }
 
+// The file a build of the active project is about: the one in the editor, else the entry file. A
+// package built as a whole only uses it for messages that name no file.
+func ide_build_file(app: IdeApp) : string
+{
+    if (app.active_doc >= 0 && app.active_doc < app.docs->len())
+    {
+        let path: string = app.docs->get(app.active_doc).path
+        if (path.length() > 0) { return path }
+    }
+    return app.project.entry_path
+}
+
+// The compiler's arguments for building the active project, no library, into `output_path`. For a
+// file outside a package that is `file`.
+func ide_build_args(app: IdeApp, file: string, output_path: string) : List<string>
+{
+    let args: List<string> = List<string>->new()
+    ide_ensure_dir_chain(path_dir_of(output_path))
+    args->push("build")
+    if (app.project.kind == IdePackageKind.EXECUTABLE)
+    {
+        args->push(app.project.root_dir)
+    }
+    else
+    {
+        args->push(file)
+        args->push("--target")
+        args->push("x86_64")
+        let std_dir: string = ide_find_std_dir(app.project.root_dir, os_fs_exe_path())
+        if (std_dir.length() > 0)
+        {
+            args->push("--std")
+            args->push(std_dir)
+        }
+    }
+    args->push("-o")
+    args->push(output_path)
+    return args
+}
+
+// Empties Output.
+func ide_output_clear(app: IdeApp)
+{
+    app.output_list.items->clear()
+    app.output_list.selected_index = 0 - 1
+    app.output_list.scroll_y = 0
+}
+
+// Shows what the compiler said, `text`, in Output and Problems.
+func ide_build_report(app: IdeApp, text: string, exit_code: int, file: string)
+{
+    ide_append_output_lines(app.output_list, text)
+    let diags: List<IdeDiagnostic> = ide_parse_diagnostics(text, file)
+    ide_set_diagnostics(app, diags, true)
+
+    if (exit_code == 0 && app.project.kind == IdePackageKind.LIBRARY)
+    {
+        app.output_list.items->push("Library '" + app.project.name + "' verified (cannot link standalone executable)")
+    }
+    app.output_list.items->push("exit code: " + string(exit_code))
+    app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
+
+    if (diags->len() > 0)
+    {
+        ide_select_bottom_tab(app, 1)
+    }
+    else
+    {
+        ide_select_bottom_tab(app, 0)
+    }
+    ide_show_status(app, ide_build_status(diags->len(), exit_code, app.project.kind == IdePackageKind.LIBRARY, app.project.name))
+    app.form->invalidate()
+}
+
 // Saves modified files and builds the active project into `output_path`, with `debug` for the
 // debugger. Problems go to the Problems list. Returns true when the build succeeded.
 func ide_build_to(app: IdeApp, output_path: string, debug: bool) : bool
@@ -1182,9 +1291,7 @@ func ide_build_to(app: IdeApp, output_path: string, debug: bool) : bool
         ide_set_status(app, IdeStatusKind.ERROR, "Build cancelled: a modified file could not be saved")
         return false
     }
-    app.output_list.items->clear()
-    app.output_list.selected_index = 0 - 1
-    app.output_list.scroll_y = 0
+    ide_output_clear(app)
 
     let comp: string = app.project.compiler_path
     if (comp.length() == 0 || !os_fs_exists(comp))
@@ -1197,25 +1304,9 @@ func ide_build_to(app: IdeApp, output_path: string, debug: bool) : bool
     }
 
     let args: List<string> = List<string>->new()
-    let default_file: string = app.project.entry_path
-    if (app.active_doc >= 0 && app.active_doc < app.docs->len())
-    {
-        let cur_path: string = app.docs->get(app.active_doc).path
-        if (cur_path.length() > 0)
-        {
-            default_file = cur_path
-        }
-    }
-
-    if (app.project.kind == IdePackageKind.EXECUTABLE)
-    {
-        ide_ensure_dir_chain(path_dir_of(output_path))
-        args->push("build")
-        args->push(app.project.root_dir)
-        args->push("-o")
-        args->push(output_path)
-    }
-    elif (app.project.kind == IdePackageKind.LIBRARY)
+    let default_file: string = ide_build_file(app)
+    let listed: bool = debug || ide_list_any_open(app)
+    if (app.project.kind == IdePackageKind.LIBRARY)
     {
         args->push("deps")
         args->push(app.project.root_dir)
@@ -1223,34 +1314,21 @@ func ide_build_to(app: IdeApp, output_path: string, debug: bool) : bool
     }
     else
     {
-        if (default_file.length() == 0)
+        if (default_file.length() == 0 && app.project.kind != IdePackageKind.EXECUTABLE)
         {
             app.output_list.items->push("error: no file path to compile")
             ide_select_bottom_tab(app, 0)
             ide_set_status(app, IdeStatusKind.ERROR, "Build failed: no file")
             return false
         }
-        ide_ensure_dir_chain(path_dir_of(output_path))
-        args->push("build")
-        args->push(default_file)
-        args->push("--target")
-        args->push("x86_64")
-        let std_dir: string = ide_find_std_dir(app.project.root_dir, os_fs_exe_path())
-        if (std_dir.length() > 0)
-        {
-            args->push("--std")
-            args->push(std_dir)
-        }
-        args->push("-o")
-        args->push(output_path)
-    }
-
-    if (debug)
-    {
-        args->push("--debug")
+        args = ide_build_args(app, default_file, output_path)
+        if (debug) { args->push("--debug") }
+        // For the IR and Assembly tabs; the executable is the same without it
+        if (listed) { args->push("--listing") }
     }
     app.output_list.items->push("$ " + os_proc_build_cmdline(comp, args))
     let res: OsProcessResult = os_proc_run(comp, args, app.project.root_dir)
+    ide_explorer_refresh(app)
     if (!res.ok)
     {
         app.output_list.items->push(res.error)
@@ -1260,33 +1338,10 @@ func ide_build_to(app: IdeApp, output_path: string, debug: bool) : bool
         return false
     }
 
-    ide_append_output_lines(app.output_list, res.stdout)
-    ide_append_output_lines(app.output_list, res.stderr)
-
-    let combined: string = res.stdout + "\n" + res.stderr
-    let diags: List<IdeDiagnostic> = ide_parse_diagnostics(combined, default_file)
-    ide_set_diagnostics(app, diags, true)
-
-    if (res.exit_code == 0 && app.project.kind == IdePackageKind.LIBRARY)
-    {
-        app.output_list.items->push("Library '" + app.project.name + "' verified (cannot link standalone executable)")
-    }
-    app.output_list.items->push("exit code: " + string(res.exit_code))
-    if (app.output_list.items->len() > 0)
-    {
-        app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
-    }
-
-    if (diags->len() > 0)
-    {
-        ide_select_bottom_tab(app, 1)
-    }
-    else
-    {
-        ide_select_bottom_tab(app, 0)
-    }
-    ide_show_status(app, ide_build_status(diags->len(), res.exit_code, app.project.kind == IdePackageKind.LIBRARY, app.project.name))
-    app.form->invalidate()
+    let text: string = res.stdout
+    if (text.length() > 0 && text.charCode(text.length() - 1) != 10) { text = text + "\n" }
+    ide_build_report(app, text + res.stderr, res.exit_code, default_file)
+    if (res.exit_code == 0 && app.project.kind != IdePackageKind.LIBRARY && !debug) { ide_list_built(app, output_path, listed) }
     return res.exit_code == 0
 }
 
@@ -1453,6 +1508,12 @@ func ide_jump_to_diagnostic(app: IdeApp, idx: int)
 
 func ide_jump_to_outline(app: IdeApp, idx: int)
 {
+    let view: IdeListView = ide_list_active(app)
+    if (view != null)
+    {
+        ide_list_jump_to_block(app, view, idx)
+        return
+    }
     if (idx < 0 || idx >= app.outline_syms->len())
     {
         return
@@ -1473,6 +1534,12 @@ func ide_jump_to_reference(app: IdeApp, idx: int)
 
 func ide_goto_definition(app: IdeApp, line: int, col: int)
 {
+    let view: IdeListView = ide_list_active(app)
+    if (view != null)
+    {
+        ide_list_goto_source(app, view, line)
+        return
+    }
     let fpath: string = ide_active_lsp_path(app)
     if (fpath.length() == 0 || app.ws == null)
     {

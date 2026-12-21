@@ -1,0 +1,475 @@
+/*
+ * Native tests for context menus (gui/menu, `GuiForm.show_context_menu`), right-click and Menu key
+ * on a TREE, the inline edit row (gui/treeedit), the window focus event, and the calls of `os/fs`
+ * that create something new. Imported by main.prl, which has the helpers used here.
+ */
+
+import "testing"
+import "collections/list"
+import "path"
+import "os/fs"
+import "os/win32"
+import "gfx/window"
+import "gfx/canvas"
+import "gui/theme"
+import "gui/icons"
+import "gui/menu"
+import "gui/widget"
+import "gui/paint"
+import "gui/treeedit"
+import "gui/form"
+
+// Takes every waiting event and returns "kind:value" for each, separated by spaces.
+func gui_x_events(form: GuiForm) : string
+{
+    let s: string = ""
+    while (form->has_event())
+    {
+        let e: GuiEvent = form->take_event()
+        if (s.length() > 0) { s = s + " " }
+        s = s + string(e.kind) + ":" + string(e.value)
+    }
+    return s
+}
+
+func gui_x_key(form: GuiForm, key: int, mods: int)
+{
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, key, mods, 0))
+}
+
+func gui_x_type(form: GuiForm, text: string)
+{
+    let i: int = 0
+    while (i < text.length())
+    {
+        form->inject(gui_ev(GfxEventKind.CHAR, 0, 0, text.charCode(i), 0, 0))
+        i = i + 1
+    }
+}
+
+func gui_x_right_click(form: GuiForm, x: int, y: int)
+{
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, x, y, gfx_MOUSE_RIGHT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, x, y, gfx_MOUSE_RIGHT, 0, 0))
+}
+
+func gui_x_node(label: string, parent: int, is_dir: bool, expanded: bool) : GuiTreeNode
+{
+    let icon: int = GuiIcon.FILE_PROLANG
+    if (is_dir) { icon = GuiIcon.FOLDER_CLOSED }
+    return GuiTreeNode { label: label, parent: parent, is_dir: is_dir, expanded: expanded, tag: 0, icon: icon, dim: false }
+}
+
+// "label<parent" of every node, separated by spaces; the edit row has an empty label.
+func gui_x_nodes(tree: GuiWidget) : string
+{
+    let s: string = ""
+    let i: int = 0
+    while (i < tree.tree_nodes->len())
+    {
+        if (i > 0) { s = s + " " }
+        s = s + tree.tree_nodes->get(i).label + "<" + string(tree.tree_nodes->get(i).parent)
+        i = i + 1
+    }
+    return s
+}
+
+// A tree with root(0) > src(1, collapsed) > a.prl(2); lib(3, expanded) > b.prl(4); main.prl(5).
+func gui_x_tree(form: GuiForm, parent: GuiWidget, dock: int) : GuiWidget
+{
+    let tree: GuiWidget = form->add_tree(parent, dock)
+    tree.tree_nodes->push(gui_x_node("root", 0 - 1, true, true))
+    tree.tree_nodes->push(gui_x_node("src", 0, true, false))
+    tree.tree_nodes->push(gui_x_node("a.prl", 1, false, false))
+    tree.tree_nodes->push(gui_x_node("lib", 0, true, true))
+    tree.tree_nodes->push(gui_x_node("b.prl", 3, false, false))
+    tree.tree_nodes->push(gui_x_node("main.prl", 0, false, false))
+    return tree
+}
+
+// Middle of visible row `row` of `tree`.
+func gui_x_row_y(form: GuiForm, tree: GuiWidget, row: int) : int
+{
+    let t: GuiTheme = form->theme()
+    return tree.abs_y + t.border_width + row * t.row_height + t.row_height / 2 - tree.scroll_y
+}
+
+func test_gui_context_menu()
+{
+    let form: GuiForm = GuiForm->create_hidden("Context Test", 640, 400)
+    let root: GuiWidget = form->root()
+    let bar: GuiMenuBar = form->add_menubar(root).menubar
+    let m_file: int = bar->add_menu("&File")
+    bar->add_item(m_file, "&Quit", "", 9, 0)
+    let m_edit: int = bar->add_menu("&Edit")
+    bar->add_item(m_edit, "&Undo", "", 8, 0)
+    let ctx: int = bar->add_context_menu()
+    bar->add_item(ctx, "New &File", "Ctrl+N", 11, GuiIcon.FILE_NEW)
+    bar->add_item(ctx, "New Fol&der", "", 12, GuiIcon.FOLDER_NEW)
+    bar->add_separator(ctx)
+    let sub: int = bar->add_submenu(ctx, "&More", 0)
+    bar->add_item(sub, "&One", "", 21, 0)
+    bar->add_item(ctx, "&Refresh", "", 13, GuiIcon.REFRESH)
+    let owner: GuiWidget = form->add_button(root, "Owner", GuiDock.NONE)
+    owner->set_bounds(300, 200, 100, 30)
+    form->run_layout()
+    let t: GuiTheme = form->theme()
+    let margin: int = gfx_scale(4, t.dpi)
+    let cw: int = form->window()->client_width()
+    let ch: int = form->window()->client_height()
+    let last: mut [int] = slice_alloc<int>(5)
+    gui_drain_events(form)
+
+    t_eq_int("context menu is not in the bar", bar->menu_count(), 2)
+    form->show_context_menu(owner, ctx, 100, 90, false)
+    t_true("context menu open", form->menu_active())
+    t_eq_int("opens at the point, x", bar.pop_x, 100)
+    t_eq_int("opens at the point, y", bar.pop_y, 90)
+    t_eq_int("opened by mouse: nothing highlighted", bar.hot_item, 0 - 1)
+    t_eq_int("no title highlighted", bar->title_state(0, true), GuiMenuTitleState.NONE)
+    let w: int = bar.pop_w
+    let h: int = bar.pop_h
+    form->show_context_menu(owner, ctx, cw - 20, 90, false)
+    t_eq_int("flips left at the right edge", bar.pop_x, cw - 20 - w)
+    t_eq_int("and keeps its top", bar.pop_y, 90)
+    form->show_context_menu(owner, ctx, 100, ch - 10, false)
+    t_eq_int("flips up at the bottom edge", bar.pop_y, ch - 10 - h)
+    t_eq_int("and keeps its left", bar.pop_x, 100)
+    form->show_context_menu(owner, ctx, cw - 1, ch - 1, false)
+    t_eq_int("flips both ways in the corner, x", bar.pop_x, cw - 1 - w)
+    t_eq_int("flips both ways in the corner, y", bar.pop_y, ch - 1 - h)
+    t_eq_int("exactly fitting stays at the point", bar->context_pos(50, 100, 4, 150), 50)
+    t_eq_int("one pixel more with room before it flips", bar->context_pos(120, 100, 4, 219), 20)
+    t_eq_int("no room either way: shifted in", bar->context_pos(80, 100, 4, 150), 50)
+    t_eq_int("larger than the window: at the margin", bar->context_pos(80, 300, 4, 150), 4)
+
+    // The menu paints above the widgets, in the popup colour
+    form->show_context_menu(owner, ctx, 290, 190, false)
+    gui_test_eq_rgb("painted over the button", gui_test_painted(form, bar.pop_x + bar.pop_w - 6, bar.pop_y + bar.pop_h - 4), t.bg_elevated)
+    form->close_menus()
+    t_false("closed", form->menu_active())
+    gui_drain_events(form)
+
+    // Choosing with the mouse: one MENU event of the owner
+    form->show_context_menu(owner, ctx, 100, 90, false)
+    let y1: int = bar->item_y(ctx, bar.pop_y, 1) + t.menu_row_height / 2
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, 120, y1, 0, 0, 0))
+    t_eq_int("hover highlights", bar.hot_item, 1)
+    form->inject(gui_ev(GfxEventKind.MOUSE_MOVE, bar.title_x->get(1) + 3, bar.bar_y + 3, 0, 0, 0))
+    t_true("moving over a title does not switch menus", bar.ctx_menu == ctx && bar.open_top < 0)
+    gui_test_click(form, 120, y1)
+    t_eq_int("click emits one MENU", gui_test_count_kind(form, GuiEventKind.MENU, last), 1)
+    t_eq_int("of the owner", last[0], owner.id)
+    t_eq_int("with the command", last[1], 12)
+    t_false("and closes", form->menu_active())
+
+    // Keyboard
+    form->show_context_menu(owner, ctx, 100, 90, true)
+    t_eq_int("opened by key: first item", bar.hot_item, 0)
+    gui_x_key(form, win32_VK_DOWN, 0)
+    gui_x_key(form, win32_VK_DOWN, 0)
+    t_eq_int("Down passes the separator", bar.hot_item, 3)
+    gui_x_key(form, win32_VK_RIGHT, 0)
+    t_eq_int("Right opens the submenu", bar.sub_menu, sub)
+    gui_x_key(form, win32_VK_RIGHT, 0)
+    t_true("Right in it leaves the context menu open", bar.ctx_menu == ctx && bar.open_top < 0)
+    gui_x_key(form, win32_VK_ESCAPE, 0)
+    t_true("Esc closes the submenu first", bar.sub_menu < 0 && bar.ctx_menu == ctx)
+    gui_x_key(form, win32_VK_LEFT, 0)
+    t_true("Left has nowhere to go", bar.ctx_menu == ctx && bar.open_top < 0)
+    gui_x_key(form, win32_VK_UP, 0)
+    gui_x_key(form, win32_VK_UP, 0)
+    gui_x_key(form, win32_VK_UP, 0)
+    t_eq_int("Up wraps to the last item", bar.hot_item, 4)
+    gui_x_key(form, win32_VK_RETURN, 0)
+    t_eq_int("Enter emits one MENU", gui_test_count_kind(form, GuiEventKind.MENU, last), 1)
+    t_eq_int("Enter command", last[1], 13)
+    form->show_context_menu(owner, ctx, 100, 90, true)
+    gui_x_key(form, 'D', 0)
+    t_eq_int("mnemonic emits one MENU", gui_test_count_kind(form, GuiEventKind.MENU, last), 1)
+    t_eq_int("mnemonic command", last[1], 12)
+
+    // Dismissal
+    form->show_context_menu(owner, ctx, 100, 90, true)
+    gui_x_key(form, win32_VK_ESCAPE, 0)
+    t_true("Esc closes it and leaves the bar idle", !form->menu_active() && !bar.kb_active)
+    form->show_context_menu(owner, ctx, 100, 60, false)
+    gui_test_click(form, 350, 215)
+    t_false("a click outside closes it", form->menu_active())
+    t_eq_int("and is not delivered", gui_test_count_kind(form, GuiEventKind.CLICK, last), 0)
+    form->show_context_menu(owner, ctx, 100, 90, false)
+    form->inject(gui_ev(GfxEventKind.FOCUS_LOST, 0, 0, 0, 0, 0))
+    t_false("losing the window focus closes it", form->menu_active())
+    form->show_context_menu(owner, ctx, 100, 90, false)
+    gui_x_key(form, win32_VK_APPS, 0)
+    t_false("the Menu key closes it", form->menu_active())
+    form->show_context_menu(owner, ctx, 100, 90, false)
+    gui_test_click(form, bar.title_x->get(1) + 3, bar.bar_y + 3)
+    t_true("a click on a title opens that menu instead", bar.ctx_menu < 0 && bar.open_top == 1)
+    form->close_menus()
+    gui_drain_events(form)
+
+    // The bar's own menus still report the bar
+    gui_test_click(form, bar.title_x->get(0) + 3, bar.bar_y + 3)
+    gui_x_key(form, win32_VK_RETURN, 0)
+    gui_x_key(form, 'Q', 0)
+    t_eq_int("bar menu after a context menu", gui_test_count_kind(form, GuiEventKind.MENU, last), 1)
+    t_eq_int("reports the bar", last[0], form.menubar_id)
+
+    // A hidden bar still hosts context menus
+    form->set_visible(form->find_widget(form.menubar_id), false)
+    form->run_layout()
+    form->show_context_menu(owner, ctx, 100, 90, true)
+    gui_x_key(form, win32_VK_RETURN, 0)
+    t_eq_int("hidden bar: one MENU", gui_test_count_kind(form, GuiEventKind.MENU, last), 1)
+    t_eq_int("hidden bar: command", last[1], 11)
+    form->close()
+}
+
+func test_gui_tree_context()
+{
+    let form: GuiForm = GuiForm->create_hidden("Tree Context Test", 420, 300)
+    let bar: GuiMenuBar = form->add_menubar(form->root()).menubar
+    let ctx: int = bar->add_context_menu()
+    bar->add_item(ctx, "&New", "", 1, 0)
+    bar->add_item(ctx, "&Other", "", 2, 0)
+    let tree: GuiWidget = gui_x_tree(form, form->root(), GuiDock.FILL)
+    form->run_layout()
+    let t: GuiTheme = form->theme()
+    gui_drain_events(form)
+    let x: int = tree.abs_x + 90
+
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, x, gui_x_row_y(form, tree, 2), gfx_MOUSE_RIGHT, 0, 0))
+    t_eq_int("right button down selects the row", tree.selected_index, 3)
+    t_eq_int("and focuses the tree", form->focused_id_value(), tree.id)
+    t_eq_str("only SELECT so far", gui_x_events(form), "4:3")
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, x + 2, gui_x_row_y(form, tree, 2), gfx_MOUSE_RIGHT, 0, 0))
+    let e: GuiEvent = form->take_event()
+    t_eq_int("releasing asks for a menu", e.kind, GuiEventKind.CONTEXT)
+    t_eq_int("CONTEXT widget", e.widget, tree.id)
+    t_eq_int("CONTEXT node", e.value, 3)
+    t_eq_int("CONTEXT x", e.x, x + 2)
+    t_eq_int("CONTEXT y", e.y, gui_x_row_y(form, tree, 2))
+    t_eq_int("CONTEXT by mouse", e.key, 0)
+    t_true("the folder was not toggled", tree.tree_nodes->get(3).expanded)
+
+    // Another right click while the menu is open moves on to the other row
+    form->show_context_menu(tree, ctx, e.x, e.y, false)
+    let far: int = tree.abs_x + 40
+    gui_x_right_click(form, far, gui_x_row_y(form, tree, 4))
+    t_false("the open menu closed", form->menu_active())
+    t_eq_str("and the click was delivered", gui_x_events(form), "4:5 20:5")
+    form->show_context_menu(tree, ctx, 100, 100, false)
+    gui_x_right_click(form, 110, 110)
+    t_eq_str("a right click on an item chooses it", gui_x_events(form), "16:1")
+
+    // Empty space below the rows
+    gui_x_right_click(form, x, tree.abs_y + tree.abs_h - 5)
+    t_eq_int("empty space clears the selection", tree.selected_index, 0 - 1)
+    t_eq_str("CONTEXT for no node", gui_x_events(form), "4:-1 20:-1")
+    form->inject(gui_ev(GfxEventKind.MOUSE_DOWN, x, gui_x_row_y(form, tree, 1), gfx_MOUSE_RIGHT, 0, 0))
+    form->inject(gui_ev(GfxEventKind.MOUSE_UP, x, 5, gfx_MOUSE_RIGHT, 0, 0))
+    t_eq_str("released outside the tree: no menu", gui_x_events(form), "4:1")
+
+    // Keyboard: Menu and Shift+F10, below the label of the selected row
+    gui_x_key(form, win32_VK_APPS, 0)
+    e = form->take_event()
+    t_eq_int("Menu key asks for a menu", e.kind, GuiEventKind.CONTEXT)
+    t_eq_int("for the selected row", e.value, 1)
+    t_eq_int("by key", e.key, win32_VK_APPS)
+    t_eq_int("at its label", e.x, gui_tree_label_x(tree, t, 1))
+    t_eq_int("under it", e.y, tree.abs_y + t.border_width + 2 * t.row_height)
+    gui_x_key(form, win32_VK_F10, gfx_MOD_SHIFT)
+    t_eq_str("Shift+F10 too", gui_x_events(form), "20:1")
+    t_false("without waking the menu bar", form->menu_active())
+    tree.selected_index = 0 - 1
+    gui_x_key(form, win32_VK_APPS, 0)
+    t_eq_str("nothing selected: the whole tree", gui_x_events(form), "20:-1")
+    form->set_focus(form->add_button(form->root(), "b", GuiDock.TOP))
+    gui_x_key(form, win32_VK_F10, gfx_MOD_SHIFT)
+    t_eq_str("elsewhere the key goes to the application", gui_x_events(form), "7:0")
+    form->close()
+}
+
+func test_gui_tree_edit()
+{
+    let form: GuiForm = GuiForm->create_hidden("Tree Edit Test", 420, 300)
+    let root: GuiWidget = form->root()
+    let bar: GuiMenuBar = form->add_menubar(root).menubar
+    bar->add_item(bar->add_menu("&File"), "&New", "", 1, 0)
+    let code: GuiWidget = form->add_code(root, "", GuiDock.BOTTOM)
+    code.h = 60
+    let side: GuiWidget = form->add_panel(root, GuiDock.FILL)
+    let tree: GuiWidget = gui_x_tree(form, side, GuiDock.FILL)
+    form->register_shortcut(win32_VK_ESCAPE, 0)
+    form->run_layout()
+    let t: GuiTheme = form->theme()
+    let before: string = gui_x_nodes(tree)
+    tree.selected_index = 4
+    form->set_focus(code)
+    gui_drain_events(form)
+
+    t_true("no edit in a file", gui_tree_begin_edit(form, tree, 5, 0, "") == null)
+    t_true("no edit outside the nodes", gui_tree_begin_edit(form, tree, 6, 0, "") == null)
+    t_true("nothing open", form.tree_edit == null)
+
+    // Open in the collapsed folder src
+    let ed: GuiTreeEdit = gui_tree_begin_edit(form, tree, 1, GuiIcon.FILE_PROLANG, "name")
+    t_true("edit open", ed != null && form.tree_edit != null)
+    t_true("its folder is expanded", tree.tree_nodes->get(1).expanded)
+    t_eq_str("the row is the folder's first", gui_x_nodes(tree), "root<-1 src<0 <1 a.prl<1 lib<0 b.prl<4 main.prl<0")
+    t_eq_int("the selection stays on its node", tree.selected_index, 5)
+    t_eq_int("the box has the focus", form->focused_id_value(), ed.box.id)
+    t_eq_int("box left, after the icon", ed.box.abs_x, gui_tree_label_x(tree, t, 2) - gfx_scale(4, t.dpi))
+    t_eq_int("box top, in its row", ed.box.abs_y, tree.abs_y + t.border_width + 2 * t.row_height + gfx_scale(1, t.dpi))
+    t_eq_int("box height", ed.box.abs_h, t.row_height - gfx_scale(1, t.dpi) * 2)
+    t_eq_int("box right", ed.box.abs_x + ed.box.abs_w, tree.abs_x + tree.abs_w - t.border_width - gfx_scale(4, t.dpi))
+    t_eq_int("index before the row", gui_tree_edit_base_index(form, tree, 1), 1)
+    t_eq_int("index of the row", gui_tree_edit_base_index(form, tree, 2), 0 - 1)
+    t_eq_int("index after the row", gui_tree_edit_base_index(form, tree, 3), 2)
+    gui_drain_events(form)
+
+    // Typing, an error, Enter
+    gui_x_type(form, "ab")
+    t_eq_str("typed text", gui_tree_edit_text(form), "ab")
+    form->inject(gui_ev(GfxEventKind.KEY_DOWN, 0, 0, win32_VK_BACK, 0, 0))
+    t_eq_str("Backspace", gui_tree_edit_text(form), "a")
+    let ev: GuiEvent = form->take_event()
+    t_eq_int("typing reports CHANGE", ev.kind, GuiEventKind.CHANGE)
+    t_eq_int("of the tree", ev.widget, tree.id)
+    gui_drain_events(form)
+    let geom: mut [int] = slice_alloc<int>(4)
+    t_false("no error bubble", gui_tree_edit_error_geom(form, geom))
+    gui_x_key(form, win32_VK_RETURN, 0)
+    ev = form->take_event()
+    t_eq_int("Enter reports SUBMIT", ev.kind, GuiEventKind.SUBMIT)
+    t_eq_int("SUBMIT of the tree", ev.widget, tree.id)
+    t_true("Enter keeps the row open", form.tree_edit != null)
+    gui_tree_edit_error(form, "A name is taken")
+    t_true("error bubble", gui_tree_edit_error_geom(form, geom))
+    t_eq_int("bubble at the box", geom[0], ed.box.abs_x)
+    t_eq_int("bubble under the box", geom[1], ed.box.abs_y + ed.box.abs_h + gfx_scale(3, t.dpi))
+    t_eq_int("bubble fits its text", geom[2], t.ui_font->measure("A name is taken") + gfx_scale(16, t.dpi) + gfx_scale(8, t.dpi) * 2 + gfx_scale(6, t.dpi))
+    gui_test_eq_rgb("bubble painted", gui_test_painted(form, geom[0] + 5, geom[1] + geom[3] / 2), t.bg_elevated)
+    gui_test_eq_rgb("box outlined in the error colour", gui_test_painted(form, ed.box.abs_x + ed.box.abs_w / 2, ed.box.abs_y), t.syn_error)
+    gui_x_type(form, "c")
+    t_eq_str("typing takes the error away", ed.error, "")
+    gui_test_eq_rgb("focused outline again", gui_test_painted(form, ed.box.abs_x + ed.box.abs_w / 2, ed.box.abs_y), t.accent)
+    gui_tree_edit_icon(form, GuiIcon.FILE_JSON)
+    t_eq_int("icon changed", tree.tree_nodes->get(2).icon, GuiIcon.FILE_JSON)
+    gui_drain_events(form)
+
+    // Losing the window keeps it; a click on its icon too; Esc does not
+    form->inject(gui_ev(GfxEventKind.FOCUS_LOST, 0, 0, 0, 0, 0))
+    form->inject(gui_ev(GfxEventKind.FOCUS_GAINED, 0, 0, 0, 0, 0))
+    t_true("another window does not cancel", form.tree_edit != null)
+    t_eq_str("window focus events", gui_x_events(form), "18:0 22:0")
+    gui_test_click(form, ed.box.abs_x - 6, ed.box.abs_y + 5)
+    t_true("a click on its icon does not cancel", form.tree_edit != null && form->focused_id_value() == ed.box.id)
+    gui_test_click(form, ed.box.abs_x + 6, ed.box.abs_y + 5)
+    t_true("nor one in the box", form.tree_edit != null && form->focused_id_value() == ed.box.id)
+    gui_drain_events(form)
+    gui_x_key(form, win32_VK_ESCAPE, 0)
+    t_true("Esc cancels", form.tree_edit == null)
+    t_eq_str("with one event and no application Esc", gui_x_events(form), "21:1")
+    t_eq_str("the nodes are as before", gui_x_nodes(tree), before)
+    t_eq_int("the selection too", tree.selected_index, 4)
+    t_eq_int("the tree has the focus", form->focused_id_value(), tree.id)
+    t_eq_int("the box is gone", tree.children->len(), 0)
+
+    // Click away: the clicked row is the one that was under the pointer
+    gui_tree_begin_edit(form, tree, 1, 0, "")
+    gui_x_type(form, "zzz")
+    gui_drain_events(form)
+    gui_test_click(form, tree.abs_x + 120, gui_x_row_y(form, tree, 6))
+    t_eq_str("a click on another row cancels, then selects it", gui_x_events(form), "21:1 4:5")
+    t_eq_int("main.prl selected", tree.selected_index, 5)
+    gui_tree_begin_edit(form, tree, 3, 0, "")
+    gui_drain_events(form)
+    gui_test_click(form, tree.abs_x + 120, gui_x_row_y(form, tree, 1))
+    t_eq_int("a row above stays where it is", tree.selected_index, 1)
+    gui_tree_begin_edit(form, tree, 0, 0, "")
+    gui_test_click(form, code.abs_x + 60, code.abs_y + 20)
+    t_true("a click in the editor cancels", form.tree_edit == null && form->focused_id_value() == code.id)
+    gui_tree_begin_edit(form, tree, 0, 0, "")
+    gui_test_click(form, bar.title_x->get(0) + 3, bar.bar_y + 3)
+    t_true("so does opening a menu", form.tree_edit == null && bar.open_top == 0)
+    form->close_menus()
+    gui_tree_begin_edit(form, tree, 0, 0, "")
+    gui_x_key(form, win32_VK_TAB, 0)
+    t_true("and Tab", form.tree_edit == null)
+    gui_tree_begin_edit(form, tree, 0, 0, "")
+    form->set_visible(side, false)
+    t_true("and hiding the panel", form.tree_edit == null)
+    form->set_visible(side, true)
+    form->run_layout()
+
+    // A second edit replaces the first
+    gui_tree_begin_edit(form, tree, 0, 0, "")
+    gui_drain_events(form)
+    gui_tree_begin_edit(form, tree, 3, 0, "")
+    t_eq_str("the first is cancelled", gui_x_events(form), "21:0")
+    t_eq_int("one box", tree.children->len(), 1)
+    t_eq_int("in the second folder", form.tree_edit.node, 4)
+    gui_tree_end_edit(form)
+    t_eq_str("ending reports nothing", gui_x_events(form), "")
+    t_eq_str("and restores the nodes", gui_x_nodes(tree), before)
+    form->close()
+}
+
+// The row scrolls into view, the box follows the scroll, and the bubble stays in the window.
+func test_gui_tree_edit_scroll()
+{
+    let form: GuiForm = GuiForm->create_hidden("Tree Edit Scroll Test", 300, 200)
+    let tree: GuiWidget = gui_x_tree(form, form->root(), GuiDock.FILL)
+    for (let i = 1 to 30)
+    {
+        tree.tree_nodes->push(gui_x_node("d" + string(i), 0, true, false))
+    }
+    form->run_layout()
+    let t: GuiTheme = form->theme()
+    let ed: GuiTreeEdit = gui_tree_begin_edit(form, tree, 35, 0, "")
+    t_eq_int("scrolled to the last row", tree.scroll_y, gui_tree_max_scroll(tree, t))
+    t_eq_int("box in the last row", ed.box.abs_y + ed.box.abs_h + gfx_scale(1, t.dpi), tree.abs_y + tree.abs_h - t.border_width)
+    t_eq_int("box left of the scrollbar", ed.box.abs_x + ed.box.abs_w, tree.abs_x + tree.abs_w - t.border_width - gfx_scale(4, t.dpi) - t.scrollbar_thickness)
+    gui_tree_edit_error(form, "This is a rather long message about a name")
+    let g: mut [int] = slice_alloc<int>(4)
+    t_true("bubble shown", gui_tree_edit_error_geom(form, g))
+    t_eq_int("above the box at the bottom", g[1] + g[3] + gfx_scale(3, t.dpi), ed.box.abs_y)
+    let y: int = ed.box.abs_y
+    form->inject(gui_ev(GfxEventKind.WHEEL, 50, 50, 0, 0, 120))
+    form->begin_paint()
+    form->end_paint()
+    t_eq_int("the box follows the wheel", ed.box.abs_y, y + 3 * t.row_height)
+    t_true("the wheel does not cancel", form.tree_edit != null)
+    t_false("no bubble for a row out of view", gui_tree_edit_error_geom(form, g))
+    form->close()
+}
+
+func test_os_fs_create_new(exe_dir: string)
+{
+    let dir: string = path_join(exe_dir, "_gui_test_new_tmp")
+    let file: string = path_join(dir, "a.txt")
+    os_fs_remove_file(file)
+    os_fs_remove_dir(dir)
+    t_eq_int("new file without its folder", os_fs_create_new_file(file), win32_ERROR_PATH_NOT_FOUND as int)
+    t_eq_int("new folder", os_fs_create_new_dir(dir), 0)
+    t_true("folder exists", os_fs_is_dir(dir))
+    t_eq_int("new folder again", os_fs_create_new_dir(dir), win32_ERROR_ALREADY_EXISTS as int)
+    t_eq_int("new file", os_fs_create_new_file(file), 0)
+    t_eq_int("file is empty", readFileBytes(file).len, 0)
+    let one: mut [uint8] = slice_alloc<uint8>(1)
+    one[0] = 65
+    t_true("file filled", os_fs_write_file(file, one))
+    t_eq_int("new file again", os_fs_create_new_file(file), win32_ERROR_FILE_EXISTS as int)
+    t_eq_int("the existing file is untouched", readFileBytes(file).len, 1)
+    t_eq_int("new folder over a file", os_fs_create_new_dir(file), win32_ERROR_ALREADY_EXISTS as int)
+    t_eq_int("empty path", os_fs_create_new_file(""), win32_ERROR_INVALID_NAME as int)
+    t_eq_str("denied text", os_fs_error_text(win32_ERROR_ACCESS_DENIED as int), "access is denied")
+    t_eq_str("exists text", os_fs_error_text(win32_ERROR_FILE_EXISTS as int), "it already exists")
+    t_eq_str("too long text", os_fs_error_text(win32_ERROR_FILENAME_EXCED_RANGE as int), "the path is too long")
+    t_eq_str("other text", os_fs_error_text(1234), "Windows error 1234")
+    os_fs_remove_file(file)
+    os_fs_remove_dir(dir)
+    t_false("cleaned up", os_fs_exists(dir))
+}

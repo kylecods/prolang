@@ -1,11 +1,12 @@
 /*
  * Debug Metadata Writer (`compiler/debug_writer.prl`).
  *
- * Renders the `.prldbg` file `prolangc build --debug` writes beside an executable. The format is
- * described field by field in `docs/architecture/debugger.md`; `std/debug/info.prl` reads it.
+ * Renders the `.prldbg` file `prolangc build --debug` and `--listing` write beside an executable.
+ * The format is described field by field in `docs/architecture/debugger.md`; `std/debug/info.prl` reads it.
  */
 
 import "collections/list"
+import "collections/hashmap"
 import "collections/bytebuf"
 import "path"
 import "ast.prl"
@@ -14,7 +15,7 @@ import "x64_runtime.prl"
 
 func sc_dbg_format_version() : int
 {
-    return 1
+    return 2
 }
 
 @[extern(lib = "kernel32.dll", symbol = "GetFullPathNameA")]
@@ -126,12 +127,65 @@ func sc_dbg_render_func(buf: ByteBuffer, out: ScX64Output, dbg: ScDebugInfo, sym
     }
 }
 
+// The code of every IR instruction, and where virtual registers live, one row per function.
+func sc_dbg_render_ir(buf: ByteBuffer, out: ScX64Output, dbg: ScDebugInfo)
+{
+    let ids: HashMap<string, int> = HashMap<string, int>->new()
+    let i: int = 0
+    while (i < out.defined_funcs->len())
+    {
+        ids->set(out.defined_funcs->get(i).name, i)
+        i = i + 1
+    }
+    sc_dbg_put(buf, "irs " + string(dbg.ir_maps->len()))
+    let with_live: int = 0
+    i = 0
+    while (i < dbg.ir_maps->len())
+    {
+        let map: ScDbgIrMap = dbg.ir_maps->get(i)
+        if (map.live->len() > 0) { with_live = with_live + 1 }
+        buf->push_ascii("ir " + string(ids->get_or(map.symbol, 0)) + " " + sc_dbg_hex(out.text_rva + map.start) + " " + string(map.sizes->len()))
+        let k: int = 0
+        while (k < map.sizes->len())
+        {
+            buf->push_ascii(" " + string(map.sizes->get(k)))
+            k = k + 1
+        }
+        buf->push_u8(10)
+        i = i + 1
+    }
+    sc_dbg_put(buf, "lives " + string(with_live))
+    i = 0
+    while (i < dbg.ir_maps->len())
+    {
+        let map: ScDbgIrMap = dbg.ir_maps->get(i)
+        if (map.live->len() > 0)
+        {
+            buf->push_ascii("live " + string(ids->get_or(map.symbol, 0)) + " " + string(map.live->len()))
+            let k: int = 0
+            while (k < map.live->len())
+            {
+                let lv: ScDbgLive = map.live->get(k)
+                let where: int = lv.reg
+                if (where < 0) { where = lv.disp }
+                buf->push_ascii(" " + string(lv.vreg) + " " + string(where) + " " + string(lv.from_ir) + " " + string(lv.to_ir))
+                k = k + 1
+            }
+            buf->push_u8(10)
+        }
+        i = i + 1
+    }
+}
+
 // The metadata of `out`, already placed by `sc_emit_pe64_exe`.
 func sc_dbg_render(prog: ScProgram, out: ScX64Output) : ByteBuffer
 {
     let dbg: ScDebugInfo = out.dbg
     let buf: ByteBuffer = ByteBuffer->new()
     sc_dbg_put(buf, "prldbg " + string(sc_dbg_format_version()))
+    let build: string = "plain"
+    if (dbg.debug) { build = "debug" }
+    sc_dbg_put(buf, "build " + build)
     sc_dbg_put(buf, "image " + sc_dbg_hex(out.text_rva + out.entry_offset) + " " + sc_dbg_hex(out.text_rva) + " " + sc_dbg_hex(out.code->len()) + " " + sc_dbg_hex(out.data_rva) + " " + sc_dbg_hex(out.data_size))
 
     sc_dbg_put(buf, "files " + string(prog.source_files->len()))
@@ -153,6 +207,15 @@ func sc_dbg_render(prog: ScProgram, out: ScX64Output) : ByteBuffer
         i = i + 1
     }
 
+    sc_dbg_put(buf, "imports " + string(out.imports->len()))
+    i = 0
+    while (i < out.imports->len())
+    {
+        let im: ScX64Import = out.imports->get(i)
+        sc_dbg_put(buf, "import " + sc_dbg_hex(out.iat_rvas->get(i)) + " " + im.dll_name + "!" + im.symbol_name)
+        i = i + 1
+    }
+
     sc_dbg_put(buf, "funcs " + string(out.defined_funcs->len()))
     i = 0
     while (i < out.defined_funcs->len())
@@ -167,10 +230,12 @@ func sc_dbg_render(prog: ScProgram, out: ScX64Output) : ByteBuffer
     {
         let ln: ScDbgLine = dbg.lines->get(i)
         let kind: string = "cont"
-        if (ln.is_stmt) { kind = "stmt" }
+        if (ln.file == 0) { kind = "none" }
+        else if (ln.is_stmt) { kind = "stmt" }
         sc_dbg_put(buf, "line " + sc_dbg_hex(out.text_rva + ln.offset) + " " + kind + " " + string(ln.file) + " " + string(ln.line))
         i = i + 1
     }
+    sc_dbg_render_ir(buf, out, dbg)
     sc_dbg_put(buf, "end")
     return buf
 }

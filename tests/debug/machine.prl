@@ -1,0 +1,468 @@
+/*
+ * Tests for debugging below the source (`debug/machine`): stepping by machine and by IR
+ * instruction, breakpoints at addresses, registers, and the metadata that relates IR to code.
+ *
+ * No address is written down here: where the program should be is worked out from the metadata and
+ * by decoding its code. IR instructions are named by number, as `prolangc build --listing` lists
+ * them.
+ */
+
+import "io"
+import "path"
+import "test"
+import "collections/list"
+import "os/fs"
+import "os/win32"
+import "x64/inst"
+import "x64/disasm"
+import "debug/info"
+import "debug/target"
+import "debug/stack"
+import "debug/inspect"
+import "debug/engine"
+import "debug/machine"
+import "main.prl"
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+func dm_start_of(s: DbgSession, name: string) : int
+{
+    return s.info.funcs->get(s.info->find_func(name)).start
+}
+
+// The instruction about to run; its `pc` and `target` are addresses in the executable.
+func dm_inst(s: DbgSession) : X64Inst
+{
+    let bytes: mut [uint8] = slice_alloc<uint8>(16)
+    let rva: int = s->pc_rva()
+    s->read_memory(s.target->address(rva), bytes, 16)
+    return x64_decode_one(bytes, 0, rva as uint64)
+}
+
+func dm_is_call(inst: X64Inst) : bool
+{
+    return inst.kind == X64OpKind.CALL_REL32 || inst.kind == X64OpKind.CALL_RIP_IND || inst.kind == X64OpKind.CALL_REG
+}
+
+// Steps over instructions up to the next call and returns it. Every step must lead to the
+// instruction behind the one it ran; `count` of `wrong` ones is checked.
+func dm_to_call(s: DbgSession, name: string) : X64Inst
+{
+    let wrong: int = 0
+    let steps: int = 0
+    let inst: X64Inst = dm_inst(s)
+    while (!dm_is_call(inst) && s->is_stopped() && steps < 1000)
+    {
+        s->step_inst_over()
+        dt_wait(s)
+        if (s->pc_rva() != (inst.pc as int) + inst.len) { wrong = wrong + 1 }
+        steps = steps + 1
+        inst = dm_inst(s)
+    }
+    t_true(name + " is reached", dm_is_call(inst))
+    t_eq_int(name + " steps in order", wrong, 0)
+    return inst
+}
+
+// Where the program is, as "square:3": the function and the IR instruction, "-" for none.
+func dm_ir(s: DbgSession) : string
+{
+    if (!s->is_stopped()) { return dt_state(s) }
+    let rva: int = s->pc_rva()
+    let idx: int = s.info->func_at(rva)
+    if (idx < 0) { return "outside" }
+    let map: DbgIrMap = s.info->ir_of(idx)
+    if (map == null) { return s.info.funcs->get(idx).name + ":-" }
+    let ir: int = map->at(rva)
+    if (ir < 0) { return s.info.funcs->get(idx).name + ":-" }
+    let text: string = s.info.funcs->get(idx).name + ":" + string(ir)
+    if (!map->starts_at(rva)) { text = text + " (within)" }
+    return text
+}
+
+// The live virtual registers, as "v3=4 v6=0".
+func dm_values(s: DbgSession) : string
+{
+    let list: List<DbgIrValue> = s->ir_values()
+    let res: string = ""
+    let i: int = 0
+    while (i < list->len())
+    {
+        if (i > 0) { res = res + " " }
+        res = res + "v" + string(list->get(i).vreg) + "=" + string(list->get(i).value as int64)
+        i = i + 1
+    }
+    return res
+}
+
+// The text of the string the program has at `ptr`.
+func dm_text(s: DbgSession, ptr: uint64) : string
+{
+    let len: mut [uint8] = slice_alloc<uint8>(8)
+    if (!s->read_memory(ptr - 8, len, 8)) { return "(unreadable)" }
+    let n: int = win32_read_i32(len, 0)
+    let bytes: mut [uint8] = slice_alloc<uint8>(n)
+    if (!s->read_memory(ptr, bytes, n)) { return "(unreadable)" }
+    let chars: mut [char] = slice_alloc<char>(n)
+    let i: int = 0
+    while (i < n)
+    {
+        chars[i] = bytes[i] as char
+        i = i + 1
+    }
+    return string_from_chars(chars)
+}
+
+// ── Metadata ─────────────────────────────────────────────────────────────────
+
+func test_machine_info()
+{
+    let sample: string = dt_sample()
+    let info: DbgInfo = dbg_info_parse(dt_bytes(sample))
+    t_true("debug build", info.is_debug)
+    t_eq_int("function by name", info->find_func("helper"), 2)
+    t_eq_int("function unknown", info->find_func("help"), 0 - 1)
+    t_eq_str("import", info->import_at(0x3018), "user32.dll!Beep")
+    t_eq_str("no import", info->import_at(0x3014), "")
+    t_true("function without IR", info->ir_of(0) == null)
+    t_true("no function, no IR", info->ir_of(0 - 1) == null)
+
+    // Five IR instructions of 8, 0, 10, 0 and 40 bytes from 0x1028 on
+    let map: DbgIrMap = info->ir_of(1)
+    t_eq_int("IR count", map->count(), 5)
+    t_eq_int("IR of the prologue", map->at(0x1027), 0 - 1)
+    t_eq_int("IR at its first byte", map->at(0x1028), 0)
+    t_eq_int("IR at its last byte", map->at(0x102f), 0)
+    t_eq_int("IR without code is passed over", map->at(0x1030), 2)
+    t_eq_int("IR last", map->at(0x1061), 4)
+    t_eq_int("IR past the end", map->at(0x1062), 0 - 1)
+    t_true("IR starts", map->starts_at(0x103a))
+    t_false("IR does not start", map->starts_at(0x103b))
+    t_eq_str("code of IR", dt_hex(map->code_of(2)), "1030")
+    t_eq_str("code of IR without any", dt_hex(map->code_of(1)) + " " + dt_hex(map->code_of(3)), "1030 103a")
+    t_eq_int("code of IR past the end", map->code_of(5), 0 - 1)
+
+    let plain: string = dt_replace(sample, "build debug", "build plain")
+    t_eq_str("plain build parses", dt_parse_error(plain), "")
+    t_false("plain build is no debug build", dbg_info_parse(dt_bytes(plain)).is_debug)
+    let exe: string = dt_exe("listing-only")
+    t_true("write metadata", os_fs_write_file(dbg_info_path(exe), dt_bytes(plain)))
+    t_eq_str("plain build is not debugged", dbg_session_new(exe).error, "not a debug build: " + dbg_info_path(exe) + " only describes a listing (build with prolangc build --debug)")
+
+    t_eq_str("unknown build", dt_parse_error(dt_replace(sample, "build debug", "build fast")), "malformed debug info at line 2: no build 'fast'")
+    t_eq_str("IR outside its function", dt_parse_error(dt_replace(sample, "8 0 10 0 40", "8 0 10 0 99")), "malformed debug info at line 35: the code of an IR instruction is outside its function")
+    t_eq_str("IR cut short", dt_parse_error(dt_replace(sample, "8 0 10 0 40", "8 0 10 0")), "malformed debug info at line 35: a value is missing")
+    t_eq_str("IR count too high", dt_parse_error(dt_replace(sample, "ir 1 1028 5", "ir 1 1028 500")), "malformed debug info at line 35: a wrong count")
+    t_eq_str("values without IR", dt_parse_error(dt_replace(sample, "live 1", "live 2")), "malformed debug info at line 37: no IR for function 2")
+    t_eq_str("no such register", dt_parse_error(dt_replace(sample, "live 1 2 3 -16", "live 1 2 3 16")), "malformed debug info at line 37: no register 16")
+    t_eq_str("no such IR instruction", dt_parse_error(dt_replace(sample, "4 12 2 4", "4 12 2 6")), "malformed debug info at line 37: no IR instruction 6")
+
+    t_eq_str("flags", dbg_flags_text(0x246), "parity, zero")
+    t_eq_str("all flags", dbg_flags_text(0xFFFFFFFF), "carry, parity, adjust, zero, sign, direction, overflow")
+    t_eq_str("no flags", dbg_flags_text(0x302), "none")
+}
+
+// ── Machine instructions ─────────────────────────────────────────────────────
+
+func test_machine_step()
+{
+    let s: DbgSession = dt_open("flow")
+    dt_break(s, "flow.prl", 21)
+    if (!dt_start(s, "")) { return }
+    t_eq_int("nowhere yet", s->pc_rva(), 0 - 1)
+    t_eq_str("first round", dt_wait(s), "breakpoint flow.prl:21")
+
+    // Into the call: the first instruction of the function, its parameter still in rcx
+    let call: X64Inst = dm_to_call(s, "call of square")
+    let back: int = (call.pc as int) + call.len
+    t_true("into", s->step_inst_into())
+    t_eq_str("in square", dt_wait(s), "step flow.prl:9")
+    t_eq_int("at its start", s->pc_rva(), dm_start_of(s, "square"))
+    t_eq_str("stack at the start", dt_stack(s), "square flow.prl:9, sum_squares flow.prl:21, main flow.prl:49")
+    t_eq_int("parameter in rcx", s->registers().general[X64Reg.RCX] as int, 1)
+    t_true("rip", s->registers().rip == s.target->address(dm_start_of(s, "square")))
+    t_eq_str("no locals yet", dt_locals(s, 0), "")
+
+    // Through the prologue one at a time; the stack is right after each
+    s->step_inst_over()
+    dt_wait(s)
+    t_eq_str("stack after push", dt_stack(s), "square flow.prl:9, sum_squares flow.prl:21, main flow.prl:49")
+    s->step_inst_over()
+    dt_wait(s)
+    t_eq_str("stack after mov", dt_stack(s), "square flow.prl:9, sum_squares flow.prl:21, main flow.prl:49")
+    t_true("out", s->step_inst_out())
+    t_eq_str("back", dt_wait(s), "step flow.prl:21")
+    t_eq_int("behind the call", s->pc_rva(), back)
+    t_eq_int("result in rax", s->registers().general[X64Reg.RAX] as int, 1)
+
+    // Over the call
+    t_eq_str("second round", dt_go(s), "breakpoint flow.prl:21")
+    dm_to_call(s, "second call")
+    t_true("over", s->step_inst_over())
+    t_eq_str("over the call", dt_wait(s), "step flow.prl:21")
+    t_eq_int("behind the second call", s->pc_rva(), back)
+    t_eq_int("second result", s->registers().general[X64Reg.RAX] as int, 4)
+
+    // The return of a function: its frame is gone, so are its variables, and then it is left
+    t_eq_str("third round", dt_go(s), "breakpoint flow.prl:21")
+    dm_to_call(s, "third call")
+    s->step_inst_into()
+    dt_wait(s)
+    let steps: int = 0
+    while (dm_inst(s).kind != X64OpKind.RET && steps < 100)
+    {
+        s->step_inst_over()
+        dt_wait(s)
+        steps = steps + 1
+    }
+    t_eq_str("stack at the return", dt_stack(s), "square flow.prl:13, sum_squares flow.prl:21, main flow.prl:49")
+    t_true("no frame at the return", s->stack()->get(0).base == 0)
+    s->step_inst_over()
+    t_eq_str("over the return", dt_wait(s), "step flow.prl:21")
+    t_eq_int("behind the third call", s->pc_rva(), back)
+
+    // Stepping by line goes on from there as from anywhere else
+    t_eq_str("line step", dt_over(s), "step flow.prl:19")
+    s->clear_breakpoint(dt_file(s, "flow.prl"), 21)
+    t_eq_str("end", dt_go(s), "exited 0")
+    t_false("no step after the end", s->step_inst_into())
+    t_true("no registers after the end", s->registers() == null)
+}
+
+// Into a routine of the runtime and through every instruction of it and of what it calls. The
+// call stack must agree with the calls and returns seen on the way.
+func test_machine_runtime()
+{
+    let s: DbgSession = dt_open("flow")
+    dt_break(s, "flow.prl", 50)
+    if (!dt_start(s, "")) { return }
+    t_eq_str("before the call", dt_wait(s), "breakpoint flow.prl:50")
+    let call: X64Inst = dm_to_call(s, "call of the runtime")
+    let back: int = (call.pc as int) + call.len
+    s->step_inst_into()
+    t_eq_str("nearest source", dt_wait(s), "step flow.prl:50")
+    t_eq_int("in the runtime", s->pc_rva(), dm_start_of(s, "__prl_int_to_str"))
+    t_eq_str("real stack", dt_stack(s), "__prl_int_to_str, main flow.prl:50")
+
+    let names: List<string> = List<string>->new()
+    names->push("main")
+    names->push("__prl_int_to_str")
+    let wrong: int = 0
+    let steps: int = 0
+    while (names->len() > 1 && s->is_stopped() && steps < 20000)
+    {
+        let inst: X64Inst = dm_inst(s)
+        s->step_inst_into()
+        dt_wait(s)
+        let here: string = s.info.funcs->get(s.info->func_at(s->pc_rva())).name
+        if (inst.kind == X64OpKind.CALL_REL32) { names->push(here) }
+        elif (inst.kind == X64OpKind.RET) { names->pop() }
+        // A routine may go on in another one with a jump
+        else { names->set(names->len() - 1, here) }
+
+        let frames: List<DbgFrame> = s->stack()
+        let same: bool = frames->len() == names->len()
+        let i: int = 0
+        while (same && i < names->len())
+        {
+            same = frames->get(i).name == names->get(names->len() - 1 - i)
+            i = i + 1
+        }
+        if (!same) { wrong = wrong + 1 }
+        steps = steps + 1
+    }
+    t_eq_int("stack at every instruction", wrong, 0)
+    t_eq_int("back out", s->pc_rva(), back)
+    t_eq_str("what it returned", dm_text(s, s->registers().general[X64Reg.RAX]), "30")
+
+    // Out of it at once
+    s->clear_breakpoint(dt_file(s, "flow.prl"), 50)
+    dt_break(s, "flow.prl", 53)
+    t_eq_str("next call", dt_go(s), "breakpoint flow.prl:53")
+    let next: X64Inst = dm_to_call(s, "next call of the runtime")
+    s->step_inst_into()
+    dt_wait(s)
+    s->step_inst_over()
+    dt_wait(s)
+    s->step_inst_out()
+    t_eq_str("out of the runtime", dt_wait(s), "step flow.prl:53")
+    t_eq_int("behind the next call", s->pc_rva(), (next.pc as int) + next.len)
+
+    // The last return of `main` leads into the program entry, which has no caller
+    dt_break(s, "flow.prl", 66)
+    t_eq_str("last line", dt_go(s), "breakpoint flow.prl:66")
+    steps = 0
+    while (s->is_stopped() && s.info->func_at(s->pc_rva()) != s.info->find_func("_start") && steps < 100)
+    {
+        s->step_inst_over()
+        dt_wait(s)
+        steps = steps + 1
+    }
+    t_eq_str("entry", dt_state(s), "step nowhere")
+    t_eq_str("entry stack", dt_stack(s), "_start")
+    let last: X64Inst = dm_to_call(s, "call of ExitProcess")
+    t_eq_str("leaves the program", s.info->import_at(last.target as int), "kernel32.dll!ExitProcess")
+    s->step_inst_into()
+    t_eq_str("end", dt_wait(s), "exited 0")
+}
+
+func test_machine_breakpoint()
+{
+    let s: DbgSession = dt_open("flow")
+    t_true("not in the code", s->set_addr_breakpoint(s.info.text_rva + s.info.text_size) == null)
+    let map: DbgIrMap = s.info->ir_of(s.info->find_func("sum_squares"))
+    let bp: DbgAddrBreakpoint = s->set_addr_breakpoint(map->code_of(12))
+    s->set_addr_breakpoint(bp.rva)
+    t_eq_int("set twice is one", s.addr_breakpoints->len(), 1)
+    if (!dt_start(s, "")) { return }
+
+    // The call in the loop, four times round
+    let stops: int = 0
+    let state: string = dt_wait(s)
+    while (state == "breakpoint flow.prl:21" && s->pc_rva() == bp.rva && stops < 10)
+    {
+        stops = stops + 1
+        state = dt_go(s)
+    }
+    t_eq_int("stops", stops, 4)
+    t_eq_int("hits", bp.hits, 4)
+    t_eq_str("then the end", state, "exited 0")
+    t_eq_str("output unchanged", dt_join(s.out_lines), "sum 30|both 13|two10")
+
+    // Started again: a step that comes to it stops for it, and once cleared nothing does
+    if (!dt_start(s, "")) { return }
+    t_eq_int("hits start again", bp.hits, 0)
+    t_eq_str("again", dt_wait(s), "breakpoint flow.prl:21")
+    s->step_inst_out()
+    t_eq_str("before the way out", dt_wait(s), "breakpoint flow.prl:21")
+    t_eq_int("second hit", bp.hits, 2)
+
+    // A line's breakpoint at the same instruction: one stop, both are hit, each goes by itself
+    let line: DbgBreakpoint = dt_break(s, "flow.prl", 21)
+    let first: DbgAddrBreakpoint = s->set_addr_breakpoint(line.rvas->get(0))
+    t_eq_str("both", dt_go(s), "breakpoint flow.prl:21")
+    t_eq_int("line hit", line.hits, 1)
+    t_eq_int("address hit", first.hits, 1)
+    t_true("clear address", s->clear_addr_breakpoint(first.rva))
+    t_false("clear it again", s->clear_addr_breakpoint(first.rva))
+    t_true("clear the call", s->clear_addr_breakpoint(bp.rva))
+    t_eq_str("line alone", dt_go(s), "breakpoint flow.prl:21")
+    t_eq_int("line hit again", line.hits, 2)
+    s->clear_breakpoint(dt_file(s, "flow.prl"), 21)
+    t_eq_str("none left", dt_go(s), "exited 0")
+}
+
+func test_machine_registers()
+{
+    // take_rest(yes, letter, single, double, ...): integers and floats in the registers of the ABI
+    let s: DbgSession = dt_open("values")
+    s->set_addr_breakpoint(dm_start_of(s, "take_rest"))
+    if (!dt_start(s, "")) { return }
+    t_eq_str("at the start", dt_wait(s), "breakpoint values.prl:73")
+    let r: DbgRegisters = s->registers()
+    t_eq_int("first, true", r.general[X64Reg.RCX] as int, 1)
+    t_eq_int("second, 'q'", r.general[X64Reg.RDX] as int, 'q')
+    t_eq_int("floating-point registers", r.xmm.len, 4)
+    t_eq_str("third, 1.5f", dbg_hex(r.xmm[2] & 0xFFFFFFFF), "0x3fc00000")
+    t_eq_str("fourth, 0.1", dbg_hex(r.xmm[3]), "0x3fb999999999999a")
+    t_true("stack pointer", r.general[X64Reg.RSP] == s->stack()->get(0).sp)
+    s->stop()
+}
+
+// A step into a routine that ends the program is the failure it stands for.
+func test_machine_failure()
+{
+    let s: DbgSession = dt_open("failures")
+    dt_break(s, "failures.prl", 15)
+    if (!dt_start(s, "index")) { return }
+    t_eq_str("before it", dt_wait(s), "breakpoint failures.prl:15")
+    let steps: int = 0
+    while (s.state == DbgState.STOPPED && steps < 200)
+    {
+        s->step_inst_into()
+        dt_wait(s)
+        steps = steps + 1
+    }
+    t_eq_str("failed", dt_state(s), "failed failures.prl:15")
+    t_eq_str("why", s.failure_text, "index out of range")
+    t_eq_int("where really", s->pc_rva(), dm_start_of(s, "__prl_bounds_fail"))
+    t_eq_str("exit", dt_go(s), "exited 1")
+}
+
+// ── IR instructions ──────────────────────────────────────────────────────────
+
+func test_machine_ir()
+{
+    let s: DbgSession = dt_open("flow")
+    dt_break(s, "flow.prl", 21)
+    if (!dt_start(s, "")) { return }
+    t_eq_str("start", dt_wait(s), "breakpoint flow.prl:21")
+    t_eq_str("where", dm_ir(s), "sum_squares:10")
+    t_eq_str("live at the start", dm_values(s), "v3=4")
+
+    // total + square(i) and the loop around it, into the call
+    let seen: string = ""
+    let i: int = 0
+    while (i < 22)
+    {
+        s->step_ir_into()
+        dt_wait(s)
+        if (i > 0) { seen = seen + ", " }
+        seen = seen + dm_ir(s)
+        i = i + 1
+    }
+    let square: string = "square:0, square:1, square:2, square:3, square:4, square:5, square:6, square:7, square:8, square:9"
+    t_eq_str("every IR instruction", seen, "sum_squares:11, sum_squares:12, " + square + ", sum_squares:12 (within), sum_squares:13, sum_squares:14, sum_squares:15, sum_squares:17, sum_squares:18, sum_squares:19, sum_squares:20, sum_squares:8, sum_squares:9")
+
+    // Over the call, with the values on both sides of it
+    t_eq_str("round two", dt_go(s), "breakpoint flow.prl:21")
+    s->step_ir_over()
+    dt_wait(s)
+    s->step_ir_over()
+    dt_wait(s)
+    t_eq_str("at the call", dm_ir(s), "sum_squares:12")
+    t_eq_str("live before the call", dm_values(s), "v3=4 v6=1 v7=2")
+    s->step_ir_over()
+    dt_wait(s)
+    t_eq_str("over the call", dm_ir(s), "sum_squares:13")
+    t_eq_str("live after the call", dm_values(s), "v3=4 v6=1 v8=4")
+
+    // Into it and out again: within the call only what it does not change is shown
+    t_eq_str("round three", dt_go(s), "breakpoint flow.prl:21")
+    i = 0
+    while (i < 5)
+    {
+        s->step_ir_into()
+        dt_wait(s)
+        i = i + 1
+    }
+    t_eq_str("in square", dm_ir(s), "square:2")
+    t_true("out", s->step_ir_out())
+    dt_wait(s)
+    t_eq_str("within the call", dm_ir(s), "sum_squares:12 (within)")
+    t_eq_str("live within the call", dm_values(s), "v3=4 v6=5")
+    s->clear_breakpoint(dt_file(s, "flow.prl"), 21)
+
+    // From a runtime routine without IR: back to the call it was made from, and past it
+    dt_break(s, "flow.prl", 50)
+    t_eq_str("print", dt_go(s), "breakpoint flow.prl:50")
+    let print_rva: int = dm_start_of(s, "__prl_print_str")
+    let steps: int = 0
+    while (dm_inst(s).target as int != print_rva && steps < 100)
+    {
+        s->step_ir_over()
+        dt_wait(s)
+        steps = steps + 1
+        dm_to_call(s, "call " + string(steps))
+    }
+    let from_ir: string = dm_ir(s)
+    s->step_inst_into()
+    dt_wait(s)
+    t_eq_str("no IR here", dm_ir(s), "__prl_print_str:-")
+    t_eq_str("no values here", dm_values(s), "")
+    s->step_ir_over()
+    dt_wait(s)
+    t_eq_str("called from", from_ir, "main:7 (within)")
+    t_eq_str("past the call", dm_ir(s), "main:8")
+    t_eq_str("end", dt_go(s), "exited 0")
+}

@@ -18,6 +18,7 @@ import "gui/menu"
 import "gui/widget"
 import "gui/paint"
 import "gui/codeview"
+import "gui/treeedit"
 import "gui/input"
 
 class GuiForm
@@ -100,6 +101,10 @@ class GuiForm
     menu_ate_key: bool;
     // False after a mouse click moved focus: buttons, checkboxes and tabs then hide their focus ring.
     focus_visible: bool;
+    // The open edit row of a TREE, or null (gui/treeedit)
+    tree_edit: GuiTreeEdit;
+    // The TREE the right mouse button went down on, or 0
+    context_id: int;
 }
 
 imp GuiForm
@@ -175,7 +180,9 @@ imp GuiForm
             tip_h: 0,
             hover_code_id: 0,
             menu_ate_key: false,
-            focus_visible: true
+            focus_visible: true,
+            tree_edit: null,
+            context_id: 0
         }
         form->run_layout()
         return form
@@ -332,6 +339,52 @@ imp GuiForm
             bar->close_all()
             self.dirty = true
         }
+    }
+
+    // Opens context menu `menu` (`GuiMenuBar.add_context_menu`) at client point `(x, y)`, moved to
+    // stay inside the window. The `MENU` event of the chosen item has `owner` as its widget.
+    // `select_first` highlights the first item, for a menu opened with the keyboard.
+    func show_context_menu(self: GuiForm, owner: GuiWidget, menu: int, x: int, y: int, select_first: bool)
+    {
+        let bar: GuiMenuBar = self->menubar()
+        if (bar == null)
+        {
+            return
+        }
+        if (self.layout_dirty)
+        {
+            self->run_layout()
+        }
+        self->tip_hide()
+        self->hide_hover_card()
+        bar->open_context(menu, x, y, owner.id, select_first)
+        self.dirty = true
+    }
+
+    // Gives up the mouse capture and any drag without reporting anything.
+    func end_capture(self: GuiForm)
+    {
+        self.captured_id = 0
+        self.pressed_id = 0
+        self.drag_mode = GuiDragMode.NONE
+        self.drag_target_id = 0
+        win32_release_capture()
+        self.dirty = true
+    }
+
+    // True when `w` is `ancestor` or below it.
+    func is_within(self: GuiForm, w: GuiWidget, ancestor: GuiWidget) : bool
+    {
+        let cur: GuiWidget = w
+        while (cur != null)
+        {
+            if (cur.id == ancestor.id)
+            {
+                return true
+            }
+            cur = self->find_widget(cur.parent_id)
+        }
+        return false
     }
 
     // ── Tooltips ────────────────────────────────────────────────────────────
@@ -704,6 +757,10 @@ imp GuiForm
         if (w.visible != visible)
         {
             w.visible = visible
+            if (!visible && self.tree_edit != null && self->is_within(self.tree_edit.tree, w))
+            {
+                gui_tree_cancel_edit(self, 0)
+            }
             if (!visible && self.focused_id == w.id)
             {
                 self.focused_id = 0
@@ -728,6 +785,10 @@ imp GuiForm
 
     func apply_focus(self: GuiForm, new_id: int)
     {
+        if (self.tree_edit != null && new_id != self.tree_edit.box.id)
+        {
+            gui_tree_cancel_edit(self, 0)
+        }
         if (self.focused_id == new_id)
         {
             return
@@ -827,9 +888,23 @@ imp GuiForm
 
     func push_event(self: GuiForm, kind: int, widget_id: int, x: int, y: int, key: int, mods: int, value: int)
     {
+        let from: int = widget_id
+        if (self.tree_edit != null && widget_id == self.tree_edit.box.id)
+        {
+            // The edit row reports as the tree it is in
+            from = self.tree_edit.tree.id
+            if (kind == GuiEventKind.CARET)
+            {
+                return
+            }
+            if (kind == GuiEventKind.CHANGE)
+            {
+                gui_tree_edit_error(self, "")
+            }
+        }
         self.events->push(GuiEvent {
             kind: kind,
-            widget: widget_id,
+            widget: from,
             x: x,
             y: y,
             key: key,
@@ -869,6 +944,7 @@ imp GuiForm
         {
             gui_code_card_place(hc, self.theme_obj, self.code_metrics_buf, self.win->client_width(), self.win->client_height())
         }
+        gui_tree_place_edit(self)
     }
 
     func hit_test_node(self: GuiForm, w: GuiWidget, px: int, py: int) : GuiWidget
@@ -1160,6 +1236,7 @@ imp GuiForm
         {
             self->run_layout()
         }
+        gui_tree_place_edit(self)
 
         self.paint_ops->clear()
         self.paint_widgets->clear()
@@ -1198,7 +1275,7 @@ imp GuiForm
     }
 
     // Paints transient layers above every widget: completion list and hover card of the
-    // focused/hovered editor, open menus, then the tooltip.
+    // focused/hovered editor, the error of a tree's edit row, open menus, then the tooltip.
     func paint_overlays(self: GuiForm)
     {
         let c: GfxCanvas = self.canvas_obj
@@ -1213,6 +1290,7 @@ imp GuiForm
         {
             gui_code_paint_card(c, t, hc, self.code_toks_buf)
         }
+        gui_tree_edit_paint_error(self)
         let bar: GuiMenuBar = self->menubar()
         if (bar != null)
         {

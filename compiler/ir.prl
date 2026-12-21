@@ -167,6 +167,10 @@ class ScIrFunc
     name: string;
     is_global: bool;
     insts: List<ScIrInst>;
+    inst_files: List<int>;      // parallel to insts: the source position each came from (file 0 =
+    inst_lines: List<int>;      // none); only listings and debug information read it
+    cur_file: int;              // the position `emit` records
+    cur_line: int;
     calls: List<ScIrCall>;
     args: List<int>;
     arg_kinds: List<int>;       // parallel to args: 0 = int/ptr, 1 = f32, 2 = f64
@@ -186,6 +190,10 @@ imp ScIrFunc
             name: name,
             is_global: is_global,
             insts: List<ScIrInst>->new(),
+            inst_files: List<int>->new(),
+            inst_lines: List<int>->new(),
+            cur_file: 0,
+            cur_line: 0,
             calls: List<ScIrCall>->new(),
             args: List<int>->new(),
             arg_kinds: List<int>->new(),
@@ -227,6 +235,17 @@ imp ScIrFunc
     func emit(self: ScIrFunc, op: int, dst: int, a: int, b: int, imm: int, aux: int, aux2: int)
     {
         self.insts->push(ScIrInst { op: op, dst: dst, a: a, b: b, imm: imm, aux: aux, aux2: aux2 })
+        self.inst_files->push(self.cur_file)
+        self.inst_lines->push(self.cur_line)
+    }
+
+    // The instructions emitted from here on come from line `line` of file `file`; file 0 is for
+    // code that belongs to no line.
+    func set_position(self: ScIrFunc, file: int, line: int)
+    {
+        self.cur_file = file
+        self.cur_line = line
+        if (file == 0) { self.cur_line = 0 }
     }
 }
 
@@ -295,7 +314,13 @@ func sc_ir_reads_b(op: int) : bool
     return op >= ScIrOp.IR_ADD && op <= ScIrOp.IR_REMU
 }
 
-// ── Textual dump (`prolangc build --emit-ir`) ─────────────────────────────────
+// ── Textual dump (`prolangc build --emit-ir` and `--listing`) ─────────────────
+//
+// One `func` line per function and one line per instruction. A line that starts with `;` after its
+// indentation is a comment: `; main.prl:12` says where the instructions below it come from. Debug
+// markers are not instructions of the program and show as comments too, so the n-th line of a
+// function that is not a comment is its n-th instruction, which is what the `ir` records of a
+// `.prldbg` file count.
 
 func sc_ir_op_name(op: int) : string
 {
@@ -375,7 +400,26 @@ func sc_ir_vreg_text(v: int) : string
     return "v" + string(v)
 }
 
-func sc_ir_format_inst(fn: ScIrFunc, ins: ScIrInst) : string
+func sc_ir_ext_name(ext: int) : string
+{
+    if (ext == ScIrExt.EXT_SX8) { return "sx8" }
+    if (ext == ScIrExt.EXT_SX16) { return "sx16" }
+    if (ext == ScIrExt.EXT_SX32) { return "sx32" }
+    if (ext == ScIrExt.EXT_ZX8) { return "zx8" }
+    if (ext == ScIrExt.EXT_ZX16) { return "zx16" }
+    return "zx32"
+}
+
+func sc_ir_trap_name(trap: int) : string
+{
+    if (trap == ScIrTrap.TRAP_BOUNDS) { return "bounds" }
+    if (trap == ScIrTrap.TRAP_SLICE) { return "slice" }
+    if (trap == ScIrTrap.TRAP_DIV_ZERO) { return "div_zero" }
+    if (trap == ScIrTrap.TRAP_DIV_OVERFLOW) { return "div_overflow" }
+    return "str_index"
+}
+
+func sc_ir_format_inst(mod: ScIrModule, fn: ScIrFunc, ins: ScIrInst) : string
 {
     let op: int = ins.op
     if (op == ScIrOp.IR_LABEL) { return "L" + string(ins.aux2) + ":" }
@@ -418,7 +462,41 @@ func sc_ir_format_inst(fn: ScIrFunc, ins: ScIrInst) : string
         }
         return s + " " + sc_ir_vreg_text(ins.dst) + " = &frame" + string(ins.aux) + "+" + string(ins.imm)
     }
+    if (op == ScIrOp.IR_TRAP) { return s + " " + sc_ir_trap_name(ins.aux) }
+    if (op == ScIrOp.IR_STORE)
+    {
+        return s + " [" + sc_ir_vreg_text(ins.a) + "+" + string(ins.imm) + "] = " + sc_ir_vreg_text(ins.b) + " (" + string(ins.aux) + ")"
+    }
     if (ins.dst >= 0) { s = s + " " + sc_ir_vreg_text(ins.dst) + " =" }
+    if (op == ScIrOp.IR_LOAD)
+    {
+        return s + " [" + sc_ir_vreg_text(ins.a) + "+" + string(ins.imm) + "] (" + string(ins.aux) + ")"
+    }
+    if (op == ScIrOp.IR_EXT) { return s + " " + sc_ir_vreg_text(ins.a) + " " + sc_ir_ext_name(ins.aux) }
+    if (op == ScIrOp.IR_LEA_STR) { return s + " \"" + sc_ir_one_line(mod.strings->get(ins.aux)) + "\"" }
+    if (op == ScIrOp.IR_LEA_FUNC) { return s + " &" + mod.func_refs->get(ins.aux) }
+    if (op == ScIrOp.IR_LEA_DATA) { return s + " &data+" + string(ins.imm) }
+    if (op == ScIrOp.IR_MOV || op == ScIrOp.IR_NEG || op == ScIrOp.IR_NOT) { return s + " " + sc_ir_vreg_text(ins.a) }
+    if (op == ScIrOp.IR_RET)
+    {
+        if (ins.a >= 0) { s = s + " " + sc_ir_vreg_text(ins.a) }
+        if (ins.b >= 0) { s = s + ", " + sc_ir_vreg_text(ins.b) }
+        return s
+    }
+    if (op == ScIrOp.IR_COPY)
+    {
+        return s + " [" + sc_ir_vreg_text(ins.a) + "] = [" + sc_ir_vreg_text(ins.b) + "] (" + string(ins.imm) + ")"
+    }
+    if (op == ScIrOp.IR_ZERO) { return s + " [" + sc_ir_vreg_text(ins.a) + "] (" + string(ins.imm) + ")" }
+    if (op >= ScIrOp.IR_ADD && op <= ScIrOp.IR_REMU)
+    {
+        s = s + " " + sc_ir_vreg_text(ins.a) + ", "
+        if (ins.b >= 0) { s = s + sc_ir_vreg_text(ins.b) }
+        else { s = s + "#" + string(ins.imm) }
+        // Shifts and divisions depend on the width of their operands
+        if (ins.aux != 0) { s = s + " (" + string(ins.aux) + ")" }
+        return s
+    }
     if (ins.a >= 0) { s = s + " " + sc_ir_vreg_text(ins.a) }
     if (ins.b >= 0) { s = s + ", " + sc_ir_vreg_text(ins.b) }
     s = s + " #" + string(ins.imm)
@@ -426,7 +504,62 @@ func sc_ir_format_inst(fn: ScIrFunc, ins: ScIrInst) : string
     return s
 }
 
-func sc_ir_dump_module(mod: ScIrModule) : List<string>
+// `main.prl:12` for a position, naming the file without its directory.
+func sc_ir_position_text(files: List<string>, file: int, line: int) : string
+{
+    if (file < 1 || file > files->len()) { return "?:" + string(line) }
+    let path: string = files->get(file - 1)
+    let cut: int = path.length()
+    while (cut > 0)
+    {
+        let ch: int = path.charCode(cut - 1)
+        if (ch == '/' || ch == '\\') { break }
+        cut = cut - 1
+    }
+    return path.substring(cut, path.length()) + ":" + string(line)
+}
+
+// The string literal `text`, which has its escapes still, for between two quotes on one line: every
+// control character is a space, and a quote that is not escaped (from a triple-quoted literal) is.
+func sc_ir_one_line(text: string) : string
+{
+    let out: string = ""
+    let from: int = 0
+    let i: int = 0
+    while (i < text.length())
+    {
+        let ch: int = text.charCode(i)
+        if (ch < 32)
+        {
+            out = out + text.substring(from, i) + " "
+            from = i + 1
+        }
+        elif (ch == '"')
+        {
+            out = out + text.substring(from, i) + "\\"
+            from = i
+        }
+        elif (ch == '\\' && i + 1 < text.length() && text.charCode(i + 1) >= 32) { i = i + 1 }
+        i = i + 1
+    }
+    if (out == "") { return text }
+    return out + text.substring(from, text.length())
+}
+
+// What a debug marker says to a reader, or "" for one that `sc_ir_dump_module` shows otherwise.
+func sc_ir_marker_text(mod: ScIrModule, fn: ScIrFunc, ins: ScIrInst) : string
+{
+    if (ins.aux == ScIrDbg.DBG_BODY) { return "; parameters are in place" }
+    if (ins.aux != ScIrDbg.DBG_VAR_ON && ins.aux != ScIrDbg.DBG_VAR_OFF) { return "" }
+    let id: int = mod.dbg.func_ids->get_or(fn.name, 0 - 1)
+    if (id < 0) { return "" }
+    let name: string = mod.dbg.funcs->get(id).vars->get(ins.aux2).name
+    if (ins.aux == ScIrDbg.DBG_VAR_OFF) { return "; " + name + " goes out of scope" }
+    return "; " + name + " is in frame" + string(ins.imm)
+}
+
+// The IR of every function. `files` names the source files positions refer to.
+func sc_ir_dump_module(mod: ScIrModule, files: List<string>) : List<string>
 {
     let lines: List<string> = List<string>->new()
     let fi: int = 0
@@ -434,10 +567,25 @@ func sc_ir_dump_module(mod: ScIrModule) : List<string>
     {
         let fn: ScIrFunc = mod.funcs->get(fi)
         lines->push("func " + fn.name + " (params " + string(fn.param_slots) + ", vregs " + string(fn.vreg_count) + ", frame objects " + string(fn.frame_sizes->len()) + ")")
+        let file: int = 0
+        let line: int = 0
         let ii: int = 0
         while (ii < fn.insts->len())
         {
-            lines->push(sc_ir_format_inst(fn, fn.insts->get(ii)))
+            let ins: ScIrInst = fn.insts->get(ii)
+            if (fn.inst_files->get(ii) != file || fn.inst_lines->get(ii) != line)
+            {
+                file = fn.inst_files->get(ii)
+                line = fn.inst_lines->get(ii)
+                if (file > 0) { lines->push("    ; " + sc_ir_position_text(files, file, line)) }
+                else { lines->push("    ; no source line") }
+            }
+            if (ins.op == ScIrOp.IR_DBG)
+            {
+                let note: string = sc_ir_marker_text(mod, fn, ins)
+                if (note != "") { lines->push("    " + note) }
+            }
+            else { lines->push(sc_ir_format_inst(mod, fn, ins)) }
             ii = ii + 1
         }
         lines->push("")

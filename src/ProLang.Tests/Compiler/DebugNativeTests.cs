@@ -26,7 +26,8 @@ namespace ProLang.Tests.Compiler
             """;
 
         private const string SmallDebugInfo = """
-            prldbg 1
+            prldbg 2
+            build debug
             image 1000 1000 344f 6000 188
             files 2
             file {dir}/small.prl
@@ -58,6 +59,24 @@ namespace ProLang.Tests.Compiler
             global 6170 1 0 48 __prl_rt_gc_mark_ovf
             global 6178 1 0 49 __prl_rt_region_slab
             global 6180 1 0 50 __prl_rt_fl_base
+            imports 17
+            import 5240 kernel32.dll!ExitProcess
+            import 5248 kernel32.dll!GetStdHandle
+            import 5250 kernel32.dll!WriteFile
+            import 5258 kernel32.dll!VirtualAlloc
+            import 5260 kernel32.dll!VirtualFree
+            import 5268 kernel32.dll!CreateFileA
+            import 5270 kernel32.dll!ReadFile
+            import 5278 kernel32.dll!GetFileSizeEx
+            import 5280 kernel32.dll!CloseHandle
+            import 5288 kernel32.dll!GetFileAttributesA
+            import 5290 kernel32.dll!GetCommandLineA
+            import 5298 kernel32.dll!Sleep
+            import 52a0 kernel32.dll!SetConsoleCursorInfo
+            import 52a8 kernel32.dll!SetConsoleCursorPosition
+            import 52b0 kernel32.dll!SetConsoleTextAttribute
+            import 52b8 kernel32.dll!PeekConsoleInputA
+            import 52c0 kernel32.dll!ReadConsoleInputA
             funcs 79
             func 1000 103c 1000 entry 0 0 0 _start
             func 103c 1044 103c leaf 0 0 0 __prl_slice_alloc
@@ -156,6 +175,54 @@ namespace ProLang.Tests.Compiler
             line 1e2b stmt 2 3
             line 1e39 stmt 2 3
             line 1e45 stmt 2 4
+            irs 43
+            ir 36 1d5c 4 6 7 3 5
+            ir 37 1d7d 32 6 4 6 11 4 3 3 4 4 3 4 6 4 7 3 0 4 9 4 4 3 14 4 0 4 4 4 5 0 4 8 9
+            ir 38 1e1d 15 3 3 4 4 4 10 4 8 0 4 4 3 3 3 5
+            ir 39 1e5f 5 3 0 3 3 2
+            ir 40 1e6e 5 3 3 0 3 5
+            ir 41 1e80 5 3 0 3 3 2
+            ir 42 1e8f 5 3 0 4 3 2
+            ir 43 1e9f 5 3 3 0 3 5
+            ir 44 1eb1 64 3 10 3 8 0 10 6 8 0 10 6 8 0 10 6 8 0 13 6 8 0 13 6 8 0 13 6 8 0 13 6 8 0 13 6 8 0 13 6 8 0 13 6 8 0 13 6 8 0 13 6 8 0 13 6 8 0 13 6 8 0 6 3 2
+            ir 45 2055 16 3 3 7 3 4 4 7 3 6 4 9 11 3 4 11 16
+            ir 46 20c7 18 3 3 7 3 4 4 7 3 6 4 6 6 6 11 3 4 11 16
+            ir 47 213e 26 3 3 3 7 3 9 9 7 3 9 9 5 0 5 0 9 7 3 0 7 3 9 7 3 0 12
+            ir 48 21d9 18 3 3 3 3 7 11 4 11 11 7 3 4 6 4 11 11 11 20
+            ir 49 2282 108 4 4 7 3 9 3 8 0 3 7 13 3 3 4 7 3 4 6 3 0 10 11 9 5 0 3 11 6 13 4 11 11 3 3 5 0 4 4 3 5 0 9 8 3 0 10 3 7 3 4 6 11 9 4 11 11 3 0 11 6 5 0 4 3 5 0 0 9 3 8 0 4 11 3 7 10 10 11 14 4 0 3 10 3 4 3 3 4 6 0 9 3 3 3 4 3 3 4 5 0 7 3 3 7 3 4 3 33
+            ir 50 24df 35 3 3 7 3 6 7 3 7 3 4 3 3 3 3 7 3 3 7 3 7 9 4 4 7 3 6 3 4 6 3 4 3 4 3 21
+            ir 51 259b 35 3 6 5 5 21 9 3 7 11 0 7 3 7 3 11 4 6 11 4 11 4 3 11 7 3 7 3 7 3 7 7 3 6 11 16
+            ir 52 26a2 61 3 3 7 3 9 6 0 7 3 9 7 3 3 9 5 0 3 7 4 7 6 3 6 6 21 9 3 7 11 0 4 3 7 3 11 4 11 4 6 11 4 6 11 7 3 11 3 6 4 11 4 3 11 7 3 3 7 3 4 3 25
+            ir 53 281f 5 3 3 14 3 5
+            ir 54 2843 5 3 6 14 3 5
+            ir 55 2882 123 3 3 11 9 15 11 5 0 6 0 9 3 7 11 0 3 4 0 4 3 10 5 0 13 14 8 0 7 3 9 3 3 9 4 3 6 4 3 9 3 3 3 6 3 4 8 0 0 0 7 3 9 6 0 7 3 7 3 9 9 6 7 3 9 7 3 7 3 4 3 3 6 3 7 3 3 7 3 7 9 4 4 7 3 6 4 4 6 3 4 3 4 8 0 0 7 3 9 7 3 9 5 0 14 9 8 0 7 3 9 7 3 3 7 3 9 14 8 0 5 14 3 29
+            ir 56 2b44 147 3 7 3 11 9 7 3 11 11 5 0 6 0 9 8 0 7 3 3 0 9 4 11 9 3 9 3 5 0 3 11 5 0 9 8 0 3 4 11 4 11 9 4 11 9 11 11 5 0 6 0 9 8 0 3 5 0 7 11 9 11 11 5 0 6 0 9 8 0 6 4 7 4 6 6 7 4 7 3 11 3 3 0 9 4 9 8 0 4 7 3 11 5 0 6 34 3 3 4 3 4 6 0 3 7 3 11 6 3 9 8 0 7 9 8 0 3 7 11 4 9 8 0 7 3 7 3 9 7 3 7 3 4 3 11 7 3 4 7 3 5 0 6 7 3 0 32
+            ir 57 2eae 22 3 3 3 4 6 7 3 7 3 0 4 9 3 3 9 9 8 0 4 5 0 24
+            ir 58 2f4a 309 3 3 7 3 9 8 0 7 7 3 7 3 9 3 6 5 6 21 9 7 3 6 7 3 0 0 3 7 3 3 7 3 4 11 4 11 4 11 11 11 7 3 9 7 3 0 11 9 7 3 4 11 7 3 7 7 3 3 11 0 0 3 7 11 5 0 9 0 7 3 9 7 3 4 7 3 7 3 7 3 4 3 11 3 11 3 4 3 11 5 0 7 3 9 3 5 0 3 7 3 7 3 0 9 4 11 9 4 3 11 7 10 4 3 3 11 0 5 0 7 4 11 0 9 3 11 6 4 10 4 6 11 0 3 5 0 0 3 11 5 0 0 5 0 3 0 10 7 3 7 3 3 11 4 5 0 3 7 3 7 7 7 7 3 0 9 3 12 7 5 11 9 5 11 7 9 5 10 11 7 3 3 3 7 3 9 0 5 0 8 5 12 3 3 3 0 13 3 11 6 7 9 3 7 11 7 3 3 7 3 4 9 14 3 3 0 5 0 9 3 3 5 0 3 11 0 0 3 5 0 9 9 14 0 9 5 0 7 3 9 3 7 3 3 7 3 3 7 3 0 0 13 15 9 15 11 5 0 6 0 9 4 0 5 11 3 13 4 0 4 5 0 13 7 7 5 0 4 12 0 3 6 18 3 0 4 5 0 7 7 7 7 3 7 3 7 3 4 13 6 0 7 3 7 3 4 7 3 36
+            ir 59 3601 46 7 3 9 3 6 5 5 21 9 3 4 3 8 0 7 3 3 3 11 4 6 11 4 6 11 0 3 11 13 3 4 3 8 0 4 11 4 7 3 11 4 0 11 3 3 17
+            ir 60 372f 45 3 7 3 11 9 11 11 5 0 6 0 9 8 0 3 11 0 9 8 0 4 4 11 4 7 3 11 3 11 4 11 6 3 0 9 3 3 3 4 3 3 4 5 0 24
+            ir 61 3834 9 3 9 3 8 0 4 3 3 2
+            ir 62 3863 8 3 4 11 3 3 4 3 9
+            ir 63 38af 31 3 3 3 3 3 7 3 0 9 7 3 7 3 4 4 4 5 0 0 0 7 0 9 6 6 3 3 4 5 0 36
+            ir 64 3969 58 3 3 9 6 8 0 9 3 8 0 9 3 8 0 11 11 9 3 8 0 3 3 7 3 0 9 7 3 4 7 3 4 9 3 8 0 4 5 0 0 0 7 0 9 6 4 6 4 9 3 8 0 4 5 0 6 3 33
+            ir 65 3ab1 11 3 3 11 11 6 11 14 6 14 3 25
+            ir 66 3b2c 13 3 3 11 9 3 7 11 0 0 3 3 3 13
+            ir 67 3b89 20 3 3 3 11 9 3 7 11 0 9 3 7 11 0 3 11 3 14 3 21
+            ir 68 3c34 48 3 3 11 11 9 3 8 0 3 11 9 9 0 0 0 4 10 3 0 13 6 5 9 6 6 0 9 6 3 4 6 3 9 3 3 0 4 5 0 9 8 0 0 4 5 0 4 33
+            ir 69 3d4c 18 3 5 11 0 3 0 9 6 3 3 12 4 5 0 6 3 3 17
+            ir 70 3dc9 40 3 3 5 3 0 10 6 12 4 5 0 3 9 6 0 6 11 3 9 5 3 0 6 3 0 9 4 6 5 6 12 3 4 3 5 12 5 0 3 29
+            ir 71 3eae 5 3 3 14 3 5
+            ir 72 3ed2 7 3 6 3 3 14 3 5
+            ir 73 3f03 12 3 9 3 14 8 0 3 3 6 14 3 9
+            ir 74 3f52 8 3 9 7 8 0 7 3 2
+            ir 75 3f85 8 3 6 11 3 3 3 3 9
+            ir 76 3fd2 136 3 3 7 4 7 7 5 7 4 3 13 9 7 8 0 9 7 8 0 7 8 0 9 9 9 7 8 0 7 8 0 4 4 3 10 23 9 10 23 11 5 0 5 0 4 3 13 0 10 23 9 10 19 4 5 0 0 10 23 9 10 19 4 5 0 0 6 3 0 9 9 4 5 0 10 50 19 50 19 10 19 10 9 4 3 13 10 6 4 0 0 14 9 4 12 4 6 3 3 0 0 9 6 6 5 12 3 4 4 5 12 4 5 0 4 0 10 7 3 4 10 4 5 0 11 15 14 0 13 7 14 11 14 0 3 33
+            ir 77 43f8 5 3 6 14 3 5
+            ir 78 441f 7 3 3 14 6 14 3 5
+            lives 3
+            live 36 2 0 10 1 2 1 11 2 2
+            live 37 17 0 10 1 1 1 10 3 3 2 10 4 8 3 11 5 5 4 11 7 7 5 10 10 10 6 10 12 12 7 3 15 27 8 10 14 14 10 10 17 17 11 10 19 21 12 11 20 20 13 11 21 21 14 10 22 22 15 10 25 25 16 10 26 26 17 10 30 30
+            live 38 8 0 10 1 2 1 11 2 3 2 10 5 5 3 10 7 7 4 10 10 11 5 11 11 11 6 10 12 12 7 10 13 13
             end
             """;
 
@@ -210,7 +277,8 @@ namespace ProLang.Tests.Compiler
         #region Public Methods
 
         /// <summary>
-        /// Builds the debuggee programs with <c>--debug</c> and the <c>tests/debug</c> package,
+        /// Builds the debuggee programs with <c>--debug</c>, the one that is only listed with
+        /// <c>--listing</c>, and the <c>tests/debug</c> package,
         /// runs the package against them, and asserts exit code 0 along with its complete
         /// deterministic stdout.
         /// </summary>
@@ -219,12 +287,13 @@ namespace ProLang.Tests.Compiler
         {
             using ScratchDirectory scratch = ScratchDirectory.Create("debug_tests_run");
             string debugTestsDir = Path.Combine(TestPaths.RepoRoot, "tests", "debug");
-            foreach (string target in new[] { "flow", "values", "split", "crash", "exit_code", "spin", "failures" })
+            foreach (string target in new[] { "flow", "values", "split", "crash", "exit_code", "spin", "failures", "listed" })
             {
                 string source = Path.Combine(debugTestsDir, "targets", target + ".prl");
+                string option = target == "listed" ? "--listing" : "--debug";
                 RunResult targetBuild = PackageBuildTests.Run(
                     _fixture.Stage2Exe,
-                    ["build", source, "--std", _fixture.StdDir, "-o", scratch.File(target + ".exe"), "--debug"]);
+                    ["build", source, "--std", _fixture.StdDir, "-o", scratch.File(target + ".exe"), option]);
                 Assert.True(targetBuild.Succeeded, targetBuild.Describe() + Environment.NewLine + targetBuild.StandardOutput);
             }
 
@@ -246,8 +315,10 @@ namespace ProLang.Tests.Compiler
                     "    60 ok   debug/process",
                     "   135 ok   debug/failures",
                     "    71 ok   debug/pause-stop",
+                    "   159 ok   debug/machine",
+                    "   131 ok   debug/listing",
                     "",
-                    "passed 540 of 540"),
+                    "passed 830 of 830"),
                 PackageBuildTests.Normalize(run.StandardOutput));
             Assert.Equal(0, run.ExitCode);
         }
@@ -313,6 +384,39 @@ namespace ProLang.Tests.Compiler
             // 3 * 9: the program behaves the same either way
             Assert.Equal(27, PackageBuildTests.Run(plainExe, []).ExitCode);
             Assert.Equal(27, PackageBuildTests.Run(firstExe, []).ExitCode);
+        }
+
+        /// <summary>
+        /// <c>--listing</c> writes the description and the IR beside the executable and changes
+        /// not one byte of it, with <c>--debug</c> or without.
+        /// </summary>
+        /// <param name="debug">Whether the executables are debug builds.</param>
+        /// <param name="kind">The second line of the description.</param>
+        [Theory]
+        [InlineData(false, "build plain")]
+        [InlineData(true, "build debug")]
+        public void Build_WithListing_LeavesExecutableUnchanged(bool debug, string kind)
+        {
+            using ScratchDirectory scratch = ScratchDirectory.Create("listing_" + (debug ? "debug" : "plain"));
+            string source = WriteSmallProgram(scratch);
+            string withoutExe = scratch.File("without.exe");
+            string listedExe = scratch.File("listed.exe");
+            string[] options = debug ? ["--debug"] : [];
+
+            RunResult without = PackageBuildTests.Run(
+                _fixture.Stage2Exe,
+                ["build", source, "--std", _fixture.StdDir, "--target", "x86_64", "-o", withoutExe, .. options]);
+            Assert.True(without.Succeeded, without.Describe() + Environment.NewLine + without.StandardOutput);
+            RunResult listed = PackageBuildTests.Run(
+                _fixture.Stage2Exe,
+                ["build", source, "--std", _fixture.StdDir, "--target", "x86_64", "-o", listedExe, "--listing", .. options]);
+            Assert.True(listed.Succeeded, listed.Describe() + Environment.NewLine + listed.StandardOutput);
+
+            Assert.Equal(File.ReadAllBytes(withoutExe), File.ReadAllBytes(listedExe));
+            Assert.Equal(debug, File.Exists(withoutExe + ".prldbg"));
+            Assert.False(File.Exists(withoutExe + ".prlir"));
+            Assert.Equal(kind, File.ReadAllLines(listedExe + ".prldbg")[1]);
+            Assert.True(File.Exists(listedExe + ".prlir"));
         }
 
         #endregion

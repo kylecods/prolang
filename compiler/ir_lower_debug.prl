@@ -7,6 +7,10 @@
  * variables come into and go out of scope. Without `--debug` nothing here emits an instruction
  * or changes where a variable lives.
  *
+ * Every instruction also remembers the source position it came from (`ScIrFunc.set_position`), in
+ * all builds: that is a side table, which never reaches code generation. `--listing` writes it out
+ * together with the names of the functions, for builds with and without `--debug`.
+ *
  * Functions of the native runtime (`runtime/` modules) carry no debug information: a program
  * calls them where its source shows an operator, not a call.
  */
@@ -54,10 +58,17 @@ imp ScIrLower
         self.div_ovf_label = 0 - 1
     }
 
+    // Code of line `line` of file `file` starts here (`DBG_LINE`), or goes on (`DBG_CONT`).
+    func dbg_position(self: ScIrLower, kind: int, file: int, line: int)
+    {
+        self->dbg_mark(kind, line, file)
+        self.fn->set_position(file, line)
+    }
+
     // Statement `stmt_idx` starts here.
     func dbg_line(self: ScIrLower, stmt_idx: int)
     {
-        self->dbg_mark(ScIrDbg.DBG_LINE, self.prog.stmt_lines->get(stmt_idx), self.dbg_fn.file)
+        self->dbg_position(ScIrDbg.DBG_LINE, self.fn_file, self.prog.stmt_lines->get(stmt_idx))
     }
 
     // The source name of a function or of one generic instance: `area`, `List<int>->push`.
@@ -80,36 +91,38 @@ imp ScIrLower
         return self->type_display_name(tid)
     }
 
+    // True when the build writes a description of its code: `--debug` or `--listing`.
+    func dbg_described(self: ScIrLower) : bool
+    {
+        return self.prog.debug || self.prog.listing
+    }
+
     // Opens the debug record of the function being lowered, if it is to have one.
     func dbg_begin(self: ScIrLower, fn: ScFuncDecl, emit_name: string)
     {
-        if (!self.prog.debug)
-        {
-            return
-        }
         let idx: int = self.prog->find_func(fn.name)
         if (idx < 0)
         {
             return
         }
-        let file: int = self.prog.func_files->get(idx)
-        if (file == 0)
+        self.fn_file = self.prog.func_files->get(idx)
+        if (self.fn_file == 0 || !self->dbg_described())
         {
             return
         }
-        self.dbg_on = true
-        self.dbg_fn = ScDbgFunc->new(emit_name, self->dbg_func_name(fn), file, self.prog.func_lines->get(idx))
+        self.dbg_on = self.prog.debug
+        self.dbg_fn = ScDbgFunc->new(emit_name, self->dbg_func_name(fn), self.fn_file, self.prog.func_lines->get(idx))
         self.mod.dbg->add_func(self.dbg_fn)
     }
 
     // The initialisers of all globals are one function, whose lines come from every file.
     func dbg_begin_init_globals(self: ScIrLower)
     {
-        if (!self.prog.debug)
+        if (!self->dbg_described())
         {
             return
         }
-        self.dbg_on = true
+        self.dbg_on = self.prog.debug
         self.dbg_fn = ScDbgFunc->new("__prl_init_globals", "__prl_init_globals", 0, 0)
         self.mod.dbg->add_func(self.dbg_fn)
     }
@@ -156,12 +169,13 @@ imp ScIrLower
 
     func dbg_globals(self: ScIrLower)
     {
-        if (!self.prog.debug)
+        if (!self->dbg_described())
         {
             return
         }
         let dbg: ScDebugInfo = self.mod.dbg
         dbg.enabled = true
+        dbg.debug = self.prog.debug
         let gi: int = 0
         while (gi < self.globals->len())
         {

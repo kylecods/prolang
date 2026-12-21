@@ -88,12 +88,12 @@ namespace ProLang.Tests.Compiler
                     "\n",
                     "    39 ok   edit/buffer",
                     "    17 ok   edit/history",
-                    "    30 ok   edit/syntax",
+                    "    54 ok   edit/syntax",
                     "    85 ok   edit/editor",
                     "    90 ok   edit/marks",
                     "     6 ok   edit/large",
                     "",
-                    "passed 267 of 267"),
+                    "passed 291 of 291"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 
@@ -124,11 +124,11 @@ namespace ProLang.Tests.Compiler
                     "    17 ok   gfx/window",
                     "    45 ok   gfx/canvas",
                     "    42 ok   gfx/text",
-                    "    50 ok   gfx/events",
+                    "    57 ok   gfx/events",
                     "    57 ok   gfx/vector",
                     "    33 ok   gfx/shapes",
                     "",
-                    "passed 286 of 286"),
+                    "passed 293 of 293"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 
@@ -171,10 +171,13 @@ namespace ProLang.Tests.Compiler
                     "    51 ok   gui/code",
                     "    22 ok   gui/tabs",
                     "    28 ok   gui/tree",
-                    "    38 ok   os/fs",
+                    "    95 ok   gui/context-menu",
+                    "    34 ok   gui/listing",
+                    "    62 ok   gui/tree-edit",
+                    "    54 ok   os/fs",
                     "    65 ok   os/process",
                     "",
-                    "passed 781 of 781"),
+                    "passed 988 of 988"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 
@@ -206,7 +209,8 @@ namespace ProLang.Tests.Compiler
                     "    18 ok   ide/diagnostics",
                     "    65 ok   ide/solution",
                     "    15 ok   ide/save",
-                    "    78 ok   ide/commands",
+                    "    93 ok   ide/commands",
+                    "    92 ok   ide/explorer",
                     "    33 ok   ide/status",
                     "    24 ok   ide/welcome",
                     "    12 ok   ide/line-map",
@@ -216,8 +220,11 @@ namespace ProLang.Tests.Compiler
                     "     6 ok   ide/call-stack",
                     "    33 ok   ide/locals",
                     "    22 ok   ide/debug-hover",
+                    "    75 ok   ide/listing",
+                    "    28 ok   ide/listing-commands",
+                    "    26 ok   ide/registers",
                     "",
-                    "passed 434 of 434"),
+                    "passed 670 of 670"),
                 PackageBuildTests.Normalize(run.StandardOutput));
             Assert.Equal(0, run.ExitCode);
         }

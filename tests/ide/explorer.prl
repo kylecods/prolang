@@ -1,0 +1,282 @@
+/*
+ * Tests for new files and folders and for rescans of the Explorer tree (`ide/explorer`).
+ *
+ * No window. Real folders are made under `artifacts/` of the repository and removed again.
+ */
+
+import "path"
+import "testing"
+import "text/utf8"
+import "collections/list"
+import "os/fs"
+import "os/process"
+import "gui/theme"
+import "gui/widget"
+import "ide/project"
+import "ide/build"
+import "ide/explorer"
+
+// A tree widget with its parallel paths, scanned from `root`.
+class IdeTestTree
+{
+    root: string;
+    tree: GuiWidget;
+    paths: List<string>;
+}
+
+func ide_test_tree(root: string) : IdeTestTree
+{
+    let t: IdeTestTree = IdeTestTree { root: root, tree: GuiWidget->create(1, GuiKind.TREE, GuiDock.NONE), paths: List<string>->new() }
+    ide_project_scan_tree(root, t.tree.tree_nodes, t.paths)
+    return t
+}
+
+// The rows the tree shows, "/" after a folder, "*" after the selected one, joined by "|" with one
+// "." per level. The root is left out.
+func ide_test_tree_rows(t: IdeTestTree) : string
+{
+    let s: string = ""
+    let i: int = 1
+    while (i < t.tree.tree_nodes->len())
+    {
+        if (gui_tree_is_visible(t.tree.tree_nodes, i))
+        {
+            if (s.length() > 0) { s = s + "|" }
+            let d: int = gui_tree_depth(t.tree.tree_nodes, i)
+            while (d > 1)
+            {
+                s = s + "."
+                d = d - 1
+            }
+            s = s + t.tree.tree_nodes->get(i).label
+            if (t.tree.tree_nodes->get(i).is_dir) { s = s + "/" }
+            if (i == t.tree.selected_index) { s = s + "*" }
+        }
+        i = i + 1
+    }
+    return s
+}
+
+func ide_test_select(t: IdeTestTree, rel: string)
+{
+    t.tree.selected_index = ide_tree_find(t.paths, path_join(t.root, rel))
+}
+
+func ide_test_expand(t: IdeTestTree, rel: string)
+{
+    t.tree.tree_nodes->get(ide_tree_find(t.paths, path_join(t.root, rel))).expanded = true
+}
+
+// The folder a new item would go into, relative to the root ("." for the root).
+func ide_test_target(t: IdeTestTree, doc: string, project: string) : string
+{
+    let n: int = ide_new_item_target(t.tree.tree_nodes, t.paths, t.tree.selected_index, doc, project)
+    if (n < 0) { return "none" }
+    if (n == 0) { return "." }
+    return ide_workspace_relative(t.root, t.paths->get(n))
+}
+
+// The error for a name, or "ok " and the path below the root.
+func ide_test_check(root: string, dir: string, text: string, is_dir: bool) : string
+{
+    let item: IdeNewItem = ide_new_item_check(root, dir, text, is_dir)
+    if (item.error.length() > 0) { return item.error }
+    return "ok " + ide_workspace_relative(root, item.path)
+}
+
+func test_ide_explorer_target(root: string)
+{
+    let t: IdeTestTree = ide_test_tree(root)
+    let project: string = path_join(root, "app")
+    ide_test_select(t, "app/src")
+    t_eq_str("a selected folder", ide_test_target(t, "", project), "app/src")
+    ide_test_select(t, "app/src/a.prl")
+    t_eq_str("the folder of a selected file", ide_test_target(t, "", project), "app/src")
+    t_eq_str("the selection goes before the document", ide_test_target(t, path_join(root, "lib/x.prl"), project), "app/src")
+    ide_test_select(t, "readme.md")
+    t_eq_str("a selected file in the root", ide_test_target(t, "", project), ".")
+    t.tree.selected_index = 0
+    t_eq_str("the selected root", ide_test_target(t, "", project), ".")
+    t.tree.selected_index = 0 - 1
+    t_eq_str("nothing selected: the project", ide_test_target(t, "", project), "app")
+    t_eq_str("nothing selected: the document's folder", ide_test_target(t, path_join(root, "lib/x.prl"), project), "lib")
+    t_eq_str("in any case", ide_test_target(t, path_ascii_lower(path_join(root, "LIB/x.prl")), project), "lib")
+    t_eq_str("a document outside the workspace does not count", ide_test_target(t, path_join(path_dir_of(root), "x.prl"), project), "app")
+    t_eq_str("nor one in a folder that is not shown", ide_test_target(t, path_join(root, "bin/x.prl"), project), "app")
+    t_eq_str("a project outside the workspace: its root", ide_test_target(t, "", path_dir_of(root)), ".")
+    let none: IdeTestTree = ide_test_tree(path_join(root, "missing"))
+    t_eq_str("an empty tree has no target", ide_test_target(none, "", project), "none")
+}
+
+func test_ide_explorer_names(root: string)
+{
+    let d: string = path_join(root, "app/src")
+    t_eq_str("empty", ide_test_check(root, d, "", false), "Enter a name")
+    t_eq_str("backslash", ide_test_check(root, d, "a\\b", false), "A name cannot contain \\")
+    t_eq_str("colon", ide_test_check(root, d, "C:x", false), "A name cannot contain :")
+    t_eq_str("star", ide_test_check(root, d, "*.prl", false), "A name cannot contain *")
+    t_eq_str("question mark", ide_test_check(root, d, "a?", false), "A name cannot contain ?")
+    t_eq_str("quote", ide_test_check(root, d, "a\"b", false), "A name cannot contain \"")
+    t_eq_str("less than", ide_test_check(root, d, "a<b", false), "A name cannot contain <")
+    t_eq_str("greater than", ide_test_check(root, d, "a>b", false), "A name cannot contain >")
+    t_eq_str("bar", ide_test_check(root, d, "a|b", false), "A name cannot contain |")
+    t_eq_str("tab", ide_test_check(root, d, "a\tb", false), "A name cannot contain a control character")
+    t_eq_str("trailing space", ide_test_check(root, d, "a.prl ", false), "A name cannot end with a space")
+    t_eq_str("only a space", ide_test_check(root, d, " ", true), "A name cannot end with a space")
+    t_eq_str("trailing dot", ide_test_check(root, d, "a.", false), "A name cannot end with a dot")
+    t_eq_str("trailing space in a folder on the way", ide_test_check(root, d, "x /a", false), "A name cannot end with a space")
+    t_eq_str("dot segment", ide_test_check(root, d, "./a", false), "'.' cannot be used as a name")
+    t_eq_str("dot-dot segment", ide_test_check(root, d, "../../../a", false), "'..' cannot be used as a name")
+    t_eq_str("leading slash", ide_test_check(root, d, "/a", false), "A name is missing next to /")
+    t_eq_str("double slash", ide_test_check(root, d, "a//b", false), "A name is missing next to /")
+    t_eq_str("trailing slash", ide_test_check(root, d, "a/", true), "A name is missing next to /")
+
+    t_eq_str("CON", ide_test_check(root, d, "CON", false), "'CON' is a name reserved by Windows")
+    t_eq_str("nul with an extension", ide_test_check(root, d, "nul.prl", false), "'nul' is a name reserved by Windows")
+    t_eq_str("COM1", ide_test_check(root, d, "Com1.tar.gz", false), "'Com1' is a name reserved by Windows")
+    t_eq_str("LPT9 as a folder on the way", ide_test_check(root, d, "lpt9/a", false), "'lpt9' is a name reserved by Windows")
+    let wrong: string = ""
+    let names: List<string> = ide_name_segments("con/PRN/aux/NUL/com1/com2/com3/com4/com5/com6/com7/com8/com9/lpt1/lpt2/lpt3/lpt4/lpt5/lpt6/lpt7/lpt8/lpt9/CONIN$/CONOUT$")
+    names->push("com" + utf8_encode(0xB9))
+    names->push("LPT" + utf8_encode(0xB3))
+    let i: int = 0
+    while (i < names->len())
+    {
+        if (ide_reserved_device(names->get(i)) != names->get(i)) { wrong = wrong + " " + names->get(i) }
+        if (ide_reserved_device(names->get(i) + " .txt") != names->get(i)) { wrong = wrong + " " + names->get(i) + ".txt" }
+        i = i + 1
+    }
+    t_eq_int("reserved names looked at", names->len(), 26)
+    t_eq_str("every device is reserved, with an extension too", wrong, "")
+    t_eq_str("com0, com10 and console are not", ide_reserved_device("com0") + ide_reserved_device("com10") + ide_reserved_device("console") + ide_reserved_device("lpt"), "")
+
+    t_eq_str("existing file, in another case", ide_test_check(root, d, "A.PRL", false), "'a.prl' already exists in src")
+    t_eq_str("existing file by its default extension", ide_test_check(root, d, "a", false), "'a.prl' already exists in src")
+    t_eq_str("existing folder", ide_test_check(root, d, "Deep", true), "'deep' already exists in src")
+    t_eq_str("existing file further down", ide_test_check(root, d, "deep/c.prl", false), "'c.prl' already exists in deep")
+    t_eq_str("a file is not a folder", ide_test_check(root, d, "a.prl/b", false), "'a.prl' is a file, not a folder")
+    t_eq_str("target outside the workspace", ide_test_check(d, root, "x", false), "The folder is outside the opened workspace")
+    t_eq_str("target beside the workspace", ide_test_check(d, path_join(root, "app/src2"), "x", false), "The folder is outside the opened workspace")
+    t_eq_str("target gone", ide_test_check(root, path_join(root, "gone"), "x", false), "The folder 'gone' no longer exists")
+
+    t_eq_str("default extension", ide_test_check(root, d, "circle", false), "ok app/src/circle.prl")
+    t_eq_str("extension as typed", ide_test_check(root, d, "notes.txt", false), "ok app/src/notes.txt")
+    t_eq_str("a dot file as typed", ide_test_check(root, d, ".gitignore", false), "ok app/src/.gitignore")
+    t_eq_str("only the last part counts", ide_test_check(root, d, "v1.2/circle", false), "ok app/src/v1.2/circle.prl")
+    t_eq_str("no extension for a folder", ide_test_check(root, d, "circle", true), "ok app/src/circle")
+    t_eq_str("folders on the way", ide_test_check(root, d, "x/y/z", false), "ok app/src/x/y/z.prl")
+    t_eq_str("an existing folder keeps its case", ide_test_check(root, d, "DEEP/new", false), "ok app/src/deep/new.prl")
+    t_eq_str("spaces inside a name", ide_test_check(root, d, "my file.prl", false), "ok app/src/my file.prl")
+    t_false("checking creates nothing", os_fs_exists(path_join(d, "x")))
+}
+
+// Denies (or allows again) everyone to create files and folders in `dir`: the read-only attribute
+// of a folder does not stop Windows from creating in it.
+func ide_test_deny_create(dir: string, deny: bool) : bool
+{
+    let args: List<string> = List<string>->new()
+    args->push(dir)
+    if (deny)
+    {
+        args->push("/deny")
+        args->push("*S-1-1-0:(WD,AD)")
+    }
+    else
+    {
+        args->push("/remove:d")
+        args->push("*S-1-1-0")
+    }
+    let r: OsProcessResult = os_proc_run("C:/Windows/System32/icacls.exe", args, dir)
+    return r.ok && r.exit_code == 0
+}
+
+func test_ide_explorer_create(root: string)
+{
+    let d: string = path_join(root, "app/src")
+    let f: string = path_join(d, "shapes/round/circle.prl")
+    t_eq_str("file with two new folders", ide_new_item_create(d, f, false), "")
+    t_true("the file is there", os_fs_exists(f) && !os_fs_is_dir(f))
+    t_eq_int("and empty", readFileBytes(f).len, 0)
+    t_eq_str("folder", ide_new_item_create(d, path_join(d, "empty"), true), "")
+    t_true("the folder is there", os_fs_is_dir(path_join(d, "empty")))
+    test_ide_write_file(f, "x")
+    t_eq_str("created by someone else meanwhile", ide_new_item_create(d, f, false), "Could not create 'circle.prl': it already exists")
+    t_eq_int("which keeps its content", readFileBytes(f).len, 1)
+    t_eq_str("folder in the way", ide_new_item_create(d, path_join(d, "empty"), true), "Could not create 'empty': it already exists")
+
+    let long: string = "a"
+    while (long.length() < 250) { long = long + "a" }
+    let lf: string = path_join(d, "one/two/" + long + ".prl")
+    t_eq_str("path too long", ide_new_item_create(d, lf, false), "Could not create '" + long + ".prl': the path is too long")
+    t_false("no folder is left behind", os_fs_exists(path_join(d, "one")))
+
+    let locked: string = path_join(root, "locked")
+    t_true("folder locked", os_fs_create_dir(locked) && ide_test_deny_create(locked, true))
+    t_eq_str("file in a read-only folder", ide_new_item_create(locked, path_join(locked, "a.prl"), false), "Could not create 'a.prl': access is denied")
+    t_eq_str("folder in a read-only folder", ide_new_item_create(locked, path_join(locked, "b"), true), "Could not create 'b': access is denied")
+    t_eq_str("folder on the way in a read-only folder", ide_new_item_create(locked, path_join(locked, "b/a.prl"), false), "Could not create 'b': access is denied")
+    t_true("folder unlocked", ide_test_deny_create(locked, false))
+    t_eq_int("nothing was created in it", os_fs_list_dir(locked)->len(), 0)
+}
+
+func test_ide_explorer_tree(root: string)
+{
+    let t: IdeTestTree = ide_test_tree(root)
+    ide_test_expand(t, "app")
+    ide_test_select(t, "readme.md")
+    t.tree.scroll_y = 17
+    t_eq_str("before", ide_test_tree_rows(t), "app/|.src/|.main.prl|lib/|locked/|readme.md*")
+    t_false("nothing changed", ide_tree_rescan(t.tree, t.paths, root))
+
+    // A new file further down: its folders open, the others stay
+    let made: string = path_join(root, "app/src/shapes/box.prl")
+    t_eq_str("created", ide_new_item_create(path_join(root, "app/src"), made, false), "")
+    t_true("the rescan finds it", ide_tree_rescan(t.tree, t.paths, root))
+    t_eq_str("still collapsed, same selection", ide_test_tree_rows(t), "app/|.src/|.main.prl|lib/|locked/|readme.md*")
+    t_eq_int("same scroll", t.tree.scroll_y, 17)
+    t_true("revealed", ide_tree_reveal(t.tree, t.paths, made) >= 0)
+    t_eq_str("sorted in and selected", ide_test_tree_rows(t), "app/|.src/|..deep/|..empty/|..shapes/|...round/|...box.prl*|..a.prl|.main.prl|lib/|locked/|readme.md")
+
+    // A new folder before the others, and changes made by another program
+    let dir: string = path_join(root, "Alpha")
+    t_eq_str("folder created", ide_new_item_create(root, dir, true), "")
+    test_ide_write_file(path_join(root, "app/zeta.txt"), "z")
+    os_fs_remove_file(path_join(root, "app/main.prl"))
+    t_true("changed", ide_tree_rescan(t.tree, t.paths, root))
+    t_eq_str("expansion and selection kept", ide_test_tree_rows(t), "Alpha/|app/|.src/|..deep/|..empty/|..shapes/|...round/|...box.prl*|..a.prl|.zeta.txt|lib/|locked/|readme.md")
+    ide_tree_reveal(t.tree, t.paths, dir)
+    t_eq_str("the new folder is selected", ide_test_tree_rows(t).substring(0, 12), "Alpha/*|app/")
+    t_true("and expanded", t.tree.tree_nodes->get(t.tree.selected_index).expanded)
+
+    // The selected item goes away; a collapsed root stays collapsed
+    os_fs_remove_dir(dir)
+    t.tree.tree_nodes->get(0).expanded = false
+    t_true("removed outside", ide_tree_rescan(t.tree, t.paths, root))
+    t_eq_int("nothing selected", t.tree.selected_index, 0 - 1)
+    t_false("the root stays collapsed", t.tree.tree_nodes->get(0).expanded)
+    t_eq_int("a folder that is not shown", ide_tree_reveal(t.tree, t.paths, path_join(root, "bin")), 0 - 1)
+    t_eq_int("paths run parallel to the nodes", t.paths->len(), t.tree.tree_nodes->len())
+    t_eq_str("message path", ide_workspace_relative(root, made), "app/src/shapes/box.prl")
+    t_eq_str("message path of the root", ide_workspace_relative(root, root), path_file_name(root))
+}
+
+func test_ide_explorer(repo: string)
+{
+    let root: string = path_join(repo, "artifacts/ide-explorer-test")
+    ide_test_deny_create(path_join(root, "locked"), false)
+    test_ide_remove_tree(root)
+    ide_ensure_dir_chain(path_join(root, "app/src/deep"))
+    ide_ensure_dir_chain(path_join(root, "app/src2"))
+    ide_ensure_dir_chain(path_join(root, "lib"))
+    ide_ensure_dir_chain(path_join(root, "bin"))
+    test_ide_write_file(path_join(root, "app/main.prl"), "")
+    test_ide_write_file(path_join(root, "app/src/a.prl"), "")
+    test_ide_write_file(path_join(root, "app/src/deep/c.prl"), "")
+    test_ide_write_file(path_join(root, "readme.md"), "")
+    test_ide_explorer_target(root)
+    test_ide_explorer_names(root)
+    os_fs_remove_dir(path_join(root, "app/src2"))
+    test_ide_explorer_create(root)
+    test_ide_explorer_tree(root)
+    t_true("test folder removed", test_ide_remove_tree(root))
+}

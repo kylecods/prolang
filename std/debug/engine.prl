@@ -3,7 +3,8 @@
  *
  * Native x86-64 only. A `DbgSession` starts a program built with `prolangc build --debug` under
  * the Win32 debug API, stops it at breakpoints, steps it by source line, and gives access to the
- * call stack and variables while it is stopped.
+ * call stack and variables while it is stopped. What it does below the source, stepping by machine
+ * or IR instruction, breakpoints at addresses and registers, is in `debug/machine`.
  *
  * Nothing here waits for the program. The caller keeps calling `poll`, which handles the debug
  * events that have arrived, up to a fixed number and a fixed time, reads some output and returns;
@@ -31,6 +32,7 @@ import "debug/info"
 import "debug/target"
 import "debug/stack"
 import "debug/inspect"
+import "debug/machine"
 
 enum DbgState
 {
@@ -135,6 +137,7 @@ class DbgSession
     err_lines: List<string>;
     debug_lines: List<string>;  // what the program passed to OutputDebugString
     breakpoints: List<DbgBreakpoint>;
+    addr_breakpoints: List<DbgAddrBreakpoint>;
     poll_events: int;           // debug events the last `poll` handled
 
     child: OsChildProcess;
@@ -154,8 +157,11 @@ class DbgSession
     rearm_addr: uint64;         // patch lifted while thread `rearm_tid` runs the instruction under it
     rearm_tid: uint32;
     step_kind: int;
-    step_file: int;
+    step_unit: int;             // a DbgStepUnit: what the step is measured in
+    step_file: int;             // where a step by line started
     step_line: int;
+    step_func: int;             // where a step by IR instruction started
+    step_ir: int;
     step_ret: bool;             // the instruction being run is the function's return
     temp_addr: uint64;          // where the step is running to, or 0
     temp_sp: uint64;            // the stack pointer it must have there, or 0 for any
@@ -166,6 +172,10 @@ class DbgSession
 func dbg_session_new(exe: string) : DbgSession
 {
     let info: DbgInfo = dbg_info_load(exe)
+    if (info.error == "" && !info.is_debug)
+    {
+        info = dbg_info_empty("not a debug build: " + dbg_info_path(exe) + " only describes a listing (build with prolangc build --debug)")
+    }
     let target: DbgTarget = dbg_target_new(info)
     // CreateProcess does not find a relative path written with forward slashes
     let full: string = exe
@@ -174,12 +184,12 @@ func dbg_session_new(exe: string) : DbgSession
         exe: full, info: info, error: info.error, state: DbgState.IDLE, reason: DbgReason.NONE,
         exit_code: 0, crash_code: 0, crash_addr: 0, failure: DbgFailure.NO_FAILURE, failure_text: "",
         out_lines: List<string>->new(), err_lines: List<string>->new(), debug_lines: List<string>->new(),
-        breakpoints: List<DbgBreakpoint>->new(), poll_events: 0,
+        breakpoints: List<DbgBreakpoint>->new(), addr_breakpoints: List<DbgAddrBreakpoint>->new(), poll_events: 0,
         child: os_proc_failed_child(""), target: target, inspector: dbg_inspector_new(target), ctx: dbg_context_new(),
         event: slice_alloc<uint8>(dbg_event_size()), clock: slice_alloc<uint64>(1),
         has_event: false, event_pid: 0, event_tid: 0, thread_id: 0,
         seen_loader_break: false, pausing: false, break_threads: 0, exiting: false, rearm_addr: 0, rearm_tid: 0,
-        step_kind: DbgStepKind.NO_STEP, step_file: 0, step_line: 0, step_ret: false, temp_addr: 0, temp_sp: 0
+        step_kind: DbgStepKind.NO_STEP, step_unit: DbgStepUnit.LINE, step_file: 0, step_line: 0, step_func: 0, step_ir: 0, step_ret: false, temp_addr: 0, temp_sp: 0
     }
 }
 
@@ -214,6 +224,12 @@ imp DbgSession
         while (i < self.breakpoints->len())
         {
             self.breakpoints->get(i).hits = 0
+            i = i + 1
+        }
+        i = 0
+        while (i < self.addr_breakpoints->len())
+        {
+            self.addr_breakpoints->get(i).hits = 0
             i = i + 1
         }
         self.child = os_proc_start_with(self.exe, args, cwd, dbg_DEBUG_ONLY_THIS_PROCESS)
@@ -598,6 +614,8 @@ imp DbgSession
                 if (bp.rvas->contains(rva)) { bp.hits = bp.hits + 1 }
                 i = i + 1
             }
+            let at: DbgAddrBreakpoint = self->find_addr_breakpoint(rva)
+            if (at != null) { at.hits = at.hits + 1 }
         }
     }
 
@@ -705,6 +723,7 @@ imp DbgSession
 
         let frame: DbgFrame = frames->get(k)
         self.step_kind = kind
+        self.step_unit = DbgStepUnit.LINE
         self.step_ret = false
         self.step_file = 0
         self.step_line = 0
@@ -762,7 +781,7 @@ imp DbgSession
     }
 
     // The stepping thread has run one instruction, or a call has returned: stop if this is the
-    // start of another line, else keep going.
+    // start of another line (or what `step_unit` asks for), else keep going.
     func advance_step(self: DbgSession)
     {
         let t: DbgTarget = self.target
@@ -776,6 +795,16 @@ imp DbgSession
                 self->halt(DbgState.STOPPED, DbgReason.BREAKPOINT, self.thread_id)
                 return
             }
+            if (patch.failure != 0)
+            {
+                self->fail(patch.failure)
+                return
+            }
+        }
+        if (self.step_unit != DbgStepUnit.LINE)
+        {
+            self->advance_machine_step()
+            return
         }
         let idx: int = 0 - 1
         if (t->is_code(rip)) { idx = self.info->func_at(t->rva(rip)) }
@@ -804,7 +833,7 @@ imp DbgSession
     }
 
     // Runs the next instruction of the line being stepped. A call is run as a whole, up to a
-    // temporary breakpoint: after it, or for `step_into` at the first line of the function.
+    // temporary breakpoint: after it, or for a step into it where `callee_body` says.
     func step_from_here(self: DbgSession)
     {
         let t: DbgTarget = self.target
@@ -826,6 +855,11 @@ imp DbgSession
             if (self.step_kind == DbgStepKind.STEP_INTO)
             {
                 let body: uint64 = self->callee_body(inst)
+                if (body != 0 && self.step_unit == DbgStepUnit.INSTRUCTION)
+                {
+                    self->run(self.thread_id, true)
+                    return
+                }
                 if (body != 0)
                 {
                     self->run_to(body, 0)
@@ -839,7 +873,8 @@ imp DbgSession
         self->run(self.thread_id, true)
     }
 
-    // The first line of the function `inst` calls, or 0 when it has no source lines. A call
+    // Where a step into the function `inst` calls stops: at its first line, its first IR
+    // instruction or its first instruction. 0 when it has none of what is being stepped by. A call
     // through the import table always leaves the program.
     func callee_body(self: DbgSession, inst: X64Inst) : uint64
     {
@@ -847,7 +882,9 @@ imp DbgSession
         if (inst.kind == X64OpKind.CALL_REL32) { dest = inst.target }
         else if (inst.kind == X64OpKind.CALL_REG) { dest = self.ctx->reg(inst.dst) }
         if (!self.target->is_code(dest)) { return 0 }
+        if (self.step_unit == DbgStepUnit.INSTRUCTION) { return dest }
         let idx: int = self.info->func_at(self.target->rva(dest))
+        if (self.step_unit == DbgStepUnit.IR) { return self->ir_start(idx) }
         if (!self->has_lines(idx)) { return 0 }
         return self.target->address(self.info.funcs->get(idx).body)
     }
@@ -923,6 +960,12 @@ imp DbgSession
         while (i < self.breakpoints->len())
         {
             self->arm_breakpoint(self.breakpoints->get(i))
+            i = i + 1
+        }
+        i = 0
+        while (i < self.addr_breakpoints->len())
+        {
+            self.target->arm(self.target->address(self.addr_breakpoints->get(i).rva), false)
             i = i + 1
         }
     }

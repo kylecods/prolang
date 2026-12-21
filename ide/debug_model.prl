@@ -2,8 +2,8 @@
  * ProLang IDE debugger views (`ide/debug_model`)
  *
  * No window and no running program. What the debugger shows, computed from what `std/debug`
- * reports: the status-bar texts, the rows of Call Stack, the tree of Locals, and the lines a value
- * adds to the hover card.
+ * reports: the status-bar texts, the rows of Call Stack and Registers, the tree of Locals, and the
+ * lines a value adds to the hover card.
  *
  * `IdeVarModel` never reads a value itself. It says what it needs with `next_request` and is given
  * it with `supply`, so nothing is read before its node is expanded, and tests can play the program.
@@ -19,6 +19,8 @@ import "debug/info"
 import "debug/stack"
 import "debug/inspect"
 import "debug/engine"
+import "debug/machine"
+import "x64/inst"
 
 // Severity of a status-bar message; picks the icon beside it (`ide_status_icon`).
 enum IdeStatusKind
@@ -95,6 +97,22 @@ func ide_dbg_paused_text(reason: int, file: string, line: int) : string
     if (reason == DbgReason.BREAKPOINT) { why = "breakpoint" }
     elif (reason == DbgReason.STEP) { why = "step" }
     return "Paused" + ide_dbg_at(file, line) + " (" + why + ")"
+}
+
+// The same while a listing is the active tab: `name` is the function the program is really in,
+// which may have no source.
+func ide_dbg_paused_in_text(reason: int, name: string, file: string, line: int) : string
+{
+    let text: string = ide_dbg_paused_text(reason, file, line)
+    return "Paused in " + name + text.substring(6, text.length())
+}
+
+// What the status bar adds while a listing is the active tab: what F10 and F11 go by.
+func ide_dbg_unit_text(unit: int) : string
+{
+    if (unit == DbgStepUnit.INSTRUCTION) { return "  -  stepping by machine instruction" }
+    if (unit == DbgStepUnit.IR) { return "  -  stepping by IR instruction" }
+    return ""
 }
 
 func ide_dbg_failure_text(failure_text: string, file: string, line: int) : string
@@ -190,6 +208,65 @@ func ide_dbg_first_frame(frames: List<DbgFrame>) : int
     return 0
 }
 
+// ── Registers ────────────────────────────────────────────────────────────────
+
+class IdeRegRow
+{
+    text: string;
+    changed: bool;      // it had another value at the stop before
+}
+
+// `value` in hex, and in decimal where that says more.
+func ide_reg_number(value: uint64) : string
+{
+    let v: int64 = value as int64
+    if (v >= 0 && v < 10) { return dbg_hex(value) }
+    return dbg_hex(value) + " (" + string(v) + ")"
+}
+
+// The low 8 bytes `bits` of a floating-point register. What is computed as float32 leaves nothing
+// in the upper half, so that is how the number is read when there is nothing.
+func ide_reg_float(bits: uint64) : string
+{
+    if ((bits >> 32) != 0) { return dbg_hex(bits) + " (float64 " + string(f64_from_bits(bits)) + ")" }
+    return dbg_hex(bits) + " (float32 " + string(f32_from_bits(bits as uint32)) + ")"
+}
+
+// The rows of Registers for `now`; `before` is what they were at the stop before, or null. `place`
+// names the code `rip` points at.
+func ide_reg_rows(now: DbgRegisters, before: DbgRegisters, place: string) : List<IdeRegRow>
+{
+    let rows: List<IdeRegRow> = List<IdeRegRow>->new()
+    let i: int = 0
+    while (i < 16)
+    {
+        let changed: bool = false
+        if (before != null) { changed = before.general[i] != now.general[i] }
+        rows->push(IdeRegRow { text: x64_reg64_name(i) + " = " + ide_reg_number(now.general[i]), changed: changed })
+        i = i + 1
+    }
+    let rip: string = "rip = " + dbg_hex(now.rip)
+    if (place != "") { rip = rip + " (" + place + ")" }
+    let rip_changed: bool = false
+    let flags_changed: bool = false
+    if (before != null)
+    {
+        rip_changed = before.rip != now.rip
+        flags_changed = dbg_flags_text(before.flags) != dbg_flags_text(now.flags)
+    }
+    rows->push(IdeRegRow { text: rip, changed: rip_changed })
+    rows->push(IdeRegRow { text: "flags = " + dbg_flags_text(now.flags), changed: flags_changed })
+    i = 0
+    while (i < now.xmm.len)
+    {
+        let changed: bool = false
+        if (before != null) { changed = before.xmm[i] != now.xmm[i] }
+        rows->push(IdeRegRow { text: "xmm" + string(i) + " = " + ide_reg_float(now.xmm[i]), changed: changed })
+        i = i + 1
+    }
+    return rows
+}
+
 // ── Locals ───────────────────────────────────────────────────────────────────
 
 enum IdeVarKind
@@ -197,7 +274,16 @@ enum IdeVarKind
     VALUE = 0,
     GLOBALS = 1,    // the node that holds the globals
     MORE = 2,       // stands for the children not loaded yet
-    NOTE = 3
+    NOTE = 3,
+    IR = 4,         // the node that holds the virtual registers
+    IR_VALUE = 5    // one of them
+}
+
+// `v7 = 0x10 (16) in rbx`.
+func ide_ir_value_label(v: DbgIrValue) : string
+{
+    if (!v.readable) { return "v" + string(v.vreg) + " = <unreadable> in " + v.place }
+    return "v" + string(v.vreg) + " = " + ide_reg_number(v.value) + " in " + v.place
 }
 
 class IdeVarNode
@@ -305,6 +391,30 @@ imp IdeVarModel
         }
     }
 
+    // Adds the node of the virtual registers `values` of function `scope` before everything else.
+    func show_ir(self: IdeVarModel, scope: string, values: List<DbgIrValue>)
+    {
+        let node: IdeVarNode = ide_var_node(IdeVarKind.IR, "ir", "IR registers of " + scope, null)
+        let i: int = 0
+        while (i < values->len())
+        {
+            let v: DbgIrValue = values->get(i)
+            node.children->push(ide_var_node(IdeVarKind.IR_VALUE, "ir/v" + string(v.vreg), ide_ir_value_label(v), node))
+            i = i + 1
+        }
+        if (values->len() == 0) { node.children->push(ide_var_node(IdeVarKind.NOTE, "ir/note", "None is in use here", node)) }
+        node.count = node.children->len()
+        let roots: List<IdeVarNode> = List<IdeVarNode>->new()
+        roots->push(node)
+        i = 0
+        while (i < self.roots->len())
+        {
+            roots->push(self.roots->get(i))
+            i = i + 1
+        }
+        self.roots = roots
+    }
+
     // Index of the entry of `key` in `open`, or -1.
     func open_index(self: IdeVarModel, key: string) : int
     {
@@ -355,7 +465,7 @@ imp IdeVarModel
                 {
                     if (!n.asked) { return IdeVarRequest { node: n, start: 0, max: 0 } }
                 }
-                else
+                elif (n.kind == IdeVarKind.VALUE)
                 {
                     let want: int = self.open->get(self->open_index(n.key)).shown
                     if (want > n.count) { want = n.count }
@@ -420,6 +530,7 @@ imp IdeVarModel
         let icon: int = GuiIcon.NONE
         if (n.kind == IdeVarKind.GLOBALS) { icon = GuiIcon.GLOBALS }
         elif (n.kind == IdeVarKind.MORE) { icon = GuiIcon.MORE }
+        elif (n.kind == IdeVarKind.IR) { icon = GuiIcon.SYM_STRUCT }
         let dim: bool = n.kind == IdeVarKind.MORE || n.kind == IdeVarKind.NOTE
         if (n.kind == IdeVarKind.VALUE) { dim = !n.value.readable }
         self.rows->push(n)

@@ -5,6 +5,9 @@
  * block comments and raw triple-quoted strings (`"""`). Caches per-line end states
  * so edits re-tokenize from the edited line only until the carried state stabilizes.
  * Keyword table matches `compiler/token.prl`.
+ *
+ * `EditSyntax->for_lang` colours the compiler's listings (`debug/listing`) instead: assembly or IR.
+ * Their lines stand alone, so a listing of any length needs no scan from its beginning.
  */
 
 import "collections/list"
@@ -25,7 +28,16 @@ enum EditTokKind
     PUNCT = 9,
     ATTR = 10,
     ERROR = 11,
-    WHITESPACE = 12
+    WHITESPACE = 12,
+    DIM = 13,           // of a listing: addresses and instruction bytes
+    LABEL = 14          // of a listing: labels and the names of functions, imports and globals
+}
+
+enum EditLang
+{
+    PROLANG = 0,
+    ASM = 1,
+    IR = 2
 }
 
 enum EditLineState
@@ -422,8 +434,169 @@ func edit_syn_scan_line(line: string, start_state: int, emit: bool, out_tokens: 
     return EditLineState.NORMAL
 }
 
+// ── Listings ─────────────────────────────────────────────────────────────────
+
+func edit_syn_is_x64_register(word: string) : bool
+{
+    let n: int = word.length()
+    if (n < 2 || n > 5) { return false }
+    let c: int = word.charCode(0)
+    if (n >= 4 && word.substring(0, 3) == "xmm") { return edit_syn_is_digit(word.charCode(3)) }
+    if (c == 'r' && edit_syn_is_digit(word.charCode(1)))
+    {
+        // r8 .. r15 and their parts r8d, r8w, r8b
+        let last: int = word.charCode(n - 1)
+        return edit_syn_is_digit(last) || last == 'd' || last == 'w' || last == 'b'
+    }
+    let core: string = word
+    if ((c == 'r' || c == 'e') && n == 3) { core = word.substring(1, 3) }
+    if (core == "ax" || core == "bx" || core == "cx" || core == "dx" || core == "si" || core == "di") { return true }
+    if (core == "sp" || core == "bp" || word == "rip") { return true }
+    return word == "al" || word == "bl" || word == "cl" || word == "dl" || word == "ah" || word == "bh" || word == "ch"
+        || word == "dh" || word == "sil" || word == "dil" || word == "spl" || word == "bpl"
+}
+
+// `letter` and a number, as in `v12`.
+func edit_syn_is_numbered(word: string, letter: int) : bool
+{
+    if (word.length() < 2 || word.charCode(0) != letter) { return false }
+    let i: int = 1
+    while (i < word.length())
+    {
+        if (!edit_syn_is_digit(word.charCode(i))) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Where the column of instruction bytes that starts at `at` ends, or `at` when there is none. It
+// is pairs of hex digits, and more than one space parts it from the instruction.
+func edit_syn_bytes_end(line: string, at: int) : int
+{
+    let n: int = line.length()
+    let i: int = at
+    let stop: int = at
+    while (i + 1 < n && edit_syn_is_hex(line.charCode(i)) && edit_syn_is_hex(line.charCode(i + 1)))
+    {
+        if (i + 2 < n && line.charCode(i + 2) != 32) { return at }
+        stop = i + 2
+        i = i + 3
+    }
+    if (stop + 1 < n && line.charCode(stop + 1) != 32) { return at }
+    return stop
+}
+
+// Whether `ch` can be part of a name in a listing: also those of imports (`kernel32.dll!Beep`),
+// methods and instances of generics.
+func edit_syn_is_symbol_char(ch: int) : bool
+{
+    return edit_syn_is_ident_cont(ch) || ch == '.' || ch == '!' || ch == '$' || ch == '@'
+}
+
+// Tokenizes one line of a listing in `lang` into `out`.
+func edit_syn_scan_listing(line: string, lang: int, out: List<EditTok>)
+{
+    let n: int = line.length()
+    let i: int = 0
+    let first: bool = true          // the next word is what the line does
+    if (n > 0 && line.charCode(0) != 32)
+    {
+        // The heading of a function, or a label
+        first = false
+        if (lang == EditLang.IR && n > 5 && line.substring(0, 5) == "func ")
+        {
+            out->push(EditTok { start: 0, len: 4, kind: EditTokKind.KEYWORD })
+            i = 5
+        }
+        let stop: int = i
+        while (stop < n && line.charCode(stop) != 32) { stop = stop + 1 }
+        if (stop > i && line.charCode(stop - 1) == ':') { stop = stop - 1 }
+        if (stop > i) { out->push(EditTok { start: i, len: stop - i, kind: EditTokKind.LABEL }) }
+        i = stop
+    }
+    elif (lang == EditLang.ASM && n > 12 && edit_syn_is_hex(line.charCode(2)))
+    {
+        let stop: int = edit_syn_bytes_end(line, 12)
+        out->push(EditTok { start: 2, len: 8, kind: EditTokKind.DIM })
+        if (stop > 12) { out->push(EditTok { start: 12, len: stop - 12, kind: EditTokKind.DIM }) }
+        i = stop
+    }
+
+    let named: bool = false         // the next word is a function being called
+    while (i < n)
+    {
+        let ch: int = line.charCode(i)
+        let start: int = i
+        let kind: int = EditTokKind.PUNCT
+        i = i + 1
+        if (ch == 32)
+        {
+            while (i < n && line.charCode(i) == 32) { i = i + 1 }
+            kind = EditTokKind.WHITESPACE
+        }
+        elif (ch == ';')
+        {
+            i = n
+            kind = EditTokKind.COMMENT
+        }
+        elif (ch == '"')
+        {
+            while (i < n && line.charCode(i) != '"')
+            {
+                if (line.charCode(i) == '\\') { i = i + 1 }
+                i = i + 1
+            }
+            i = i + 1
+            if (i > n) { i = n }
+            kind = EditTokKind.STRING
+        }
+        elif (edit_syn_is_ident_start(ch))
+        {
+            while (i < n && edit_syn_is_symbol_char(line.charCode(i))) { i = i + 1 }
+            let word: string = line.substring(start, i)
+            kind = edit_syn_listing_word(word, lang)
+            if (first)
+            {
+                kind = EditTokKind.KEYWORD
+                if (word == "call" && lang == EditLang.ASM) { named = true }
+            }
+            elif (named) { kind = EditTokKind.LABEL }
+            elif (lang == EditLang.IR && i < n && line.charCode(i) == '(') { kind = EditTokKind.LABEL }
+            if (!first && kind != EditTokKind.OPERATOR) { named = false }
+            first = false
+        }
+        elif (edit_syn_is_digit(ch))
+        {
+            while (i < n && edit_syn_is_symbol_char(line.charCode(i))) { i = i + 1 }
+            kind = EditTokKind.NUMBER
+        }
+        elif (ch == '+' || ch == '-' || ch == '*' || ch == '=' || ch == '>' || ch == '&' || ch == '#') { kind = EditTokKind.OPERATOR }
+        elif (ch >= 128)
+        {
+            while (i < n && line.charCode(i) >= 128) { i = i + 1 }
+            kind = EditTokKind.PLAIN
+        }
+        out->push(EditTok { start: start, len: i - start, kind: kind })
+    }
+}
+
+// The kind of a word that is neither what the line does nor a function being called.
+func edit_syn_listing_word(word: string, lang: int) : int
+{
+    if (edit_syn_is_numbered(word, 'L')) { return EditTokKind.LABEL }
+    if (lang == EditLang.IR)
+    {
+        if (edit_syn_is_numbered(word, 'v')) { return EditTokKind.TYPE }
+        return EditTokKind.IDENT
+    }
+    if (edit_syn_is_x64_register(word)) { return EditTokKind.TYPE }
+    if (word == "ptr" || word == "byte" || word == "word" || word == "dword" || word == "qword" || word == "xmmword") { return EditTokKind.OPERATOR }
+    return EditTokKind.LABEL
+}
+
 class EditSyntax
 {
+    lang: int;              // an EditLang; only ProLang carries anything from line to line
     end_states: List<int>;
     valid_count: int;
     last_retok_start: int;
@@ -436,7 +609,13 @@ imp EditSyntax
 {
     func new() : EditSyntax
     {
+        return EditSyntax->for_lang(EditLang.PROLANG)
+    }
+
+    func for_lang(lang: int) : EditSyntax
+    {
         return EditSyntax {
+            lang: lang,
             end_states: List<int>->new(),
             valid_count: 0,
             last_retok_start: 0,
@@ -629,6 +808,11 @@ imp EditSyntax
         out_tokens->clear()
         if (line_idx < 0 || line_idx >= buf->line_count())
         {
+            return
+        }
+        if (self.lang != EditLang.PROLANG)
+        {
+            edit_syn_scan_listing(buf->line(line_idx), self.lang, out_tokens)
             return
         }
         if (line_idx > 0)

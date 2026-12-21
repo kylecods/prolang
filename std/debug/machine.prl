@@ -1,0 +1,334 @@
+/*
+ * Debugging below the source (`debug/machine`)
+ *
+ * Native x86-64 only. The part of `DbgSession` that deals in machine and IR instructions: stepping
+ * by either, breakpoints at addresses, where exactly the program is, its registers, and the
+ * virtual registers of the function it is in. `DbgIrMap` (`debug/info`) relates IR instructions to
+ * addresses.
+ *
+ * A step by IR instruction ends when the program is in the code of another IR instruction. That is
+ * at its start, except after a return: then it is in the middle of the call that has returned,
+ * unless the call has nothing left to do.
+ */
+
+import "collections/list"
+import "os/win32"
+import "x64/inst"
+import "debug/info"
+import "debug/target"
+import "debug/stack"
+import "debug/inspect"
+import "debug/engine"
+
+enum DbgStepUnit
+{
+    LINE = 0,
+    INSTRUCTION = 1,
+    IR = 2
+}
+
+// A breakpoint at one instruction, given by the address it has in the executable.
+class DbgAddrBreakpoint
+{
+    rva: int;
+    hits: int;
+}
+
+// The registers of the thread the program is stopped in.
+class DbgRegisters
+{
+    general: mut [uint64];      // numbered as in `X64Reg`
+    rip: uint64;
+    flags: uint32;
+    xmm: mut [uint64];          // the low 8 bytes of the first `dbg_xmm_count()`
+}
+
+// A virtual register that holds a value the program is still going to read.
+class DbgIrValue
+{
+    vreg: int;
+    place: string;              // where it is: "rbx" or "[rbp - 16]"
+    value: uint64;
+    readable: bool;
+}
+
+// How many floating-point registers there are to see: the compiler computes in the first two and
+// passes up to four arguments in them.
+func dbg_xmm_count() : int
+{
+    return 4
+}
+
+// The processor flags that are set, as in "carry, zero"; "none" when none is. The trap flag, which
+// belongs to the debugger, and the ones programs do not use are left out.
+func dbg_flags_text(flags: uint32) : string
+{
+    let bits: [int; 7] = [0, 2, 4, 6, 7, 10, 11]
+    let names: [string; 7] = ["carry", "parity", "adjust", "zero", "sign", "direction", "overflow"]
+    let res: string = ""
+    let i: int = 0
+    while (i < 7)
+    {
+        if (((flags >> (bits[i] as uint32)) & 1) != 0)
+        {
+            if (res != "") { res = res + ", " }
+            res = res + names[i]
+        }
+        i = i + 1
+    }
+    if (res == "") { return "none" }
+    return res
+}
+
+imp DbgSession
+{
+    // ── Stepping ─────────────────────────────────────────────────────────────
+
+    // Runs one machine instruction. A call goes into any function of the executable, those of the
+    // runtime included; one that leaves the executable is run as a whole.
+    func step_inst_into(self: DbgSession) : bool
+    {
+        return self->begin_machine_step(DbgStepKind.STEP_INTO, DbgStepUnit.INSTRUCTION)
+    }
+
+    // Runs one machine instruction, a call as a whole.
+    func step_inst_over(self: DbgSession) : bool
+    {
+        return self->begin_machine_step(DbgStepKind.STEP_OVER, DbgStepUnit.INSTRUCTION)
+    }
+
+    // Until the function the program is really in, whatever it was made from, has returned.
+    func step_inst_out(self: DbgSession) : bool
+    {
+        return self->begin_machine_step(DbgStepKind.STEP_OUT, DbgStepUnit.INSTRUCTION)
+    }
+
+    // To the next IR instruction, going into functions compiled from IR.
+    func step_ir_into(self: DbgSession) : bool
+    {
+        return self->begin_machine_step(DbgStepKind.STEP_INTO, DbgStepUnit.IR)
+    }
+
+    // To the next IR instruction of this function, or back into its caller.
+    func step_ir_over(self: DbgSession) : bool
+    {
+        return self->begin_machine_step(DbgStepKind.STEP_OVER, DbgStepUnit.IR)
+    }
+
+    // Until the innermost function compiled from IR has returned.
+    func step_ir_out(self: DbgSession) : bool
+    {
+        return self->begin_machine_step(DbgStepKind.STEP_OUT, DbgStepUnit.IR)
+    }
+
+    // Whether a function can be stepped through in `unit`.
+    func can_step_in(self: DbgSession, func_idx: int, unit: int) : bool
+    {
+        if (unit == DbgStepUnit.IR) { return self.info->ir_of(func_idx) != null }
+        return func_idx >= 0
+    }
+
+    func begin_machine_step(self: DbgSession, kind: int, unit: int) : bool
+    {
+        if (self.state != DbgState.STOPPED) { return false }
+        // As with lines, a step starts in the innermost function that can be stepped through
+        let frames: List<DbgFrame> = self->stack()
+        let k: int = 0
+        while (k < frames->len() && !self->can_step_in(frames->get(k).func_idx, unit)) { k = k + 1 }
+        if (k == frames->len()) { return self->resume() }
+
+        let frame: DbgFrame = frames->get(k)
+        self.step_kind = kind
+        self.step_unit = unit
+        self.step_ret = false
+        self.step_func = frame.func_idx
+        self.step_ir = 0 - 1
+        if (unit == DbgStepUnit.IR) { self.step_ir = self.info->ir_of(frame.func_idx)->at(frame.lookup_rva) }
+        self.state = DbgState.RUNNING
+        self.reason = DbgReason.NONE
+        if (kind == DbgStepKind.STEP_OUT)
+        {
+            if (k + 1 < frames->len()) { self->run_to(frames->get(k + 1).pc, frames->get(k + 1).sp) }
+            else { self->run_free() }
+        }
+        else if (k > 0) { self->run_to(frame.pc, frame.sp) }
+        else { self->step_from_here() }
+        return true
+    }
+
+    // The part of `advance_step` for steps that are not by line. The thread's registers are in `ctx`.
+    func advance_machine_step(self: DbgSession)
+    {
+        let t: DbgTarget = self.target
+        let rip: uint64 = self.ctx->rip()
+        let idx: int = 0 - 1
+        if (t->is_code(rip)) { idx = self.info->func_at(t->rva(rip)) }
+        if (!self->can_step_in(idx, self.step_unit))
+        {
+            self->run_to_steppable()
+            return
+        }
+        let there: bool = self.step_unit == DbgStepUnit.INSTRUCTION
+        if (!there)
+        {
+            let ir: int = self.info->ir_of(idx)->at(t->rva(rip))
+            there = ir >= 0 && (idx != self.step_func || ir != self.step_ir)
+        }
+        if (there) { self->halt(DbgState.STOPPED, DbgReason.STEP, self.thread_id) }
+        else { self->step_from_here() }
+    }
+
+    // A return has led to code that cannot be stepped through: run until its caller can be, if
+    // there is one.
+    func run_to_steppable(self: DbgSession)
+    {
+        let frames: List<DbgFrame> = dbg_walk_stack(self.target, self.ctx, dbg_max_frames())
+        let k: int = 1
+        while (k < frames->len())
+        {
+            if (self->can_step_in(frames->get(k).func_idx, self.step_unit))
+            {
+                self->run_to(frames->get(k).pc, frames->get(k).sp)
+                return
+            }
+            k = k + 1
+        }
+        self->run_free()
+    }
+
+    // The first IR instruction of function `func_idx` with code; 0 when it has no IR.
+    func ir_start(self: DbgSession, func_idx: int) : uint64
+    {
+        let map: DbgIrMap = self.info->ir_of(func_idx)
+        if (map == null) { return 0 }
+        let rva: int = map->code_of(0)
+        if (rva < 0) { return 0 }
+        return self.target->address(rva)
+    }
+
+    // ── Breakpoints ──────────────────────────────────────────────────────────
+
+    // The breakpoint at address `rva`, or null.
+    func find_addr_breakpoint(self: DbgSession, rva: int) : DbgAddrBreakpoint
+    {
+        let i: int = 0
+        while (i < self.addr_breakpoints->len())
+        {
+            if (self.addr_breakpoints->get(i).rva == rva) { return self.addr_breakpoints->get(i) }
+            i = i + 1
+        }
+        return null
+    }
+
+    // Sets a breakpoint at the instruction that starts at `rva`, in any state. Null when that is
+    // not in the program's code.
+    func set_addr_breakpoint(self: DbgSession, rva: int) : DbgAddrBreakpoint
+    {
+        if (rva < self.info.text_rva || rva >= self.info.text_rva + self.info.text_size) { return null }
+        let old: DbgAddrBreakpoint = self->find_addr_breakpoint(rva)
+        if (old != null) { return old }
+        let bp: DbgAddrBreakpoint = DbgAddrBreakpoint { rva: rva, hits: 0 }
+        self.addr_breakpoints->push(bp)
+        if (self->is_loaded()) { self.target->arm(self.target->address(rva), false) }
+        return bp
+    }
+
+    // Clears the breakpoint at `rva`; false when there is none.
+    func clear_addr_breakpoint(self: DbgSession, rva: int) : bool
+    {
+        let i: int = 0
+        while (i < self.addr_breakpoints->len())
+        {
+            if (self.addr_breakpoints->get(i).rva == rva)
+            {
+                self.addr_breakpoints->swap_remove(i)
+                if (self->is_loaded()) { self.target->disarm(self.target->address(rva), false) }
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    // ── Where the program is, and what is in its registers ───────────────────
+
+    // The address in the executable of the instruction about to run; -1 when the program is not
+    // stopped or is in a library.
+    func pc_rva(self: DbgSession) : int
+    {
+        if (!self->is_stopped()) { return 0 - 1 }
+        self.ctx->load(self.target->thread(self.thread_id))
+        if (!self.target->is_code(self.ctx->rip())) { return 0 - 1 }
+        return self.target->rva(self.ctx->rip())
+    }
+
+    // The registers, or null when the program is not stopped.
+    func registers(self: DbgSession) : DbgRegisters
+    {
+        if (!self->is_stopped()) { return null }
+        let ctx: DbgContext = dbg_context_new()
+        if (!ctx->load_all(self.target->thread(self.thread_id))) { return null }
+        let res: DbgRegisters = DbgRegisters {
+            general: slice_alloc<uint64>(16), rip: ctx->rip(), flags: ctx->flags(), xmm: slice_alloc<uint64>(dbg_xmm_count())
+        }
+        let general: mut [uint64] = res.general
+        let xmm: mut [uint64] = res.xmm
+        let i: int = 0
+        while (i < 16)
+        {
+            general[i] = ctx->reg(i)
+            if (i < dbg_xmm_count()) { xmm[i] = ctx->xmm(i) }
+            i = i + 1
+        }
+        return res
+    }
+
+    // The virtual registers of the function the program is in that hold a value which is still
+    // going to be read, in the order of their numbers. In the middle of an IR instruction only
+    // those are listed that hold the same value before and after it.
+    func ir_values(self: DbgSession) : List<DbgIrValue>
+    {
+        let res: List<DbgIrValue> = List<DbgIrValue>->new()
+        let rva: int = self->pc_rva()
+        if (rva < 0) { return res }
+        let map: DbgIrMap = self.info->ir_of(self.info->func_at(rva))
+        if (map == null) { return res }
+        let from_ir: int = map->at(rva)
+        if (from_ir < 0) { return res }
+        let to_ir: int = from_ir
+        if (!map->starts_at(rva)) { to_ir = from_ir + 1 }
+        let i: int = 0
+        while (i < map.lives->len())
+        {
+            let lv: DbgLive = map.lives->get(i)
+            if (lv.from_ir <= from_ir && lv.to_ir >= to_ir) { self->add_ir_value(res, lv) }
+            i = i + 1
+        }
+        return res
+    }
+
+    func add_ir_value(self: DbgSession, res: List<DbgIrValue>, lv: DbgLive)
+    {
+        let v: DbgIrValue = DbgIrValue { vreg: lv.vreg, place: "", value: 0, readable: true }
+        if (lv.where >= 0)
+        {
+            v.place = x64_reg64_name(lv.where)
+            v.value = self.ctx->reg(lv.where)
+        }
+        else
+        {
+            v.place = "[rbp - " + string(0 - lv.where) + "]"
+            v.readable = self.target->read_word(dbg_offset(self.ctx->reg(X64Reg.RBP), lv.where))
+            if (v.readable) { v.value = self.target->word() }
+        }
+        // Keep the order of the numbers
+        let at: int = res->len()
+        res->push(v)
+        while (at > 0 && res->get(at - 1).vreg > v.vreg)
+        {
+            res->set(at, res->get(at - 1))
+            at = at - 1
+        }
+        res->set(at, v)
+    }
+}

@@ -1,0 +1,213 @@
+/*
+ * Liveness of Virtual Registers for the Debugger (`compiler/ir_liveness.prl`).
+ *
+ * The register allocator gives a virtual register one location for its whole life, but its live
+ * interval is a single stretch of instructions that may include places where the register holds
+ * nothing yet: an `else` branch before its own assignment, for instance. A debugger must not show
+ * those. This walks back from every read to the definitions that reach it, so an instruction is
+ * marked only when some path from it reads the value before it is written again.
+ *
+ * Only `--debug` builds pay for it. There the named variables live in the frame, and most
+ * virtual registers die in the statement that computes them, so the walks are short.
+ */
+
+import "collections/list"
+import "ir.prl"
+import "debug_info.prl"
+
+class ScIrLiveness
+{
+    fn: ScIrFunc;
+    label_pos: List<int>;       // position of each label
+    from_head: List<int>;       // per label: first entry of its jumps in `from_pos`, or -1
+    from_pos: List<int>;        // positions of jumps, as linked lists
+    from_next: List<int>;
+    ir_index: List<int>;        // per position: its number when debug markers are not counted
+    use_head: List<int>;        // per vreg: first entry of its reads in `use_pos`, or -1
+    use_pos: List<int>;
+    use_next: List<int>;
+    seen: List<int>;            // per position: the last vreg found live before it
+    work: List<int>;
+    marked: List<int>;          // positions the current vreg is live before
+}
+
+func sc_live_fill(count: int, value: int) : List<int>
+{
+    let list: List<int> = List<int>->new()
+    let i: int = 0
+    while (i < count)
+    {
+        list->push(value)
+        i = i + 1
+    }
+    return list
+}
+
+func sc_live_new(fn: ScIrFunc) : ScIrLiveness
+{
+    let n: int = fn.insts->len()
+    return ScIrLiveness {
+        fn: fn, label_pos: sc_live_fill(fn.label_count, 0 - 1), from_head: sc_live_fill(fn.label_count, 0 - 1),
+        from_pos: List<int>->new(), from_next: List<int>->new(), ir_index: List<int>->new(),
+        use_head: sc_live_fill(fn.vreg_count, 0 - 1), use_pos: List<int>->new(), use_next: List<int>->new(),
+        seen: sc_live_fill(n, 0 - 1), work: List<int>->new(), marked: List<int>->new()
+    }
+}
+
+imp ScIrLiveness
+{
+    func add_use(self: ScIrLiveness, v: int, p: int)
+    {
+        if (v < 0)
+        {
+            return
+        }
+        self.use_pos->push(p)
+        self.use_next->push(self.use_head->get(v))
+        self.use_head->set(v, self.use_pos->len() - 1)
+    }
+
+    func add_args(self: ScIrLiveness, start: int, count: int, p: int)
+    {
+        let k: int = 0
+        while (k < count)
+        {
+            self->add_use(self.fn.args->get(start + k), p)
+            k = k + 1
+        }
+    }
+
+    // Records labels, jumps and reads.
+    func scan(self: ScIrLiveness)
+    {
+        let count: int = 0
+        let p: int = 0
+        while (p < self.fn.insts->len())
+        {
+            let ins: ScIrInst = self.fn.insts->get(p)
+            let op: int = ins.op
+            self.ir_index->push(count)
+            if (op != ScIrOp.IR_DBG) { count = count + 1 }
+            if (op == ScIrOp.IR_LABEL) { self.label_pos->set(ins.aux2, p) }
+            else if (op == ScIrOp.IR_JMP || op == ScIrOp.IR_BR)
+            {
+                self.from_pos->push(p)
+                self.from_next->push(self.from_head->get(ins.aux2))
+                self.from_head->set(ins.aux2, self.from_pos->len() - 1)
+            }
+            if (op == ScIrOp.IR_CALL || op == ScIrOp.IR_CALL_IND)
+            {
+                let c: ScIrCall = self.fn.calls->get(ins.aux)
+                if (op == ScIrOp.IR_CALL_IND) { self->add_use(ins.a, p) }
+                self->add_args(c.arg_start, c.arg_count, p)
+            }
+            else if (op == ScIrOp.IR_INTRIN) { self->add_args(ins.aux2, ins.imm, p) }
+            else
+            {
+                if (sc_ir_reads_a(op)) { self->add_use(ins.a, p) }
+                if (sc_ir_reads_b(op)) { self->add_use(ins.b, p) }
+            }
+            p = p + 1
+        }
+    }
+
+    func defines(self: ScIrLiveness, p: int, v: int) : bool
+    {
+        let ins: ScIrInst = self.fn.insts->get(p)
+        if (ins.op == ScIrOp.IR_DBG) { return false }
+        if (ins.dst == v) { return true }
+        return (ins.op == ScIrOp.IR_CALL || ins.op == ScIrOp.IR_CALL_IND) && ins.aux2 == v
+    }
+
+    func mark(self: ScIrLiveness, p: int, v: int)
+    {
+        if (self.seen->get(p) == v)
+        {
+            return
+        }
+        self.seen->set(p, v)
+        self.work->push(p)
+        self.marked->push(p)
+    }
+
+    // `v` is live after position `p`: it is live before it as well unless `p` defines it.
+    func flow_through(self: ScIrLiveness, p: int, v: int)
+    {
+        if (!self->defines(p, v)) { self->mark(p, v) }
+    }
+
+    // Collects in `marked` every position before which `v` is live.
+    func walk(self: ScIrLiveness, v: int)
+    {
+        self.marked->clear()
+        let u: int = self.use_head->get(v)
+        while (u >= 0)
+        {
+            self->mark(self.use_pos->get(u), v)
+            u = self.use_next->get(u)
+        }
+        while (self.work->len() > 0)
+        {
+            let p: int = self.work->pop()
+            if (p > 0)
+            {
+                let before: int = self.fn.insts->get(p - 1).op
+                if (before != ScIrOp.IR_JMP && before != ScIrOp.IR_RET && before != ScIrOp.IR_TRAP)
+                {
+                    self->flow_through(p - 1, v)
+                }
+            }
+            let ins: ScIrInst = self.fn.insts->get(p)
+            if (ins.op == ScIrOp.IR_LABEL)
+            {
+                let j: int = self.from_head->get(ins.aux2)
+                while (j >= 0)
+                {
+                    self->flow_through(self.from_pos->get(j), v)
+                    j = self.from_next->get(j)
+                }
+            }
+        }
+    }
+
+    // Appends the stretches in which `v` is live. One ends where `v` is written, even when it is
+    // live again at once, so that within a stretch the value never changes.
+    func collect(self: ScIrLiveness, v: int, reg: int, disp: int, out: List<ScDbgLive>)
+    {
+        self->walk(v)
+        if (self.marked->len() == 0)
+        {
+            return
+        }
+        let lo: int = self.marked->get(0)
+        let hi: int = lo
+        let i: int = 1
+        while (i < self.marked->len())
+        {
+            let p: int = self.marked->get(i)
+            if (p < lo) { lo = p }
+            if (p > hi) { hi = p }
+            i = i + 1
+        }
+        let from: int = 0 - 1
+        let p: int = lo
+        while (p <= hi)
+        {
+            if (self.seen->get(p) == v)
+            {
+                if (from < 0) { from = self.ir_index->get(p) }
+                let last: bool = p == hi || self->defines(p, v)
+                if (!last) { last = self.seen->get(p + 1) != v }
+                if (last)
+                {
+                    // A marker has the number of the instruction after it, which is not in the stretch
+                    let to_ir: int = self.ir_index->get(p)
+                    if (self.fn.insts->get(p).op == ScIrOp.IR_DBG) { to_ir = to_ir - 1 }
+                    if (to_ir >= from) { out->push(ScDbgLive { vreg: v, reg: reg, disp: disp, from_ir: from, to_ir: to_ir }) }
+                    from = 0 - 1
+                }
+            }
+            p = p + 1
+        }
+    }
+}

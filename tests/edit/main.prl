@@ -148,6 +148,67 @@ func test_edit_history()
     t_eq_int("undo restored caret", ed.caret.col, 6)
 }
 
+// The tokens of a listing's line without its spaces, as "K:push T:rbp": a letter for the kind.
+func et_listing(lang: int, line: string) : string
+{
+    let letters: string = "?KTINSC;OPAE_DL"
+    let toks: List<EditTok> = List<EditTok>->new()
+    EditSyntax->for_lang(lang)->tokenize_line(EditBuffer->from_text(line), 0, toks)
+    let res: string = ""
+    let at: int = 0
+    let i: int = 0
+    while (i < toks->len())
+    {
+        let t: EditTok = toks->get(i)
+        if (t.start < at) { return "overlap in " + line }
+        at = t.start + t.len
+        if (t.kind != EditTokKind.WHITESPACE)
+        {
+            if (res.length() > 0) { res = res + " " }
+            res = res + letters.substring(t.kind, t.kind + 1) + ":" + line.substring(t.start, at)
+        }
+        i = i + 1
+    }
+    if (at > line.length()) { return "past the end of " + line }
+    return res
+}
+
+func test_edit_listings()
+{
+    let a: int = EditLang.ASM
+    t_eq_str("asm heading", et_listing(a, "clamp:  ; listed.prl:8"), "L:clamp P:: ;:; listed.prl:8")
+    t_eq_str("asm label", et_listing(a, "L12:"), "L:L12 P::")
+    t_eq_str("asm source", et_listing(a, "  ; listed.prl:10  let top: int = limits[1]"), ";:; listed.prl:10  let top: int = limits[1]")
+    t_eq_str("asm bytes", et_listing(a, "  00001d72  4d 63 5b 04                     movsxd r11, dword ptr [r11 + 4]"), "D:00001d72 D:4d 63 5b 04 K:movsxd T:r11 P:, O:dword O:ptr P:[ T:r11 O:+ N:4 P:]")
+    t_eq_str("asm one byte", et_listing(a, "  00001d53  55                              push rbp"), "D:00001d53 D:55 K:push T:rbp")
+    t_eq_str("asm ten bytes", et_listing(a, "  00001d53  48 b8 01 02 03 04 05 06 07 08   mov rax, 0x807060504030201"), "D:00001d53 D:48 b8 01 02 03 04 05 06 07 08 K:mov T:rax P:, N:0x807060504030201")
+    t_eq_str("asm without bytes", et_listing(a, "  00001d53  add r10d, 7"), "D:00001d53 K:add T:r10d P:, N:7")
+    t_eq_str("asm data byte", et_listing(a, "  00001d53  db 0xcc"), "D:00001d53 K:db N:0xcc")
+    t_eq_str("asm jump", et_listing(a, "  00001d53  jbe L3"), "D:00001d53 K:jbe L:L3")
+    t_eq_str("asm call", et_listing(a, "  00001d53  call rax_of"), "D:00001d53 K:call L:rax_of")
+    t_eq_str("asm import", et_listing(a, "  00001d53  call [kernel32.dll!WriteFile]"), "D:00001d53 K:call P:[ L:kernel32.dll!WriteFile P:]")
+    t_eq_str("asm global", et_listing(a, "  00001d53  lea rcx, [data+16]"), "D:00001d53 K:lea T:rcx P:, P:[ L:data O:+ N:16 P:]")
+    t_eq_str("asm float", et_listing(a, "  00001d53  movsd xmm0, qword ptr [rbp - 8]"), "D:00001d53 K:movsd T:xmm0 P:, O:qword O:ptr P:[ T:rbp O:- N:8 P:]")
+    t_eq_str("asm empty", et_listing(a, ""), "")
+
+    let r: int = EditLang.IR
+    t_eq_str("ir heading", et_listing(r, "func clamp (params 3)  ; listed.prl:8"), "K:func L:clamp P:( I:params N:3 P:) ;:; listed.prl:8")
+    t_eq_str("ir label", et_listing(r, "L0:"), "L:L0 P::")
+    t_eq_str("ir branch", et_listing(r, "    br v2 ule #1 -> L0"), "K:br T:v2 I:ule O:# N:1 O:- O:> L:L0")
+    t_eq_str("ir call", et_listing(r, "    call v2, v13 = value(v0, v1)"), "K:call T:v2 P:, T:v13 O:= L:value P:( T:v0 P:, T:v1 P:)")
+    t_eq_str("ir load", et_listing(r, "    load v4 = [v1+4] (4)"), "K:load T:v4 O:= P:[ T:v1 O:+ N:4 P:] P:( N:4 P:)")
+    t_eq_str("ir string", et_listing(r, "    lea_str v1 = \"a \\\"v2\\\" ; b\""), "K:lea_str T:v1 O:= S:\"a \\\"v2\\\" ; b\"")
+    t_eq_str("ir open string", et_listing(r, "    lea_str v1 = \"a"), "K:lea_str T:v1 O:= S:\"a")
+    t_eq_str("ir frame", et_listing(r, "    storef frame0+0 = v1 (4)"), "K:storef I:frame0 O:+ N:0 O:= T:v1 P:( N:4 P:)")
+
+    // Any line of a long listing is ready at once
+    let syn: EditSyntax = EditSyntax->for_lang(r)
+    let toks: List<EditTok> = List<EditTok>->new()
+    syn->tokenize_line(EditBuffer->from_text("/* one\n    ret v1\n"), 1, toks)
+    t_eq_int("lines stand alone", toks->get(1).kind, EditTokKind.KEYWORD)
+    t_eq_int("nothing is remembered", syn.valid_count, 0)
+}
+
 func test_edit_syntax()
 {
     let src: string = "@[extern] func foo(x: int) : bool\n/* open\nstill comment\nclose */ let y: int = 0xFF\nlet r: string = \"\"\"\nraw line\n\"\"\"\nlet s: string = \"ok\" + 'c'\n"
@@ -683,6 +744,7 @@ func main()
 
     t_begin_module()
     test_edit_syntax()
+    test_edit_listings()
     t_end_module("edit/syntax")
 
     t_begin_module()

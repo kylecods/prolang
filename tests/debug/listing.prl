@@ -1,0 +1,290 @@
+/*
+ * Tests for the IR and assembly listings (`debug/listing`) of `targets/listed.prl`, which is built
+ * with `--listing` and without `--debug`. Addresses are given from the start of their function.
+ */
+
+import "io"
+import "fs"
+import "path"
+import "test"
+import "collections/list"
+import "x64/disasm"
+import "debug/info"
+import "debug/listing"
+import "main.prl"
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+func dl_dir(l: DbgListing) : string
+{
+    return path_dir_of(l.info->file_name(1))
+}
+
+func dl_open(kind: int, all: bool, bytes: bool) : DbgListing
+{
+    let l: DbgListing = dbg_listing_load(dt_exe("listed"), kind)
+    t_eq_str("listing", l.error, "")
+    if (l.error == "")
+    {
+        l->begin(dl_dir(l), "", all, bytes)
+        while (l->advance()) { }
+    }
+    return l
+}
+
+// Line `at` with the address in it, which must be that of the line, made relative: "+1a".
+func dl_line(l: DbgListing, at: int) : string
+{
+    let text: string = l.lines->get(at)
+    let rva: int = l.rvas->get(at)
+    if (rva < 0 || l.kind == DbgListingKind.IR) { return text }
+    if (text.substring(0, 12) != "  " + x64_hex_u64(rva as uint64) + "  ") { return "wrong address: " + text }
+    let start: int = l.info.funcs->get(l.info->func_at(rva)).start
+    return "+" + dt_hex(rva - start) + " " + text.substring(12, text.length())
+}
+
+func dl_names(l: DbgListing) : string
+{
+    let res: string = ""
+    let i: int = 0
+    while (i < l.blocks->len())
+    {
+        if (i > 0) { res = res + ", " }
+        res = res + l.info.funcs->get(l.blocks->get(i).func_idx).name
+        i = i + 1
+    }
+    return res
+}
+
+func dl_block(l: DbgListing, name: string) : DbgListingBlock
+{
+    return l.blocks->get(l->block_of(l.info->find_func(name)))
+}
+
+// Compares the block of `name` with `want`, line by line.
+func dl_expect(l: DbgListing, name: string, want: List<string>)
+{
+    let b: DbgListingBlock = dl_block(l, name)
+    t_eq_int(name + " lines", b.count, want->len())
+    let i: int = 0
+    while (i < b.count && i < want->len())
+    {
+        t_eq_str(name + " line " + string(i), dl_line(l, b.first + i), want->get(i))
+        i = i + 1
+    }
+}
+
+// ── Assembly ─────────────────────────────────────────────────────────────────
+
+func test_listing_assembly()
+{
+    let l: DbgListing = dl_open(DbgListingKind.ASSEMBLY, false, false)
+    if (l.error != "") { return }
+    t_false("made by a plain build", l.info.is_debug)
+    t_eq_str("own functions", dl_names(l), "clamp, main, quoted")
+    let w: List<string> = List<string>->new()
+    w->push("clamp:  ; listed.prl:8")
+    w->push("+0 push rbp")
+    w->push("+1 mov rbp, rsp")
+    w->push("+4 sub rsp, 48")
+    w->push("+8 mov qword ptr [rbp - 8], rbx")
+    w->push("+c mov r10, rcx")
+    w->push("+f mov r11, rdx")
+    w->push("+12 mov rbx, r8")
+    w->push("  ; listed.prl:10  let top: int = limits[1]")
+    w->push("+15 cmp rbx, 1")
+    w->push("+19 jbe L3")
+    w->push("+1f movsxd r11, dword ptr [r11 + 4]")
+    w->push("  ; listed.prl:11  if (value > top) { return top }")
+    w->push("+23 cmp r10, r11")
+    w->push("+26 jle L1")
+    w->push("+2c mov rax, r11")
+    w->push("+2f jmp L2")
+    w->push("L1:")
+    w->push("  ; listed.prl:12  return value * 3")
+    w->push("+34 mov ecx, 3")
+    w->push("+39 imul r10, rcx")
+    w->push("+3d movsxd r10, r10d")
+    w->push("+40 mov rax, r10")
+    w->push("L2:")
+    w->push("+43 mov rbx, qword ptr [rbp - 8]")
+    w->push("+47 mov rsp, rbp")
+    w->push("+4a pop rbp")
+    w->push("+4b ret")
+    w->push("L3:")
+    w->push("  ; no source line")
+    w->push("+4c call __prl_bounds_fail")
+    w->push("")
+    dl_expect(l, "clamp", w)
+
+    // The instructions' bytes, in a column of their own
+    let b: DbgListing = dl_open(DbgListingKind.ASSEMBLY, false, true)
+    let first: int = dl_block(b, "clamp").first
+    t_eq_int("as many lines", b.lines->len(), l.lines->len())
+    t_eq_str("one byte", dl_line(b, first + 1), "+0 55                              push rbp")
+    t_eq_str("four bytes", dl_line(b, first + 11), "+1f 4d 63 5b 04                     movsxd r11, dword ptr [r11 + 4]")
+    t_eq_str("jump", dl_line(b, first + 10), "+19 0f 86 2d 00 00 00               jbe L3")
+    t_eq_str("comments are the same", dl_line(b, first + 8), "  ; listed.prl:10  let top: int = limits[1]")
+}
+
+func test_listing_names()
+{
+    let l: DbgListing = dl_open(DbgListingKind.ASSEMBLY, true, false)
+    if (l.error != "") { return }
+    t_eq_int("every function", l.blocks->len(), l.info.funcs->len())
+    let clamp: DbgFunc = l.info.funcs->get(l.info->find_func("clamp"))
+    t_eq_str("function", l->code_name(clamp.start), "clamp")
+    t_eq_str("within a function", l->code_name(clamp.start + 4), "clamp+4")
+    t_eq_str("address of a function", l->address_name(clamp.start), "clamp")
+    t_eq_str("global", l->address_name(l.info.globals->get(0).rva), l.info.globals->get(0).name)
+    t_eq_str("data", l->address_name(l.info.data_rva + 3), "data+3")
+    t_eq_str("nothing of ours", l->address_name(l.info.data_rva + l.info.data_size), "")
+
+    // What the program entry calls: a function and an import, both by name
+    let b: DbgListingBlock = dl_block(l, "_start")
+    let calls: string = ""
+    let i: int = b.first
+    while (i < b.first + b.count)
+    {
+        let text: string = dl_line(l, i)
+        let at: int = 0
+        while (at < text.length() && !dbg_listing_has_at(text, at, " call ")) { at = at + 1 }
+        if (at < text.length()) { calls = calls + text.substring(at + 1, text.length()) + "; " }
+        i = i + 1
+    }
+    t_eq_str("calls of the entry", calls, "call main; call [kernel32.dll!ExitProcess]; ")
+}
+
+// ── IR ───────────────────────────────────────────────────────────────────────
+
+func test_listing_ir()
+{
+    let l: DbgListing = dl_open(DbgListingKind.IR, false, true)
+    if (l.error != "") { return }
+    t_eq_str("own functions", dl_names(l), "clamp, main, quoted")
+    // The quotes of a string are escaped, so that the reader and the colours see where it ends
+    t_eq_str("a string with quotes", l.lines->get(dl_block(l, "quoted").first + 2), "    lea_str v0 = \"say \\\"hi\\\" \\\\\\\"now\\\\\\\"\"")
+    let w: List<string> = List<string>->new()
+    w->push("func clamp (params 3, vregs 7, frame objects 0)  ; listed.prl:8")
+    w->push("    param v0 = #0")
+    w->push("    param v1 = #1")
+    w->push("    param v2 = #2")
+    w->push("  ; listed.prl:10  let top: int = limits[1]")
+    w->push("    br v2 ule #1 -> L0")
+    w->push("    load v4 = [v1+4] (4)")
+    w->push("  ; listed.prl:11  if (value > top) { return top }")
+    w->push("    br v0 le v4 -> L1")
+    w->push("    ret v4")
+    w->push("L1:")
+    w->push("  ; listed.prl:12  return value * 3")
+    w->push("    mul v5 = v0, #3")
+    w->push("    ext v6 = v5 sx32")
+    w->push("    ret v6")
+    w->push("    ret")
+    w->push("  ; no source line")
+    w->push("L0:")
+    w->push("    trap bounds")
+    w->push("")
+    dl_expect(l, "clamp", w)
+
+    let main: DbgListingBlock = dl_block(l, "main")
+    t_eq_str("call of a function", dl_line(l, main.first + 13), "    call v8 = clamp(v7, v4, v5)")
+    t_eq_str("call of the runtime", dl_line(l, main.first + 14), "    call v9 = __prl_int_to_str(v8)")
+
+    // With everything: the functions compiled from IR, not those written in machine code
+    let every: DbgListing = dl_open(DbgListingKind.IR, true, true)
+    let from_ir: int = 0
+    let i: int = 0
+    while (i < every.info.funcs->len())
+    {
+        if (every.info.funcs->get(i).ir != null) { from_ir = from_ir + 1 }
+        i = i + 1
+    }
+    t_eq_int("every function with IR", every.blocks->len(), from_ir)
+    t_true("runtime with IR", every->block_of(every.info->find_func("__prl_int_to_str")) >= 0)
+    t_eq_int("runtime without IR", every->block_of(every.info->find_func("__prl_print_str")), 0 - 1)
+}
+
+// ── Finding things ───────────────────────────────────────────────────────────
+
+func test_listing_lookup()
+{
+    let l: DbgListing = dl_open(DbgListingKind.ASSEMBLY, false, true)
+    if (l.error != "") { return }
+    let info: DbgInfo = l.info
+    let clamp: DbgListingBlock = dl_block(l, "clamp")
+    let start: int = info.funcs->get(clamp.func_idx).start
+    t_eq_int("address to line", l->line_of_rva(start + 0x15), clamp.first + 9)
+    t_eq_int("address within an instruction", l->line_of_rva(start + 0x17), clamp.first + 9)
+    t_eq_int("address behind a comment", l->line_of_rva(start + 0x23), clamp.first + 13)
+    t_eq_int("address of a function not listed", l->line_of_rva(info.funcs->get(info->find_func("_start")).start), 0 - 1)
+    t_eq_int("line to address", l->code_at(clamp.first + 9) - start, 0x15)
+    t_eq_int("comment to address", l->code_at(clamp.first + 8) - start, 0x15)
+    t_eq_int("heading to address", l->code_at(clamp.first) - start, 0)
+    t_eq_int("empty line to address", l->code_at(clamp.first + clamp.count - 1), 0 - 1)
+    t_eq_int("past the end", l->code_at(l.lines->len()), 0 - 1)
+    t_eq_int("block at", l->block_at(clamp.first + clamp.count), l->block_of(info->find_func("main")))
+    t_eq_int("source to line", l->line_of_source(1, 11), clamp.first + 12)
+    t_eq_int("source without code to line", l->line_of_source(1, 9), clamp.first + 8)
+    t_eq_int("source of nothing", l->line_of_source(1, 90), 0 - 1)
+    t_eq_int("line to source", l.file_lines->get(clamp.first + 14), 11)
+    t_eq_int("line to source file", l.files->get(clamp.first + 14), 1)
+    t_eq_int("trap to source", l.files->get(clamp.first + 30), 0)
+    t_eq_int("function of a line", l->func_of_source(1, 13), clamp.func_idx)
+    t_eq_int("function of its first line", l->func_of_source(1, 15), info->find_func("main"))
+    t_eq_int("no function of a line", l->func_of_source(1, 5), 0 - 1)
+
+    // The same questions to an IR listing
+    let r: DbgListing = dl_open(DbgListingKind.IR, false, true)
+    let rb: DbgListingBlock = dl_block(r, "clamp")
+    t_eq_int("IR of the prologue", r->line_of_rva(start), rb.first)
+    t_eq_int("IR of an address", r->line_of_rva(start + 0x19), rb.first + 5)
+    t_eq_int("IR line to address", r->code_at(rb.first + 5) - start, 0x15)
+    t_eq_int("IR label to address", r->code_at(rb.first + 10) - start, 0x34)
+    t_eq_int("IR number", r.irs->get(rb.first + 5), 3)
+    t_eq_int("source to IR line", r->line_of_source(1, 11), rb.first + 7)
+
+    // A function from outside the scope goes where its address belongs
+    let entry: int = info->find_func("_start")
+    let old: List<string> = l.lines
+    let count: int = old->len()
+    t_true("include", l->include(entry))
+    t_false("include it again", l->include(entry))
+    t_eq_int("the old lines are left alone", old->len(), count)
+    t_eq_str("in address order", dl_names(l), "_start, clamp, main, quoted")
+    let moved: DbgListingBlock = dl_block(l, "clamp")
+    t_eq_int("clamp has moved", moved.first, l.blocks->get(0).count)
+    t_eq_int("and is found", l->line_of_rva(start + 0x15), moved.first + 9)
+    t_eq_str("and is the same", dl_line(l, moved.first + 11), "+1f 4d 63 5b 04                     movsxd r11, dword ptr [r11 + 4]")
+    t_false("no IR to include", r->include(info->find_func("__prl_print_str")))
+    t_true("last", l->include(info->find_func("__prl_int_to_str")))
+    t_eq_str("at the end", dl_names(l), "_start, clamp, main, quoted, __prl_int_to_str")
+
+    // Scope and source are up to the caller
+    l->begin(dl_dir(l), dl_dir(l), false, true)
+    t_false("nothing but the library", l->advance())
+    t_eq_int("no lines", l.lines->len(), 0)
+    l->set_source(1, "one\n\ttwo  \n")
+    t_eq_str("line of the given text", l->source_text(1, 2), "two")
+    t_eq_str("line past the end", l->source_text(1, 9), "")
+    t_eq_str("comment without text", l->annotation(1, 9), "  ; listed.prl:9")
+}
+
+func test_listing_errors()
+{
+    let missing: string = dt_exe("no-such-program")
+    t_eq_str("no metadata", dbg_listing_load(missing, DbgListingKind.ASSEMBLY).error, "no debug info: " + missing + ".prldbg does not exist (build with prolangc build --debug)")
+    // `flow` is built for debugging only
+    let flow: string = dt_exe("flow")
+    t_eq_str("debug build has assembly", dbg_listing_load(flow, DbgListingKind.ASSEMBLY).error, "")
+    t_eq_str("debug build has no IR text", dbg_listing_load(flow, DbgListingKind.IR).error, "no IR: " + flow + ".prlir does not exist (build with prolangc build --listing)")
+    let info: DbgInfo = dbg_info_load(dt_exe("listed"))
+    let image: [uint8] = readFileBytes(dt_exe("listed"))
+    t_eq_str("cut file", dbg_listing_new(info, DbgListingKind.ASSEMBLY, image[0..2000], "").error, "the executable does not match its debug info")
+    t_eq_str("not an executable", dbg_listing_new(info, DbgListingKind.ASSEMBLY, image[0..10], "").error, "the executable does not match its debug info")
+    let ir: string = readFile(dbg_ir_path(dt_exe("listed")))
+    t_eq_str("other IR", dbg_listing_new(info, DbgListingKind.IR, image, ir + "func more ()\n\n").error, "the IR text does not match the debug info")
+    let l: DbgListing = dbg_listing_new(info, DbgListingKind.IR, image, "")
+    t_eq_str("no IR", l.error, "the IR text does not match the debug info")
+    t_false("nothing to list", l->advance())
+}
