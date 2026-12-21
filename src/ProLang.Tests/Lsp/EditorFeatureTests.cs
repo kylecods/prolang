@@ -180,6 +180,65 @@ namespace ProLang.Tests.Lsp
             Assert.Equal("func main() {\n\n    let x: int = 1\n}", formatted);
         }
 
+        [Fact]
+        public void Formatting_PreservesRawStringsBlockCommentsAndMultilineConstructs()
+        {
+            const string Input =
+                "extern func demo(\r\n"
+                + "a: int,\r\n"
+                + "b: int) : int\r\n"
+                + "func main()\r\n"
+                + "{\r\n"
+                + "/*\r\n"
+                + "  keep  comment\r\n"
+                + "*/\r\n"
+                + "let raw: string = \"\"\"\r\n"
+                + "  keep  raw\r\n"
+                + "\"\"\"\r\n"
+                + "items->push(Point {\r\n"
+                + "x: 1,\r\n"
+                + "y: 2\r\n"
+                + "})\r\n"
+                + "let ok: bool = a == 1\r\n"
+                + "&& b == 2\r\n"
+                + "if (ok) {\r\n"
+                + "return\r\n"
+                + "} else {\r\n"
+                + "return\r\n"
+                + "}\r\n"
+                + "}\r\n";
+
+            const string Expected =
+                "extern func demo(\r\n"
+                + "    a: int,\r\n"
+                + "    b: int) : int\r\n"
+                + "func main()\r\n"
+                + "{\r\n"
+                + "    /*\r\n"
+                + "  keep  comment\r\n"
+                + "*/\r\n"
+                + "    let raw: string = \"\"\"\r\n"
+                + "  keep  raw\r\n"
+                + "\"\"\"\r\n"
+                + "    items->push(Point {\r\n"
+                + "        x: 1,\r\n"
+                + "        y: 2\r\n"
+                + "    })\r\n"
+                + "    let ok: bool = a == 1\r\n"
+                + "        && b == 2\r\n"
+                + "    if (ok) {\r\n"
+                + "        return\r\n"
+                + "    } else {\r\n"
+                + "        return\r\n"
+                + "    }\r\n"
+                + "}\r\n";
+
+            string formatted = FormattingHandler.Reindent(SourceText.From(Input, "test.prl"), new FormattingOptions());
+
+            Assert.Equal(Expected, formatted);
+            Assert.Equal(Expected, FormattingHandler.Reindent(SourceText.From(formatted, "test.prl"), new FormattingOptions()));
+        }
+
         /// <summary>The replacement range ends at the end of the document, not past it.</summary>
         [Fact]
         public void Formatting_ReplacesExactlyTheDocument()

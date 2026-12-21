@@ -209,7 +209,7 @@ namespace ProLang.Tests.Compiler
                     "    18 ok   ide/diagnostics",
                     "    65 ok   ide/solution",
                     "    15 ok   ide/save",
-                    "    93 ok   ide/commands",
+                    "   101 ok   ide/commands",
                     "    92 ok   ide/explorer",
                     "    33 ok   ide/status",
                     "    24 ok   ide/welcome",
@@ -223,8 +223,9 @@ namespace ProLang.Tests.Compiler
                     "    75 ok   ide/listing",
                     "    28 ok   ide/listing-commands",
                     "    26 ok   ide/registers",
+                    "   138 ok   ide/nav",
                     "",
-                    "passed 670 of 670"),
+                    "passed 816 of 816"),
                 PackageBuildTests.Normalize(run.StandardOutput));
             Assert.Equal(0, run.ExitCode);
         }
@@ -255,10 +256,10 @@ namespace ProLang.Tests.Compiler
                     "    11 ok   lsp/index",
                     "    17 ok   lsp/nav",
                     "    10 ok   lsp/complete",
-                    "     4 ok   lsp/format",
+                    "     8 ok   lsp/format",
                     "    57 ok   lsp/hover",
                     "",
-                    "passed 113 of 113"),
+                    "passed 117 of 117"),
                 PackageBuildTests.Normalize(run.StandardOutput));
         }
 

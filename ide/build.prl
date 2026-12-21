@@ -42,6 +42,7 @@ import "debug/machine"
 import "listing_model.prl"
 import "listing.prl"
 import "debug.prl"
+import "nav.prl"
 
 class IdeDoc
 {
@@ -175,6 +176,9 @@ class IdeApp
     lister: IdeLister;
     editor_menu: int;               // context menus of the editor, and of listings in it
     listing_menu: int;
+    nav: IdeNavHistory;
+    btn_nav_back: GuiWidget;
+    btn_nav_forward: GuiWidget;
 }
 
 // Writes `text` (UTF-8 bytes) to `file_path`. Returns false when the file cannot be written
@@ -885,8 +889,157 @@ func ide_accept_completion(app: IdeApp, idx: int)
     app.form->invalidate()
 }
 
+// The active editor tab and caret as a navigation history location, or null when no document is open.
+func ide_current_nav_loc(app: IdeApp) : IdeNavLoc
+{
+    if (app.active_doc < 0 || app.active_doc >= app.docs->len())
+    {
+        return null
+    }
+    let doc: IdeDoc = app.docs->get(app.active_doc)
+    if (doc.editor == null)
+    {
+        return null
+    }
+    if (doc.listing != null)
+    {
+        return ide_nav_loc_listing(doc.listing.kind, doc.editor.caret.line, doc.editor.caret.col)
+    }
+    return ide_nav_loc_file(doc.path, doc.name, doc.editor.caret.line, doc.editor.caret.col)
+}
+
+// Index of the open tab matching `loc`, or -1.
+func ide_nav_find_open_tab(app: IdeApp, loc: IdeNavLoc) : int
+{
+    if (loc == null)
+    {
+        return 0 - 1
+    }
+    let i: int = 0
+    while (i < app.docs->len())
+    {
+        let d: IdeDoc = app.docs->get(i)
+        if (loc.listing_kind >= 0)
+        {
+            if (d.listing != null && d.listing.kind == loc.listing_kind)
+            {
+                return i
+            }
+        }
+        elif (loc.path.length() > 0)
+        {
+            if (d.listing == null && ide_paths_match(d.path, loc.path))
+            {
+                return i
+            }
+        }
+        else
+        {
+            if (d.listing == null && d.path.length() == 0 && d.name == loc.name)
+            {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// True when `loc` is open in a tab or exists on disk so Back/Forward can visit it.
+func ide_nav_can_visit(app: IdeApp, loc: IdeNavLoc) : bool
+{
+    if (loc == null)
+    {
+        return false
+    }
+    if (ide_nav_find_open_tab(app, loc) >= 0)
+    {
+        return true
+    }
+    if (loc.listing_kind < 0 && loc.path.length() > 0)
+    {
+        return os_fs_exists(loc.path) && !os_fs_is_dir(loc.path)
+    }
+    return false
+}
+
+// Moves Back (`dir` < 0) or Forward (`dir` > 0) through the navigation history, skipping any
+// entries whose tab was closed (unsaved/listing) or file was deleted from disk.
+func ide_nav_go(app: IdeApp, dir: int)
+{
+    if (app.nav == null)
+    {
+        return
+    }
+    let cur: IdeNavLoc = ide_current_nav_loc(app)
+    if (cur != null)
+    {
+        let existing: IdeNavLoc = app.nav->current()
+        if (existing != null && ide_nav_same_doc(existing, cur))
+        {
+            existing.line = cur.line
+            existing.col = cur.col
+        }
+    }
+
+    let target: IdeNavLoc = null
+    while (true)
+    {
+        let cand: IdeNavLoc = app.nav->peek(dir)
+        if (cand == null)
+        {
+            return
+        }
+        if (ide_nav_can_visit(app, cand))
+        {
+            target = app.nav->step(dir)
+            break
+        }
+        app.nav->remove_doc(cand)
+    }
+
+    let was_nav: bool = app.nav.navigating
+    app.nav.navigating = true
+    let tab: int = ide_nav_find_open_tab(app, target)
+    let opened: bool = false
+    if (tab >= 0)
+    {
+        if (app.active_doc != tab)
+        {
+            ide_switch_tab(app, tab)
+        }
+        opened = true
+    }
+    elif (target.path.length() > 0)
+    {
+        opened = ide_open_file(app, target.path)
+    }
+
+    if (opened && app.code_view.editor != null)
+    {
+        let ed: EditEditor = app.code_view.editor
+        let max_ln: int = ed.buf->line_count() - 1
+        let ln: int = target.line
+        if (ln < 0) { ln = 0 }
+        if (ln > max_ln) { ln = max_ln }
+        let line_len: int = ed.buf->line(ln).length()
+        let col: int = target.col
+        if (col < 0) { col = 0 }
+        if (col > line_len) { col = line_len }
+        ide_code_show_line(app, ln, col, false)
+        app.form->set_focus(app.code_view)
+        ide_refresh_info_bar(app)
+        let label: string = app.docs->get(app.active_doc).name
+        let prefix: string = "Forward: "
+        if (dir < 0) { prefix = "Back: " }
+        ide_set_status(app, IdeStatusKind.INFO, prefix + label + ":" + string(ln + 1))
+    }
+    app.nav.navigating = was_nav
+}
+
 func ide_switch_tab(app: IdeApp, index: int)
 {
+    let from_loc: IdeNavLoc = ide_current_nav_loc(app)
     ide_hide_popup(app)
     app.form->reset_hover()
     if (app.active_doc >= 0 && app.active_doc < app.docs->len())
@@ -937,6 +1090,10 @@ func ide_switch_tab(app: IdeApp, index: int)
     }
     else { ide_sync_lsp_active(app) }
     ide_dbg_tab_changed(app)
+    if (app.nav != null)
+    {
+        app.nav->record_jump(from_loc, ide_current_nav_loc(app))
+    }
     // While a program is debugged, the status bar keeps saying what it is doing
     let note: string = doc.name
     if (ide_is_debugging(app)) { note = "" }
@@ -1031,9 +1188,32 @@ func ide_close_tab(app: IdeApp, index: int)
     {
         return
     }
-    ide_doc_keep_marks(app, app.docs->get(index))
-    if (app.docs->get(index).listing != null) { ide_list_close(app.docs->get(index).listing) }
-    let closed_path: string = app.docs->get(index).path
+    let closing_doc: IdeDoc = app.docs->get(index)
+    if (index == app.active_doc && app.nav != null)
+    {
+        let cur: IdeNavLoc = ide_current_nav_loc(app)
+        let existing: IdeNavLoc = app.nav->current()
+        if (cur != null && existing != null && ide_nav_same_doc(existing, cur))
+        {
+            existing.line = cur.line
+            existing.col = cur.col
+        }
+    }
+    ide_doc_keep_marks(app, closing_doc)
+    if (closing_doc.listing != null)
+    {
+        if (app.nav != null)
+        {
+            app.nav->remove_doc(ide_nav_loc_listing(closing_doc.listing.kind, 0, 0))
+        }
+        ide_list_close(closing_doc.listing)
+    }
+    elif (closing_doc.path.length() == 0 && app.nav != null)
+    {
+        // Unsaved tabs cannot be reopened after closing; drop their history stops.
+        app.nav->remove_doc(ide_nav_loc_file("", closing_doc.name, 0, 0))
+    }
+    let closed_path: string = closing_doc.path
     if (closed_path.length() > 0 && app.ws != null)
     {
         app.ws->close_open_file(closed_path)
@@ -1473,6 +1653,13 @@ func ide_do_stop(app: IdeApp)
 
 func ide_jump_to_pos(app: IdeApp, file_path: string, line0: int, col0: int, kind: int, note: string)
 {
+    let from_loc: IdeNavLoc = ide_current_nav_loc(app)
+    let was_nav: bool = false
+    if (app.nav != null)
+    {
+        was_nav = app.nav.navigating
+        app.nav.navigating = true
+    }
     if (file_path.length() > 0 && !ide_paths_match(file_path, ide_active_lsp_path(app)))
     {
         ide_open_file(app, file_path)
@@ -1489,6 +1676,11 @@ func ide_jump_to_pos(app: IdeApp, file_path: string, line0: int, col0: int, kind
         ide_refresh_info_bar(app)
         app.form->invalidate()
         ide_set_status(app, kind, note)
+    }
+    if (app.nav != null)
+    {
+        app.nav.navigating = was_nav
+        app.nav->record_jump(from_loc, ide_current_nav_loc(app))
     }
 }
 
@@ -1663,11 +1855,16 @@ func ide_do_find_next(app: IdeApp)
     let found: EditPos = app.code_view.editor->find_next(needle, start_from, false)
     if (found.line >= 0)
     {
+        let from_loc: IdeNavLoc = ide_current_nav_loc(app)
         app.code_view.editor->move_to(found, false)
         app.code_view.editor->move_to(edit_pos(found.line, found.col + needle.length()), true)
         gui_code_scroll_caret_into_view(app.code_view, app.form->theme(), app.form.code_metrics_buf)
         app.form->set_focus(app.code_view)
         ide_refresh_info_bar(app)
+        if (app.nav != null)
+        {
+            app.nav->record_jump(from_loc, ide_current_nav_loc(app))
+        }
         app.form->invalidate()
         ide_set_status(app, IdeStatusKind.INFO, "Found '" + needle + "'")
     }
