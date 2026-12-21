@@ -10,6 +10,10 @@ namespace ProLang.Intermediate
 
         #region Properties
 
+        public ImmutableArray<AttributeMetadataRecord> AttributeMetadata { get; }
+
+        public ImmutableArray<AttributeSymbol> AttributeTypes { get; }
+
         public ImmutableArray<Diagnostic> Diagnostics { get; }
 
         public ImmutableArray<EnumSymbol> EnumTypes { get; }
@@ -80,7 +84,9 @@ namespace ProLang.Intermediate
             ImmutableDictionary<FunctionSymbol, BoundStatement>? structuredFunctions = null,
             ImmutableArray<VariableSymbol>? globalVariables = null,
             ImmutableArray<BoundStatement>? globalInitializers = null,
-            ImmutableArray<FunctionSymbol> externFunctions = default)
+            ImmutableArray<FunctionSymbol> externFunctions = default,
+            ImmutableArray<AttributeSymbol> attributeTypes = default,
+            ImmutableArray<AttributeMetadataRecord> attributeMetadata = default)
         {
             Previous = previous;
             Diagnostics = diagnostics;
@@ -94,6 +100,8 @@ namespace ProLang.Intermediate
                 ?? ImmutableDictionary<FunctionSymbol, BoundStatement>.Empty;
             GlobalVariables = globalVariables ?? ImmutableArray<VariableSymbol>.Empty;
             GlobalInitializers = globalInitializers ?? ImmutableArray<BoundStatement>.Empty;
+            AttributeTypes = attributeTypes.IsDefault ? ImmutableArray<AttributeSymbol>.Empty : attributeTypes;
+            AttributeMetadata = attributeMetadata.IsDefault ? ImmutableArray<AttributeMetadataRecord>.Empty : attributeMetadata;
         }
 
         #endregion

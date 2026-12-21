@@ -116,6 +116,25 @@ namespace ProLang.Lsp.Handlers
                             }).ToList(),
                         });
                         break;
+
+                    case AttributeDeclarationSyntax attribute:
+                        symbols.Add(new Protocol.DocumentSymbol
+                        {
+                            Name = attribute.Identifier.Text,
+                            Detail = "attribute",
+                            Kind = SymbolKinds.Struct,
+                            Range = LspConversions.ToRange(text, attribute.Span),
+                            SelectionRange = LspConversions.ToRange(text, attribute.Identifier.Span),
+                            Children = attribute.Parameters.Select(parameter => new Protocol.DocumentSymbol
+                            {
+                                Name = parameter.Identifier.Text,
+                                Detail = parameter.Type?.ToString(),
+                                Kind = SymbolKinds.Field,
+                                Range = LspConversions.ToRange(text, parameter.Span),
+                                SelectionRange = LspConversions.ToRange(text, parameter.Identifier.Span),
+                            }).ToList(),
+                        });
+                        break;
                 }
             }
 
@@ -198,6 +217,7 @@ namespace ProLang.Lsp.Handlers
                 FunctionDeclarationSyntax f => (f.Identifier.Text, SymbolKinds.Function, f.Identifier),
                 StructDeclarationSyntax s => (s.Identifier.Text, SymbolKinds.Struct, s.Identifier),
                 EnumDeclarationSyntax e => (e.Identifier.Text, SymbolKinds.Enum, e.Identifier),
+                AttributeDeclarationSyntax a => (a.Identifier.Text, SymbolKinds.Struct, a.Identifier),
                 _ => (null, 0, null!),
             };
 

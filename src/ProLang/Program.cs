@@ -17,9 +17,14 @@ namespace ProLang
             // Verbs are matched before the option set gets a look, because its "<>" handler collects
             // every bare argument as a source path — so `prolang lsp` would otherwise be a request to
             // compile a file called "lsp".
-            if (args.Length > 0 && args[0] == "lsp")
+            if (args.Length > 0 && string.Equals(args[0], "lsp", StringComparison.Ordinal))
             {
                 return Lsp.LanguageServerCommand.Run(args[1..]);
+            }
+
+            if (args.Length > 0 && string.Equals(args[0], "format", StringComparison.Ordinal))
+            {
+                return Cli.FormatCommand.Run(args[1..]);
             }
 
             string? outputPath = null;

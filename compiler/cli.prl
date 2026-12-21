@@ -7,6 +7,7 @@
  *                  [--disasm] [--run] [--emit-ir] [--debug] [--listing]
  *   prolangc build [<package-dir>|<manifest.json>] [the same options]
  *   prolangc deps [<package-dir>|<manifest.json>] [--std <dir>]
+ *   prolangc format <file-or-dir...> [--check] [--stdout] [--indent <N>] [--tabs]
  *   prolangc disasm <file.o|file.bin|HEX...> [--base <HEX>] [--validate]
  *   prolangc run <input.prl|file.o|file.bin> [--base <HEX>]
  *   prolangc version
@@ -18,7 +19,10 @@ import "fs"
 import "test"
 import "collections/list"
 import "collections/bytebuf"
+import "text/builder"
+import "text/utf8"
 import "path"
+import "format"
 import "pkg/graph"
 import "mips"
 import "x64"
@@ -30,6 +34,7 @@ import "pe_writer.prl"
 import "debug_writer.prl"
 import "coff_writer.prl"
 import "elf64_writer.prl"
+import "c_backend.prl"
 
 func cli_hex_val(ch: int) : int
 {
@@ -77,10 +82,11 @@ func cli_print_help()
     print("")
     print("Usage:")
     print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]")
-    print("                 [--format elf|pe|coff|obj|bin] [--abi win64|sysv] [--base <HEX>] [--disasm] [--run]")
+    print("                 [--format elf|pe|coff|obj|bin|c] [--abi win64|sysv] [--base <HEX>] [--disasm] [--run]")
     print("                 [--emit-ir] [--std <dir>] [--debug] [--listing]")
     print("  prolangc build [<package-dir>|<manifest.json>] [the same options]")
     print("  prolangc deps [<package-dir>|<manifest.json>] [--std <dir>]")
+    print("  prolangc format <file-or-dir...> [--check] [--stdout] [--indent <N>] [--tabs]")
     print("  prolangc disasm <file.exe|file.obj|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
     print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
     print("  prolangc version")
@@ -102,6 +108,10 @@ func cli_x64_format(format_explicit: bool, format_str: string, target_str: strin
     if (format_explicit)
     {
         return format_str
+    }
+    if (cli_ends_with(output_path, ".c"))
+    {
+        return "c"
     }
     if (target_str == "x86_64-linux" || target_str == "x86_64-elf" || cli_ends_with(output_path, ".o"))
     {
@@ -165,6 +175,7 @@ func cli_default_extension(is_x64: bool, x64_format: string, mips_format: string
 {
     if (is_x64)
     {
+        if (x64_format == "c") { return ".c" }
         if (x64_format == "coff" || x64_format == "obj") { return ".obj" }
         if (x64_format == "elf" || x64_format == "elf64") { return ".o" }
         if (x64_format == "bin") { return ".bin" }
@@ -176,6 +187,426 @@ func cli_default_extension(is_x64: bool, x64_format: string, mips_format: string
 
 @[extern(lib = "kernel32.dll", symbol = "CreateDirectoryA")]
 extern func cli_os_create_directory(path: *mut uint8, security: uint64) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "GetFileAttributesA")]
+extern func cli_os_get_file_attributes(path: *mut uint8) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "FindFirstFileA")]
+extern func cli_os_find_first_file(pattern: *mut uint8, find_data: *mut uint8) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "FindNextFileA")]
+extern func cli_os_find_next_file(handle: uint64, find_data: *mut uint8) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "FindClose")]
+extern func cli_os_find_close(handle: uint64) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "GetStdHandle")]
+extern func cli_os_get_std_handle(std_handle: uint32) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "WriteFile")]
+extern func cli_os_write_file(handle: uint64, buf: *mut uint8, len: uint32, written: *mut uint32, overlapped: uint64) : uint32
+
+func cli_to_cstr(text: string) : mut [uint8]
+{
+    let n: int = text.length()
+    let buf: mut [uint8] = slice_alloc<uint8>(n + 1)
+    let i: int = 0
+    while (i < n)
+    {
+        buf[i] = text.charCode(i)
+        i = i + 1
+    }
+    buf[n] = 0
+    return buf
+}
+
+func cli_is_dir(path: string) : bool
+{
+    if (path.length() == 0) { return false }
+    let cstr: mut [uint8] = cli_to_cstr(path)
+    let attr: uint32 = cli_os_get_file_attributes(&mut cstr[0])
+    if (attr == 0xFFFFFFFF) { return false }
+    return (attr & 0x10) != 0
+}
+
+func cli_path_exists(path: string) : bool
+{
+    if (path.length() == 0) { return false }
+    let cstr: mut [uint8] = cli_to_cstr(path)
+    return cli_os_get_file_attributes(&mut cstr[0]) != 0xFFFFFFFF
+}
+
+func cli_cmp_strings(a: string, b: string) : int
+{
+    let na: int = a.length()
+    let nb: int = b.length()
+    let n: int = na
+    if (nb < n) { n = nb }
+    let i: int = 0
+    while (i < n)
+    {
+        let ca: int = a.charCode(i)
+        let cb: int = b.charCode(i)
+        if (ca < cb) { return 0 - 1 }
+        if (ca > cb) { return 1 }
+        i = i + 1
+    }
+    if (na < nb) { return 0 - 1 }
+    if (na > nb) { return 1 }
+    return 0
+}
+
+func cli_format_skip_dir(name: string) : bool
+{
+    let lo: string = path_ascii_lower(name)
+    return lo == ".git" || lo == ".prolang" || lo == ".vs" || lo == "artifacts"
+        || lo == "bin" || lo == "node_modules" || lo == "obj" || lo == "out"
+}
+
+func cli_format_add_unique(files: List<string>, seen: List<string>, file_path: string)
+{
+    let key: string = path_ascii_lower(path_normalize(file_path))
+    if (!seen->contains(key))
+    {
+        seen->push(key)
+        files->push(file_path)
+    }
+}
+
+func cli_format_collect_dir(dir: string, files: List<string>, seen: List<string>)
+{
+    let pat: string = path_join(dir, "*")
+    let cpat: mut [uint8] = cli_to_cstr(pat)
+    let fdata: mut [uint8] = slice_alloc<uint8>(320)
+    let h: uint64 = cli_os_find_first_file(&mut cpat[0], &mut fdata[0])
+    let zero64: uint64 = 0
+    let invalid: uint64 = zero64 - 1
+    if (h == invalid)
+    {
+        return
+    }
+
+    let names: List<string> = List<string>->new()
+    let is_dirs: List<bool> = List<bool>->new()
+
+    while (true)
+    {
+        let b0: uint32 = fdata[0]
+        let b1: uint32 = fdata[1]
+        let b2: uint32 = fdata[2]
+        let b3: uint32 = fdata[3]
+        let attrs: uint32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        let sb: StringBuilder = StringBuilder->with_capacity(64)
+        let k: int = 44
+        while (k < 304)
+        {
+            if (fdata[k] == 0) { break }
+            let b: int = fdata[k]
+            sb->append_char(utf8_byte(b))
+            k = k + 1
+        }
+        let name: string = sb->to_string()
+        if (name != "." && name != "..")
+        {
+            names->push(name)
+            is_dirs->push((attrs & 0x10) != 0)
+        }
+        if (cli_os_find_next_file(h, &mut fdata[0]) == 0)
+        {
+            break
+        }
+    }
+    cli_os_find_close(h)
+
+    // Deterministic case-insensitive (then exact) insertion sort by name.
+    let i: int = 1
+    while (i < names->len())
+    {
+        let cur_name: string = names->get(i)
+        let cur_dir: bool = is_dirs->get(i)
+        let cur_lo: string = path_ascii_lower(cur_name)
+        let j: int = i - 1
+        while (j >= 0)
+        {
+            let prev_name: string = names->get(j)
+            let cmp: int = cli_cmp_strings(path_ascii_lower(prev_name), cur_lo)
+            if (cmp == 0) { cmp = cli_cmp_strings(prev_name, cur_name) }
+            if (cmp <= 0) { break }
+            names->set(j + 1, prev_name)
+            is_dirs->set(j + 1, is_dirs->get(j))
+            j = j - 1
+        }
+        names->set(j + 1, cur_name)
+        is_dirs->set(j + 1, cur_dir)
+        i = i + 1
+    }
+
+    let idx: int = 0
+    while (idx < names->len())
+    {
+        let name: string = names->get(idx)
+        let full: string = path_join(dir, name)
+        if (is_dirs->get(idx))
+        {
+            if (!cli_format_skip_dir(name))
+            {
+                cli_format_collect_dir(full, files, seen)
+            }
+        }
+        elif (path_has_extension(name, ".prl"))
+        {
+            cli_format_add_unique(files, seen, full)
+        }
+        idx = idx + 1
+    }
+}
+
+func cli_parse_positive_int(text: string) : int
+{
+    let n: int = text.length()
+    if (n == 0) { return 0 }
+    let acc: int = 0
+    let i: int = 0
+    while (i < n)
+    {
+        let ch: int = text.charCode(i)
+        if (ch < '0' || ch > '9') { return 0 }
+        acc = acc * 10 + (ch - '0')
+        if (acc > 1000) { return 0 }
+        i = i + 1
+    }
+    return acc
+}
+
+func cli_starts_with(text: string, prefix: string) : bool
+{
+    let pn: int = prefix.length()
+    if (text.length() < pn) { return false }
+    return text.substring(0, pn) == prefix
+}
+
+func cli_has_utf8_bom(raw: [uint8]) : bool
+{
+    if (raw.len < 3) { return false }
+    return raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF
+}
+
+func cli_bytes_to_raw_string(raw: [uint8], offset: int) : string
+{
+    let sb: StringBuilder = StringBuilder->with_capacity(raw.len - offset)
+    let i: int = offset
+    while (i < raw.len)
+    {
+        let b: int = raw[i]
+        sb->append_char(utf8_byte(b))
+        i = i + 1
+    }
+    return sb->to_string()
+}
+
+func cli_raw_string_to_bytes(text: string, with_bom: bool) : mut [uint8]
+{
+    let extra: int = 0
+    if (with_bom) { extra = 3 }
+    let n: int = text.length()
+    let out: mut [uint8] = slice_alloc<uint8>(n + extra)
+    if (with_bom)
+    {
+        out[0] = 0xEF
+        out[1] = 0xBB
+        out[2] = 0xBF
+    }
+    let i: int = 0
+    while (i < n)
+    {
+        out[extra + i] = text.charCode(i)
+        i = i + 1
+    }
+    return out
+}
+
+func cli_write_stdout_bytes(data: mut [uint8])
+{
+    if (data.len == 0)
+    {
+        return
+    }
+    let handle: uint64 = cli_os_get_std_handle(0xFFFFFFF5)
+    let written: mut [uint32] = slice_alloc<uint32>(1)
+    let total: int = 0
+    while (total < data.len)
+    {
+        written[0] = 0
+        let rem: uint32 = data.len - total
+        let ok: uint32 = cli_os_write_file(handle, &mut data[total], rem, &mut written[0], 0)
+        if (ok == 0 || written[0] == 0) { break }
+        let w: int = written[0]
+        total = total + w
+    }
+}
+
+func cli_print_format_help()
+{
+    print("Usage: prolangc format [options] <file-or-dir...>")
+    print("")
+    print("  Formats ProLang (.prl) source files in place using the lexer-driven formatter.")
+    print("  Directories are walked recursively for *.prl files.")
+    print("")
+    print("  --check              Report unformatted files without modifying them (exit 1 if any change).")
+    print("  --stdout             Print formatted output to stdout instead of writing in place.")
+    print("  --indent <N>         Spaces per indentation level (default: 4; also --indent=N).")
+    print("  --tabs               Indent with tabs instead of spaces.")
+    print("  -h, --help           Show this help message.")
+}
+
+func cli_cmd_format(args: [string])
+{
+    let check_only: bool = false
+    let write_stdout: bool = false
+    let use_tabs: bool = false
+    let indent_size: int = 4
+    let targets: List<string> = List<string>->new()
+
+    let i: int = 1
+    while (i < args.len)
+    {
+        let arg: string = args[i]
+        if (arg == "-h" || arg == "--help")
+        {
+            cli_print_format_help()
+            return
+        }
+        elif (arg == "--check")
+        {
+            check_only = true
+        }
+        elif (arg == "--stdout")
+        {
+            write_stdout = true
+        }
+        elif (arg == "--tabs")
+        {
+            use_tabs = true
+        }
+        elif (cli_starts_with(arg, "--indent="))
+        {
+            let v: string = arg.substring(9, arg.length())
+            let parsed: int = cli_parse_positive_int(v)
+            if (parsed < 1) { assert(false, "prolangc format: invalid indent size '" + v + "' (expected a positive integer)") }
+            indent_size = parsed
+        }
+        elif (cli_starts_with(arg, "--indent-size="))
+        {
+            let v: string = arg.substring(14, arg.length())
+            let parsed: int = cli_parse_positive_int(v)
+            if (parsed < 1) { assert(false, "prolangc format: invalid indent size '" + v + "' (expected a positive integer)") }
+            indent_size = parsed
+        }
+        elif (arg == "--indent" || arg == "--indent-size")
+        {
+            if (i + 1 >= args.len) { assert(false, "prolangc format: missing value for '" + arg + "'") }
+            i = i + 1
+            let parsed: int = cli_parse_positive_int(args[i])
+            if (parsed < 1) { assert(false, "prolangc format: invalid indent size '" + args[i] + "' (expected a positive integer)") }
+            indent_size = parsed
+        }
+        elif (cli_starts_with(arg, "-"))
+        {
+            assert(false, "prolangc format: unknown option '" + arg + "' (run 'prolangc format --help')")
+        }
+        else
+        {
+            targets->push(arg)
+        }
+        i = i + 1
+    }
+
+    if (targets->len() == 0)
+    {
+        assert(false, "prolangc format: need at least one file or directory path")
+    }
+
+    let files: List<string> = List<string>->new()
+    let seen: List<string> = List<string>->new()
+    let ti: int = 0
+    while (ti < targets->len())
+    {
+        let target: string = targets->get(ti)
+        if (!cli_path_exists(target))
+        {
+            assert(false, "prolangc format: path not found: " + target)
+        }
+        if (cli_is_dir(target))
+        {
+            cli_format_collect_dir(target, files, seen)
+        }
+        else
+        {
+            cli_format_add_unique(files, seen, target)
+        }
+        ti = ti + 1
+    }
+
+    let opts: FormatOptions = FormatOptions { indent_size: indent_size, use_tabs: use_tabs }
+
+    if (write_stdout)
+    {
+        if (files->len() != 1)
+        {
+            assert(false, "prolangc format: --stdout requires exactly one file (found " + string(files->len()) + ")")
+        }
+        let fp: string = files->get(0)
+        let raw: [uint8] = readFileBytes(fp)
+        let has_bom: bool = cli_has_utf8_bom(raw)
+        let offset: int = 0
+        if (has_bom) { offset = 3 }
+        let src: string = cli_bytes_to_raw_string(raw, offset)
+        let formatted: string = format_prolang_with_options(src, opts)
+        if (check_only)
+        {
+            if (formatted != src)
+            {
+                print("needs formatting: " + fp)
+                assert(false, "prolangc format: 1 file(s) need formatting")
+            }
+            return
+        }
+        cli_write_stdout_bytes(cli_raw_string_to_bytes(formatted, false))
+        return
+    }
+
+    let unformatted: int = 0
+    let fi: int = 0
+    while (fi < files->len())
+    {
+        let fp: string = files->get(fi)
+        let raw: [uint8] = readFileBytes(fp)
+        let has_bom: bool = cli_has_utf8_bom(raw)
+        let offset: int = 0
+        if (has_bom) { offset = 3 }
+        let src: string = cli_bytes_to_raw_string(raw, offset)
+        let formatted: string = format_prolang_with_options(src, opts)
+        if (formatted != src)
+        {
+            unformatted = unformatted + 1
+            if (check_only)
+            {
+                print("needs formatting: " + fp)
+            }
+            else
+            {
+                writeFileBytes(fp, cli_raw_string_to_bytes(formatted, has_bom))
+                print("formatted " + fp)
+            }
+        }
+        fi = fi + 1
+    }
+
+    if (check_only && unformatted > 0)
+    {
+        assert(false, "prolangc format: " + string(unformatted) + " file(s) need formatting")
+    }
+}
 
 // Creates the directory `dir`, and every directory above it that is missing. A directory that
 // is already there is left alone; one that cannot be created shows up when the file meant for it
@@ -480,6 +911,29 @@ func cli_cmd_build(args: [string])
     {
         // Resolve output format & ABI for x86_64
         let eff_fmt: string = cli_x64_format(format_explicit, format_str, target_str, output_path)
+
+        if (eff_fmt == "c")
+        {
+            let c_out: ScCOutput = sc_compile_to_c(prog)
+            if (c_out.errors->len() > 0)
+            {
+                let ci: int = 0
+                while (ci < c_out.errors->len())
+                {
+                    print("codegen error: " + c_out.errors->get(ci))
+                    ci = ci + 1
+                }
+                assert(false, "prolangc build: C99 codegen failed with " + string(c_out.errors->len()) + " error(s)")
+            }
+            if (output_path != "")
+            {
+                if (is_package) { cli_make_dirs(path_dir_of(path_normalize(output_path))) }
+                writeFileBytes(output_path, c_out.source->as_slice())
+                print("wrote " + string(c_out.source->len()) + " bytes (portable C99) -> " + output_path)
+            }
+            print("compiled " + built_name + ": " + string(c_out.func_count) + " C99 functions, " + string(c_out.string_count) + " strings, " + string(c_out.extern_count) + " externs")
+            return
+        }
 
         let is_coff: bool = (eff_fmt == "coff" || eff_fmt == "obj")
         let is_elf64: bool = (eff_fmt == "elf" || eff_fmt == "elf64")
@@ -941,6 +1395,11 @@ func main(args: [string])
     if (cmd == "deps")
     {
         cli_cmd_deps(args)
+        return
+    }
+    if (cmd == "format")
+    {
+        cli_cmd_format(args)
         return
     }
     if (cmd == "disasm")

@@ -10,7 +10,7 @@ namespace ProLang.Symbols
         /// <summary>
         /// Bound <c>@[...]</c> attributes attached to this symbol.
         /// </summary>
-        public ImmutableArray<AttributeData> Attributes { get; init; } = ImmutableArray<AttributeData>.Empty;
+        public ImmutableArray<AttributeData> Attributes { get; internal set; } = ImmutableArray<AttributeData>.Empty;
 
         /// <summary>
         /// What this symbol is for, in prose, as Markdown. Null when nothing documents it.

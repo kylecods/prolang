@@ -53,6 +53,25 @@ namespace ProLang.Intermediate
                 ["extern"] = new KnownAttributeSpec(ProLangAttributeTargets.Function, Repeatable: false, ConflictsWith: "psp_import"),
                 ["psp_import"] = new KnownAttributeSpec(ProLangAttributeTargets.Function, Repeatable: false, ConflictsWith: "extern"),
                 ["offset"] = new KnownAttributeSpec(ProLangAttributeTargets.Field, Repeatable: false, ConflictsWith: null),
+                ["attribute_usage"] = new KnownAttributeSpec(ProLangAttributeTargets.Attribute, Repeatable: false, ConflictsWith: null),
+            }.ToFrozenDictionary(StringComparer.Ordinal);
+
+        private static readonly FrozenDictionary<string, ProLangAttributeTargets> TargetNameMap =
+            new Dictionary<string, ProLangAttributeTargets>(StringComparer.Ordinal)
+            {
+                ["all"] = ProLangAttributeTargets.All,
+                ["attribute"] = ProLangAttributeTargets.Attribute,
+                ["class"] = ProLangAttributeTargets.Class,
+                ["enum"] = ProLangAttributeTargets.Enum,
+                ["enum_member"] = ProLangAttributeTargets.EnumMember,
+                ["field"] = ProLangAttributeTargets.Field,
+                ["func"] = ProLangAttributeTargets.Function,
+                ["function"] = ProLangAttributeTargets.Function,
+                ["global"] = ProLangAttributeTargets.Global,
+                ["imp"] = ProLangAttributeTargets.Imp,
+                ["param"] = ProLangAttributeTargets.Parameter,
+                ["parameter"] = ProLangAttributeTargets.Parameter,
+                ["struct"] = ProLangAttributeTargets.Struct,
             }.ToFrozenDictionary(StringComparer.Ordinal);
 
         #endregion
@@ -61,17 +80,21 @@ namespace ProLang.Intermediate
 
         /// <summary>
         /// Binds all attributes in <paramref name="lists"/> for <paramref name="target"/>, reporting diagnostics on
-        /// invalid targets, non-constant arguments, duplicates, or malformed known attribute arguments.
+        /// invalid targets, non-constant arguments, duplicates, or malformed known/custom attribute arguments.
         /// </summary>
         /// <param name="lists">The parsed <c>@[...]</c> attribute lists.</param>
         /// <param name="target">The declaration/member kind being annotated.</param>
         /// <param name="evaluateConstant">Evaluates an argument expression to a constant value and type.</param>
         /// <param name="diagnostics">Diagnostic bag receiving any binding or validation errors.</param>
+        /// <param name="lookupCustomAttribute">Optional resolver for user-declared <see cref="AttributeSymbol"/> schemas.</param>
+        /// <param name="recorder">Optional recorder capturing attribute name references for LSP navigation.</param>
         internal static ImmutableArray<AttributeData> Bind(
             ImmutableArray<AttributeListSyntax> lists,
             ProLangAttributeTargets target,
             Func<ExpressionSyntax, (object? Value, TypeSymbol Type)> evaluateConstant,
-            DiagnosticBag diagnostics)
+            DiagnosticBag diagnostics,
+            Func<string, AttributeSymbol?>? lookupCustomAttribute = null,
+            BindingRecorder? recorder = null)
         {
             ArgumentNullException.ThrowIfNull(evaluateConstant);
             ArgumentNullException.ThrowIfNull(diagnostics);
@@ -83,6 +106,7 @@ namespace ProLang.Intermediate
 
             ImmutableArray<AttributeData>.Builder result = ImmutableArray.CreateBuilder<AttributeData>();
             HashSet<string> seenKnown = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> seenCustom = new HashSet<string>(StringComparer.Ordinal);
 
             foreach (AttributeListSyntax list in lists)
             {
@@ -106,12 +130,69 @@ namespace ProLang.Intermediate
                     {
                         ValidateKnownAttribute(data, spec, target, seenKnown, !hadArgumentErrors, diagnostics);
                     }
+                    else if (lookupCustomAttribute is not null && lookupCustomAttribute(attrName) is AttributeSymbol customAttr)
+                    {
+                        recorder?.RecordSymbol(attributeSyntax.Name.Location, customAttr, OccurrenceKind.Reference);
+                        data = ValidateCustomAttribute(data, customAttr, target, seenCustom, !hadArgumentErrors, diagnostics);
+                    }
 
                     result.Add(data);
                 }
             }
 
             return result.ToImmutable();
+        }
+
+        /// <summary>
+        /// Returns <see langword="true"/> when <paramref name="name"/> is a built-in compiler attribute name.
+        /// </summary>
+        /// <param name="name">The attribute name to test.</param>
+        internal static bool IsKnownCompilerAttribute(string name)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+
+            return KnownAttributes.ContainsKey(name);
+        }
+
+        /// <summary>
+        /// Parses a pipe- or comma-separated target specification string (such as <c>"func|struct"</c>)
+        /// into a <see cref="ProLangAttributeTargets"/> bitmask.
+        /// </summary>
+        /// <param name="targetsText">The raw target specification string.</param>
+        /// <param name="parsedTargets">The parsed bitmask on success.</param>
+        /// <param name="invalidPart">The unrecognized target token on failure.</param>
+        internal static bool TryParseTargets(
+            string targetsText,
+            out ProLangAttributeTargets parsedTargets,
+            out string? invalidPart)
+        {
+            parsedTargets = ProLangAttributeTargets.None;
+            invalidPart = null;
+
+            if (string.IsNullOrWhiteSpace(targetsText))
+            {
+                return false;
+            }
+
+            string[] parts = targetsText.Split(['|', ','], StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0)
+            {
+                return false;
+            }
+
+            foreach (string rawPart in parts)
+            {
+                string part = rawPart.Trim();
+                if (part.Length == 0 || !TargetNameMap.TryGetValue(part, out ProLangAttributeTargets flag))
+                {
+                    invalidPart = part;
+                    return false;
+                }
+
+                parsedTargets |= flag;
+            }
+
+            return parsedTargets != ProLangAttributeTargets.None;
         }
 
         #endregion
@@ -184,8 +265,260 @@ namespace ProLang.Intermediate
             ProLangAttributeTargets.Global => "a global variable",
             ProLangAttributeTargets.Imp => "an imp block",
             ProLangAttributeTargets.Parameter => "a parameter",
+            ProLangAttributeTargets.Attribute => "an attribute declaration",
             _ => "this declaration",
         };
+
+        private static bool IsConstantCompatible(TypeSymbol expectedType, TypeSymbol actualType, object value, out object convertedValue)
+        {
+            convertedValue = value;
+
+            if (expectedType == actualType)
+            {
+                return true;
+            }
+
+            if (expectedType is EnumSymbol && actualType == TypeSymbol.Int && value is int)
+            {
+                return true;
+            }
+
+            if (expectedType == TypeSymbol.UInt32 && value is int i32 && i32 >= 0)
+            {
+                convertedValue = (uint)i32;
+                return true;
+            }
+
+            if (expectedType == TypeSymbol.Int64 && value is int i64)
+            {
+                convertedValue = (long)i64;
+                return true;
+            }
+
+            if (expectedType == TypeSymbol.UInt64 && value is int u64 && u64 >= 0)
+            {
+                convertedValue = (ulong)u64;
+                return true;
+            }
+
+            if (expectedType == TypeSymbol.Float32 && value is double d32)
+            {
+                convertedValue = (float)d32;
+                return true;
+            }
+
+            if (expectedType == TypeSymbol.Float64 && value is float f64)
+            {
+                convertedValue = (double)f64;
+                return true;
+            }
+
+            if (expectedType == TypeSymbol.Int && value is char ch)
+            {
+                convertedValue = (int)ch;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static void ValidateAttributeUsage(AttributeData attr, DiagnosticBag diagnostics)
+        {
+            if (attr.Arguments.Length == 0)
+            {
+                return;
+            }
+
+            bool sawTargets = false;
+            bool sawRepeatable = false;
+
+            for (int i = 0; i < attr.Arguments.Length; i++)
+            {
+                AttributeArgumentData arg = attr.Arguments[i];
+                if (!arg.IsNamed)
+                {
+                    if (i == 0)
+                    {
+                        sawTargets = true;
+                        string? bad = null;
+                        if (arg.Value is not string targetsText || !TryParseTargets(targetsText, out _, out bad))
+                        {
+                            string detail = bad is not null
+                                ? $"unknown target '{bad}' in 'targets'; valid targets are func, struct, class, field, enum, enum_member, global, imp, param, attribute, or all."
+                                : "'targets' must be a non-empty string such as \"func|struct\".";
+                            diagnostics.ReportAttributeInvalidArgument(arg.Location, attr.Name, detail);
+                        }
+                    }
+                    else if (i == 1)
+                    {
+                        sawRepeatable = true;
+                        if (arg.Value is not bool)
+                        {
+                            diagnostics.ReportAttributeInvalidArgument(arg.Location, attr.Name, "'repeatable' must be a bool literal (true or false).");
+                        }
+                    }
+                    else
+                    {
+                        diagnostics.ReportAttributeInvalidArgument(arg.Location, attr.Name, "expected at most 2 arguments (targets, repeatable).");
+                    }
+
+                    continue;
+                }
+
+                switch (arg.Name)
+                {
+                    case "targets":
+                        if (sawTargets)
+                        {
+                            diagnostics.ReportAttributeDuplicateNamedArgument(arg.Location, attr.Name, "targets");
+                            continue;
+                        }
+
+                        sawTargets = true;
+                        string? bad = null;
+                        if (arg.Value is not string targetsText || !TryParseTargets(targetsText, out _, out bad))
+                        {
+                            string detail = bad is not null
+                                ? $"unknown target '{bad}' in 'targets'; valid targets are func, struct, class, field, enum, enum_member, global, imp, param, attribute, or all."
+                                : "'targets' must be a non-empty string such as \"func|struct\".";
+                            diagnostics.ReportAttributeInvalidArgument(arg.Location, attr.Name, detail);
+                        }
+                        break;
+
+                    case "repeatable":
+                        if (sawRepeatable)
+                        {
+                            diagnostics.ReportAttributeDuplicateNamedArgument(arg.Location, attr.Name, "repeatable");
+                            continue;
+                        }
+
+                        sawRepeatable = true;
+                        if (arg.Value is not bool)
+                        {
+                            diagnostics.ReportAttributeInvalidArgument(arg.Location, attr.Name, "'repeatable' must be a bool literal (true or false).");
+                        }
+                        break;
+
+                    default:
+                        diagnostics.ReportAttributeInvalidArgument(arg.Location, attr.Name, $"unknown named argument '{arg.Name}'; allowed arguments are 'targets' and 'repeatable'.");
+                        break;
+                }
+            }
+        }
+
+        private static AttributeData ValidateCustomAttribute(
+            AttributeData attr,
+            AttributeSymbol definition,
+            ProLangAttributeTargets target,
+            HashSet<string> seenCustom,
+            bool validateArguments,
+            DiagnosticBag diagnostics)
+        {
+            if ((definition.ValidTargets & target) == 0)
+            {
+                diagnostics.ReportAttributeInvalidTarget(attr.Location, attr.Name, DescribeTarget(target));
+            }
+
+            if (!definition.Repeatable && !seenCustom.Add(attr.Name))
+            {
+                diagnostics.ReportAttributeDuplicate(attr.Location, attr.Name);
+            }
+
+            if (!validateArguments)
+            {
+                return attr;
+            }
+
+            int paramCount = definition.Parameters.Length;
+            AttributeArgumentData?[] boundByParam = new AttributeArgumentData?[paramCount];
+            bool[] suppliedByParam = new bool[paramCount];
+            int positionalIndex = 0;
+
+            foreach (AttributeArgumentData arg in attr.Arguments)
+            {
+                int targetIndex = -1;
+                if (!arg.IsNamed)
+                {
+                    if (positionalIndex >= paramCount)
+                    {
+                        diagnostics.ReportAttributeInvalidArgument(
+                            arg.Location,
+                            attr.Name,
+                            $"expected at most {paramCount} argument(s), got {attr.Arguments.Length}.");
+                        continue;
+                    }
+
+                    targetIndex = positionalIndex;
+                    positionalIndex++;
+                }
+                else
+                {
+                    for (int i = 0; i < paramCount; i++)
+                    {
+                        if (string.Equals(definition.Parameters[i].Name, arg.Name, StringComparison.Ordinal))
+                        {
+                            targetIndex = i;
+                            break;
+                        }
+                    }
+
+                    if (targetIndex < 0)
+                    {
+                        diagnostics.ReportAttributeInvalidArgument(
+                            arg.Location,
+                            attr.Name,
+                            $"unknown named argument '{arg.Name}'.");
+                        continue;
+                    }
+
+                    if (suppliedByParam[targetIndex])
+                    {
+                        diagnostics.ReportAttributeDuplicateNamedArgument(arg.Location, attr.Name, arg.Name!);
+                        continue;
+                    }
+                }
+
+                suppliedByParam[targetIndex] = true;
+                ParameterSymbol param = definition.Parameters[targetIndex];
+                if (!IsConstantCompatible(param.Type, arg.Type, arg.Value, out object converted))
+                {
+                    diagnostics.ReportAttributeInvalidArgument(
+                        arg.Location,
+                        attr.Name,
+                        $"parameter '{param.Name}' expects '{param.Type}', got '{arg.Type}'.");
+                    continue;
+                }
+
+                boundByParam[targetIndex] = new AttributeArgumentData(param.Name, converted, param.Type, arg.Location);
+            }
+
+            ImmutableArray<AttributeArgumentData>.Builder normalized = ImmutableArray.CreateBuilder<AttributeArgumentData>(paramCount);
+            for (int i = 0; i < paramCount; i++)
+            {
+                ParameterSymbol param = definition.Parameters[i];
+                if (boundByParam[i] is AttributeArgumentData supplied)
+                {
+                    normalized.Add(supplied);
+                }
+                else if (suppliedByParam[i])
+                {
+                    continue;
+                }
+                else if (param.DefaultValue is not null)
+                {
+                    normalized.Add(new AttributeArgumentData(param.Name, param.DefaultValue, param.Type, attr.Location));
+                }
+                else
+                {
+                    diagnostics.ReportAttributeInvalidArgument(
+                        attr.Location,
+                        attr.Name,
+                        $"missing required argument '{param.Name}'.");
+                }
+            }
+
+            return new AttributeData(attr.Name, normalized.ToImmutable(), attr.Location);
+        }
 
         private static void ValidateAlign(AttributeData attr, DiagnosticBag diagnostics)
         {
@@ -404,6 +737,10 @@ namespace ProLang.Intermediate
 
                 case "offset":
                     ValidateOffset(attr, diagnostics);
+                    break;
+
+                case "attribute_usage":
+                    ValidateAttributeUsage(attr, diagnostics);
                     break;
             }
         }

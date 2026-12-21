@@ -11,11 +11,17 @@ namespace ProLang.Intermediate
 
         #region Properties
 
+        public ImmutableArray<AttributeMetadataRecord> AttributeMetadata { get; }
+
+        public ImmutableArray<AttributeSymbol> AttributeTypes { get; }
+
         public ImmutableArray<Diagnostic> Diagnostics { get; }
 
         public ImmutableArray<EnumSymbol> EnumTypes { get; }
 
         public ImmutableArray<FunctionSymbol> Functions { get; }
+
+        internal ImmutableArray<FunctionSymbol> GeneratedAttributeHelpers { get; }
 
         /// <summary>
         /// One statement per <c>global</c>, assigning its initializer, in declaration order.
@@ -61,7 +67,10 @@ namespace ProLang.Intermediate
                 ImmutableHashSet<string>? importedModules = null,
                 ImmutableArray<EnumSymbol> enumTypes = default,
                 ImmutableArray<VariableSymbol>? globalVariables = null,
-                ImmutableArray<BoundStatement>? globalInitializers = null)
+                ImmutableArray<BoundStatement>? globalInitializers = null,
+                ImmutableArray<AttributeSymbol> attributeTypes = default,
+                ImmutableArray<AttributeMetadataRecord> attributeMetadata = default,
+                ImmutableArray<FunctionSymbol> generatedAttributeHelpers = default)
         {
             Previous = previous;
             Diagnostics = diagnostics;
@@ -75,6 +84,9 @@ namespace ProLang.Intermediate
             EnumTypes = enumTypes.IsDefault ? ImmutableArray<EnumSymbol>.Empty : enumTypes;
             GlobalVariables = globalVariables ?? ImmutableArray<VariableSymbol>.Empty;
             GlobalInitializers = globalInitializers ?? ImmutableArray<BoundStatement>.Empty;
+            AttributeTypes = attributeTypes.IsDefault ? ImmutableArray<AttributeSymbol>.Empty : attributeTypes;
+            AttributeMetadata = attributeMetadata.IsDefault ? ImmutableArray<AttributeMetadataRecord>.Empty : attributeMetadata;
+            GeneratedAttributeHelpers = generatedAttributeHelpers.IsDefault ? ImmutableArray<FunctionSymbol>.Empty : generatedAttributeHelpers;
         }
 
         #endregion

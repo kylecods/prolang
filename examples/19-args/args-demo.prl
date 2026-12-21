@@ -1,100 +1,131 @@
 /*
- * The command-line argument parser at work
+ * Example 19: Native Command-Line Argument Parsing (`main(args: [string])`)
  *
- * A small but complete CLI: `copy`, with options, two sub-commands, and a plain mode that
- * takes positional paths. Run with no arguments it prints its help screen — the convention
- * for multi-command tools, and what the test corpus executes and snapshots.
+ * Demonstrates parsing flags, integer options, repeatable options, positional paths,
+ * and subcommands directly from native `args: [string]`.
  *
- *   dotnet run --project src/ProLang/ProLang.csproj -- examples/19-args/args-demo.prl -o copy.dll
- *   dotnet copy.dll                                   (help screen)
- *   dotnet copy.dll src.txt backup.txt --jobs 4
- *   dotnet copy.dll add --include "*.log" --include "*.tmp" --dry-run
- *   dotnet copy.dll rm --force old.txt                (options after the command belong to it)
- *
- * Three things worth noticing:
- *   - main() passes its `args` straight into arg_parse — the compiler already strips argv[0].
- *   - help beats errors: check arg_help_requested before arg_ok, or `--help` after a typo
- *     would print an error instead of the screen the user asked for.
- *   - in sub-command mode, arg_command_args hands the tokens after the command to a second
- *     parser untouched, so each command owns its own options and its own --help.
+ * Build & run with native prolangc:
+ *   prolangc build examples/19-args/args-demo.prl --target x86_64 -o copy_cli.exe
+ *   .\copy_cli.exe
+ *   .\copy_cli.exe src.txt dst.txt --jobs 4 --force
+ *   .\copy_cli.exe add --include "*.prl" --include "*.json" --dry-run
  */
 
 import "io"
-import "args"
+import "collections/list"
 
-func main(args: array<string>)
+func cli_parse_int(text: string, fallback: int) : int
 {
-    let spec: ArgSpec = arg_new("copy", "copy and stage files")
-    spec = arg_flag(spec, "verbose", short: "v", help: "explain what is being done")
-    spec = arg_flag(spec, "force", short: "f", help: "overwrite existing files")
-    spec = arg_count(spec, "quiet", short: "q", help: "suppress output")
-    spec = arg_int_range(spec, "jobs", 1, 16, short: "j", default: 1, help: "parallel jobs")
-    spec = arg_option(spec, "output", short: "o", placeholder: "FILE", default: "out.txt", help: "where to write")
-    spec = arg_commands(spec, command_required: false)
-    spec = arg_command(spec, "add", "stage files for copying")
-    spec = arg_command(spec, "rm", "remove staged files")
-
-    let parsed: ArgParsed = arg_parse(spec, args)
-
-    if (arg_help_requested(parsed))
+    if (text.length() == 0) { return fallback }
+    let acc: int = 0
+    for (let i = 0 to text.length() - 1)
     {
-        arg_print_help(spec)
-        return
+        let ch: int = text.charCode(i)
+        if (ch < '0' || ch > '9') { return fallback }
+        acc = acc * 10 + (ch - '0')
     }
-    if (!arg_ok(parsed))
-    {
-        arg_print_errors(parsed)
-        return
-    }
+    return acc
+}
 
-    // ── sub-command dispatch ──
-    let command: string = arg_command_name(parsed)
+func print_help()
+{
+    print("copy - stage and copy files (native ProLang CLI)")
+    print("")
+    print("Usage:")
+    print("  copy [options] <src> <dst>")
+    print("  copy add [--dry-run] [--include <PATTERN>...]")
+    print("  copy rm [--force] <file...>")
+    print("")
+    print("Options:")
+    print("  -v, --verbose       explain what is being done")
+    print("  -f, --force         overwrite existing files")
+    print("  -j, --jobs <N>      parallel jobs (1..16, default 1)")
+    print("  -o, --output <FILE> override destination path")
+    print("  -h, --help          show this help")
+}
 
-    if (command == "add")
+func run_add(args: [string])
+{
+    let dry_run: bool = false
+    let includes: List<string> = List<string>->new()
+    let i: int = 1
+    while (i < args.len)
     {
-        let add_spec: ArgSpec = arg_new("copy add", "stage files for copying")
-        add_spec = arg_flag(add_spec, "dry-run", help: "list what would be staged")
-        add_spec = arg_option(add_spec, "include", placeholder: "PATTERN", multiple: true, help: "globs to stage")
-        let add_parsed: ArgParsed = arg_parse(add_spec, arg_command_args(parsed))
-        if (arg_help_requested(add_parsed))
+        let a: string = args[i]
+        if (a == "--dry-run") { dry_run = true }
+        elif (a == "--include" && i + 1 < args.len)
         {
-            arg_print_help(add_spec)
+            i += 1
+            includes->push(args[i])
+        }
+        i += 1
+    }
+    print("staging " + string(includes->len()) + " glob(s), dry_run=" + string(dry_run))
+}
+
+func main(args: [string])
+{
+    if (args.len == 0)
+    {
+        print_help()
+        return
+    }
+
+    if (args[0] == "add")
+    {
+        run_add(args)
+        return
+    }
+    if (args[0] == "rm")
+    {
+        print("removing staged files (" + string(args.len - 1) + " arg(s))")
+        return
+    }
+
+    let verbose: bool = false
+    let force: bool = false
+    let jobs: int = 1
+    let output: string = ""
+    let pos: List<string> = List<string>->new()
+
+    let i: int = 0
+    while (i < args.len)
+    {
+        let a: string = args[i]
+        if (a == "-h" || a == "--help")
+        {
+            print_help()
             return
         }
-        if (!arg_ok(add_parsed))
+        elif (a == "-v" || a == "--verbose") { verbose = true }
+        elif (a == "-f" || a == "--force") { force = true }
+        elif ((a == "-j" || a == "--jobs") && i + 1 < args.len)
         {
-            arg_print_errors(add_parsed)
-            return
+            i += 1
+            jobs = cli_parse_int(args[i], 1)
+            if (jobs < 1) { jobs = 1 }
+            if (jobs > 16) { jobs = 16 }
         }
-        let includes: array<string> = arg_values(add_parsed, "include")
-        print("staging " + includes.length() + " glob(s), dry run: " + arg_get_flag(add_parsed, "dry-run"))
-        return
+        elif ((a == "-o" || a == "--output") && i + 1 < args.len)
+        {
+            i += 1
+            output = args[i]
+        }
+        else
+        {
+            pos->push(a)
+        }
+        i += 1
     }
 
-    if (command == "rm")
+    if (pos->len() < 2)
     {
-        print("removing staged files")
+        print("copy: expected <src> and <dst> (run with --help)")
         return
     }
 
-    // ── no command: the plain copy path ──
-    if (arg_positional_count(parsed) == 0)
-    {
-        // git's behavior: a bare invocation is a request for help.
-        arg_print_help(spec)
-        return
-    }
-
-    let src: string = arg_positional(parsed, 0)
-    let dst: string = arg_positional(parsed, 1)
-    if (dst.length() == 0)
-    {
-        print("copy: error: expected a destination path after '" + src + "'")
-        print("Try 'copy --help' for more information.")
-        return
-    }
-
-    print("copying " + src + " to " + arg_get_str(parsed, "output", dst)
-        + " with " + arg_get_int(parsed, "jobs") + " job(s)"
-        + ", force: " + arg_get_flag(parsed, "force"))
+    let dst: string = pos->get(1)
+    if (output.length() > 0) { dst = output }
+    print("copying " + pos->get(0) + " -> " + dst
+        + " (jobs=" + string(jobs) + ", force=" + string(force) + ", verbose=" + string(verbose) + ")")
 }

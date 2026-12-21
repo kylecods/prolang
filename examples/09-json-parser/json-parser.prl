@@ -1,489 +1,115 @@
-import "dynarray"
+/*
+ * Example 09: Strict RFC 8259 JSON Parsing & Tree Inspection (`std/json`)
+ *
+ * Uses the native standard library arena-based JSON parser (`JsonDoc`, `json_parse`).
+ * Every node is addressed by an integer ID — zero `any`, zero reflection.
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/09-json-parser/json-parser.prl --target x86_64 -o json_parser.exe
+ *   .\json_parser.exe
+ */
 
-// ============================================
-// STRUCTURES & HELPERS
-// ============================================
+import "io"
+import "json"
 
-struct ParseResult
+func json_print_indent(depth: int) : string
 {
-    value: any,
-    nextPos: int
-}
-
-func parseResult(val: any, pos: int) : ParseResult
-{
-    let result = ParseResult { value: val, nextPos: pos }
-    return result
-}
-
-// ============================================
-// UTILITY FUNCTIONS
-// ============================================
-
-func isWhitespace(ch: char) : bool
-{
-    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
-}
-
-func isDigit(ch: char) : bool
-{
-    return ch >= '0' && ch <= '9'
-}
-
-func digitToInt(ch: char) : int
-{
-    return ch - '0'
-}
-
-func skipWhitespace(json: string, pos: int) : int
-{
-    while (pos < json.length())
+    let out: string = ""
+    let i: int = 0
+    while (i < depth)
     {
-        let ch = json.charAt(pos)
-        if (!isWhitespace(ch))
+        out = out + "  "
+        i += 1
+    }
+    return out
+}
+
+func json_dump_node(doc: JsonDoc, node: int, depth: int)
+{
+    let pad: string = json_print_indent(depth)
+    let k: int = doc->kind(node)
+    if (k == JsonKind.JSON_OBJECT)
+    {
+        print(pad + "{ (" + string(doc->count(node)) + " keys)")
+        let child: int = doc->first(node)
+        while (child >= 0)
         {
-            break
+            print(pad + "  \"" + doc->key(child) + "\":")
+            json_dump_node(doc, child, depth + 2)
+            child = doc->next(child)
         }
-        pos = pos + 1
+        print(pad + "}")
     }
-    return pos
-}
-
-func findQuoteEnd(json: string, startPos: int) : int
-{
-    let pos = startPos + 1
-
-    while (pos < json.length())
+    elif (k == JsonKind.JSON_ARRAY)
     {
-        let ch = json.charAt(pos)
-        if (ch == '"')
+        print(pad + "[ (" + string(doc->count(node)) + " items)")
+        let child: int = doc->first(node)
+        while (child >= 0)
         {
-            return pos
+            json_dump_node(doc, child, depth + 1)
+            child = doc->next(child)
         }
-        pos = pos + 1
+        print(pad + "]")
     }
-    return -1
-}
-
-// ============================================
-// STRING PARSING
-// ============================================
-
-func parseString(json: string, pos: int) : ParseResult
-{
-    if (pos >= json.length() || json.charAt(pos) != '"')
+    elif (k == JsonKind.JSON_STRING)
     {
-        return parseResult("", pos)
+        print(pad + "\"" + doc->text(node) + "\"")
     }
-
-    let endPos = findQuoteEnd(json, pos)
-    if (endPos == -1)
+    elif (k == JsonKind.JSON_NUMBER)
     {
-        return parseResult("", pos)
-    }
-
-    let str = json.substring(pos + 1, endPos)
-    return parseResult(str, endPos + 1)
-}
-
-// ============================================
-// NUMBER PARSING
-// ============================================
-
-func parseNumber(json: string, pos: int) : ParseResult
-{
-    let startPos = pos
-    let isNegative = false
-
-    if (pos < json.length() && json.charAt(pos) == '-')
-    {
-        isNegative = true
-        pos = pos + 1
-    }
-
-    let numStart = pos
-    let numEnd = pos
-
-    while (pos < json.length())
-    {
-        let ch = json.charAt(pos)
-        if (isDigit(ch))
+        if (doc->is_int(node))
         {
-            numEnd = pos + 1
-            pos = pos + 1
+            print(pad + string(doc->int_value(node)) + " (int)")
         }
         else
         {
-            break
+            print(pad + doc->text(node) + " (number)")
         }
     }
-
-    if (numEnd == numStart)
+    elif (k == JsonKind.JSON_BOOL)
     {
-        return parseResult(0, startPos)
+        print(pad + doc->text(node) + " (bool)")
     }
-
-    let numStr = json.substring(numStart, numEnd)
-    let result = 0
-    let idx = 0
-
-    while (idx < numStr.length())
+    else
     {
-        let digitVal = digitToInt(numStr.charAt(idx))
-        result = result * 10 + digitVal
-        idx = idx + 1
+        print(pad + "null")
     }
-
-    if (isNegative)
-    {
-        result = 0 - result
-    }
-
-    return parseResult(result, pos)
 }
 
-// ============================================
-// BOOLEAN & NULL PARSING
-// ============================================
-
-func parseBoolean(json: string, pos: int) : ParseResult
+func main()
 {
-    if (pos + 4 <= json.length())
-    {
-        let substr = json.substring(pos, pos + 4)
-        if (substr == "true")
+    print("=== Example 09: Native RFC 8259 JSON Parser ===")
+
+    let sample: string = """
         {
-            return parseResult(true, pos + 4)
+          "name": "prolangc",
+          "version": "0.2.0",
+          "native": true,
+          "targets": ["x86_64", "x86_64-linux", "mips"],
+          "limits": { "max_depth": 256, "elif_arms": 4096 },
+          "deprecated": null
         }
+        """
+
+    let doc: JsonDoc = json_parse(sample)
+    if (!doc->ok())
+    {
+        print("parse error: " + doc.error)
+        return
     }
 
-    if (pos + 5 <= json.length())
-    {
-        let substr = json.substring(pos, pos + 5)
-        if (substr == "false")
-        {
-            return parseResult(false, pos + 5)
-        }
-    }
+    let name_node: int = doc->member(doc.root, "name")
+    let limits_node: int = doc->member(doc.root, "limits")
+    let depth_node: int = doc->member(limits_node, "max_depth")
+    let targets_node: int = doc->member(doc.root, "targets")
+    print("name      = " + doc->text(name_node))
+    print("max_depth = " + string(doc->int_value(depth_node)))
+    print("target[0] = " + doc->text(doc->at(targets_node, 0)))
 
-    return parseResult(false, pos)
+    print("--- Full Tree ---")
+    json_dump_node(doc, doc.root, 0)
+
+    // Strict RFC 8259 error reporting (trailing commas rejected with line/column)
+    let bad: JsonDoc = json_parse("{\"a\": 1,}")
+    print("strict error check: ok=" + string(bad->ok()) + " msg=" + bad.error)
 }
-
-func parseNull(json: string, pos: int) : ParseResult
-{
-    if (pos + 4 <= json.length())
-    {
-        let substr = json.substring(pos, pos + 4)
-        if (substr == "null")
-        {
-            return parseResult(null, pos + 4)
-        }
-    }
-    return parseResult(null, pos)
-}
-
-// ============================================
-// ARRAY PARSING
-// ============================================
-
-func parseArray(json: string, pos: int) : ParseResult
-{
-    let arr = dynarray_new<any>(8)
-    pos = pos + 1
-    pos = skipWhitespace(json, pos)
-
-    if (pos < json.length() && json.charAt(pos) == ']')
-    {
-        return parseResult(dynarray_to_array<any>(arr), pos + 1)
-    }
-
-    while (pos < json.length())
-    {
-        let valueResult = parseValue(json, pos)
-        let value = valueResult.value
-        pos = valueResult.nextPos
-
-        arr = dynarray_push<any>(arr, value)
-
-        pos = skipWhitespace(json, pos)
-
-        if (pos >= json.length())
-        {
-            break
-        }
-
-        let ch = json.charAt(pos)
-        if (ch == ']')
-        {
-            return parseResult(dynarray_to_array<any>(arr), pos + 1)
-        }
-
-        if (ch == ',')
-        {
-            pos = pos + 1
-            pos = skipWhitespace(json, pos)
-        }
-    }
-
-    return parseResult(dynarray_to_array<any>(arr), pos)
-}
-
-// ============================================
-// OBJECT PARSING
-// ============================================
-
-func parseObject(json: string, pos: int) : ParseResult
-{
-    let obj: map<string, any> = {}
-    pos = pos + 1
-    pos = skipWhitespace(json, pos)
-
-    if (pos < json.length() && json.charAt(pos) == '}')
-    {
-        return parseResult(obj, pos + 1)
-    }
-
-    while (pos < json.length())
-    {
-        pos = skipWhitespace(json, pos)
-
-        if (pos >= json.length() || json.charAt(pos) != '"')
-        {
-            break
-        }
-
-        let keyResult = parseString(json, pos)
-        let key = keyResult.value
-        pos = keyResult.nextPos
-
-        pos = skipWhitespace(json, pos)
-
-        if (pos >= json.length() || json.charAt(pos) != ':')
-        {
-            break
-        }
-
-        pos = pos + 1
-
-        let valueResult = parseValue(json, pos)
-        let value = valueResult.value
-        pos = valueResult.nextPos
-
-        obj[key] = value
-
-        pos = skipWhitespace(json, pos)
-
-        if (pos >= json.length())
-        {
-            break
-        }
-
-        let ch = json.charAt(pos)
-        if (ch == '}')
-        {
-            return parseResult(obj, pos + 1)
-        }
-
-        if (ch == ',')
-        {
-            pos = pos + 1
-        }
-    }
-
-    return parseResult(obj, pos)
-}
-
-// ============================================
-// MAIN VALUE PARSER
-// ============================================
-
-func parseValue(json: string, pos: int) : ParseResult
-{
-    pos = skipWhitespace(json, pos)
-
-    if (pos >= json.length())
-    {
-        return parseResult(null, pos)
-    }
-
-    let ch = json.charAt(pos)
-
-    if (ch == '{')
-    {
-        return parseObject(json, pos)
-    }
-
-    if (ch == '[')
-    {
-        return parseArray(json, pos)
-    }
-
-    if (ch == '"')
-    {
-        return parseString(json, pos)
-    }
-
-    if (ch == 't' || ch == 'f')
-    {
-        return parseBoolean(json, pos)
-    }
-
-    if (ch == 'n')
-    {
-        return parseNull(json, pos)
-    }
-
-    if (isDigit(ch) || ch == '-')
-    {
-        return parseNumber(json, pos)
-    }
-
-    return parseResult(null, pos + 1)
-}
-
-// ============================================
-// JSON SERIALIZATION (Object -> String)
-// ============================================
-
-func stringContains(str: string, substr: string) : bool
-{
-    return str.indexOf(substr) >= 0
-}
-
-func jsonStringifyArray(arr: array<any>) : string
-{
-    let result = "["
-    let i = 0
-
-    while (i < arr.length())
-    {
-        if (i > 0)
-        {
-            result = result + ", "
-        }
-        let elem = arr[i]
-        let elemType = string(elem)
-
-        if (stringContains(elemType, "String"))
-        {
-            result = result + """" + string(elem) + """"
-        }
-        else if (elemType == "True")
-        {
-            result = result + "true"
-        }
-        else if (elemType == "False")
-        {
-            result = result + "false"
-        }
-        else
-        {
-            result = result + string(elem)
-        }
-
-        i = i + 1
-    }
-
-    result = result + "]"
-    return result
-}
-
-func jsonStringify(value: any) : string
-{
-    let valueType = string(value)
-
-    // Check if it's a string
-    if (stringContains(valueType, "String"))
-    {
-        return """" + value + """"
-    }
-
-    // Check if it's a boolean
-    if (valueType == "True")
-    {
-        return "true"
-    }
-    if (valueType == "False")
-    {
-        return "false"
-    }
-
-    // Check if it's null or empty
-    if (valueType == "" || valueType == "null")
-    {
-        return "null"
-    }
-
-    // For arrays and objects, return a simple representation
-    // Full serialization requires typed parameters
-    if (stringContains(valueType, "List"))
-    {
-        return "[...]"
-    }
-
-    if (stringContains(valueType, "Dictionary"))
-    {
-        return "{...}"
-    }
-
-    // Otherwise it's a number
-    return string(value)
-}
-
-// For typed arrays
-func arrayToJson(arr: array<int>) : string
-{
-    let result = "["
-    let i = 0
-
-    while (i < arr.length())
-    {
-        if (i > 0)
-        {
-            result = result + ", "
-        }
-        result = result + string(arr[i])
-        i = i + 1
-    }
-
-    result = result + "]"
-    return result
-}
-
-// ============================================
-// PUBLIC API
-// ============================================
-
-func parseJson(json: string) : any
-{
-    let result = parseValue(json, 0)
-    return result.value
-}
-
-// ============================================
-// VALUE SERIALIZATION
-// ============================================
-
-func serializeValue(value: any) : string
-{
-    let str = string(value)
-
-    if (str == "True")
-    {
-        return "true"
-    }
-
-    if (str == "False")
-    {
-        return "false"
-    }
-
-    if (str == "")
-    {
-        return "null"
-    }
-
-    return str
-}
-
-

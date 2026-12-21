@@ -1,0 +1,84 @@
+/*
+ * Example 31: Memory Model — Conservative GC (`gc_collect`) & Scoped Regions (`region_begin`/`region_end`)
+ *
+ * Demonstrates:
+ *   - Heap `class` graphs traced conservatively from stack and global roots across `gc_collect()`
+ *   - Atomic (`slice_alloc<int>`) vs. pointer-traced (`slice_alloc<Record>`) heap slices
+ *   - Opt-in scoped arena allocation (`region_begin` / `region_end`) for bulk-freed temporary work
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/31-memory-gc-and-regions/memory_gc_regions.prl --target x86_64 -o mem_demo.exe
+ *   .\mem_demo.exe
+ */
+
+import "io"
+import "test"
+
+class Record
+{
+    id: int;
+    tag: string;
+    next: Record;
+}
+
+global g_pinned: Record = null
+
+func build_temporary_garbage(rounds: int) : int
+{
+    let checksum: int = 0
+    for (let i = 0 to rounds - 1)
+    {
+        let scratch: mut [int] = slice_alloc<int>(256)
+        scratch[0] = i
+        scratch[255] = i * 2
+        checksum += scratch[0] + scratch[255]
+    }
+    return checksum
+}
+
+func compute_in_scoped_region(n: int) : int
+{
+    // Everything allocated between `region_begin()` and `region_end(mark)` is bump-allocated
+    // from a scoped slab and released in bulk when `region_end(mark)` runs.
+    let mark: int = region_begin()
+    let table: mut [int] = slice_alloc<int>(n)
+    let sum: int = 0
+    for (let i = 0 to n - 1)
+    {
+        table[i] = (i + 1) * 3
+        sum += table[i]
+    }
+    region_end(mark)
+    return sum
+}
+
+func main()
+{
+    print("=== Example 31: Memory, GC & Scoped Regions ===")
+
+    // 1. Rooted global + stack heap graph surviving repeated allocations + explicit GC
+    g_pinned = Record { id: 1, tag: "global-root", next: null }
+    let local_chain: Record = Record { id: 2, tag: "stack-root", next: g_pinned }
+
+    let traced_slice: mut [Record] = slice_alloc<Record>(2)
+    traced_slice[0] = g_pinned
+    traced_slice[1] = local_chain
+
+    let garbage_sum: int = build_temporary_garbage(200)
+    gc_collect()
+
+    assert(g_pinned.tag == "global-root" && g_pinned.id == 1, "global root must survive GC")
+    assert(local_chain.tag == "stack-root" && local_chain.next.id == 1, "stack root chain must survive GC")
+    assert(traced_slice[1].tag == "stack-root", "traced slice element must survive GC")
+    print("post-GC roots intact: global=" + g_pinned.tag + ", stack=" + local_chain.tag + ", garbage_sum=" + string(garbage_sum))
+
+    // 2. Scoped region arena for bulk-freed temporary buffers
+    let reg_total: int = 0
+    for (let pass = 1 to 10)
+    {
+        reg_total += compute_in_scoped_region(100)
+    }
+    // sum(1..100) * 3 = 5050 * 3 = 15150; * 10 = 151500
+    assert(reg_total == 151500, "scoped region sum mismatch")
+    print("scoped region total (10 passes) = " + string(reg_total))
+}

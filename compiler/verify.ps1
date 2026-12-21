@@ -1,0 +1,326 @@
+﻿<#
+.SYNOPSIS
+    Zero-.NET native verification suite for the self-hosted ProLang compiler (`prolangc`).
+
+.DESCRIPTION
+    Strictly uses `artifacts/prolangc/prolangc-native.exe` (never Stage-0 / `dotnet`):
+      1. Self-hosting fixpoint build (`compiler/build.ps1`: Stage-A === Stage-B SHA-256)
+      2. Native IDE package build (`ide/prolang.json` -> `ide/ide.exe`)
+      3. Native pure-ProLang test packages (`tests/edit`, `tests/lsp`, `tests/ide`,
+         `tests/debug`, `tests/gfx`, `tests/gui`)
+      4. All native examples in `examples/` (compile + execute, with interactive-only
+         examples reported separately as build-only)
+      5. Compiler CLI checks (`--debug --listing`, `disasm --validate`, `format`, MIPS VM)
+
+    Reports executed passes, build-only passes, and failures separately and exits non-zero
+    on any failure.
+#>
+param(
+    [switch]$SkipBuild,
+    [switch]$SkipIde,
+    [switch]$SkipTests,
+    [switch]$SkipExamples
+)
+
+$ErrorActionPreference = "Stop"
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$prolangc = Join-Path $repoRoot "artifacts\prolangc\prolangc-native.exe"
+$mipsDisasm = Join-Path $repoRoot "artifacts\prolangc\mips-disasm.exe"
+$workDir = Join-Path $repoRoot "artifacts\verify-tmp"
+
+$executedPassed = 0
+$buildOnlyPassed = 0
+$failed = 0
+$failures = [System.Collections.Generic.List[string]]::new()
+
+function Record-Fail([string]$name, [string]$reason) {
+    $script:failed++
+    $script:failures.Add("$name :: $reason")
+    Write-Host "  [FAIL] $name :: $reason" -ForegroundColor Red
+}
+
+function Invoke-NativeExe([string]$exePath, [string[]]$exeArgs) {
+    # Use System.Diagnostics.Process directly (avoids PowerShell's StandardOutputEncoding error
+    # on native processes) and retry briefly if Windows Defender is scanning a freshly emitted PE.
+    for ($attempt = 0; $attempt -lt 6; $attempt++) {
+        try {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $exePath
+            $psi.WorkingDirectory = $repoRoot
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            foreach ($a in $exeArgs) {
+                [void]$psi.ArgumentList.Add($a)
+            }
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit(60000)) {
+                try { $proc.Kill($true) } catch {}
+                return @{ Ok = $false; ExitCode = -1; Output = "timed out after 60s" }
+            }
+            $stdout = $stdoutTask.GetAwaiter().GetResult()
+            $stderr = $stderrTask.GetAwaiter().GetResult()
+            $combined = if ([string]::IsNullOrWhiteSpace($stderr)) { $stdout } elseif ([string]::IsNullOrWhiteSpace($stdout)) { $stderr } else { "$stdout`n$stderr" }
+            return @{ Ok = ($proc.ExitCode -eq 0); ExitCode = $proc.ExitCode; Output = $combined }
+        } catch {
+            if ($attempt -eq 5) {
+                return @{ Ok = $false; ExitCode = -1; Output = $_.Exception.Message }
+            }
+            Start-Sleep -Milliseconds 350
+        }
+    }
+}
+
+try {
+    if (Test-Path $workDir) { Remove-Item -Recurse -Force $workDir }
+    New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+
+    # ── 1. Self-Hosting Native Fixpoint Build ────────────────────────────────
+    if (-not $SkipBuild) {
+        Write-Host "`n[1/5] Native self-hosting fixpoint build (compiler/build.ps1)..." -ForegroundColor Cyan
+        & (Join-Path $repoRoot "compiler\build.ps1")
+        if ($LASTEXITCODE -ne 0) {
+            throw "compiler/build.ps1 failed with exit code $LASTEXITCODE"
+        }
+        $executedPassed++
+    }
+
+    if (-not (Test-Path $prolangc)) {
+        throw "Native compiler not found at $prolangc"
+    }
+
+    $verOut = & $prolangc version 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Record-Fail "prolangc version" ($verOut -join " ")
+    } else {
+        Write-Host "  [PASS] prolangc version => $($verOut -join ' ')" -ForegroundColor Green
+        $executedPassed++
+    }
+
+    if (Test-Path $mipsDisasm) {
+        $mdRes = Invoke-NativeExe $mipsDisasm @("--demo")
+        if ($mdRes.Ok -and $mdRes.Output -match "validation: 0 error\(s\)") {
+            Write-Host "  [PASS] mips-disasm --demo" -ForegroundColor Green
+            $executedPassed++
+        } else {
+            Record-Fail "mips-disasm --demo" "exit=$($mdRes.ExitCode) $($mdRes.Output)"
+        }
+    }
+
+    # ── 2. Native IDE Build ──────────────────────────────────────────────────
+    if (-not $SkipIde) {
+        Write-Host "`n[2/5] Building native IDE package (ide/prolang.json)..." -ForegroundColor Cyan
+        $ideOut = & $prolangc build (Join-Path $repoRoot "ide") 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Record-Fail "ide package build" ($ideOut -join " | ")
+        } else {
+            Write-Host "  [BUILD-ONLY] ide/ide.exe (interactive GUI; 0 validation errors)" -ForegroundColor DarkGreen
+            $buildOnlyPassed++
+        }
+    }
+
+    # ── 3. Native Pure-ProLang Test Suites ───────────────────────────────────
+    if (-not $SkipTests) {
+        Write-Host "`n[3/5] Running native ProLang test packages..." -ForegroundColor Cyan
+        $testPkgs = @(
+            "tests\edit",
+            "tests\lsp",
+            "tests\ide",
+            "tests\debug",
+            "tests\gfx",
+            "tests\gui"
+        )
+        foreach ($pkg in $testPkgs) {
+            $pkgPath = Join-Path $repoRoot $pkg
+            $binName = ($pkg -replace "[\\/]", "_") + ".exe"
+            $outExe = Join-Path $workDir $binName
+            $buildOut = & $prolangc build $pkgPath -o $outExe 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Record-Fail "$pkg (build)" (($buildOut | Select-Object -First 4) -join " | ")
+                continue
+            }
+            $runArgs = @()
+            if ($pkg -eq "tests\debug") {
+                $dbgTargetsDir = Join-Path $workDir "debug_targets"
+                New-Item -ItemType Directory -Path $dbgTargetsDir -Force | Out-Null
+                $dbgTargetNames = @("flow", "values", "split", "crash", "exit_code", "spin", "failures")
+                $targetFail = $false
+                foreach ($tn in $dbgTargetNames) {
+                    $tsrc = Join-Path $repoRoot "tests\debug\targets\$tn.prl"
+                    $tout = Join-Path $dbgTargetsDir "$tn.exe"
+                    $tb = & $prolangc build $tsrc --target x86_64 --debug -o $tout 2>&1
+                    if ($LASTEXITCODE -ne 0) {
+                        Record-Fail "tests\debug target $tn (build)" ($tb -join " | ")
+                        $targetFail = $true
+                        break
+                    }
+                }
+                if (-not $targetFail) {
+                    $lsrc = Join-Path $repoRoot "tests\debug\targets\listed.prl"
+                    $lout = Join-Path $dbgTargetsDir "listed.exe"
+                    $lb = & $prolangc build $lsrc --target x86_64 --listing -o $lout 2>&1
+                    if ($LASTEXITCODE -ne 0) {
+                        Record-Fail "tests\debug target listed (build)" ($lb -join " | ")
+                        $targetFail = $true
+                    }
+                }
+                if ($targetFail) { continue }
+                $runArgs = @($dbgTargetsDir)
+            }
+            $runRes = Invoke-NativeExe $outExe $runArgs
+            if ($runRes.Ok) {
+                $summaryLine = ($runRes.Output -split "`n" | Where-Object { $_.Trim() -ne "" } | Select-Object -Last 1)
+                Write-Host "  [PASS] $pkg => $summaryLine" -ForegroundColor Green
+                $executedPassed++
+            } else {
+                Record-Fail "$pkg (run)" "exit=$($runRes.ExitCode) $(($runRes.Output -split "`n" | Select-Object -Last 3) -join ' | ')"
+            }
+        }
+    }
+
+    # ── 4. Native Examples (Compile + Run) ───────────────────────────────────
+    if (-not $SkipExamples) {
+        Write-Host "`n[4/5] Building and running native examples..." -ForegroundColor Cyan
+
+        $fileExamples = @(
+            @{ Path = "examples\01-syntax-types\01_syntax_types.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\02-operators\02_operators.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\03-control-flow\03_control_flow.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\04-functions\04_functions.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\06-structs\structs.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\07-strings\strings.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\08-ring-buffer\ring-buffer.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\09-json-parser\json-parser.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\09-json-parser\json-parser-tests.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\09-json-parser\json-file-utils.prl"; Args = @("compiler/prolang.json"); Interactive = $false },
+            @{ Path = "examples\10-lox\lox.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\11-std\dynarray_demo.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\12-snake\snake.prl"; Args = @(); Interactive = $true },
+            @{ Path = "examples\14-chip-8\chip-8.prl"; Args = @("--self-test"); Interactive = $false },
+            @{ Path = "examples\19-args\args-demo.prl"; Args = @("src.txt", "dst.txt", "--jobs", "4", "--force"); Interactive = $false },
+            @{ Path = "examples\22-attributes\attributes.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\22-attributes\generic_attributes.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\23-arrays-and-slices\arrays_and_slices.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\24-generics-and-hashing\generics_and_hashing.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\25-ffi-pointers-allegrex\ffi_pointers_allegrex.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\26-collections\collections_demo.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\27-mips-disasm\mips_disasm_demo.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\28-self-hosted-mips-compiler\self_hosted_mips_demo.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\29-floats-and-callbacks\floats_and_callbacks.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\30-async-await\async_await.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\31-memory-gc-and-regions\memory_gc_regions.prl"; Args = @(); Interactive = $false }
+        )
+
+        $idx = 0
+        foreach ($ex in $fileExamples) {
+            $idx++
+            $srcPath = Join-Path $repoRoot $ex.Path
+            $outExe = Join-Path $workDir ("ex_" + $idx + "_" + [IO.Path]::GetFileNameWithoutExtension($srcPath) + ".exe")
+            $buildOut = & $prolangc build $srcPath --target x86_64 -o $outExe 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Record-Fail "$($ex.Path) (build)" (($buildOut | Select-Object -First 4) -join " | ")
+                continue
+            }
+            if ($ex.Interactive) {
+                Write-Host "  [BUILD-ONLY] $($ex.Path) (interactive; 0 validation errors)" -ForegroundColor DarkGreen
+                $buildOnlyPassed++
+                continue
+            }
+            $runRes = Invoke-NativeExe $outExe $ex.Args
+            if ($runRes.Ok) {
+                $firstLine = ($runRes.Output -split "`n" | Where-Object { $_.Trim() -ne "" } | Select-Object -First 1)
+                Write-Host "  [PASS] $($ex.Path) => $firstLine" -ForegroundColor Green
+                $executedPassed++
+            } else {
+                Record-Fail "$($ex.Path) (run)" "exit=$($runRes.ExitCode) $(($runRes.Output -split "`n" | Select-Object -Last 3) -join ' | ')"
+            }
+        }
+
+        # Package examples (`32-packages/app` and `33-native-gui`)
+        $depsOut = & $prolangc deps (Join-Path $repoRoot "examples\32-packages\app") 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Record-Fail "examples\32-packages\app (deps)" ($depsOut -join " | ")
+        } else {
+            Write-Host "  [PASS] examples\32-packages\app (deps)" -ForegroundColor Green
+            $executedPassed++
+        }
+
+        $pkgExamples = @(
+            @{ Path = "examples\32-packages\app"; Name = "ex_32_pkg.exe"; Args = @() },
+            @{ Path = "examples\33-native-gui"; Name = "ex_33_gui.exe"; Args = @("--self-test") }
+        )
+        foreach ($pe in $pkgExamples) {
+            $outExe = Join-Path $workDir $pe.Name
+            $buildOut = & $prolangc build (Join-Path $repoRoot $pe.Path) -o $outExe 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Record-Fail "$($pe.Path) (build)" (($buildOut | Select-Object -First 4) -join " | ")
+                continue
+            }
+            $runRes = Invoke-NativeExe $outExe $pe.Args
+            if ($runRes.Ok) {
+                $firstLine = ($runRes.Output -split "`n" | Where-Object { $_.Trim() -ne "" } | Select-Object -First 1)
+                Write-Host "  [PASS] $($pe.Path) => $firstLine" -ForegroundColor Green
+                $executedPassed++
+            } else {
+                Record-Fail "$($pe.Path) (run)" "exit=$($runRes.ExitCode) $(($runRes.Output -split "`n" | Select-Object -Last 3) -join ' | ')"
+            }
+        }
+    }
+
+    # ── 5. Compiler CLI Feature Checks (--debug, --listing, disasm, format, MIPS VM) ──
+    Write-Host "`n[5/5] Verifying native compiler CLI features (--debug, --listing, disasm, format, MIPS VM)..." -ForegroundColor Cyan
+
+    $dbgExe = Join-Path $workDir "cli_dbg.exe"
+    $dbgBuild = & $prolangc build (Join-Path $repoRoot "examples\04-functions\04_functions.prl") --target x86_64 --debug --listing -o $dbgExe 2>&1
+    if ($LASTEXITCODE -eq 0 -and (Test-Path "$dbgExe.prldbg") -and (Test-Path "$dbgExe.prlir")) {
+        $disOut = & $prolangc disasm $dbgExe --validate 2>&1
+        if ($LASTEXITCODE -eq 0 -and (($disOut -join "`n") -match "OK: 0 validation errors")) {
+            Write-Host "  [PASS] --debug --listing + disasm --validate" -ForegroundColor Green
+            $executedPassed++
+        } else {
+            Record-Fail "disasm --validate" (($disOut | Select-Object -Last 3) -join " | ")
+        }
+    } else {
+        Record-Fail "--debug --listing" ($dbgBuild -join " | ")
+    }
+
+    $fmtOut = & $prolangc format --stdout (Join-Path $repoRoot "examples\01-syntax-types\01_syntax_types.prl") 2>&1
+    if ($LASTEXITCODE -eq 0 -and (($fmtOut -join "`n") -match "func main\(\)")) {
+        Write-Host "  [PASS] prolangc format --stdout" -ForegroundColor Green
+        $executedPassed++
+    } else {
+        Record-Fail "prolangc format --stdout" ($fmtOut -join " | ")
+    }
+
+    $mipsSrc = Join-Path $workDir "mips_smoke.prl"
+    Set-Content $mipsSrc "func main() : int { let a: int = 20`n let b: int = 22`n return allegrex_max(a, b) + a }"
+    $mipsOut = & $prolangc build $mipsSrc --target mips --run 2>&1
+    if ($LASTEXITCODE -eq 0 -and (($mipsOut -join "`n") -match 'vm result: \$v0=42')) {
+        Write-Host "  [PASS] MIPS32/Allegrex build + VM run (`$v0=42)" -ForegroundColor Green
+        $executedPassed++
+    } else {
+        Record-Fail "MIPS32/Allegrex --run" ($mipsOut -join " | ")
+    }
+
+    Write-Host "`n============================================================" -ForegroundColor Cyan
+    Write-Host "Native Verification Summary (Zero .NET / Zero Stage-0):" -ForegroundColor Cyan
+    Write-Host "  Executed Passed : $executedPassed" -ForegroundColor Green
+    Write-Host "  Build-Only      : $buildOnlyPassed" -ForegroundColor DarkGreen
+    Write-Host "  Failed          : $failed" -ForegroundColor $(if ($failed -eq 0) { "Green" } else { "Red" })
+    Write-Host "============================================================" -ForegroundColor Cyan
+
+    if ($failed -gt 0) {
+        Write-Host "`nFailures:" -ForegroundColor Red
+        foreach ($f in $failures) {
+            Write-Host "  - $f" -ForegroundColor Red
+        }
+        exit 1
+    }
+} finally {
+    if (Test-Path $workDir) {
+        Remove-Item -Recurse -Force $workDir -ErrorAction SilentlyContinue
+    }
+}

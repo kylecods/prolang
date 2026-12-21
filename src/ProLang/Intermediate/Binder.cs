@@ -57,6 +57,10 @@ namespace ProLang.Intermediate
                 { "indexOf", BuiltInFunctions.StringIndexOf },
             }.ToFrozenDictionary(StringComparer.Ordinal);
 
+        private ImmutableArray<AttributeMetadataRecord> _attributeMetadata = ImmutableArray<AttributeMetadataRecord>.Empty;
+
+        private ImmutableArray<AttributeSymbol>.Builder? _attributeTypes;
+
         private bool _canHoistCompoundTemps;
 
         private int _compoundTempCounter;
@@ -90,6 +94,8 @@ namespace ProLang.Intermediate
 
         private BoundScope _scope;
 
+        private readonly Dictionary<string, FunctionSymbol>? _sharedAttrHelpers;
+
         // Shared across all binders in one compilation — maps concrete function name → (symbol, body).
         private readonly Dictionary<string, (FunctionSymbol Symbol, BoundBlockStatement Body)>? _sharedInstantiations;
 
@@ -108,13 +114,17 @@ namespace ProLang.Intermediate
         public Binder(bool isScript, BoundScope parent, FunctionSymbol? function,
             Dictionary<string, TypeSymbol>? typeBindings = null,
             Dictionary<string, (FunctionSymbol Symbol, BoundBlockStatement Body)>? sharedInstantiations = null,
-            BindingRecorder? recorder = null)
+            BindingRecorder? recorder = null,
+            ImmutableArray<AttributeMetadataRecord> attributeMetadata = default,
+            Dictionary<string, FunctionSymbol>? sharedAttrHelpers = null)
         {
             _scope = new BoundScope(parent);
             _isScript = isScript;
             _function = function;
             _sharedInstantiations = sharedInstantiations;
             _recorder = recorder;
+            _attributeMetadata = attributeMetadata.IsDefault ? ImmutableArray<AttributeMetadataRecord>.Empty : attributeMetadata;
+            _sharedAttrHelpers = sharedAttrHelpers;
 
             if (typeBindings is not null)
             {
@@ -141,19 +151,39 @@ namespace ProLang.Intermediate
         {
             BoundScope parentScope = CreateParentScope(previous, importedModules);
 
-            Binder binder = new Binder(isScript, parentScope, null, recorder: recorder);
+            Dictionary<string, FunctionSymbol> globalAttrHelpers = new Dictionary<string, FunctionSymbol>(StringComparer.Ordinal);
+            Binder binder = new Binder(isScript, parentScope, null, recorder: recorder, sharedAttrHelpers: globalAttrHelpers);
 
             // Single-pass collection of all declarations to avoid multiple SelectMany iterations
             List<DeclarationSyntax> allDeclarations = syntaxTrees.SelectMany(st => st.Root.Declarations).ToList();
             IEnumerable<StructDeclarationSyntax> structDeclarations = allDeclarations.OfType<StructDeclarationSyntax>();
-            IEnumerable<EnumDeclarationSyntax> enumDeclarations = allDeclarations.OfType<EnumDeclarationSyntax>();
+            List<EnumDeclarationSyntax> enumDeclarations = allDeclarations.OfType<EnumDeclarationSyntax>().ToList();
+            List<AttributeDeclarationSyntax> attributeDeclarations = allDeclarations.OfType<AttributeDeclarationSyntax>().ToList();
             IEnumerable<FunctionDeclarationSyntax> functionDeclarations = allDeclarations.OfType<FunctionDeclarationSyntax>();
             IEnumerable<GlobalStatementSyntax> globalStatements = allDeclarations.OfType<GlobalStatementSyntax>();
             List<GlobalVariableDeclarationSyntax> globalVariableDeclarations = allDeclarations.OfType<GlobalVariableDeclarationSyntax>().ToList();
 
+            // Pass 1: declare enum names and integer values so custom attribute defaults can reference enum members.
+            List<(EnumDeclarationSyntax Syntax, EnumSymbol Symbol)> declaredEnums = new List<(EnumDeclarationSyntax Syntax, EnumSymbol Symbol)>();
             foreach (EnumDeclarationSyntax enumDecl in enumDeclarations)
             {
-                binder.BindEnumDeclaration(enumDecl);
+                EnumSymbol? enumSymbol = binder.DeclareEnumDeclaration(enumDecl);
+                if (enumSymbol is not null)
+                {
+                    declaredEnums.Add((enumDecl, enumSymbol));
+                }
+            }
+
+            // Pass 2: bind custom attribute declarations before binding attributes on any declaration.
+            foreach (AttributeDeclarationSyntax attrDecl in attributeDeclarations)
+            {
+                binder.BindAttributeDeclaration(attrDecl);
+            }
+
+            // Pass 3: bind attributes on enums and enum members now that all custom attributes are declared.
+            foreach ((EnumDeclarationSyntax enumDecl, EnumSymbol enumSymbol) in declaredEnums)
+            {
+                binder.BindEnumAttributes(enumDecl, enumSymbol);
             }
 
             // Structs are declared in one pass and have their fields bound in a second, so that a field can
@@ -191,6 +221,19 @@ namespace ProLang.Intermediate
             // Pre-register global variables from all files so they are visible
             // regardless of statement processing order (important for imports)
             binder.RegisterGlobalVariables(syntaxTrees);
+
+            // Snapshot bound attribute metadata across all declarations so `has_attr` / `attr_count` / `attr_get*`
+            // work in global initializers, global statements, and function bodies.
+            ImmutableArray<AttributeSymbol> declaredAttributeTypes = binder._attributeTypes?.ToImmutable() ?? ImmutableArray<AttributeSymbol>.Empty;
+            ImmutableArray<AttributeMetadataRecord> currentMetadata = AttributeMetadataBuilder.Collect(
+                binder._enumTypes?.ToImmutable() ?? ImmutableArray<EnumSymbol>.Empty,
+                binder._structTypes?.ToImmutable() ?? ImmutableArray<StructSymbol>.Empty,
+                binder._scope.GetDeclaredFunctions(),
+                binder._scope.GetDeclaredVariables().OfType<GlobalVariableSymbol>().ToImmutableArray<VariableSymbol>(),
+                declaredAttributeTypes);
+            binder._attributeMetadata = previous is not null && !previous.AttributeMetadata.IsDefaultOrEmpty
+                ? previous.AttributeMetadata.AddRange(currentMetadata)
+                : currentMetadata;
 
             // Bind the `global` initializers now that every symbol exists. Done here rather than in
             // RegisterGlobalVariables so an initializer can reference a global declared in any file.
@@ -284,9 +327,13 @@ namespace ProLang.Intermediate
                         binder.Diagnostics.ReportMainFunctionMustHaveCorrectSignature(userMain.Declaration.Identifier.Location);
                     }
 
-                    // Create __UserMain symbol with the same signature as main
+                    // Create __UserMain symbol with the same signature and metadata as main
                     // This internal symbol will be the actual implementation
-                    userMainFunction = new FunctionSymbol(SyntheticNames.UserMain, userMain.Parameters, userMain.Type, userMain.Declaration);
+                    userMainFunction = new FunctionSymbol(SyntheticNames.UserMain, userMain.Parameters, userMain.Type, userMain.Declaration)
+                    {
+                        Attributes = userMain.Attributes,
+                        Documentation = userMain.Documentation,
+                    };
 
                     // Remove the user's "main" from the scope and replace with "__UserMain"
                     // We need to update the scope to use __UserMain instead
@@ -376,7 +423,8 @@ namespace ProLang.Intermediate
             FunctionSymbol? finalMainFunction = syntheticMainFunction ?? mainFunction;
 
             return new BoundGlobalScope(previous, diagnostics, finalMainFunction, scriptFunction, functions, variables, statements.ToImmutableArray(), structTypes, importedModules, enumTypes,
-                binder._scope.GetDeclaredVariables().OfType<GlobalVariableSymbol>().ToImmutableArray<VariableSymbol>(), globalInitializers);
+                binder._scope.GetDeclaredVariables().OfType<GlobalVariableSymbol>().ToImmutableArray<VariableSymbol>(), globalInitializers,
+                declaredAttributeTypes, binder._attributeMetadata, [.. globalAttrHelpers.Values]);
         }
 
         public BoundExpression BindInternalExpression(ExpressionSyntax syntax, TypeSymbol? expectedType = null)
@@ -447,6 +495,11 @@ namespace ProLang.Intermediate
             // Shared registry for monomorphized generic function instantiations.
             // Keys are concrete function names; values are (symbol, lowered body).
             Dictionary<string, (FunctionSymbol Symbol, BoundBlockStatement Body)> sharedInstantiations = new Dictionary<string, (FunctionSymbol Symbol, BoundBlockStatement Body)>(StringComparer.Ordinal);
+            Dictionary<string, FunctionSymbol> sharedAttrHelpers = new Dictionary<string, FunctionSymbol>(StringComparer.Ordinal);
+            foreach (FunctionSymbol helper in globalScope.GeneratedAttributeHelpers)
+            {
+                sharedAttrHelpers.TryAdd(helper.Name, helper);
+            }
 
             ImmutableArray<Diagnostic>.Builder diagnostics = ImmutableArray.CreateBuilder<Diagnostic>();
             ImmutableArray<FunctionSymbol>.Builder externFunctions = ImmutableArray.CreateBuilder<FunctionSymbol>();
@@ -479,7 +532,8 @@ namespace ProLang.Intermediate
                 }
 
                 Binder binder = new Binder(isScript, parentScope, function,
-                    sharedInstantiations: sharedInstantiations, recorder: recorder);
+                    sharedInstantiations: sharedInstantiations, recorder: recorder,
+                    attributeMetadata: globalScope.AttributeMetadata, sharedAttrHelpers: sharedAttrHelpers);
 
                 BoundStatement body = binder.BindStatement(function.Declaration.Body);
 
@@ -547,8 +601,21 @@ namespace ProLang.Intermediate
                 }
             }
 
+            // Synthesize reflection-free lookup bodies for any dynamic attribute metadata queries used.
+            foreach (FunctionSymbol helperSymbol in sharedAttrHelpers.Values)
+            {
+                if (!functionBodies.ContainsKey(helperSymbol))
+                {
+                    BoundBlockStatement structuredHelper = AttributeMetadataBuilder.SynthesizeHelperBody(helperSymbol, globalScope.AttributeMetadata);
+                    BoundBlockStatement loweredHelper = Lowerer.Lower(structuredHelper);
+                    functionBodies.Add(helperSymbol, loweredHelper);
+                    structuredBodies.Add(helperSymbol, structuredHelper);
+                }
+            }
+
             return new BoundProgram(previous, diagnostics.ToImmutable(), globalScope.MainFunction, globalScope.ScriptFunction, functionBodies.ToImmutable(), globalScope.StructTypes, globalScope.EnumTypes, structuredBodies.ToImmutable(),
-                globalScope.GlobalVariables, globalScope.GlobalInitializers, externFunctions.ToImmutable());
+                globalScope.GlobalVariables, globalScope.GlobalInitializers, externFunctions.ToImmutable(),
+                globalScope.AttributeTypes, globalScope.AttributeMetadata);
         }
 
         #endregion
@@ -579,7 +646,227 @@ namespace ProLang.Intermediate
             ImmutableArray<AttributeListSyntax> lists,
             ProLangAttributeTargets target)
         {
-            return AttributeBinder.Bind(lists, target, EvaluateAttributeConstant, _diagnostics);
+            return AttributeBinder.Bind(
+                lists,
+                target,
+                EvaluateAttributeConstant,
+                _diagnostics,
+                name => _scope.TryLookupAttribute(name, out AttributeSymbol? attr) ? attr : null,
+                _recorder);
+        }
+
+        private void BindAttributeDeclaration(AttributeDeclarationSyntax syntax)
+        {
+            string name = syntax.Identifier.Text;
+
+            if (AttributeBinder.IsKnownCompilerAttribute(name))
+            {
+                _diagnostics.ReportAttributeCannotRedefineBuiltIn(syntax.Identifier.Location, name);
+                return;
+            }
+
+            ImmutableArray<AttributeData> metaAttributes = BindAttributes(syntax.AttributeLists, ProLangAttributeTargets.Attribute);
+
+            ProLangAttributeTargets validTargets = ProLangAttributeTargets.All;
+            bool repeatable = false;
+
+            AttributeData? usageAttr = metaAttributes.FirstOrDefault(
+                static a => string.Equals(a.Name, "attribute_usage", StringComparison.Ordinal));
+            if (usageAttr is not null)
+            {
+                string? targetsText = usageAttr.GetStringArgument("targets", positionalIndex: 0);
+                if (targetsText is not null && AttributeBinder.TryParseTargets(targetsText, out ProLangAttributeTargets parsedTargets, out _))
+                {
+                    validTargets = parsedTargets;
+                }
+
+                bool? rep = usageAttr.GetBoolArgument("repeatable", positionalIndex: 1);
+                if (rep.HasValue)
+                {
+                    repeatable = rep.Value;
+                }
+            }
+
+            ImmutableArray<ParameterSymbol>.Builder parameters = ImmutableArray.CreateBuilder<ParameterSymbol>(syntax.Parameters.Count);
+            HashSet<string> seenNames = new HashSet<string>(StringComparer.Ordinal);
+            bool seenDefault = false;
+
+            foreach (ParameterSyntax parameterSyntax in syntax.Parameters)
+            {
+                string paramName = parameterSyntax.Identifier.Text;
+                TypeSymbol paramType = BindTypeClause(parameterSyntax.Type);
+
+                if (!seenNames.Add(paramName))
+                {
+                    _diagnostics.ReportParameterAlreadyDeclared(parameterSyntax.Location, paramName);
+                    continue;
+                }
+
+                if (paramType != TypeSymbol.Error && !IsSupportedCustomAttributeParameterType(paramType))
+                {
+                    _diagnostics.ReportAttributeUnsupportedParameterType(parameterSyntax.Type.Location, name, paramName, paramType);
+                }
+
+                bool hasDefault = parameterSyntax.DefaultValue is not null;
+                object? defaultValue = null;
+
+                if (hasDefault)
+                {
+                    seenDefault = true;
+                    defaultValue = BindConstantDefaultValue(parameterSyntax.DefaultValue!, paramName, paramType);
+                }
+                else if (seenDefault)
+                {
+                    _diagnostics.ReportRequiredParameterAfterOptional(parameterSyntax.Identifier.Location, paramName);
+                }
+
+                parameters.Add(new ParameterSymbol(paramName, paramType, parameters.Count, defaultValue));
+            }
+
+            AttributeSymbol symbol = new AttributeSymbol(name, parameters.ToImmutable(), validTargets, repeatable, syntax)
+            {
+                Documentation = DocumentationFor(syntax),
+                Attributes = metaAttributes,
+            };
+
+            if (!_scope.TryDeclareAttribute(symbol))
+            {
+                _diagnostics.ReportAttributeAlreadyDeclared(syntax.Identifier.Location, name);
+                return;
+            }
+
+            _recorder?.RecordSymbol(syntax.Identifier.Location, symbol, OccurrenceKind.Definition);
+            _attributeTypes ??= ImmutableArray.CreateBuilder<AttributeSymbol>();
+            _attributeTypes.Add(symbol);
+        }
+
+        private static bool IsSupportedCustomAttributeParameterType(TypeSymbol type)
+        {
+            if (type is EnumSymbol)
+            {
+                return true;
+            }
+
+            return type == TypeSymbol.Int
+                || type == TypeSymbol.UInt32
+                || type == TypeSymbol.Int64
+                || type == TypeSymbol.UInt64
+                || type == TypeSymbol.Int8
+                || type == TypeSymbol.UInt8
+                || type == TypeSymbol.Int16
+                || type == TypeSymbol.UInt16
+                || type == TypeSymbol.Bool
+                || type == TypeSymbol.Char
+                || type == TypeSymbol.String
+                || type == TypeSymbol.Float32
+                || type == TypeSymbol.Float64
+                || type == TypeSymbol.Float;
+        }
+
+        private BoundExpression BindAttributeQueryCall(
+            CallExpressionSyntax syntax,
+            ExpressionSyntax[] argumentSyntaxes,
+            int namedArgumentCount)
+        {
+            string name = syntax.Identifier.Text;
+
+            if (namedArgumentCount > 0)
+            {
+                _diagnostics.ReportWrongArgumentCount(syntax.Location, name, argumentSyntaxes.Length, argumentSyntaxes.Length);
+                return new BoundErrorExpression();
+            }
+
+            bool isTwoArg = string.Equals(name, "has_attr", StringComparison.Ordinal)
+                || string.Equals(name, "attr_count", StringComparison.Ordinal);
+            if (isTwoArg)
+            {
+                if (argumentSyntaxes.Length != 2)
+                {
+                    _diagnostics.ReportWrongArgumentCount(syntax.Location, name, 2, argumentSyntaxes.Length);
+                    return new BoundErrorExpression();
+                }
+
+                BoundExpression targetArg = BindConversion(argumentSyntaxes[0], TypeSymbol.String);
+                BoundExpression attrArg = BindConversion(argumentSyntaxes[1], TypeSymbol.String);
+
+                object? targetConst = TryFoldConstant(targetArg);
+                object? attrConst = TryFoldConstant(attrArg);
+                if (targetConst is string targetStr && attrConst is string attrStr)
+                {
+                    if (string.Equals(name, "has_attr", StringComparison.Ordinal))
+                    {
+                        return new BoundLiteralExpression(AttributeMetadataBuilder.EvaluateHas(_attributeMetadata, targetStr, attrStr));
+                    }
+
+                    return new BoundLiteralExpression(AttributeMetadataBuilder.EvaluateCount(_attributeMetadata, targetStr, attrStr));
+                }
+
+                string helperName = string.Equals(name, "has_attr", StringComparison.Ordinal)
+                    ? AttributeMetadataBuilder.HelperHasName
+                    : AttributeMetadataBuilder.HelperCountName;
+                FunctionSymbol helper = GetOrCreateAttrHelper(helperName);
+
+                return new BoundCallExpression(helper, ImmutableArray.Create(targetArg, attrArg));
+            }
+
+            if (argumentSyntaxes.Length != 3 && argumentSyntaxes.Length != 4)
+            {
+                _diagnostics.ReportWrongArgumentCount(syntax.Location, name, 3, argumentSyntaxes.Length);
+                return new BoundErrorExpression();
+            }
+
+            BoundExpression getTargetArg = BindConversion(argumentSyntaxes[0], TypeSymbol.String);
+            BoundExpression getAttrArg = BindConversion(argumentSyntaxes[1], TypeSymbol.String);
+            BoundExpression getFieldArg = BindConversion(argumentSyntaxes[2], TypeSymbol.String);
+            BoundExpression getIndexArg = argumentSyntaxes.Length == 4
+                ? BindConversion(argumentSyntaxes[3], TypeSymbol.Int)
+                : new BoundLiteralExpression(0);
+
+            object? getTargetConst = TryFoldConstant(getTargetArg);
+            object? getAttrConst = TryFoldConstant(getAttrArg);
+            object? getFieldConst = TryFoldConstant(getFieldArg);
+            object? getIndexConst = TryFoldConstant(getIndexArg);
+
+            if (getTargetConst is string ts && getAttrConst is string asStr && getFieldConst is string fs && getIndexConst is int idx)
+            {
+                if (string.Equals(name, "attr_get_int", StringComparison.Ordinal))
+                {
+                    return new BoundLiteralExpression(AttributeMetadataBuilder.EvaluateGetInt(_attributeMetadata, ts, asStr, fs, idx));
+                }
+
+                if (string.Equals(name, "attr_get_bool", StringComparison.Ordinal))
+                {
+                    return new BoundLiteralExpression(AttributeMetadataBuilder.EvaluateGetBool(_attributeMetadata, ts, asStr, fs, idx));
+                }
+
+                return new BoundLiteralExpression(AttributeMetadataBuilder.EvaluateGetString(_attributeMetadata, ts, asStr, fs, idx));
+            }
+
+            string getHelperName = name switch
+            {
+                "attr_get_int" => AttributeMetadataBuilder.HelperGetIntName,
+                "attr_get_bool" => AttributeMetadataBuilder.HelperGetBoolName,
+                _ => AttributeMetadataBuilder.HelperGetStringName,
+            };
+            FunctionSymbol getHelper = GetOrCreateAttrHelper(getHelperName);
+
+            return new BoundCallExpression(getHelper, ImmutableArray.Create(getTargetArg, getAttrArg, getFieldArg, getIndexArg));
+        }
+
+        private FunctionSymbol GetOrCreateAttrHelper(string helperName)
+        {
+            if (_sharedAttrHelpers is not null)
+            {
+                if (!_sharedAttrHelpers.TryGetValue(helperName, out FunctionSymbol? existing))
+                {
+                    existing = AttributeMetadataBuilder.CreateHelperSymbol(helperName);
+                    _sharedAttrHelpers[helperName] = existing;
+                }
+
+                return existing;
+            }
+
+            return AttributeMetadataBuilder.CreateHelperSymbol(helperName);
         }
 
         private (object? Value, TypeSymbol Type) EvaluateAttributeConstant(ExpressionSyntax syntax)
@@ -1262,6 +1549,17 @@ namespace ProLang.Intermediate
                 return BindProLangEqualsCall(syntax, argumentSyntaxes, namedArgumentCount);
             }
 
+            // Reflection-free custom attribute metadata query builtins.
+            if (string.Equals(syntax.Identifier.Text, "has_attr", StringComparison.Ordinal)
+                || string.Equals(syntax.Identifier.Text, "attr_count", StringComparison.Ordinal)
+                || string.Equals(syntax.Identifier.Text, "attr_get", StringComparison.Ordinal)
+                || string.Equals(syntax.Identifier.Text, "attr_get_string", StringComparison.Ordinal)
+                || string.Equals(syntax.Identifier.Text, "attr_get_int", StringComparison.Ordinal)
+                || string.Equals(syntax.Identifier.Text, "attr_get_bool", StringComparison.Ordinal))
+            {
+                return BindAttributeQueryCall(syntax, argumentSyntaxes, namedArgumentCount);
+            }
+
             if (AllegrexIntrinsics.TryGetValue(syntax.Identifier.Text, out (TypeSymbol ReturnType, TypeSymbol[] ParameterTypes) allegrexSpec))
             {
                 return BindAllegrexIntrinsicCall(syntax, allegrexSpec, argumentSyntaxes, namedArgumentCount);
@@ -1685,7 +1983,7 @@ namespace ProLang.Intermediate
             return new BoundElIfStatement(condition, body);
         }
 
-        private void BindEnumDeclaration(EnumDeclarationSyntax syntax)
+        private EnumSymbol? DeclareEnumDeclaration(EnumDeclarationSyntax syntax)
         {
             string name = syntax.Identifier.Text;
             ImmutableArray<EnumMember>.Builder members = ImmutableArray.CreateBuilder<EnumMember>();
@@ -1711,16 +2009,13 @@ namespace ProLang.Intermediate
                     }
                 }
 
-                ImmutableArray<AttributeData> memberAttributes = BindAttributes(memberSyntax.AttributeLists, ProLangAttributeTargets.EnumMember);
-                members.Add(new EnumMember(memberName, nextValue, memberAttributes));
+                members.Add(new EnumMember(memberName, nextValue));
                 nextValue++;
             }
 
-            ImmutableArray<AttributeData> enumAttributes = BindAttributes(syntax.AttributeLists, ProLangAttributeTargets.Enum);
             EnumSymbol enumSymbol = new EnumSymbol(name, members.ToImmutable())
             {
                 Documentation = DocumentationFor(syntax),
-                Attributes = enumAttributes,
             };
 
             if (_recorder is not null)
@@ -1746,11 +2041,33 @@ namespace ProLang.Intermediate
             if (!_scope.TryDeclareEnumType(enumSymbol))
             {
                 _diagnostics.ReportSymbolAlreadyDeclared(syntax.Identifier.Location, name);
+                return null;
             }
-            else
+
+            _enumTypes.Add(enumSymbol);
+            return enumSymbol;
+        }
+
+        private void BindEnumAttributes(EnumDeclarationSyntax syntax, EnumSymbol enumSymbol)
+        {
+            ImmutableArray<AttributeData> enumAttributes = BindAttributes(syntax.AttributeLists, ProLangAttributeTargets.Enum);
+            ImmutableArray<EnumMember>.Builder updatedMembers = ImmutableArray.CreateBuilder<EnumMember>(enumSymbol.Members.Length);
+            Dictionary<string, EnumMemberSyntax> syntaxByName = new Dictionary<string, EnumMemberSyntax>(StringComparer.Ordinal);
+
+            foreach (EnumMemberSyntax memberSyntax in syntax.Members)
             {
-                _enumTypes.Add(enumSymbol);
+                syntaxByName.TryAdd(memberSyntax.Identifier.Text, memberSyntax);
             }
+
+            foreach (EnumMember member in enumSymbol.Members)
+            {
+                ImmutableArray<AttributeData> memberAttrs = syntaxByName.TryGetValue(member.Name, out EnumMemberSyntax? memberSyntax)
+                    ? BindAttributes(memberSyntax.AttributeLists, ProLangAttributeTargets.EnumMember)
+                    : ImmutableArray<AttributeData>.Empty;
+                updatedMembers.Add(new EnumMember(member.Name, member.Value, memberAttrs));
+            }
+
+            enumSymbol.CompleteAttributes(enumAttributes, updatedMembers.ToImmutable());
         }
 
         private BoundStatement BindErrorStatement()
@@ -3632,6 +3949,11 @@ namespace ProLang.Intermediate
                 {
                     scope.TryDeclareType(structType);
                 }
+
+                foreach (AttributeSymbol attrType in previous.AttributeTypes)
+                {
+                    scope.TryDeclareAttribute(attrType);
+                }
                 parent = scope;
             }
 
@@ -3763,7 +4085,8 @@ namespace ProLang.Intermediate
                 .Zip(concrete.TypeArguments)
                 .ToDictionary(p => p.First.Name, p => p.Second);
 
-            Binder instBinder = new Binder(_isScript, _scope!, concrete, typeBindings, _sharedInstantiations);
+            Binder instBinder = new Binder(_isScript, _scope!, concrete, typeBindings, _sharedInstantiations,
+                attributeMetadata: _attributeMetadata, sharedAttrHelpers: _sharedAttrHelpers);
             BoundStatement body = instBinder.BindStatement(generic.Declaration.Body);
             BoundBlockStatement lowered = Lowerer.Lower(body);
             _sharedInstantiations[concrete.Name] = (concrete, lowered);

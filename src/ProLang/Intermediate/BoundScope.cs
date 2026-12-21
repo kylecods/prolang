@@ -9,6 +9,8 @@ namespace ProLang.Intermediate
 
         #region Fields
 
+        private Dictionary<string, AttributeSymbol>? _attributes;
+
         private Dictionary<string, EnumSymbol>? _enumTypes;
 
         private Dictionary<string, FunctionSymbol>? _functions;
@@ -46,6 +48,16 @@ namespace ProLang.Intermediate
                 _typeSymbols = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal);
             }
             _typeSymbols[alias] = concrete;
+        }
+
+        public ImmutableArray<AttributeSymbol> GetDeclaredAttributes()
+        {
+            if (_attributes is null)
+            {
+                return ImmutableArray<AttributeSymbol>.Empty;
+            }
+
+            return [.. _attributes.Values];
         }
 
         public ImmutableArray<EnumSymbol> GetDeclaredEnumTypes()
@@ -86,6 +98,22 @@ namespace ProLang.Intermediate
             }
 
             return _variables.Values.ToImmutableArray();
+        }
+
+        public bool TryDeclareAttribute(AttributeSymbol attribute)
+        {
+            ArgumentNullException.ThrowIfNull(attribute);
+
+            _attributes ??= new Dictionary<string, AttributeSymbol>(StringComparer.Ordinal);
+
+            if (_attributes.ContainsKey(attribute.Name))
+            {
+                return false;
+            }
+
+            _attributes.Add(attribute.Name, attribute);
+
+            return true;
         }
 
         public bool TryDeclareEnumType(EnumSymbol enumType)
@@ -167,6 +195,23 @@ namespace ProLang.Intermediate
             _variables.Add(variable.Name, variable);
 
             return true;
+        }
+
+        public bool TryLookupAttribute(string name, out AttributeSymbol? attribute)
+        {
+            attribute = null;
+
+            if (_attributes is not null && _attributes.TryGetValue(name, out attribute))
+            {
+                return true;
+            }
+
+            if (Parent is null)
+            {
+                return false;
+            }
+
+            return Parent.TryLookupAttribute(name, out attribute);
         }
 
         public bool TryLookupEnumType(string name, out EnumSymbol? enumType)

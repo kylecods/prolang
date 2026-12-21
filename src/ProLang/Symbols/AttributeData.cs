@@ -20,6 +20,7 @@ namespace ProLang.Symbols
         Global = 1 << 6,
         Imp = 1 << 7,
         Parameter = 1 << 8,
+        Attribute = 1 << 9,
         All = Function | Struct | Class | Field | Enum | EnumMember | Global | Imp | Parameter,
     }
 
@@ -100,6 +101,53 @@ namespace ProLang.Symbols
         #endregion
 
         #region Public Methods
+
+        /// <summary>
+        /// Formats a bound attribute argument constant value as a string suitable for <c>attr_get</c>.
+        /// </summary>
+        /// <param name="value">The constant value.</param>
+        public static string FormatConstantAsString(object value)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+
+            return value switch
+            {
+                string s => s,
+                bool b => b ? "True" : "False",
+                char c => c.ToString(),
+                float f => f.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                double d => d.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                IFormattable fmt => fmt.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+                _ => value.ToString() ?? string.Empty,
+            };
+        }
+
+        /// <summary>
+        /// Returns the boolean value of a named argument or optional positional fallback, if present and of boolean type.
+        /// </summary>
+        /// <param name="name">The named argument key to search for.</param>
+        /// <param name="positionalIndex">Optional zero-based positional fallback index.</param>
+        public bool? GetBoolArgument(string name, int? positionalIndex = null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+
+            AttributeArgumentData? named = GetNamedArgument(name);
+            if (named is not null && named.Value is bool namedBool)
+            {
+                return namedBool;
+            }
+
+            if (positionalIndex is int idx)
+            {
+                ImmutableArray<AttributeArgumentData> positional = GetPositionalArguments();
+                if (idx >= 0 && idx < positional.Length && positional[idx].Value is bool posBool)
+                {
+                    return posBool;
+                }
+            }
+
+            return null;
+        }
 
         /// <summary>
         /// Returns the integer value of a named argument or optional positional fallback, if present and of integer type.

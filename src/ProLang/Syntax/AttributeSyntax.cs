@@ -140,4 +140,63 @@ namespace ProLang.Syntax
         #endregion
 
     }
+
+    /// <summary>
+    /// A top-level custom attribute declaration: <c>@[attribute_usage(...)] attribute Name(param: type = default, ...)</c>.
+    /// </summary>
+    /// <remarks>
+    /// Properties are declared in source order so <see cref="SyntaxNode.GetChildren"/> computes the exact span.
+    /// </remarks>
+    public sealed class AttributeDeclarationSyntax : DeclarationSyntax
+    {
+
+        #region Properties
+
+        public ImmutableArray<AttributeListSyntax> AttributeLists { get; }
+
+        public SyntaxToken AttributeKeyword { get; }
+
+        public SyntaxToken Identifier { get; }
+
+        public SyntaxToken? OpenParenthesisToken { get; }
+
+        public SeparatedSyntaxList<ParameterSyntax> Parameters { get; }
+
+        public SyntaxToken? CloseParenthesisToken { get; }
+
+        public SyntaxToken? SemicolonToken { get; }
+
+        public override SyntaxKind Kind => SyntaxKind.AttributeDeclaration;
+
+        #endregion
+
+        #region Constructors
+
+        internal AttributeDeclarationSyntax(
+            SyntaxTree syntaxTree,
+            ImmutableArray<AttributeListSyntax> attributeLists,
+            SyntaxToken attributeKeyword,
+            SyntaxToken identifier,
+            SyntaxToken? openParenthesisToken,
+            SeparatedSyntaxList<ParameterSyntax> parameters,
+            SyntaxToken? closeParenthesisToken,
+            SyntaxToken? semicolonToken = null)
+            : base(syntaxTree)
+        {
+            ArgumentNullException.ThrowIfNull(attributeKeyword);
+            ArgumentNullException.ThrowIfNull(identifier);
+            ArgumentNullException.ThrowIfNull(parameters);
+
+            AttributeLists = attributeLists.IsDefault ? ImmutableArray<AttributeListSyntax>.Empty : attributeLists;
+            AttributeKeyword = attributeKeyword;
+            Identifier = identifier;
+            OpenParenthesisToken = openParenthesisToken;
+            Parameters = parameters;
+            CloseParenthesisToken = closeParenthesisToken;
+            SemicolonToken = semicolonToken;
+        }
+
+        #endregion
+
+    }
 }

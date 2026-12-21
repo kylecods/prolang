@@ -42,6 +42,7 @@ namespace ProLang.Lsp
             SymbolKind.Field => Protocol.CompletionItemKind.Field,
             SymbolKind.Parameter => Protocol.CompletionItemKind.Variable,
             SymbolKind.Type => Protocol.CompletionItemKind.TypeParameter,
+            SymbolKind.Attribute => Protocol.CompletionItemKind.Struct,
             _ => Protocol.CompletionItemKind.Variable,
         };
 
@@ -106,6 +107,7 @@ namespace ProLang.Lsp
             SymbolKind.Enum => SymbolKinds.Enum,
             SymbolKind.EnumMember => SymbolKinds.EnumMember,
             SymbolKind.Field => SymbolKinds.Field,
+            SymbolKind.Attribute => SymbolKinds.Struct,
             _ => SymbolKinds.Variable,
         };
 

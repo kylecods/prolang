@@ -276,8 +276,8 @@ namespace ProLang.Compiler
 
             foreach (KeyValuePair<FunctionSymbol, BoundBlockStatement> functionWithBody in program.Functions)
             {
-                // Skip synthetic functions - they will be emitted separately
-                if (functionWithBody.Key.Declaration is not null)
+                // Skip synthetic entry/init functions - they will be emitted separately
+                if (functionWithBody.Key.Declaration is not null || AttributeMetadataBuilder.IsGeneratedHelper(functionWithBody.Key))
                 {
                     EmitFunctionDeclaration(functionWithBody.Key);
                 }
@@ -285,8 +285,8 @@ namespace ProLang.Compiler
 
             foreach (KeyValuePair<FunctionSymbol, BoundBlockStatement> functionWithBody in program.Functions)
             {
-                // Skip synthetic functions - they will be emitted separately
-                if (functionWithBody.Key.Declaration is not null)
+                // Skip synthetic entry/init functions - they will be emitted separately
+                if (functionWithBody.Key.Declaration is not null || AttributeMetadataBuilder.IsGeneratedHelper(functionWithBody.Key))
                 {
                     EmitFunctionBody(functionWithBody.Key, functionWithBody.Value);
                 }

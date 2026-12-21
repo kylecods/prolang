@@ -15,5 +15,6 @@ namespace ProLang.Symbols
         Enum,
         Field,
         EnumMember,
+        Attribute,
     }
 }

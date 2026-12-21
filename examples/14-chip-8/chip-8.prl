@@ -1,55 +1,67 @@
+/*
+ * Example 14: Native CHIP-8 Emulator
+ *
+ * Demonstrates: `class`, `mut [uint8]` / `mut [uint16]` / `mut [bool]`, `slice_alloc<T>`,
+ * bitwise opcode decoding, file loading (`readFileBytes`), console rendering, and CLI args.
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/14-chip-8/chip-8.prl --target x86_64 -o chip8.exe
+ *   .\chip8.exe --self-test            (headless verification of the built-in HELLO ROM)
+ *   .\chip8.exe                        (interactive built-in HELLO demo, Esc to exit)
+ *   .\chip8.exe path/to/game.ch8       (interactive ROM runner)
+ */
+
 import "io"
 import "console"
-import "math"
 import "fs"
+import "test"
 
-// ── Chip8 state ──────────────────────────────────────────────────────────────
-
-struct Chip8
+class Chip8
 {
-    Registers:     array<uint8>;   // V0-VF
-    Memory:        array<uint8>;   // 4 KiB
-    IndexRegister: uint16;         // I
-    DT:            uint8;          // delay timer
-    ST:            uint8;          // sound timer
-    PC:            uint16;         // program counter
-    Stack:         array<uint16>;  // call stack (16 levels)
-    Screen:        array<uint8>;   // 64x32 pixels, 0 or 1
-    Opcode:        uint16;
-    SP:            uint8;          // stack pointer
-    DrawFlag:      bool;
-    Keys:          array<bool>;    // 16-key hex pad
+    registers: mut [uint8];   // V0-VF
+    memory: mut [uint8];      // 4 KiB
+    index_reg: uint16;        // I
+    dt: uint8;                // delay timer
+    st: uint8;                // sound timer
+    pc: uint16;               // program counter
+    stack: mut [uint16];      // 16-level call stack
+    screen: mut [uint8];      // 64x32 pixels, 0 or 1
+    opcode: uint16;
+    sp: uint8;                // stack pointer
+    draw_flag: bool;
+    keys: mut [bool];         // 16-key hex pad
+    rng_state: uint32;        // LCG state for CXKK (RND)
 }
 
-func init_chip8(): Chip8
+func chip8_new() : Chip8
 {
-    let registers: array<uint8>  = array_new(16)
-    let memory:    array<uint8>  = array_new(4096)
-    let keys:      array<bool>   = array_new(16)
-    let stack:     array<uint16> = array_new(16)
-    let screen:    array<uint8>  = array_new(64 * 32)
-
     return Chip8 {
-        Registers:     registers,
-        Memory:        memory,
-        IndexRegister: 0,
-        DT:            0,
-        ST:            0,
-        PC:            0x200,
-        Stack:         stack,
-        Screen:        screen,
-        Opcode:        0,
-        SP:            0,
-        DrawFlag:      false,
-        Keys:          keys
+        registers: slice_alloc<uint8>(16),
+        memory: slice_alloc<uint8>(4096),
+        index_reg: 0,
+        dt: 0,
+        st: 0,
+        pc: 0x200,
+        stack: slice_alloc<uint16>(16),
+        screen: slice_alloc<uint8>(64 * 32),
+        opcode: 0,
+        sp: 0,
+        draw_flag: false,
+        keys: slice_alloc<bool>(16),
+        rng_state: 0x12345678
     }
 }
 
-// ── Font data (sprites 0-F, 5 bytes each, stored at 0x000) ───────────────────
-
-func LoadFonts(memory: array<uint8>): void
+func chip8_next_byte(c: Chip8) : uint8
 {
-    let fonts: array<uint8> = [
+    c.rng_state = c.rng_state * 1664525 + 1013904223
+    return ((c.rng_state >> 16) & 0xFF) as uint8
+}
+
+// Built-in 4x5 hexadecimal font sprites (0-F) stored at 0x000..0x04F
+func chip8_load_fonts(memory: mut [uint8])
+{
+    let fonts: [uint8; 80] = [
         0xF0, 0x90, 0x90, 0x90, 0xF0, // 0
         0x20, 0x60, 0x20, 0x20, 0x70, // 1
         0xF0, 0x10, 0xF0, 0x80, 0xF0, // 2
@@ -67,659 +79,337 @@ func LoadFonts(memory: array<uint8>): void
         0xF0, 0x80, 0xF0, 0x80, 0xF0, // E
         0xF0, 0x80, 0xF0, 0x80, 0x80  // F
     ]
-
-    for (let i = 0 to fonts.length() - 1)
+    for (let i = 0 to fonts.len - 1)
     {
         memory[i] = fonts[i]
     }
 }
 
-// ── ROM loader (copies bytes into memory starting at 0x200) ──────────────────
-
-func LoadProgram(prog: array<uint8>, memory: array<uint8>): void
+func chip8_load_program(prog: [uint8], memory: mut [uint8])
 {
-    for (let i = 0 to prog.length() - 1)
+    for (let i = 0 to prog.len - 1)
     {
         memory[0x200 + i] = prog[i]
     }
 }
 
-// ── Keyboard mapping (ConsoleKey int values → CHIP-8 key 0-F, -1 = unknown) ─
-//
-//   CHIP-8 layout   →   PC keyboard layout
-//   1 2 3 C             1 2 3 4
-//   4 5 6 D             Q W E R
-//   7 8 9 E             A S D F
-//   A 0 B F             Z X C V
-
-func MapKey(key: int): int
+func chip8_map_key(key: int) : int
 {
-    if (key == 49)
-    {
-        return 1
-    }  // 1
-    if (key == 50)
-    {
-        return 2
-    }  // 2
-    if (key == 51)
-    {
-        return 3
-    }  // 3
-    if (key == 52)
-    {
-        return 12
-    }  // 4 -> C
-    if (key == 81)
-    {
-        return 4
-    }  // Q
-    if (key == 87)
-    {
-        return 5
-    }  // W
-    if (key == 69)
-    {
-        return 6
-    }  // E
-    if (key == 82)
-    {
-        return 13
-    }  // R -> D
-    if (key == 65)
-    {
-        return 7
-    }  // A
-    if (key == 83)
-    {
-        return 8
-    }  // S
-    if (key == 68)
-    {
-        return 9
-    }  // D
-    if (key == 70)
-    {
-        return 14
-    }  // F -> E
-    if (key == 90)
-    {
-        return 10
-    }  // Z -> A
-    if (key == 88)
-    {
-        return 0
-    }  // X -> 0
-    if (key == 67)
-    {
-        return 11
-    }  // C -> B
-    if (key == 86)
-    {
-        return 15
-    }  // V -> F
-    if (key == 27)
-    {
-        return -2
-    }  // Escape -> signal exit
+    if (key == 49) { return 1 }   // 1
+    if (key == 50) { return 2 }   // 2
+    if (key == 51) { return 3 }   // 3
+    if (key == 52) { return 12 }  // 4 -> C
+    if (key == 81) { return 4 }   // Q
+    if (key == 87) { return 5 }   // W
+    if (key == 69) { return 6 }   // E
+    if (key == 82) { return 13 }  // R -> D
+    if (key == 65) { return 7 }   // A
+    if (key == 83) { return 8 }   // S
+    if (key == 68) { return 9 }   // D
+    if (key == 70) { return 14 }  // F -> E
+    if (key == 90) { return 10 }  // Z -> A
+    if (key == 88) { return 0 }   // X -> 0
+    if (key == 67) { return 11 }  // C -> B
+    if (key == 86) { return 15 }  // V -> F
+    if (key == 27) { return -2 }  // Escape -> exit
     return -1
 }
 
-// Polls for a key press; clears all keys then sets the pressed one.
-// Returns true if the user pressed Escape (exit signal).
-func UpdateKeys(chip8: Chip8): bool
+func chip8_update_keys(c: Chip8) : bool
 {
-    writeFile("D:/c8_uk0.txt", "UK_ENTRY Stk=" + string(chip8.Stack.length()) + " Keys=" + string(chip8.Keys.length()))
-    let i: int = 0
-    while (i < 16)
+    for (let i = 0 to 15)
     {
-        let pre_stk: int = chip8.Stack.length()
-        chip8.Keys[i] = false
-        let post_stk: int = chip8.Stack.length()
-        writeFile("D:/c8_l" + string(i) + ".txt", "i=" + string(i) + " pre=" + string(pre_stk) + " post=" + string(post_stk))
-        i += 1
+        c.keys[i] = false
     }
-    writeFile("D:/c8_uk1.txt", "UK_AFTER_LOOP Stk=" + string(chip8.Stack.length()) + " Keys=" + string(chip8.Keys.length()))
     if (console_key_available())
     {
-        let k: int = console_read_key()
-        let mapped: int = MapKey(k)
-        if (mapped == -2)
-        {
-            return true
-        }
-        if (mapped >= 0)
-        {
-            chip8.Keys[mapped] = true
-        }
+        let mapped: int = chip8_map_key(console_read_key())
+        if (mapped == -2) { return true }
+        if (mapped >= 0) { c.keys[mapped] = true }
     }
     return false
 }
 
-// ── Terminal renderer ─────────────────────────────────────────────────────────
-// 64x32 pixels -> 64x32 characters; '#' = on, ' ' = off.
-
-func RenderScreen(chip8: Chip8): void
+func chip8_render_screen(c: Chip8)
 {
-    let row: int = 0
-    while (row < 32)
+    for (let row = 0 to 31)
     {
         console_set_cursor(0, row)
-        let col: int = 0
-        while (col < 64)
+        for (let col = 0 to 63)
         {
-            if (chip8.Screen[row * 64 + col] == 1)
-            {
-                console_write("#")
-            }
-            else
-            {
-                console_write(" ")
-            }
-            col += 1
+            if (c.screen[row * 64 + col] == 1) { console_write("#") }
+            else { console_write(" ") }
         }
-        row += 1
     }
     console_set_cursor(0, 33)
 }
 
-// ── Instruction decode & execute ──────────────────────────────────────────────
-// Returns the updated Chip8 (scalar fields like PC, SP, DT, ST, DrawFlag).
-// Array-field mutations (Memory, Registers, Screen, Stack, Keys) are visible
-// to the caller automatically because arrays are reference types.
-
-func RunProgram(chip8: Chip8): Chip8
+func chip8_step(c: Chip8)
 {
-    // PC bounds check
-    if (chip8.PC + 1 >= 4096)
-    {
-        writeFile("D:/chip8_debug.txt", "ERROR: PC out of bounds: " + string(chip8.PC))
-        return chip8
-    }
-    writeFile("D:/c8_e" + string(chip8.PC) + ".txt", "ENTRY Stk=" + string(chip8.Stack.length()) + " Reg=" + string(chip8.Registers.length()) + " Mem=" + string(chip8.Memory.length()) + " Scr=" + string(chip8.Screen.length()) + " Keys=" + string(chip8.Keys.length()) + " PC=" + string(chip8.PC) + " SP=" + string(chip8.SP))
-    // Fetch
-    let opcode: uint16 = (chip8.Memory[chip8.PC] << 8) | (chip8.Memory[chip8.PC + 1])
-    chip8.PC += 2
-    chip8.Opcode = opcode
-    writeFile("D:/c8_f" + string(chip8.PC) + ".txt", "AFTER-FETCH Stk=" + string(chip8.Stack.length()) + " Reg=" + string(chip8.Registers.length()) + " PC=" + string(chip8.PC))
+    let pc: int = c.pc
+    if (pc + 1 >= 4096) { return }
 
-    // Pre-decode common fields
-    let nnn: uint16 = opcode & 0x0FFF          // 12-bit address
-    let n:   uint8  = opcode & 0x000F          // 4-bit nibble
-    let kk:  uint8  = opcode & 0x00FF          // 8-bit immediate
-    let x:   uint8  = (opcode & 0x0F00) >> 8  // Vx index (0-F)
-    let y:   uint8  = (opcode & 0x00F0) >> 4  // Vy index (0-F)
-    let code         = opcode & 0xF000         // upper nibble (int via promotion)
+    let hi: int = c.memory[pc]
+    let lo: int = c.memory[pc + 1]
+    let opcode: int = (hi << 8) | lo
+    c.pc = (pc + 2) as uint16
+    c.opcode = opcode as uint16
 
-    // ── 0x0NNN ───────────────────────────────────────────────────────────────
+    let nnn: uint16 = (opcode & 0x0FFF) as uint16
+    let n: int = opcode & 0x000F
+    let kk: uint8 = (opcode & 0x00FF) as uint8
+    let x: int = (opcode & 0x0F00) >> 8
+    let y: int = (opcode & 0x00F0) >> 4
+    let code: int = opcode & 0xF000
+
     if (code == 0x0000)
     {
         if (kk == 0xE0)
         {
-            // 00E0 CLS: clear screen
-            let si: int = 0
-            while (si < 2048)
-            {
-                chip8.Screen[si] = 0
-                si += 1
-            }
-            chip8.DrawFlag = true
+            for (let si = 0 to 2047) { c.screen[si] = 0 }
+            c.draw_flag = true
         }
-        elif (kk == 0xEE)
+        elif (kk == 0xEE && c.sp > 0)
         {
-            // 00EE RET: return from subroutine
-            if (chip8.SP == 0)
-            {
-                writeFile("D:/chip8_debug.txt", "ERROR: RET underflow PC=" + string(chip8.PC))
-            }
-            else
-            {
-                writeFile("D:/chip8_debug.txt", "RET Stack[SP=" + string(chip8.SP) + "]")
-                chip8.PC = chip8.Stack[chip8.SP]
-                chip8.SP -= 1
-            }
+            c.pc = c.stack[c.sp]
+            c.sp -= 1
         }
     }
-
-    // ── 0x1NNN JP addr ───────────────────────────────────────────────────────
     elif (code == 0x1000)
     {
-        chip8.PC = nnn
+        c.pc = nnn
     }
-
-    // ── 0x2NNN CALL addr ─────────────────────────────────────────────────────
-    elif (code == 0x2000)
+    elif (code == 0x2000 && c.sp < 15)
     {
-        if (chip8.SP >= 15)
-        {
-            writeFile("D:/chip8_debug.txt", "ERROR: CALL overflow PC=" + string(chip8.PC) + " SP=" + string(chip8.SP))
-        }
-        else
-        {
-            chip8.SP += 1
-            writeFile("D:/chip8_debug.txt", "CALL SP=" + string(chip8.SP) + " nnn=" + string(nnn) + " StackLen=" + string(chip8.Stack.length()))
-            chip8.Stack[chip8.SP] = chip8.PC
-            writeFile("D:/chip8_debug.txt", "CALL_STACK_OK SP=" + string(chip8.SP))
-            chip8.PC = nnn
-        }
+        c.sp += 1
+        c.stack[c.sp] = c.pc
+        c.pc = nnn
     }
-
-    // ── 0x3XKK SE Vx, byte ───────────────────────────────────────────────────
     elif (code == 0x3000)
     {
-        if (chip8.Registers[x] == kk)
-        {
-            chip8.PC += 2
-        }
+        if (c.registers[x] == kk) { c.pc += 2 }
     }
-
-    // ── 0x4XKK SNE Vx, byte ──────────────────────────────────────────────────
     elif (code == 0x4000)
     {
-        if (chip8.Registers[x] != kk)
-        {
-            chip8.PC += 2
-        }
+        if (c.registers[x] != kk) { c.pc += 2 }
     }
-
-    // ── 0x5XY0 SE Vx, Vy ─────────────────────────────────────────────────────
     elif (code == 0x5000)
     {
-        if (chip8.Registers[x] == chip8.Registers[y])
-        {
-            chip8.PC += 2
-        }
+        if (c.registers[x] == c.registers[y]) { c.pc += 2 }
     }
-
-    // ── 0x6XKK LD Vx, byte ───────────────────────────────────────────────────
     elif (code == 0x6000)
     {
-        chip8.Registers[x] = kk
+        c.registers[x] = kk
     }
-
-    // ── 0x7XKK ADD Vx, byte (no carry flag) ──────────────────────────────────
     elif (code == 0x7000)
     {
-        chip8.Registers[x] += kk
+        c.registers[x] = ((c.registers[x] + kk) & 0xFF) as uint8
     }
-
-    // ── 0x8XYN ALU ───────────────────────────────────────────────────────────
     elif (code == 0x8000)
     {
-        if (n == 0)
-        {
-            // 8XY0 LD Vx, Vy
-            chip8.Registers[x] = chip8.Registers[y]
-        }
-        elif (n == 1)
-        {
-            // 8XY1 OR Vx, Vy
-            chip8.Registers[x] = chip8.Registers[x] | chip8.Registers[y]
-        }
-        elif (n == 2)
-        {
-            // 8XY2 AND Vx, Vy
-            chip8.Registers[x] = chip8.Registers[x] & chip8.Registers[y]
-        }
-        elif (n == 3)
-        {
-            // 8XY3 XOR Vx, Vy
-            chip8.Registers[x] = chip8.Registers[x] ^ chip8.Registers[y]
-        }
+        let vx: int = c.registers[x]
+        let vy: int = c.registers[y]
+        if (n == 0) { c.registers[x] = c.registers[y] }
+        elif (n == 1) { c.registers[x] = (vx | vy) as uint8 }
+        elif (n == 2) { c.registers[x] = (vx & vy) as uint8 }
+        elif (n == 3) { c.registers[x] = (vx ^ vy) as uint8 }
         elif (n == 4)
         {
-            // 8XY4 ADD Vx, Vy  (VF = carry)
-            let vx4: int = chip8.Registers[x]
-            let vy4: int = chip8.Registers[y]
-            let sum4: int = vx4 + vy4
-            if (sum4 > 255)
-            {
-                chip8.Registers[15] = 1
-            }
-            else
-            {
-                chip8.Registers[15] = 0
-            }
-            chip8.Registers[x] = sum4
+            let sum: int = vx + vy
+            if (sum > 255) { c.registers[15] = 1 } else { c.registers[15] = 0 }
+            c.registers[x] = (sum & 0xFF) as uint8
         }
         elif (n == 5)
         {
-            // 8XY5 SUB Vx, Vy  (VF = NOT borrow)
-            if (chip8.Registers[x] >= chip8.Registers[y])
-            {
-                chip8.Registers[15] = 1
-            }
-            else
-            {
-                chip8.Registers[15] = 0
-            }
-            chip8.Registers[x] -= chip8.Registers[y]
+            if (vx >= vy) { c.registers[15] = 1 } else { c.registers[15] = 0 }
+            c.registers[x] = ((vx - vy) & 0xFF) as uint8
         }
         elif (n == 6)
         {
-            // 8XY6 SHR Vx  (VF = lsb)
-            chip8.Registers[15] = chip8.Registers[x] & 0x1
-            chip8.Registers[x] = chip8.Registers[x] >> 1
+            c.registers[15] = (vx & 1) as uint8
+            c.registers[x] = (vx >> 1) as uint8
         }
         elif (n == 7)
         {
-            // 8XY7 SUBN Vx, Vy  (VF = NOT borrow, Vx = Vy - Vx)
-            if (chip8.Registers[y] >= chip8.Registers[x])
-            {
-                chip8.Registers[15] = 1
-            }
-            else
-            {
-                chip8.Registers[15] = 0
-            }
-            chip8.Registers[x] = chip8.Registers[y] - chip8.Registers[x]
+            if (vy >= vx) { c.registers[15] = 1 } else { c.registers[15] = 0 }
+            c.registers[x] = ((vy - vx) & 0xFF) as uint8
         }
         elif (n == 14)
         {
-            // 8XYE SHL Vx  (VF = msb, n = 0xE = 14)
-            chip8.Registers[15] = (chip8.Registers[x] >> 7) & 0x1
-            chip8.Registers[x] = chip8.Registers[x] << 1
+            c.registers[15] = ((vx >> 7) & 1) as uint8
+            c.registers[x] = ((vx << 1) & 0xFF) as uint8
         }
     }
-
-    // ── 0x9XY0 SNE Vx, Vy ────────────────────────────────────────────────────
     elif (code == 0x9000)
     {
-        if (chip8.Registers[x] != chip8.Registers[y])
-        {
-            chip8.PC += 2
-        }
+        if (c.registers[x] != c.registers[y]) { c.pc += 2 }
     }
-
-    // ── 0xANNN LD I, addr ────────────────────────────────────────────────────
     elif (code == 0xA000)
     {
-        chip8.IndexRegister = nnn
+        c.index_reg = nnn
     }
-
-    // ── 0xBNNN JP V0, addr ───────────────────────────────────────────────────
     elif (code == 0xB000)
     {
-        chip8.PC = nnn + chip8.Registers[0]
+        c.pc = (nnn + c.registers[0]) as uint16
     }
-
-    // ── 0xCXKK RND Vx, byte ──────────────────────────────────────────────────
     elif (code == 0xC000)
     {
-        let rnd: int = random(256)
-        chip8.Registers[x] = rnd & kk
+        c.registers[x] = (chip8_next_byte(c) & kk) as uint8
     }
-
-    // ── 0xDXYN DRW Vx, Vy, nibble ────────────────────────────────────────────
-    // XOR-draws an N-row sprite from memory[I] at pixel (Vx, Vy).
-    // VF = 1 if any lit pixel is erased (collision detection).
     elif (code == 0xD000)
     {
-        let vx:     int = chip8.Registers[x]
-        let vy:     int = chip8.Registers[y]
-        let height: int = n
-        chip8.Registers[15] = 0
-
-        let drow: int = 0
-        while (drow < height)
+        let vx: int = c.registers[x]
+        let vy: int = c.registers[y]
+        c.registers[15] = 0
+        for (let drow = 0 to n - 1)
         {
-            if (chip8.IndexRegister + drow >= 4096)
+            let addr: int = c.index_reg + drow
+            if (addr >= 4096) { break }
+            let sprite: int = c.memory[addr]
+            for (let dcol = 0 to 7)
             {
-                writeFile("D:/chip8_debug.txt", "ERROR: DRW I=" + string(chip8.IndexRegister) + " drow=" + string(drow) + " OOB")
-                drow = height
-            }
-            else
-            {
-                writeFile("D:/chip8_debug.txt", "DRW Memory[" + string(chip8.IndexRegister) + "+" + string(drow) + "]")
-                let sprite: uint8 = chip8.Memory[chip8.IndexRegister + drow]
-                let dcol: int = 0
-                while (dcol < 8)
+                if ((sprite & (0x80 >> dcol)) != 0)
                 {
-                    if ((sprite & (0x80 >> dcol)) != 0)
-                    {
-                        let px:   int = (vx + dcol) % 64
-                        let py:   int = (vy + drow) % 32
-                        let pidx: int = py * 64 + px
-                        if (chip8.Screen[pidx] == 1)
-                        {
-                            chip8.Registers[15] = 1
-                        }
-                        chip8.Screen[pidx] = chip8.Screen[pidx] ^ 1
-                    }
-                    dcol += 1
+                    let px: int = (vx + dcol) % 64
+                    let py: int = (vy + drow) % 32
+                    let pidx: int = py * 64 + px
+                    if (c.screen[pidx] == 1) { c.registers[15] = 1 }
+                    c.screen[pidx] = (c.screen[pidx] ^ 1) as uint8
                 }
-                drow += 1
             }
         }
-        chip8.DrawFlag = true
+        c.draw_flag = true
     }
-
-    // ── 0xEXNN keyboard skip ─────────────────────────────────────────────────
     elif (code == 0xE000)
     {
-        let eki: int = chip8.Registers[x]
-        if (eki < 0 || eki > 15)
+        let eki: int = c.registers[x]
+        if (eki >= 0 && eki <= 15)
         {
-            writeFile("D:/chip8_debug.txt", "ERROR: Keys[" + string(eki) + "] OOB PC=" + string(chip8.PC))
-        }
-        elif (kk == 0x9E)
-        {
-            // EX9E SKP Vx: skip next if key[Vx] is pressed
-            if (chip8.Keys[eki])
-            {
-                chip8.PC += 2
-            }
-        }
-        elif (kk == 0xA1)
-        {
-            // EXA1 SKNP Vx: skip next if key[Vx] is NOT pressed
-            if (!chip8.Keys[eki])
-            {
-                chip8.PC += 2
-            }
+            if (kk == 0x9E && c.keys[eki]) { c.pc += 2 }
+            elif (kk == 0xA1 && !c.keys[eki]) { c.pc += 2 }
         }
     }
-
-    // ── 0xFXNN misc ──────────────────────────────────────────────────────────
     elif (code == 0xF000)
     {
-        if (kk == 0x07)
-        {
-            // FX07 LD Vx, DT
-            chip8.Registers[x] = chip8.DT
-        }
+        if (kk == 0x07) { c.registers[x] = c.dt }
         elif (kk == 0x0A)
         {
-            // FX0A LD Vx, K  (block until any key is pressed)
-            let got_key: bool = false
-            while (!got_key)
+            while (true)
             {
                 if (console_key_available())
                 {
-                    let wk: int = console_read_key()
-                    let wm: int = MapKey(wk)
+                    let wm: int = chip8_map_key(console_read_key())
                     if (wm >= 0)
                     {
-                        chip8.Registers[x] = wm
-                        got_key = true
+                        c.registers[x] = wm as uint8
+                        break
                     }
                 }
                 thread_sleep(5)
             }
         }
-        elif (kk == 0x15)
-        {
-            // FX15 LD DT, Vx
-            chip8.DT = chip8.Registers[x]
-        }
-        elif (kk == 0x18)
-        {
-            // FX18 LD ST, Vx
-            chip8.ST = chip8.Registers[x]
-        }
-        elif (kk == 0x1E)
-        {
-            // FX1E ADD I, Vx
-            chip8.IndexRegister += chip8.Registers[x]
-        }
-        elif (kk == 0x29)
-        {
-            // FX29 LD F, Vx  (I = address of built-in sprite for digit Vx)
-            chip8.IndexRegister = chip8.Registers[x] * 5
-        }
+        elif (kk == 0x15) { c.dt = c.registers[x] }
+        elif (kk == 0x18) { c.st = c.registers[x] }
+        elif (kk == 0x1E) { c.index_reg = (c.index_reg + c.registers[x]) as uint16 }
+        elif (kk == 0x29) { c.index_reg = (c.registers[x] * 5) as uint16 }
         elif (kk == 0x33)
         {
-            // FX33 LD B, Vx  (BCD of Vx into mem[I], mem[I+1], mem[I+2])
-            let bval: int = chip8.Registers[x]
-            chip8.Memory[chip8.IndexRegister]     = bval / 100
-            chip8.Memory[chip8.IndexRegister + 1] = (bval / 10) % 10
-            chip8.Memory[chip8.IndexRegister + 2] = bval % 10
+            let bval: int = c.registers[x]
+            c.memory[c.index_reg] = (bval / 100) as uint8
+            c.memory[c.index_reg + 1] = ((bval / 10) % 10) as uint8
+            c.memory[c.index_reg + 2] = (bval % 10) as uint8
         }
         elif (kk == 0x55)
         {
-            // FX55 LD [I], Vx  (store V0..Vx in memory starting at I)
-            let fi: int = 0
-            while (fi <= x)
-            {
-                chip8.Memory[chip8.IndexRegister + fi] = chip8.Registers[fi]
-                fi += 1
-            }
+            for (let fi = 0 to x) { c.memory[c.index_reg + fi] = c.registers[fi] }
         }
         elif (kk == 0x65)
         {
-            // FX65 LD Vx, [I]  (load V0..Vx from memory starting at I)
-            let li: int = 0
-            while (li <= x)
-            {
-                chip8.Registers[li] = chip8.Memory[chip8.IndexRegister + li]
-                li += 1
-            }
+            for (let li = 0 to x) { c.registers[li] = c.memory[c.index_reg + li] }
         }
     }
-
-    writeFile("D:/c8_r" + string(chip8.PC) + ".txt", "PRE-RET Stk=" + string(chip8.Stack.length()) + " Reg=" + string(chip8.Registers.length()) + " SP=" + string(chip8.SP) + " PC=" + string(chip8.PC))
-    return chip8
 }
 
-// ── Entry point ───────────────────────────────────────────────────────────────
-//
-// Usage:
-//   dotnet chip-8.dll                      — runs the built-in HELLO demo
-//   dotnet chip-8.dll path/to/game.ch8     — loads and runs a ROM file
-//
-// Keyboard layout (CHIP-8 hex pad → PC keys):
-//   1 2 3 C  →  1 2 3 4
-//   4 5 6 D  →  Q W E R
-//   7 8 9 E  →  A S D F
-//   A 0 B F  →  Z X C V
-//   Escape   →  exit
-
-func main(args: array<string>): void
+func chip8_load_hello_rom(memory: mut [uint8])
 {
-    let chip8: Chip8 = init_chip8()
-    writeFile("D:/c8_a.txt", "INIT Stk=" + string(chip8.Stack.length()) + " Reg=" + string(chip8.Registers.length()) + " Mem=" + string(chip8.Memory.length()) + " Scr=" + string(chip8.Screen.length()) + " Keys=" + string(chip8.Keys.length()) + " PC=" + string(chip8.PC) + " SP=" + string(chip8.SP))
-    LoadFonts(chip8.Memory)
-    writeFile("D:/c8_b.txt", "AFTER_FONTS Stk=" + string(chip8.Stack.length()) + " Reg=" + string(chip8.Registers.length()) + " Mem=" + string(chip8.Memory.length()) + " Scr=" + string(chip8.Screen.length()) + " Keys=" + string(chip8.Keys.length()))
+    // Built-in "HELLO" demo ROM: draws H E L L O at y=9, then loops at 0x228.
+    let rom: [uint8; 100] = [
+        0xA2, 0x50, 0x60, 0x01, 0x61, 0x09, 0xD0, 0x15, // H
+        0xA2, 0x55, 0x60, 0x09, 0xD0, 0x15,             // E
+        0xA2, 0x5A, 0x60, 0x11, 0xD0, 0x15,             // L
+        0xA2, 0x5A, 0x60, 0x19, 0xD0, 0x15,             // L
+        0xA2, 0x5F, 0x60, 0x21, 0xD0, 0x15,             // O
+        0x12, 0x20,                                     // JP 0x220
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x90, 0x90, 0xF0, 0x90, 0x90,                   // H sprite (0x250)
+        0xF0, 0x80, 0xE0, 0x80, 0xF0,                   // E sprite (0x255)
+        0x80, 0x80, 0x80, 0x80, 0xF0,                   // L sprite (0x25A)
+        0x60, 0x90, 0x90, 0x90, 0x60                    // O sprite (0x25F)
+    ]
+    chip8_load_program(rom, memory)
+}
 
-    // ── ROM selection ────────────────────────────────────────────────────────
-    if (args.length() > 0)
+func main(args: [string])
+{
+    let c: Chip8 = chip8_new()
+    chip8_load_fonts(c.memory)
+
+    if (args.len > 0 && args[0] == "--self-test")
     {
-        let romPath: string = args[0]
-        if (!fileExists(romPath))
+        chip8_load_hello_rom(c.memory)
+        for (let step = 0 to 24)
         {
-            print("error: ROM file not found: " + romPath)
+            chip8_step(c)
+        }
+        let lit: int = 0
+        for (let p = 0 to 2047)
+        {
+            if (c.screen[p] == 1) { lit += 1 }
+        }
+        // H(12) + E(13) + L(8) + L(8) + O(10) = 51 pixels
+        assert(lit == 51, "expected 51 lit pixels for HELLO banner")
+        assert(c.pc == 0x220, "expected ROM to settle at JP 0x220 loop")
+        print("chip-8 self-test OK: lit_pixels=" + string(lit) + " pc=0x220")
+        return
+    }
+
+    if (args.len > 0)
+    {
+        let rom_path: string = args[0]
+        if (!fileExists(rom_path))
+        {
+            print("error: ROM file not found: " + rom_path)
             return
         }
-        let romBytes: array<uint8> = readFileBytes(romPath)
-        LoadProgram(romBytes, chip8.Memory)
-        writeFile("D:/c8_lp.txt", "AFTER-LP Stk=" + string(chip8.Stack.length()))
-        print("Loaded ROM: " + romPath + " (" + string(romBytes.length()) + " bytes)")
+        let rom_bytes: [uint8] = readFileBytes(rom_path)
+        chip8_load_program(rom_bytes, c.memory)
+        print("Loaded ROM: " + rom_path + " (" + string(rom_bytes.len) + " bytes)")
     }
     else
     {
-        // Built-in "HELLO" demo ROM
-        // Draws H E L L O at y=9 across the screen, then loops forever.
-        // Sprite data lives at ROM offset 0x50 -> memory address 0x250.
-        let helloWorldRom: array<uint8> = [
-            0xA2, 0x50,  // LD I, 0x250  — point at H sprite
-            0x60, 0x01,  // LD V0, 1     — x = 1
-            0x61, 0x09,  // LD V1, 9     — y = 9
-            0xD0, 0x15,  // DRW V0,V1,5  — draw H
-            0xA2, 0x55,  // LD I, 0x255  — point at E sprite
-            0x60, 0x09,  // LD V0, 9     — x = 9
-            0xD0, 0x15,  // DRW V0,V1,5  — draw E
-            0xA2, 0x5A,  // LD I, 0x25A  — point at L sprite
-            0x60, 0x11,  // LD V0, 17    — x = 17
-            0xD0, 0x15,  // DRW V0,V1,5  — draw first L
-            0xA2, 0x5A,  // LD I, 0x25A  — reuse L sprite
-            0x60, 0x19,  // LD V0, 25    — x = 25
-            0xD0, 0x15,  // DRW V0,V1,5  — draw second L
-            0xA2, 0x5F,  // LD I, 0x25F  — point at O sprite
-            0x60, 0x21,  // LD V0, 33    — x = 33
-            0xD0, 0x15,  // DRW V0,V1,5  — draw O
-            0x12, 0x20,  // JP 0x220     — infinite loop (jumps to itself at 0x220)
-            // 46 bytes of zero padding so sprites land at ROM offset 0x50
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            // Sprite data at ROM offset 0x50 -> memory 0x250
-            0x90, 0x90, 0xF0, 0x90, 0x90,  // H
-            0xF0, 0x80, 0xE0, 0x80, 0xF0,  // E
-            0x80, 0x80, 0x80, 0x80, 0xF0,  // L
-            0x60, 0x90, 0x90, 0x90, 0x60   // O
-        ]
-        LoadProgram(helloWorldRom, chip8.Memory)
+        chip8_load_hello_rom(c.memory)
         print("Running built-in HELLO demo (press Escape to exit)")
     }
 
-    writeFile("D:/c8_aif.txt", "AFTER-IF Stk=" + string(chip8.Stack.length()))
     console_hide_cursor()
-
-    // ── Main emulation loop ──────────────────────────────────────────────────
-    // ~60 frames/sec (16 ms sleep), 9 instructions/frame ~ 540 Hz CPU clock.
     let running: bool = true
     while (running)
     {
-        // Poll keyboard (Keys array is a reference; mutations are visible to callers)
-        let quit: bool = UpdateKeys(chip8)
-        writeFile("D:/c8_au.txt", "AFTER-UK Stk=" + string(chip8.Stack.length()))
-        if (quit)
+        if (chip8_update_keys(c))
         {
             running = false
+            break
         }
-
-        if (running)
+        for (let k = 0 to 8) { chip8_step(c) }
+        if (c.dt > 0) { c.dt -= 1 }
+        if (c.st > 0) { c.st -= 1 }
+        if (c.draw_flag)
         {
-            // Execute 9 instructions this frame
-            let instr: int = 0
-            while (instr < 9)
-            {
-                if (instr == 0)
-                {
-                    writeFile("D:/c8_pre0.txt", "PRE0 Stk=" + string(chip8.Stack.length()) + " Reg=" + string(chip8.Registers.length()) + " Mem=" + string(chip8.Memory.length()) + " Scr=" + string(chip8.Screen.length()) + " Keys=" + string(chip8.Keys.length()) + " PC=" + string(chip8.PC) + " SP=" + string(chip8.SP))
-                }
-                chip8 = RunProgram(chip8)
-                writeFile("D:/c8_i" + string(instr) + ".txt", "POST instr=" + string(instr) + " Stk=" + string(chip8.Stack.length()) + " SP=" + string(chip8.SP) + " PC=" + string(chip8.PC))
-                instr += 1
-            }
-
-            // Decrement timers once per frame (60 Hz)
-            if (chip8.DT > 0)
-            {
-                chip8.DT -= 1
-            }
-            if (chip8.ST > 0)
-            {
-                chip8.ST -= 1
-            }
-
-            // Render only when a draw instruction was executed this frame
-            if (chip8.DrawFlag)
-            {
-                RenderScreen(chip8)
-                chip8.DrawFlag = false
-            }
-
-            thread_sleep(16)
+            chip8_render_screen(c)
+            c.draw_flag = false
         }
+        thread_sleep(16)
     }
 }

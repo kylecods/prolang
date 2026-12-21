@@ -87,6 +87,20 @@ namespace ProLang.Parse
             Report(location, message);
         }
 
+        public void ReportAttributeAlreadyDeclared(TextLocation location, string attributeName)
+        {
+            string message = $"Attribute '{attributeName}' is already declared.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeCannotRedefineBuiltIn(TextLocation location, string attributeName)
+        {
+            string message = $"Cannot declare custom attribute '{attributeName}': name is reserved for a built-in compiler attribute.";
+
+            Report(location, message);
+        }
+
         public void ReportAttributeDuplicate(TextLocation location, string attributeName)
         {
             string message = $"Duplicate attribute '@[{attributeName}]' is not allowed on the same declaration.";
@@ -125,7 +139,14 @@ namespace ProLang.Parse
         public void ReportAttributeNotValidOnDeclaration(TextLocation location, string tokenText)
         {
             string description = string.IsNullOrWhiteSpace(tokenText) ? "end of file" : $"'{tokenText}'";
-            string message = $"Attribute list cannot precede {description}; expected a function, struct, class, enum, imp, or global declaration.";
+            string message = $"Attribute list cannot precede {description}; expected a function, struct, class, enum, imp, global, or attribute declaration.";
+
+            Report(location, message);
+        }
+
+        public void ReportAttributeUnsupportedParameterType(TextLocation location, string attributeName, string parameterName, TypeSymbol type)
+        {
+            string message = $"Parameter '{parameterName}' of custom attribute '{attributeName}' has unsupported type '{type}'; custom attribute parameters must be primitive, string, or enum types.";
 
             Report(location, message);
         }

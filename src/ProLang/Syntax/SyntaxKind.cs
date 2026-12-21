@@ -89,6 +89,7 @@ namespace ProLang.Syntax
         MutKeyword,
         ExternKeyword,
         AsmKeyword,
+        AttributeKeyword,
 
         //html keywords
         ScriptKeyword,
@@ -137,6 +138,7 @@ namespace ProLang.Syntax
         AttributeList,
         Attribute,
         AttributeArgument,
+        AttributeDeclaration,
         GlobalDeclaration,
         GlobalStatement,
         GlobalVariableDeclaration,
