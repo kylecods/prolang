@@ -1,0 +1,356 @@
+/*
+ * Lucide vector icons, the ProLang logo, and the window icon (`gui/icons`)
+ *
+ * Native x86-64 only. Every `GuiIcon` except `LOGO` is a Lucide icon (`gui/lucide`, generated
+ * by `tools/lucide/generate.ps1`; licence in `std/gui/LUCIDE-LICENSE.txt`) stroked by
+ * `gfx/vector` the way Lucide specifies it: width 2 in the 24-unit box, round caps and joins,
+ * no fill, never thinner than 1.25 device pixels. The anti-aliased coverage bitmap is rasterised
+ * once per (icon, pixel size), cached in the `GfxCanvas` mask atlas, and drawn in one tint: the
+ * theme colour of the icon's role, or `text_disabled` when disabled. An atlas reset clears the
+ * cache and the next draw rasterises again.
+ *
+ * The ProLang logo (the brand, not a Lucide icon) is three layers rendered by the same
+ * rasteriser: a rounded square, a stroked "P" and a spark dot. `gui_create_logo_hicon` composes
+ * them into a 32-bit BGRA `HICON` of any size; `gui_set_window_icons` sets the small and big
+ * window icons.
+ */
+
+import "os/win32"
+import "gfx/vector"
+import "gfx/canvas"
+import "gui/theme"
+import "gui/lucide"
+
+// Mask-cache key kinds used by this module (see `gfx_mask_key`).
+func gui_icon_key_kind() : int
+{
+    return 16
+}
+
+func gui_logo_key_kind() : int
+{
+    return 17
+}
+
+func gui_exec_arrow_key_kind() : int
+{
+    return 18
+}
+
+// The gutter arrow that marks the line a program is stopped at: a solid pointer, so it reads as
+// a shape of its own next to the outlined Lucide icons.
+func gui_draw_exec_arrow(canvas: GfxCanvas, x: int, y: int, size: int, color: uint32)
+{
+    let key: uint64 = gfx_mask_key(gui_exec_arrow_key_kind(), 0, size, 0)
+    let e: GfxGlyphEntry = canvas->mask_get(key)
+    if (e.u < 0)
+    {
+        e = canvas->mask_put(key, size, size, gfx_vec_render_fill("M200 500C200 445 245 400 300 400L1350 400L2250 1200L1350 2000L300 2000C245 2000 200 1955 200 1900Z", 2400, size))
+    }
+    canvas->draw_mask(e, x, y, color)
+}
+
+func gui_icon_ends_with(s: string, suffix: string) : bool
+{
+    let n: int = s.length()
+    let m: int = suffix.length()
+    if (n < m)
+    {
+        return false
+    }
+    return s.substring(n - m, n) == suffix
+}
+
+// The icon for a file name in the Explorer tree and on editor tabs.
+func gui_icon_for_file(file_name: string) : int
+{
+    if (gui_icon_ends_with(file_name, ".prl"))
+    {
+        return GuiIcon.FILE_PROLANG
+    }
+    if (file_name == "prolang.json" || gui_icon_ends_with(file_name, ".sln.json"))
+    {
+        return GuiIcon.FILE_MANIFEST
+    }
+    if (gui_icon_ends_with(file_name, ".json"))
+    {
+        return GuiIcon.FILE_JSON
+    }
+    if (gui_icon_ends_with(file_name, ".md") || gui_icon_ends_with(file_name, ".txt"))
+    {
+        return GuiIcon.FILE_TEXT
+    }
+    return GuiIcon.FILE_GENERIC
+}
+
+// The theme colour of `icon`'s role.
+func gui_icon_role_color(icon: int, theme: GuiTheme) : uint32
+{
+    if (icon == GuiIcon.RUN || icon == GuiIcon.SUCCESS || icon == GuiIcon.DEBUG || icon == GuiIcon.CONTINUE) { return theme.icon_run }
+    if (icon == GuiIcon.PAUSE || icon == GuiIcon.STEP_OVER || icon == GuiIcon.STEP_INTO || icon == GuiIcon.STEP_OUT) { return theme.accent }
+    if (icon == GuiIcon.BUILD) { return theme.icon_build }
+    if (icon == GuiIcon.STOP || icon == GuiIcon.DIAG_ERR) { return theme.icon_stop }
+    if (icon == GuiIcon.DIAG_WARN) { return theme.icon_warn }
+    if (icon == GuiIcon.DIAG_INFO || icon == GuiIcon.RUNNING) { return theme.accent }
+    if (icon == GuiIcon.FOLDER_CLOSED || icon == GuiIcon.FOLDER_OPEN) { return theme.icon_folder }
+    if (icon == GuiIcon.FILE_PROLANG) { return theme.icon_lang }
+    if (icon == GuiIcon.FILE_MANIFEST || icon == GuiIcon.FILE_JSON) { return theme.icon_manifest }
+    if (icon == GuiIcon.SYM_FUNC) { return theme.syn_keyword }
+    if (icon == GuiIcon.SYM_CLASS || icon == GuiIcon.SYM_TYPE) { return theme.syn_type }
+    if (icon == GuiIcon.SYM_STRUCT) { return theme.syn_operator }
+    if (icon == GuiIcon.SYM_ENUM || icon == GuiIcon.SYM_MEMBER) { return theme.syn_number }
+    if (icon == GuiIcon.SYM_LOCAL) { return theme.syn_attr }
+    return theme.icon_default
+}
+
+// The anti-aliased coverage of Lucide `icon` at `size` pixels square (empty for `LOGO`/`NONE`).
+func gui_icon_render(icon: int, size: int) : mut [uint8]
+{
+    let data: string = gui_lucide_path(icon)
+    if (data.length() == 0 || size <= 0)
+    {
+        return slice_alloc<uint8>(0)
+    }
+    return gfx_vec_render_stroke(data, 2400, size, 200.0f, 1.25f)
+}
+
+// The cached atlas entry for `icon` at `size`, rasterising it on first use.
+func gui_icon_entry(canvas: GfxCanvas, icon: int, size: int) : GfxGlyphEntry
+{
+    let key: uint64 = gfx_mask_key(gui_icon_key_kind(), icon, size, 0)
+    let e: GfxGlyphEntry = canvas->mask_get(key)
+    if (e.u >= 0)
+    {
+        return e
+    }
+    return canvas->mask_put(key, size, size, gui_icon_render(icon, size))
+}
+
+// Draws `icon` in `color` into the `size` square at `(x, y)`.
+func gui_draw_icon_tinted(canvas: GfxCanvas, icon: int, x: int, y: int, size: int, color: uint32)
+{
+    if (icon == GuiIcon.NONE || size < 6)
+    {
+        return
+    }
+    if (icon == GuiIcon.LOGO)
+    {
+        gui_draw_logo_colors(canvas, x, y, size, color, 0xFF1E1E2E, 0xFFF9E2AF)
+        return
+    }
+    let e: GfxGlyphEntry = gui_icon_entry(canvas, icon, size)
+    canvas->draw_mask(e, x, y, color)
+}
+
+// Draws `icon` into the `size` square at `(x, y)` in its role colour (dimmed when disabled).
+func gui_draw_icon(canvas: GfxCanvas, icon: int, x: int, y: int, size: int, theme: GuiTheme, enabled: bool)
+{
+    if (icon == GuiIcon.NONE || size < 6)
+    {
+        return
+    }
+    if (icon == GuiIcon.LOGO)
+    {
+        gui_draw_logo(canvas, x, y, size, theme, enabled)
+        return
+    }
+    let col: uint32 = gui_icon_role_color(icon, theme)
+    if (!enabled)
+    {
+        col = theme.text_disabled
+    }
+    let e: GfxGlyphEntry = gui_icon_entry(canvas, icon, size)
+    canvas->draw_mask(e, x, y, col)
+}
+
+// ── ProLang logo ──────────────────────────────────────────────────────────────
+
+// Logo layer outlines in the 24-unit box (hundredths): 0 rounded square (fill), 1 the "P"
+// (stroke 3.2 units, round caps and joins), 2 the spark (fill).
+func gui_logo_layer_path(layer: int) : string
+{
+    if (layer == 0)
+    {
+        return "M650 100L1750 100C2054 100 2300 346 2300 650L2300 1750C2300 2054 2054 2300 1750 2300L650 2300C346 2300 100 2054 100 1750L100 650C100 346 346 100 650 100Z"
+    }
+    if (layer == 1)
+    {
+        return "M800 1800L800 600L1250 600C1499 600 1700 801 1700 1050C1700 1299 1499 1500 1250 1500L800 1500"
+    }
+    return "M2050 450C2050 533 1983 600 1900 600C1817 600 1750 533 1750 450C1750 367 1817 300 1900 300C1983 300 2050 367 2050 450Z"
+}
+
+// The coverage of logo `layer` (0..2) at `size` pixels square.
+func gui_logo_layer_render(layer: int, size: int) : mut [uint8]
+{
+    if (layer == 1)
+    {
+        return gfx_vec_render_stroke(gui_logo_layer_path(1), 2400, size, 320.0f, 1.5f)
+    }
+    return gfx_vec_render_fill(gui_logo_layer_path(layer), 2400, size)
+}
+
+func gui_logo_layer_entry(canvas: GfxCanvas, layer: int, size: int) : GfxGlyphEntry
+{
+    let key: uint64 = gfx_mask_key(gui_logo_key_kind(), layer, size, 0)
+    let e: GfxGlyphEntry = canvas->mask_get(key)
+    if (e.u >= 0)
+    {
+        return e
+    }
+    return canvas->mask_put(key, size, size, gui_logo_layer_render(layer, size))
+}
+
+// Draws the logo with explicit layer colours.
+func gui_draw_logo_colors(canvas: GfxCanvas, x: int, y: int, size: int, badge: uint32, letter: uint32, spark: uint32)
+{
+    let e0: GfxGlyphEntry = gui_logo_layer_entry(canvas, 0, size)
+    canvas->draw_mask(e0, x, y, badge)
+    let e1: GfxGlyphEntry = gui_logo_layer_entry(canvas, 1, size)
+    canvas->draw_mask(e1, x, y, letter)
+    let e2: GfxGlyphEntry = gui_logo_layer_entry(canvas, 2, size)
+    canvas->draw_mask(e2, x, y, spark)
+}
+
+// Draws the logo in the theme's accent with an editor-coloured "P" and a warm spark.
+func gui_draw_logo(canvas: GfxCanvas, x: int, y: int, size: int, theme: GuiTheme, enabled: bool)
+{
+    let badge: uint32 = theme.accent
+    let spark: uint32 = theme.icon_folder
+    if (!enabled)
+    {
+        badge = theme.text_disabled
+        spark = theme.text_disabled
+    }
+    gui_draw_logo_colors(canvas, x, y, size, badge, theme.bg_editor, spark)
+}
+
+// Composites one layer of `color` with `coverage` over the straight-alpha BGRA pixel at `off`.
+func gui_logo_composite(px: mut [uint8], off: int, color: uint32, coverage: uint8)
+{
+    if (coverage == 0)
+    {
+        return
+    }
+    let sa: f32 = (coverage as f32) / 255.0f
+    let da: f32 = (px[off + 3] as f32) / 255.0f
+    let oa: f32 = sa + da * (1.0f - sa)
+    let sr: f32 = ((color >> 16) & 0xFF) as f32
+    let sg: f32 = ((color >> 8) & 0xFF) as f32
+    let sb: f32 = (color & 0xFF) as f32
+    let dr: f32 = px[off + 2] as f32
+    let dg: f32 = px[off + 1] as f32
+    let db: f32 = px[off] as f32
+    let r: f32 = (sr * sa + dr * da * (1.0f - sa)) / oa
+    let g: f32 = (sg * sa + dg * da * (1.0f - sa)) / oa
+    let b: f32 = (sb * sa + db * da * (1.0f - sa)) / oa
+    px[off] = (b + 0.5f) as uint8
+    px[off + 1] = (g + 0.5f) as uint8
+    px[off + 2] = (r + 0.5f) as uint8
+    px[off + 3] = (oa * 255.0f + 0.5f) as uint8
+}
+
+// The logo as straight-alpha BGRA, top-down rows, `size * size * 4` bytes.
+func gui_logo_bgra(size: int) : mut [uint8]
+{
+    let px: mut [uint8] = slice_alloc<uint8>(size * size * 4)
+    let colors: mut [uint32] = slice_alloc<uint32>(3)
+    colors[0] = 0xFF89B4FA
+    colors[1] = 0xFF1E1E2E
+    colors[2] = 0xFFF9E2AF
+    let layer: int = 0
+    while (layer < 3)
+    {
+        let cov: mut [uint8] = gui_logo_layer_render(layer, size)
+        let i: int = 0
+        while (i < size * size)
+        {
+            gui_logo_composite(px, i * 4, colors[layer], cov[i])
+            i = i + 1
+        }
+        layer = layer + 1
+    }
+    return px
+}
+
+// Builds a 32-bit BGRA Win32 `HICON` of the logo, `size` pixels square (0 on failure).
+func gui_create_logo_hicon(size: int) : uint64
+{
+    let n: int = size
+    if (n <= 0) { n = 32 }
+    if (n > 256) { n = 256 }
+    let mask_row: int = ((n + 31) / 32) * 4
+    let xor_len: int = n * n * 4
+    let total: int = 40 + xor_len + mask_row * n
+    let buf: mut [uint8] = slice_alloc<uint8>(total)
+    win32_write_u32(buf, 0, 40)
+    win32_write_i32(buf, 4, n)
+    win32_write_i32(buf, 8, n * 2)
+    win32_write_u16(buf, 12, 1)
+    win32_write_u16(buf, 14, 32)
+    win32_write_u32(buf, 16, 0)
+    win32_write_u32(buf, 20, (xor_len + mask_row * n) as uint32)
+
+    // Resource bitmaps are bottom-up; the AND mask stays 0 (the alpha channel decides).
+    let src: mut [uint8] = gui_logo_bgra(n)
+    let y: int = 0
+    while (y < n)
+    {
+        let dst_row: int = 40 + (n - 1 - y) * n * 4
+        let src_row: int = y * n * 4
+        let i: int = 0
+        while (i < n * 4)
+        {
+            buf[dst_row + i] = src[src_row + i]
+            i = i + 1
+        }
+        y = y + 1
+    }
+    return win32_create_icon_from_resource_ex(&buf[0], total as uint32, 1, 0x00030000, n, n, 0)
+}
+
+// The small and big window icon sizes for `dpi` (16 and 32 at 96 DPI).
+func gui_window_icon_size(big: bool, dpi: int) : int
+{
+    let d: uint32 = 96
+    if (dpi > 0)
+    {
+        d = dpi as uint32
+    }
+    let idx: int = win32_SM_CXSMICON
+    let fallback: int = 16
+    if (big)
+    {
+        idx = win32_SM_CXICON
+        fallback = 32
+    }
+    let v: int = win32_get_system_metrics_for_dpi(idx, d)
+    if (v <= 0)
+    {
+        return fallback
+    }
+    return v
+}
+
+// Sets the window's small (title bar) and big (taskbar, Alt+Tab) icons.
+func gui_set_window_icons(hwnd: uint64, small_icon: uint64, big_icon: uint64)
+{
+    if (hwnd == 0)
+    {
+        return
+    }
+    if (small_icon != 0)
+    {
+        win32_send_message(hwnd, win32_WM_SETICON, win32_ICON_SMALL, small_icon)
+    }
+    if (big_icon != 0)
+    {
+        win32_send_message(hwnd, win32_WM_SETICON, win32_ICON_BIG, big_icon)
+    }
+}
+
+// Sets one icon as both the small and the big window icon.
+func gui_set_window_icon(hwnd: uint64, hicon: uint64)
+{
+    gui_set_window_icons(hwnd, hicon, hicon)
+}

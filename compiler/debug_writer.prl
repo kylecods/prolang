@@ -1,0 +1,241 @@
+/*
+ * Debug Metadata Writer (`compiler/debug_writer.prl`).
+ *
+ * Renders the `.prldbg` file `prolangc build --debug` and `--listing` write beside an executable.
+ * The format is described field by field in `docs/architecture/debugger.md`; `std/debug/info.prl` reads it.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "collections/bytebuf"
+import "path"
+import "ast.prl"
+import "debug_info.prl"
+import "x64_runtime.prl"
+
+func sc_dbg_format_version() : int
+{
+    return 2
+}
+
+@[extern(lib = "kernel32.dll", symbol = "GetFullPathNameA")]
+extern func sc_dbg_os_full_path(name: *uint8, size: uint32, buf: *mut uint8, file_part: uint64) : uint32
+
+// `path` as an absolute, normalised path.
+func sc_dbg_absolute_path(path: string) : string
+{
+    if (path_is_absolute(path)) { return path_normalize(path) }
+    let n: int = path.length()
+    let name: mut [uint8] = slice_alloc<uint8>(n + 1)
+    let i: int = 0
+    while (i < n)
+    {
+        name[i] = path.charCode(i)
+        i = i + 1
+    }
+    let cap: int = 2048
+    let buf: mut [uint8] = slice_alloc<uint8>(cap)
+    let got: uint32 = sc_dbg_os_full_path(&name[0], 2048, &mut buf[0], 0)
+    let len: int = got
+    if (len <= 0 || len >= cap) { return path_normalize(path) }
+    let chars: mut [char] = slice_alloc<char>(len)
+    i = 0
+    while (i < len)
+    {
+        chars[i] = buf[i]
+        i = i + 1
+    }
+    return path_normalize(string_from_chars(chars))
+}
+
+func sc_dbg_hex(value: int) : string
+{
+    if (value == 0) { return "0" }
+    let digits: string = "0123456789abcdef"
+    let out: string = ""
+    let v: int = value
+    while (v > 0)
+    {
+        let d: int = v & 15
+        out = digits.substring(d, d + 1) + out
+        v = v / 16
+    }
+    return out
+}
+
+func sc_dbg_put(buf: ByteBuffer, line: string)
+{
+    buf->push_ascii(line)
+    buf->push_u8(10)
+}
+
+// How a debugger finds the caller of a function: "rbp" when it opens with
+// `push rbp; mov rbp, rsp`, "entry" for the program entry, which has no caller, else "leaf": it
+// leaves rbp alone, and its return address is on top of the stack.
+func sc_dbg_frame_kind(out: ScX64Output, sym: ScX64FuncSym) : string
+{
+    if (sym.offset == out.entry_offset) { return "entry" }
+    let code: [uint8] = out.code->as_slice()
+    if (sym.size >= 4)
+    {
+        if (code[sym.offset] == 0x55 && code[sym.offset + 1] == 0x48 && code[sym.offset + 2] == 0x89 && code[sym.offset + 3] == 0xE5)
+        {
+            return "rbp"
+        }
+    }
+    return "leaf"
+}
+
+func sc_dbg_render_types(buf: ByteBuffer, types: List<ScDbgType>)
+{
+    sc_dbg_put(buf, "types " + string(types->len()))
+    let i: int = 0
+    while (i < types->len())
+    {
+        let ty: ScDbgType = types->get(i)
+        let count: int = ty.count
+        if (ty.kind != "array") { count = ty.members->len() }
+        sc_dbg_put(buf, "type " + ty.kind + " " + string(ty.size) + " " + string(ty.elem) + " " + string(count) + " " + ty.name)
+        let mi: int = 0
+        while (mi < ty.members->len())
+        {
+            let m: ScDbgMember = ty.members->get(mi)
+            if (ty.kind == "enum") { sc_dbg_put(buf, "member " + string(m.offset) + " " + m.name) }
+            else { sc_dbg_put(buf, "field " + string(m.offset) + " " + string(m.type_id) + " " + m.name) }
+            mi = mi + 1
+        }
+        i = i + 1
+    }
+}
+
+func sc_dbg_render_func(buf: ByteBuffer, out: ScX64Output, dbg: ScDebugInfo, sym: ScX64FuncSym)
+{
+    let fn: ScDbgFunc = ScDbgFunc->new(sym.name, sym.name, 0, 0)
+    fn.body = sym.offset
+    if (dbg.func_ids->contains(sym.name)) { fn = dbg.funcs->get(dbg.func_ids->get_or(sym.name, 0)) }
+    let head: string = "func " + sc_dbg_hex(out.text_rva + sym.offset) + " " + sc_dbg_hex(out.text_rva + sym.offset + sym.size)
+    head = head + " " + sc_dbg_hex(out.text_rva + fn.body) + " " + sc_dbg_frame_kind(out, sym)
+    sc_dbg_put(buf, head + " " + string(fn.file) + " " + string(fn.line) + " " + string(fn.vars->len()) + " " + fn.name)
+    let vi: int = 0
+    while (vi < fn.vars->len())
+    {
+        let v: ScDbgVar = fn.vars->get(vi)
+        let kind: string = "local"
+        if (v.is_param) { kind = "param" }
+        sc_dbg_put(buf, "var " + kind + " " + string(v.disp) + " " + sc_dbg_hex(out.text_rva + v.from_off) + " " + sc_dbg_hex(out.text_rva + v.to_off) + " " + string(v.type_id) + " " + v.name)
+        vi = vi + 1
+    }
+}
+
+// The code of every IR instruction, and where virtual registers live, one row per function.
+func sc_dbg_render_ir(buf: ByteBuffer, out: ScX64Output, dbg: ScDebugInfo)
+{
+    let ids: HashMap<string, int> = HashMap<string, int>->new()
+    let i: int = 0
+    while (i < out.defined_funcs->len())
+    {
+        ids->set(out.defined_funcs->get(i).name, i)
+        i = i + 1
+    }
+    sc_dbg_put(buf, "irs " + string(dbg.ir_maps->len()))
+    let with_live: int = 0
+    i = 0
+    while (i < dbg.ir_maps->len())
+    {
+        let map: ScDbgIrMap = dbg.ir_maps->get(i)
+        if (map.live->len() > 0) { with_live = with_live + 1 }
+        buf->push_ascii("ir " + string(ids->get_or(map.symbol, 0)) + " " + sc_dbg_hex(out.text_rva + map.start) + " " + string(map.sizes->len()))
+        let k: int = 0
+        while (k < map.sizes->len())
+        {
+            buf->push_ascii(" " + string(map.sizes->get(k)))
+            k = k + 1
+        }
+        buf->push_u8(10)
+        i = i + 1
+    }
+    sc_dbg_put(buf, "lives " + string(with_live))
+    i = 0
+    while (i < dbg.ir_maps->len())
+    {
+        let map: ScDbgIrMap = dbg.ir_maps->get(i)
+        if (map.live->len() > 0)
+        {
+            buf->push_ascii("live " + string(ids->get_or(map.symbol, 0)) + " " + string(map.live->len()))
+            let k: int = 0
+            while (k < map.live->len())
+            {
+                let lv: ScDbgLive = map.live->get(k)
+                let where: int = lv.reg
+                if (where < 0) { where = lv.disp }
+                buf->push_ascii(" " + string(lv.vreg) + " " + string(where) + " " + string(lv.from_ir) + " " + string(lv.to_ir))
+                k = k + 1
+            }
+            buf->push_u8(10)
+        }
+        i = i + 1
+    }
+}
+
+// The metadata of `out`, already placed by `sc_emit_pe64_exe`.
+func sc_dbg_render(prog: ScProgram, out: ScX64Output) : ByteBuffer
+{
+    let dbg: ScDebugInfo = out.dbg
+    let buf: ByteBuffer = ByteBuffer->new()
+    sc_dbg_put(buf, "prldbg " + string(sc_dbg_format_version()))
+    let build: string = "plain"
+    if (dbg.debug) { build = "debug" }
+    sc_dbg_put(buf, "build " + build)
+    sc_dbg_put(buf, "image " + sc_dbg_hex(out.text_rva + out.entry_offset) + " " + sc_dbg_hex(out.text_rva) + " " + sc_dbg_hex(out.code->len()) + " " + sc_dbg_hex(out.data_rva) + " " + sc_dbg_hex(out.data_size))
+
+    sc_dbg_put(buf, "files " + string(prog.source_files->len()))
+    let i: int = 0
+    while (i < prog.source_files->len())
+    {
+        sc_dbg_put(buf, "file " + sc_dbg_absolute_path(prog.source_files->get(i)))
+        i = i + 1
+    }
+
+    sc_dbg_render_types(buf, dbg.types)
+
+    sc_dbg_put(buf, "globals " + string(dbg.globals->len()))
+    i = 0
+    while (i < dbg.globals->len())
+    {
+        let g: ScDbgGlobal = dbg.globals->get(i)
+        sc_dbg_put(buf, "global " + sc_dbg_hex(out.data_rva + g.data_off) + " " + string(g.type_id) + " " + string(g.file) + " " + string(g.line) + " " + g.name)
+        i = i + 1
+    }
+
+    sc_dbg_put(buf, "imports " + string(out.imports->len()))
+    i = 0
+    while (i < out.imports->len())
+    {
+        let im: ScX64Import = out.imports->get(i)
+        sc_dbg_put(buf, "import " + sc_dbg_hex(out.iat_rvas->get(i)) + " " + im.dll_name + "!" + im.symbol_name)
+        i = i + 1
+    }
+
+    sc_dbg_put(buf, "funcs " + string(out.defined_funcs->len()))
+    i = 0
+    while (i < out.defined_funcs->len())
+    {
+        sc_dbg_render_func(buf, out, dbg, out.defined_funcs->get(i))
+        i = i + 1
+    }
+
+    sc_dbg_put(buf, "lines " + string(dbg.lines->len()))
+    i = 0
+    while (i < dbg.lines->len())
+    {
+        let ln: ScDbgLine = dbg.lines->get(i)
+        let kind: string = "cont"
+        if (ln.file == 0) { kind = "none" }
+        else if (ln.is_stmt) { kind = "stmt" }
+        sc_dbg_put(buf, "line " + sc_dbg_hex(out.text_rva + ln.offset) + " " + kind + " " + string(ln.file) + " " + string(ln.line))
+        i = i + 1
+    }
+    sc_dbg_render_ir(buf, out, dbg)
+    sc_dbg_put(buf, "end")
+    return buf
+}

@@ -1,0 +1,280 @@
+/*
+ * Line marks that follow edits (`edit/marks`)
+ *
+ * Pure ProLang. An `EditMark` is attached to a line of an `EditEditor` (`editor.marks`), as a
+ * breakpoint is. The editor adjusts its marks in the three places where its text changes
+ * (`apply_edit`, `undo`, `redo`), so every command that edits goes through here:
+ *
+ * - a mark stays with the text of its line when lines are added, removed, moved, indented,
+ *   commented out or reformatted around it;
+ * - a mark goes away when all of its line is deleted, and undoing that edit brings it back;
+ * - a line that is only emptied is still there, and so is its mark.
+ */
+
+import "collections/list"
+
+class EditMark
+{
+    id: int;        // tells marks apart
+    line: int;      // 0-based
+    tag: int;       // the owner's; kept as it is
+    hollow: bool;   // drawn as an outline
+}
+
+// Where a mark was before an edit, and whether the edit took it out.
+class EditMarkPlace
+{
+    mark: EditMark;
+    line: int;
+    gone: bool;
+}
+
+global edit_mark_last_id: int = 0
+
+func edit_mark_new(line: int) : EditMark
+{
+    edit_mark_last_id = edit_mark_last_id + 1
+    return EditMark { id: edit_mark_last_id, line: line, tag: 0, hollow: false }
+}
+
+// Index of the mark at `line`, or -1.
+func edit_mark_find(marks: List<EditMark>, line: int) : int
+{
+    let i: int = 0
+    while (i < marks->len())
+    {
+        if (marks->get(i).line == line) { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Adds a mark at `line`, or removes the one there. Returns the added mark, or null.
+func edit_mark_toggle(marks: List<EditMark>, line: int) : EditMark
+{
+    let at: int = edit_mark_find(marks, line)
+    if (at >= 0)
+    {
+        marks->swap_remove(at)
+        return null
+    }
+    let m: EditMark = edit_mark_new(line)
+    marks->push(m)
+    return m
+}
+
+// The lines of `text`, split the way `EditBuffer.insert` splits it.
+func edit_mark_lines(text: string) : List<string>
+{
+    let res: List<string> = List<string>->new()
+    let start: int = 0
+    let i: int = 0
+    while (i < text.length())
+    {
+        let ch: int = text.charCode(i)
+        if (ch == 10 || ch == 13)
+        {
+            res->push(text.substring(start, i))
+            if (ch == 13 && i + 1 < text.length() && text.charCode(i + 1) == 10) { i = i + 1 }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    res->push(text.substring(start, text.length()))
+    return res
+}
+
+func edit_mark_is_space(ch: int) : bool
+{
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+func edit_mark_is_blank(text: string) : bool
+{
+    let i: int = 0
+    while (i < text.length())
+    {
+        if (!edit_mark_is_space(text.charCode(i))) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// How many characters of `text` are not white space.
+func edit_mark_ink(text: string) : int
+{
+    let n: int = 0
+    let i: int = 0
+    while (i < text.length())
+    {
+        if (!edit_mark_is_space(text.charCode(i))) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// True when `a` ends with `b`, white space aside, and `b` is not blank.
+func edit_mark_ends_with(a: string, b: string) : bool
+{
+    let i: int = a.length() - 1
+    let k: int = b.length() - 1
+    let seen: bool = false
+    while (true)
+    {
+        while (k >= 0 && edit_mark_is_space(b.charCode(k))) { k = k - 1 }
+        if (k < 0) { return seen }
+        while (i >= 0 && edit_mark_is_space(a.charCode(i))) { i = i - 1 }
+        if (i < 0) { return false }
+        if (a.charCode(i) != b.charCode(k)) { return false }
+        seen = true
+        i = i - 1
+        k = k - 1
+    }
+    return false
+}
+
+// True when two texts differ in white space only.
+func edit_mark_same_ink(a: string, b: string) : bool
+{
+    let i: int = 0
+    let k: int = 0
+    while (true)
+    {
+        while (i < a.length() && edit_mark_is_space(a.charCode(i))) { i = i + 1 }
+        while (k < b.length() && edit_mark_is_space(b.charCode(k))) { k = k + 1 }
+        if (i >= a.length() || k >= b.length()) { return i >= a.length() && k >= b.length() }
+        if (a.charCode(i) != b.charCode(k)) { return false }
+        i = i + 1
+        k = k + 1
+    }
+    return false
+}
+
+// For texts that differ in white space only: the line of `after` that holds the first character
+// of line `index` of `before`.
+func edit_mark_reflow(before: List<string>, after: List<string>, index: int) : int
+{
+    if (before->len() == after->len() && edit_mark_same_ink(before->get(index), after->get(index))) { return index }
+    let skip: int = 0
+    let i: int = 0
+    while (i < index)
+    {
+        skip = skip + edit_mark_ink(before->get(i))
+        i = i + 1
+    }
+    i = 0
+    while (i < after->len())
+    {
+        let ink: int = edit_mark_ink(after->get(i))
+        if (skip < ink) { return i }
+        skip = skip - ink
+        i = i + 1
+    }
+    return after->len() - 1
+}
+
+// Where line `index` of the replaced lines `before` is among the lines `after` that took their
+// place, or -1 when it was deleted. `removed` and `added` are the texts of the edit itself; the
+// first and last lines of `before` and `after` include what the edit left of them.
+func edit_mark_target(before: List<string>, after: List<string>, removed: List<string>, added: List<string>, index: int, reflow: bool) : int
+{
+    let last: int = before->len() - 1
+    let grown: int = after->len() - 1
+    if (last == 0 && grown == 0) { return 0 }
+    if (reflow) { return edit_mark_reflow(before, after, index) }
+
+    // Two lines changing places
+    if (last == 1 && grown == 1 && before->get(0) == after->get(1) && before->get(1) == after->get(0)) { return 1 - index }
+
+    // What the edit left of the first line is before it, and of the last line after it
+    let first_left: string = before->get(0).substring(0, before->get(0).length() - removed->get(0).length())
+    let last_left: string = before->get(last).substring(removed->get(last).length(), before->get(last).length())
+    if (last == 0)
+    {
+        first_left = after->get(0).substring(0, after->get(0).length() - added->get(0).length())
+        last_left = after->get(grown).substring(added->get(grown).length(), after->get(grown).length())
+        // Lines were added within this one: it is where its text is
+        if (!edit_mark_is_blank(first_left)) { return 0 }
+        if (!edit_mark_is_blank(last_left)) { return grown }
+        if (first_left == "" && removed->get(0) == "" && added->get(grown) == "") { return grown }
+        return 0
+    }
+    // One for one, as when lines are commented out
+    if (last == grown)
+    {
+        let old: string = before->get(index)
+        let now: string = after->get(index)
+        if (edit_mark_is_blank(old) || edit_mark_is_blank(now)) { return index }
+        if (edit_mark_ends_with(now, old) || edit_mark_ends_with(old, now)) { return index }
+    }
+    if (index == 0 && (removed->get(0) == "" || !edit_mark_is_blank(first_left))) { return 0 }
+    if (index == last && (removed->get(last) == "" || !edit_mark_is_blank(last_left))) { return grown }
+    return 0 - 1
+}
+
+// Adjusts `marks` to an edit that replaced `removed` with `added` in line `line`, after `prefix`
+// and before `suffix`. Returns where the marks on the replaced lines were, for the undo.
+func edit_marks_adjust(marks: List<EditMark>, line: int, prefix: string, removed: string, added: string, suffix: string) : List<EditMarkPlace>
+{
+    let places: List<EditMarkPlace> = List<EditMarkPlace>->new()
+    if (marks->len() == 0) { return places }
+    let old_parts: List<string> = edit_mark_lines(removed)
+    let new_parts: List<string> = edit_mark_lines(added)
+    let last: int = old_parts->len() - 1
+    let grown: int = new_parts->len() - 1
+    if (last == 0 && grown == 0) { return places }
+
+    let before: List<string> = edit_mark_lines(prefix + removed + suffix)
+    let after: List<string> = edit_mark_lines(prefix + added + suffix)
+    let reflow: bool = !edit_mark_is_blank(removed) && edit_mark_same_ink(removed, added)
+    let i: int = 0
+    while (i < marks->len())
+    {
+        let m: EditMark = marks->get(i)
+        let target: int = 0
+        if (m.line > line + last) { m.line = m.line + grown - last }
+        else if (m.line >= line)
+        {
+            target = edit_mark_target(before, after, old_parts, new_parts, m.line - line, reflow)
+            // Joining two marked lines leaves one mark
+            let taken: bool = false
+            let k: int = 0
+            while (k < places->len())
+            {
+                if (!places->get(k).gone && places->get(k).mark.line == line + target) { taken = true }
+                k = k + 1
+            }
+            if (taken) { target = 0 - 1 }
+            places->push(EditMarkPlace { mark: m, line: m.line, gone: target < 0 })
+            if (target >= 0) { m.line = line + target }
+        }
+        if (target < 0) { marks->swap_remove(i) }
+        else { i = i + 1 }
+    }
+    return places
+}
+
+// Puts marks back where `edit_marks_adjust` found them, once the text is back as well. A mark
+// its owner has removed since stays away, and one set on that line since stays.
+func edit_marks_restore(marks: List<EditMark>, places: List<EditMarkPlace>)
+{
+    let i: int = 0
+    while (i < places->len())
+    {
+        let p: EditMarkPlace = places->get(i)
+        let at: int = 0 - 1
+        let k: int = 0
+        while (k < marks->len())
+        {
+            if (marks->get(k).id == p.mark.id) { at = k }
+            k = k + 1
+        }
+        if (at >= 0) { marks->swap_remove(at) }
+        if ((at >= 0 || p.gone) && edit_mark_find(marks, p.line) < 0)
+        {
+            p.mark.line = p.line
+            marks->push(p.mark)
+        }
+        i = i + 1
+    }
+}

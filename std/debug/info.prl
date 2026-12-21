@@ -1,0 +1,765 @@
+/*
+ * Debug metadata reader (`debug/info`)
+ *
+ * Parses the `.prldbg` file `prolangc build --debug` or `--listing` writes beside an executable
+ * and answers questions about it: which function, line and IR instruction an address belongs to,
+ * where a line's or an IR instruction's code is, how a type is laid out. The format is documented in `docs/architecture/debugger.md`; this is its
+ * only reader. A file of another version, a truncated one or a malformed one gives a `DbgInfo`
+ * whose `error` says so.
+ *
+ * Addresses are RVAs: offsets from the address the executable is loaded at.
+ */
+
+import "fs"
+import "path"
+import "collections/list"
+
+// The version of the format this module reads.
+func dbg_info_version() : int
+{
+    return 2
+}
+
+func dbg_info_path(exe: string) : string
+{
+    return exe + ".prldbg"
+}
+
+class DbgMember
+{
+    name: string;
+    type_id: int;       // -1 for an enum member
+    offset: int;        // byte offset of a field, value of an enum member
+}
+
+class DbgType
+{
+    kind: string;       // int, uint, bool, char, float, string, enum, struct, class, slice, array, pointer, func
+    size: int;          // bytes of a value; for a class, bytes of the object it refers to
+    elem: int;          // element or pointee type, or -1
+    count: int;         // elements of a fixed array, members of anything else
+    name: string;
+    members: List<DbgMember>;
+}
+
+class DbgGlobal
+{
+    name: string;
+    rva: int;
+    type_id: int;
+    file: int;          // 0 for the runtime's own globals
+    line: int;
+}
+
+class DbgVar
+{
+    name: string;
+    type_id: int;
+    is_param: bool;
+    disp: int;          // offset from the frame base
+    from_rva: int;
+    to_rva: int;
+}
+
+class DbgFunc
+{
+    name: string;
+    start: int;
+    end: int;
+    body: int;          // first address after the prologue, with the parameters in place
+    frame: string;      // rbp, leaf or entry
+    file: int;          // 0 when the function has no source position
+    line: int;
+    vars: List<DbgVar>;
+    line_from: int;     // its entries in `lines`: line_from .. line_to - 1
+    line_to: int;
+    ir: DbgIrMap;       // null when it was not compiled from IR, or nothing is known about it
+}
+
+class DbgLine
+{
+    rva: int;
+    is_stmt: bool;      // a statement starts here; otherwise code of that line resumes
+    file: int;          // 0, with line 0, where code that belongs to no line starts
+    line: int;
+}
+
+// A slot of the import table, which calls into other modules go through.
+class DbgImport
+{
+    rva: int;
+    name: string;       // as in "kernel32.dll!WriteFile"
+}
+
+// Instructions `from_ir` to `to_ir` of a function's IR: when one of them is about to run, virtual
+// register `vreg` holds a value that is still going to be read, the same one all along.
+struct DbgLive
+{
+    vreg: int;
+    where: int;         // machine register 0 .. 15, or a negative offset from the frame base
+    from_ir: int;
+    to_ir: int;
+}
+
+// The code each IR instruction of a function became.
+class DbgIrMap
+{
+    func_idx: int;
+    rvas: mut [int];    // where each instruction starts, and after the last one where it ends
+    lives: List<DbgLive>;
+}
+
+// Where a requested source line can be stopped at. `line` is 0 when there is no code for it.
+class DbgBinding
+{
+    line: int;
+    rvas: List<int>;    // one per compiled instance of the function
+}
+
+class DbgInfo
+{
+    error: string;      // "" when the metadata is usable
+    is_debug: bool;     // describes a `--debug` build, which a debugger can stop by source line
+    entry_rva: int;
+    text_rva: int;
+    text_size: int;
+    data_rva: int;
+    data_size: int;
+    files: List<string>;        // file 1 is files[0]
+    types: List<DbgType>;
+    globals: List<DbgGlobal>;
+    imports: List<DbgImport>;
+    funcs: List<DbgFunc>;       // in address order
+    lines: List<DbgLine>;       // in address order
+}
+
+func dbg_info_empty(error: string) : DbgInfo
+{
+    return DbgInfo {
+        error: error, is_debug: false, entry_rva: 0, text_rva: 0, text_size: 0, data_rva: 0, data_size: 0,
+        files: List<string>->new(), types: List<DbgType>->new(), globals: List<DbgGlobal>->new(),
+        imports: List<DbgImport>->new(), funcs: List<DbgFunc>->new(), lines: List<DbgLine>->new()
+    }
+}
+
+// ── Reading ──────────────────────────────────────────────────────────────────
+
+// Reads the text one line at a time and each line one space-separated word at a time. The first
+// problem is kept in `error`, after which every read returns an empty value.
+class DbgReader
+{
+    src: [uint8];
+    pos: int;           // next unread byte
+    at: int;            // next unread byte of the current line
+    stop: int;          // end of the current line
+    line_no: int;
+    error: string;
+}
+
+imp DbgReader
+{
+    func fail(self: DbgReader, message: string)
+    {
+        if (self.error == "") { self.error = message }
+    }
+
+    func malformed(self: DbgReader, what: string)
+    {
+        self->fail("malformed debug info at line " + string(self.line_no) + ": " + what)
+    }
+
+    // Moves to the next line. A last line without its line feed was cut short.
+    func next_line(self: DbgReader) : bool
+    {
+        if (self.error != "") { return false }
+        let i: int = self.pos
+        while (i < self.src.len && self.src[i] != 10) { i = i + 1 }
+        if (i >= self.src.len)
+        {
+            self->fail("truncated debug info: the file ends after line " + string(self.line_no))
+            return false
+        }
+        self.at = self.pos
+        self.stop = i
+        self.pos = i + 1
+        self.line_no = self.line_no + 1
+        return true
+    }
+
+    func text(self: DbgReader, from_pos: int, to_pos: int) : string
+    {
+        let n: int = to_pos - from_pos
+        if (n <= 0) { return "" }
+        let chars: mut [char] = slice_alloc<char>(n)
+        let i: int = 0
+        while (i < n)
+        {
+            chars[i] = self.src[from_pos + i] as char
+            i = i + 1
+        }
+        return string_from_chars(chars)
+    }
+
+    func word(self: DbgReader) : string
+    {
+        if (self.error != "") { return "" }
+        let start: int = self.at
+        while (self.at < self.stop && self.src[self.at] != 32) { self.at = self.at + 1 }
+        let res: string = self->text(start, self.at)
+        if (self.at < self.stop) { self.at = self.at + 1 }
+        if (res == "") { self->malformed("a value is missing") }
+        return res
+    }
+
+    // The rest of the line: names come last because they may hold spaces.
+    func rest(self: DbgReader) : string
+    {
+        if (self.error != "") { return "" }
+        let res: string = self->text(self.at, self.stop)
+        self.at = self.stop
+        if (res == "") { self->malformed("a name is missing") }
+        return res
+    }
+
+    func number(self: DbgReader, base: int) : int
+    {
+        if (self.error != "") { return 0 }
+        // There may be hundreds of thousands of these, so no text is made of a good one
+        let src: [uint8] = self.src
+        let start: int = self.at
+        let i: int = start
+        let neg: bool = i < self.stop && src[i] == 45
+        if (neg) { i = i + 1 }
+        let first: int = i
+        let v: int64 = 0
+        let ok: bool = true
+        while (i < self.stop && src[i] != 32)
+        {
+            let ch: int = src[i] as int
+            let d: int = 99
+            if (ch >= 48 && ch <= 57) { d = ch - 48 }
+            else if (ch >= 97 && ch <= 102) { d = ch - 87 }
+            if (d >= base || i - first >= 11) { ok = false }
+            else { v = v * (base as int64) + (d as int64) }
+            i = i + 1
+        }
+        if (i == first || v > 2147483647) { ok = false }
+        if (!ok)
+        {
+            let digits: string = self->word()
+            if (self.error == "") { self->malformed("'" + digits + "' is not a number") }
+            return 0
+        }
+        self.at = i
+        if (i < self.stop) { self.at = i + 1 }
+        let res: int = v as int
+        if (neg) { return 0 - res }
+        return res
+    }
+
+    func dec(self: DbgReader) : int
+    {
+        return self->number(10)
+    }
+
+    func hex(self: DbgReader) : int
+    {
+        return self->number(16)
+    }
+
+    // A decimal number from `low` up to but not including `high`.
+    func index(self: DbgReader, low: int, high: int, what: string) : int
+    {
+        let v: int = self->dec()
+        if (self.error == "" && (v < low || v >= high))
+        {
+            self->malformed("no " + what + " " + string(v))
+            return low
+        }
+        return v
+    }
+
+    // Moves to the next line, which must start with `keyword`.
+    func expect(self: DbgReader, keyword: string) : bool
+    {
+        if (!self->next_line()) { return false }
+        let got: string = self->word()
+        if (self.error != "") { return false }
+        if (got != keyword)
+        {
+            self->malformed("expected '" + keyword + "', found '" + got + "'")
+            return false
+        }
+        return true
+    }
+
+    // Reads the heading of a table and returns its row count.
+    func table(self: DbgReader, keyword: string) : int
+    {
+        if (!self->expect(keyword)) { return 0 }
+        let n: int = self->dec()
+        if (n < 0) { self->malformed("a negative count") }
+        return n
+    }
+}
+
+func dbg_read_types(r: DbgReader, info: DbgInfo)
+{
+    let n: int = r->table("types")
+    let i: int = 0
+    while (i < n && r->expect("type"))
+    {
+        let kind: string = r->word()
+        let size: int = r->dec()
+        let elem: int = r->index(0 - 1, n, "type")
+        let count: int = r->dec()
+        let ty: DbgType = DbgType { kind: kind, size: size, elem: elem, count: count, name: r->rest(), members: List<DbgMember>->new() }
+        if (size < 0 || count < 0) { r->malformed("a negative size") }
+        if ((kind == "slice" || kind == "array" || kind == "pointer") && elem < 0) { r->malformed("no element type") }
+        let mi: int = 0
+        if (kind == "enum")
+        {
+            while (mi < count && r->expect("member"))
+            {
+                let value: int = r->dec()
+                ty.members->push(DbgMember { name: r->rest(), type_id: 0 - 1, offset: value })
+                mi = mi + 1
+            }
+        }
+        else if (kind == "struct" || kind == "class")
+        {
+            while (mi < count && r->expect("field"))
+            {
+                let offset: int = r->dec()
+                let type_id: int = r->index(0, n, "type")
+                ty.members->push(DbgMember { name: r->rest(), type_id: type_id, offset: offset })
+                mi = mi + 1
+            }
+        }
+        info.types->push(ty)
+        i = i + 1
+    }
+}
+
+func dbg_read_funcs(r: DbgReader, info: DbgInfo)
+{
+    let n: int = r->table("funcs")
+    let prev: int = 0
+    let i: int = 0
+    while (i < n && r->expect("func"))
+    {
+        let start: int = r->hex()
+        let end: int = r->hex()
+        let body: int = r->hex()
+        let frame: string = r->word()
+        let file: int = r->index(0, info.files->len() + 1, "file")
+        let line: int = r->dec()
+        let var_count: int = r->dec()
+        let fn: DbgFunc = DbgFunc {
+            name: r->rest(), start: start, end: end, body: body, frame: frame, file: file, line: line,
+            vars: List<DbgVar>->new(), line_from: 0, line_to: 0, ir: null
+        }
+        if (start < prev || end < start || body < start || body > end) { r->malformed("function '" + fn.name + "' is out of order") }
+        prev = end
+        let vi: int = 0
+        while (vi < var_count && r->expect("var"))
+        {
+            let is_param: bool = r->word() == "param"
+            let disp: int = r->dec()
+            let from_rva: int = r->hex()
+            let to_rva: int = r->hex()
+            let type_id: int = r->index(0, info.types->len(), "type")
+            fn.vars->push(DbgVar { name: r->rest(), type_id: type_id, is_param: is_param, disp: disp, from_rva: from_rva, to_rva: to_rva })
+            vi = vi + 1
+        }
+        info.funcs->push(fn)
+        i = i + 1
+    }
+}
+
+func dbg_read_lines(r: DbgReader, info: DbgInfo)
+{
+    let n: int = r->table("lines")
+    let prev: int = 0 - 1
+    let i: int = 0
+    while (i < n && r->expect("line"))
+    {
+        let rva: int = r->hex()
+        let role: string = r->word()
+        let is_stmt: bool = role == "stmt"
+        let low: int = 1
+        if (role == "none") { low = 0 }
+        let file: int = r->index(low, info.files->len() + 1, "file")
+        let ln: DbgLine = DbgLine { rva: rva, is_stmt: is_stmt, file: file, line: r->dec() }
+        if (rva <= prev) { r->malformed("a line is out of order") }
+        prev = rva
+        info.lines->push(ln)
+        i = i + 1
+    }
+}
+
+func dbg_read_imports(r: DbgReader, info: DbgInfo)
+{
+    let n: int = r->table("imports")
+    let i: int = 0
+    while (i < n && r->expect("import"))
+    {
+        let rva: int = r->hex()
+        info.imports->push(DbgImport { rva: rva, name: r->rest() })
+        i = i + 1
+    }
+}
+
+func dbg_read_ir(r: DbgReader, info: DbgInfo)
+{
+    let n: int = r->table("irs")
+    let i: int = 0
+    while (i < n && r->expect("ir"))
+    {
+        let fn: DbgFunc = null
+        let idx: int = r->index(0, info.funcs->len(), "function")
+        if (r.error == "") { fn = info.funcs->get(idx) }
+        let at: int = r->hex()
+        let count: int = r->dec()
+        // Every instruction takes at least two bytes of the line
+        if (count < 0 || count > r.stop - r.at) { r->malformed("a wrong count") }
+        if (r.error != "") { return }
+        let rvas: mut [int] = slice_alloc<int>(count + 1)
+        let k: int = 0
+        while (k < count)
+        {
+            rvas[k] = at
+            let size: int = r->dec()
+            if (size < 0 || size > fn.end - at)
+            {
+                r->malformed("the code of an IR instruction is outside its function")
+                return
+            }
+            at = at + size
+            k = k + 1
+        }
+        rvas[count] = at
+        if (rvas[0] < fn.start) { r->malformed("the code of an IR instruction is outside its function") }
+        fn.ir = DbgIrMap { func_idx: idx, rvas: rvas, lives: List<DbgLive>->new() }
+        i = i + 1
+    }
+
+    n = r->table("lives")
+    i = 0
+    while (i < n && r->expect("live"))
+    {
+        let idx: int = r->index(0, info.funcs->len(), "function")
+        let count: int = r->dec()
+        if (r.error != "") { return }
+        let map: DbgIrMap = info.funcs->get(idx).ir
+        if (map == null)
+        {
+            r->malformed("no IR for function " + string(idx))
+            return
+        }
+        let k: int = 0
+        while (k < count && r.error == "")
+        {
+            let vreg: int = r->dec()
+            let where: int = r->dec()
+            let from_ir: int = r->index(0, map.rvas.len, "IR instruction")
+            let to_ir: int = r->index(from_ir, map.rvas.len, "IR instruction")
+            if (where > 15) { r->malformed("no register " + string(where)) }
+            map.lives->push(DbgLive { vreg: vreg, where: where, from_ir: from_ir, to_ir: to_ir })
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+// Parses the bytes of a `.prldbg` file. Check `error` before using the result.
+func dbg_info_parse(src: [uint8]) : DbgInfo
+{
+    let r: DbgReader = DbgReader { src: src, pos: 0, at: 0, stop: 0, line_no: 0, error: "" }
+    let info: DbgInfo = dbg_info_empty("")
+    if (!r->next_line()) { return dbg_info_empty(r.error) }
+    if (r->word() != "prldbg") { return dbg_info_empty("not a ProLang debug info file") }
+    let version: int = r->dec()
+    if (r.error == "" && version != dbg_info_version())
+    {
+        return dbg_info_empty("unsupported debug info version " + string(version) + " (this debugger reads version " + string(dbg_info_version()) + ")")
+    }
+
+    if (r->expect("build"))
+    {
+        let build: string = r->word()
+        info.is_debug = build == "debug"
+        if (r.error == "" && build != "debug" && build != "plain") { r->malformed("no build '" + build + "'") }
+    }
+    if (r->expect("image"))
+    {
+        info.entry_rva = r->hex()
+        info.text_rva = r->hex()
+        info.text_size = r->hex()
+        info.data_rva = r->hex()
+        info.data_size = r->hex()
+    }
+    let n: int = r->table("files")
+    let i: int = 0
+    while (i < n && r->expect("file"))
+    {
+        info.files->push(r->rest())
+        i = i + 1
+    }
+    dbg_read_types(r, info)
+    n = r->table("globals")
+    i = 0
+    while (i < n && r->expect("global"))
+    {
+        let rva: int = r->hex()
+        let type_id: int = r->index(0, info.types->len(), "type")
+        let file: int = r->index(0, info.files->len() + 1, "file")
+        let line: int = r->dec()
+        info.globals->push(DbgGlobal { name: r->rest(), rva: rva, type_id: type_id, file: file, line: line })
+        i = i + 1
+    }
+    dbg_read_imports(r, info)
+    dbg_read_funcs(r, info)
+    dbg_read_lines(r, info)
+    dbg_read_ir(r, info)
+    r->expect("end")
+    if (r.error != "") { return dbg_info_empty(r.error) }
+
+    // Give every function its slice of the line table; both are in address order
+    let li: int = 0
+    let fi: int = 0
+    while (fi < info.funcs->len())
+    {
+        let fn: DbgFunc = info.funcs->get(fi)
+        while (li < info.lines->len() && info.lines->get(li).rva < fn.start) { li = li + 1 }
+        fn.line_from = li
+        while (li < info.lines->len() && info.lines->get(li).rva < fn.end) { li = li + 1 }
+        fn.line_to = li
+        fi = fi + 1
+    }
+    return info
+}
+
+// Reads the metadata beside the executable `exe`.
+func dbg_info_load(exe: string) : DbgInfo
+{
+    let file: string = dbg_info_path(exe)
+    if (!fileExists(file))
+    {
+        return dbg_info_empty("no debug info: " + file + " does not exist (build with prolangc build --debug)")
+    }
+    return dbg_info_parse(readFileBytes(file))
+}
+
+// ── Queries ──────────────────────────────────────────────────────────────────
+
+func dbg_path_key(file: string) : string
+{
+    return path_ascii_lower(path_normalize(file))
+}
+
+imp DbgInfo
+{
+    func file_name(self: DbgInfo, file: int) : string
+    {
+        if (file < 1 || file > self.files->len()) { return "" }
+        return self.files->get(file - 1)
+    }
+
+    // The number of the source file `file` (any case, either slash), or 0.
+    func find_file(self: DbgInfo, file: string) : int
+    {
+        let key: string = dbg_path_key(file)
+        let i: int = 0
+        while (i < self.files->len())
+        {
+            if (dbg_path_key(self.files->get(i)) == key) { return i + 1 }
+            i = i + 1
+        }
+        return 0
+    }
+
+    func find_type(self: DbgInfo, name: string) : int
+    {
+        let i: int = 0
+        while (i < self.types->len())
+        {
+            if (self.types->get(i).name == name) { return i }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    // The member of enum type `type_id` whose value is `value`, or "".
+    func enum_member(self: DbgInfo, type_id: int, value: int) : string
+    {
+        let members: List<DbgMember> = self.types->get(type_id).members
+        let i: int = 0
+        while (i < members->len())
+        {
+            if (members->get(i).offset == value) { return members->get(i).name }
+            i = i + 1
+        }
+        return ""
+    }
+
+    // Index of the function containing `rva`, or -1.
+    func func_at(self: DbgInfo, rva: int) : int
+    {
+        let lo: int = 0
+        let hi: int = self.funcs->len() - 1
+        while (lo <= hi)
+        {
+            let mid: int = (lo + hi) / 2
+            let fn: DbgFunc = self.funcs->get(mid)
+            if (rva < fn.start) { hi = mid - 1 }
+            else if (rva >= fn.end) { lo = mid + 1 }
+            else { return mid }
+        }
+        return 0 - 1
+    }
+
+    // Index of the last line entry of function `func_idx` at or before `rva`, or -1.
+    func line_at(self: DbgInfo, func_idx: int, rva: int) : int
+    {
+        let fn: DbgFunc = self.funcs->get(func_idx)
+        let lo: int = fn.line_from
+        let hi: int = fn.line_to - 1
+        let best: int = 0 - 1
+        while (lo <= hi)
+        {
+            let mid: int = (lo + hi) / 2
+            if (self.lines->get(mid).rva <= rva)
+            {
+                best = mid
+                lo = mid + 1
+            }
+            else { hi = mid - 1 }
+        }
+        return best
+    }
+
+    // Index of the function called `name` whose code comes first, or -1.
+    func find_func(self: DbgInfo, name: string) : int
+    {
+        let i: int = 0
+        while (i < self.funcs->len())
+        {
+            if (self.funcs->get(i).name == name) { return i }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    // The name of the import table slot at `rva`, or "".
+    func import_at(self: DbgInfo, rva: int) : string
+    {
+        let i: int = 0
+        while (i < self.imports->len())
+        {
+            if (self.imports->get(i).rva == rva) { return self.imports->get(i).name }
+            i = i + 1
+        }
+        return ""
+    }
+
+    // The IR of function `func_idx`, or null.
+    func ir_of(self: DbgInfo, func_idx: int) : DbgIrMap
+    {
+        if (func_idx < 0) { return null }
+        return self.funcs->get(func_idx).ir
+    }
+
+    // Finds the code to stop at for line `line` of file `file`: the line's own, or else the next
+    // line with code in the same function. A generic function has one address per instance. The
+    // initialisers of the globals are one function (file 0) to the compiler but not to the
+    // reader, so there only the line itself counts.
+    func bind(self: DbgInfo, file: int, line: int) : DbgBinding
+    {
+        let res: DbgBinding = DbgBinding { line: 0, rvas: List<int>->new() }
+        let fi: int = 0
+        while (fi < self.funcs->len())
+        {
+            let fn: DbgFunc = self.funcs->get(fi)
+            if (fn.line_from < fn.line_to && (fn.file == file || fn.file == 0) && line >= fn.line)
+            {
+                self->bind_in(fn, file, line, res)
+            }
+            fi = fi + 1
+        }
+        return res
+    }
+
+    func bind_in(self: DbgInfo, fn: DbgFunc, file: int, line: int, res: DbgBinding)
+    {
+        let best_line: int = 0
+        let best_rva: int = 0
+        let i: int = fn.line_from
+        while (i < fn.line_to)
+        {
+            let ln: DbgLine = self.lines->get(i)
+            if (ln.is_stmt && ln.file == file && (ln.line == line || (ln.line > line && fn.file != 0)))
+            {
+                // Entries come in address order, so the first of a line is its lowest address
+                if (best_line == 0 || ln.line < best_line)
+                {
+                    best_line = ln.line
+                    best_rva = ln.rva
+                }
+            }
+            i = i + 1
+        }
+        // The initialisers of globals share one function without a place in the source, so there
+        // is no "next line in the same function" for them
+        if (best_line == 0 || (fn.file == 0 && best_line != line))
+        {
+            return
+        }
+        res.line = best_line
+        res.rvas->push(best_rva)
+    }
+}
+
+imp DbgIrMap
+{
+    func count(self: DbgIrMap) : int
+    {
+        return self.rvas.len - 1
+    }
+
+    // The IR instruction whose code the byte at `rva` is in, or -1: code before the first one sets
+    // up the frame. An instruction that needed no code is never the answer.
+    func at(self: DbgIrMap, rva: int) : int
+    {
+        let lo: int = 0
+        let hi: int = self->count() - 1
+        while (lo <= hi)
+        {
+            let mid: int = (lo + hi) / 2
+            if (self.rvas[mid] > rva) { hi = mid - 1 }
+            else if (self.rvas[mid + 1] <= rva) { lo = mid + 1 }
+            else { return mid }
+        }
+        return 0 - 1
+    }
+
+    // Whether the program at `rva` is about to begin an IR instruction.
+    func starts_at(self: DbgIrMap, rva: int) : bool
+    {
+        let i: int = self->at(rva)
+        return i >= 0 && self.rvas[i] == rva
+    }
+
+    // The address IR instruction `i` can be stopped at: that of the first one from it on that has
+    // code. -1 when there is none.
+    func code_of(self: DbgIrMap, i: int) : int
+    {
+        let k: int = i
+        while (k >= 0 && k < self->count())
+        {
+            if (self.rvas[k + 1] > self.rvas[k]) { return self.rvas[k] }
+            k = k + 1
+        }
+        return 0 - 1
+    }
+}

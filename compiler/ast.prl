@@ -24,7 +24,10 @@ enum ScTypeKind
     TY_UINT64 = 12,
     TY_STRING = 13,
     TY_CHAR = 14,
-    TY_INT8 = 15
+    TY_INT8 = 15,
+    TY_FLOAT32 = 16,
+    TY_FLOAT64 = 17,
+    TY_FUNC = 18
 }
 
 enum ScBuiltinKind
@@ -65,7 +68,11 @@ enum ScBuiltinKind
     BI_GC_COLLECT = 33,
     BI_REGION_BEGIN = 34,
     BI_REGION_END = 35,
-    BI_STRING_FROM_CHARS = 36
+    BI_STRING_FROM_CHARS = 36,
+    BI_F32_BITS = 37,
+    BI_F32_FROM_BITS = 38,
+    BI_F64_BITS = 39,
+    BI_F64_FROM_BITS = 40
 }
 
 enum ScExprKind
@@ -95,7 +102,9 @@ enum ScExprKind
     EX_DOT_CALL = 23,
     EX_METHOD_CALL = 24,
     EX_STATIC_CALL = 25,
-    EX_CHAR = 26
+    EX_CHAR = 26,
+    EX_FLOAT = 27,
+    EX_CALL_EXPR = 28
 }
 
 enum ScStmtKind
@@ -124,8 +133,8 @@ struct ScTypeNode
 {
     kind: int;
     name: string;
-    elem_type: int;     // index into prog.types, or -1
-    fixed_len: int;
+    elem_type: int;     // index into prog.types (or ret_type for TY_FUNC), or -1
+    fixed_len: int;     // fixed array length (or param_list_idx into prog.expr_lists for TY_FUNC)
     is_mut: bool;
     type_arg: int;      // optional first generic type arg index into prog.types, or -1
     type_arg2: int;     // optional second generic type arg index into prog.types, or -1
@@ -230,6 +239,7 @@ class ScProgram
     expr_lists: List<ScIntList>;
     stmt_lists: List<ScIntList>;
     str_lists: List<ScStrList>;
+    float_consts: List<uint64>;
     enums: List<ScEnumDecl>;
     structs: List<ScStructDecl>;
     funcs: List<ScFuncDecl>;
@@ -239,6 +249,17 @@ class ScProgram
     // Index of the first global declared by a `runtime/` module, or -1 when none is loaded.
     // Globals from there on are runtime bookkeeping, not GC roots.
     runtime_globals_from: int;
+    // Source positions, kept beside the nodes. A file is numbered from 1 in `source_files`; file 0
+    // is a `runtime/` module or a program parsed without the loader, which has no positions.
+    source_files: List<string>;
+    cur_file: int;              // file the parser is reading
+    stmt_lines: List<int>;      // parallel to stmts: line of the statement's first token
+    func_files: List<int>;      // parallel to funcs
+    func_lines: List<int>;
+    global_files: List<int>;    // parallel to globals
+    global_lines: List<int>;
+    debug: bool;                // compile for the debugger (`prolangc build --debug`)
+    listing: bool;              // describe the code for listings (`prolangc build --listing`)
 }
 
 imp ScProgram
@@ -252,13 +273,23 @@ imp ScProgram
             expr_lists: List<ScIntList>->new(),
             stmt_lists: List<ScIntList>->new(),
             str_lists: List<ScStrList>->new(),
+            float_consts: List<uint64>->new(),
             enums: List<ScEnumDecl>->new(),
             structs: List<ScStructDecl>->new(),
             funcs: List<ScFuncDecl>->new(),
             globals: List<ScGlobalDecl>->new(),
             imports: List<string>->new(),
             errors: List<string>->new(),
-            runtime_globals_from: 0 - 1
+            runtime_globals_from: 0 - 1,
+            source_files: List<string>->new(),
+            cur_file: 0,
+            stmt_lines: List<int>->new(),
+            func_files: List<int>->new(),
+            func_lines: List<int>->new(),
+            global_files: List<int>->new(),
+            global_lines: List<int>->new(),
+            debug: false,
+            listing: false
         }
     }
 
@@ -280,6 +311,7 @@ imp ScProgram
     {
         let id: int = self.stmts->len()
         self.stmts->push(node)
+        self.stmt_lines->push(0)
         return id
     }
 
@@ -301,6 +333,13 @@ imp ScProgram
     {
         let id: int = self.str_lists->len()
         self.str_lists->push(ScStrList { items: items })
+        return id
+    }
+
+    func add_float_const(self: ScProgram, bits: uint64) : uint32
+    {
+        let id: uint32 = self.float_consts->len()
+        self.float_consts->push(bits)
         return id
     }
 
@@ -449,6 +488,10 @@ func sc_lookup_builtin(name: string) : int
     if (name == "region_begin") { return ScBuiltinKind.BI_REGION_BEGIN }
     if (name == "region_end") { return ScBuiltinKind.BI_REGION_END }
     if (name == "string_from_chars") { return ScBuiltinKind.BI_STRING_FROM_CHARS }
+    if (name == "f32_bits") { return ScBuiltinKind.BI_F32_BITS }
+    if (name == "f32_from_bits") { return ScBuiltinKind.BI_F32_FROM_BITS }
+    if (name == "f64_bits") { return ScBuiltinKind.BI_F64_BITS }
+    if (name == "f64_from_bits") { return ScBuiltinKind.BI_F64_FROM_BITS }
     return ScBuiltinKind.BI_NONE
 }
 
@@ -459,8 +502,7 @@ func sc_is_builtin_func(name: string) : bool
 
 func sc_is_unsupported_ref_type(name: string) : bool
 {
-    return name == "float" || name == "float32" || name == "float64"
-        || name == "any" || name == "array" || name == "map"
+    return name == "any" || name == "array" || name == "map"
 }
 
 func sc_is_unsigned_kind(kind: int) : bool
@@ -501,6 +543,29 @@ func sc_type_display_name(prog: ScProgram, tid: int) : string
     if (tn.kind == ScTypeKind.TY_UINT16) { return "uint16" }
     if (tn.kind == ScTypeKind.TY_STRING) { return "string" }
     if (tn.kind == ScTypeKind.TY_CHAR) { return "char" }
+    if (tn.kind == ScTypeKind.TY_FLOAT32) { return "float32" }
+    if (tn.kind == ScTypeKind.TY_FLOAT64) { return "float64" }
+    if (tn.kind == ScTypeKind.TY_FUNC)
+    {
+        let res: string = "func("
+        if (tn.fixed_len >= 0)
+        {
+            let plist: List<int> = prog->get_expr_list(tn.fixed_len)
+            let pi: int = 0
+            while (pi < plist->len())
+            {
+                if (pi > 0) { res = res + ", " }
+                res = res + sc_type_display_name(prog, plist->get(pi))
+                pi = pi + 1
+            }
+        }
+        res = res + ")"
+        if (tn.elem_type >= 0 && prog.types->get(tn.elem_type).kind != ScTypeKind.TY_VOID)
+        {
+            res = res + " : " + sc_type_display_name(prog, tn.elem_type)
+        }
+        return res
+    }
     if (tn.kind == ScTypeKind.TY_POINTER) { return "*" + sc_type_display_name(prog, tn.elem_type) }
     if (tn.kind == ScTypeKind.TY_SLICE) { return "[" + sc_type_display_name(prog, tn.elem_type) + "]" }
     if (tn.kind == ScTypeKind.TY_FIXED_ARRAY) { return "[" + sc_type_display_name(prog, tn.elem_type) + "; " + string(tn.fixed_len) + "]" }
@@ -519,8 +584,8 @@ func sc_type_display_name(prog: ScProgram, tid: int) : string
 }
 
 // Coarse kind groups shared by x86-64 and MIPS codegen fail-closed checks:
-//   0 = void, 1 = scalar (number/bool/char), 2 = string, 3 = struct/class,
-//   4 = pointer, 5 = slice, 6 = fixed array, -1 = unknown type
+//   0 = void, 1 = scalar (integer/bool/char), 2 = string, 3 = struct/class,
+//   4 = pointer, 5 = slice, 6 = fixed array, 7 = float, 8 = func, -1 = unknown type
 func sc_type_kind_group(prog: ScProgram, tid: int) : int
 {
     if (tid < 0 || tid >= prog.types->len()) { return 0 - 1 }
@@ -543,6 +608,8 @@ func sc_type_kind_group(prog: ScProgram, tid: int) : int
     if (tn.kind == ScTypeKind.TY_POINTER) { return 4 }
     if (tn.kind == ScTypeKind.TY_SLICE) { return 5 }
     if (tn.kind == ScTypeKind.TY_FIXED_ARRAY) { return 6 }
+    if (tn.kind == ScTypeKind.TY_FLOAT32 || tn.kind == ScTypeKind.TY_FLOAT64) { return 7 }
+    if (tn.kind == ScTypeKind.TY_FUNC) { return 8 }
     return 0 - 1
 }
 
@@ -565,6 +632,28 @@ func sc_type_kinds_compatible(prog: ScProgram, target_tid: int, value_tid: int) 
     if (tg == 4 && vg == 4) { return true }
     if (tg == 5 && (vg == 5 || vg == 6)) { return true }
     if (tg == 6 && vg == 6) { return true }
+    if (tg == 7 && vg == 7) { return true }
+    if (tg == 8 && vg == 8)
+    {
+        let tn: ScTypeNode = prog.types->get(target_tid)
+        let vn: ScTypeNode = prog.types->get(value_tid)
+        if (tn.fixed_len >= 0 && vn.fixed_len >= 0)
+        {
+            let tp: List<int> = prog->get_expr_list(tn.fixed_len)
+            let vp: List<int> = prog->get_expr_list(vn.fixed_len)
+            if (tp->len() != vp->len()) { return false }
+            let i: int = 0
+            while (i < tp->len())
+            {
+                if (!sc_type_kinds_compatible(prog, tp->get(i), vp->get(i))) { return false }
+                i = i + 1
+            }
+        }
+        let tr: int = sc_type_kind_group(prog, tn.elem_type)
+        let vr: int = sc_type_kind_group(prog, vn.elem_type)
+        if (tr == 0 && vr == 0) { return true }
+        return sc_type_kinds_compatible(prog, tn.elem_type, vn.elem_type)
+    }
     return false
 }
 
@@ -583,7 +672,7 @@ func sc_check_kind_compatible(prog: ScProgram, errors: List<string>, target_tid:
     let en: ScExprNode = prog.exprs->get(expr_idx)
     if (en.kind == ScExprKind.EX_NULL)
     {
-        if (tg == 4 || sc_is_class_type(prog, target_tid))
+        if (tg == 4 || tg == 8 || sc_is_class_type(prog, target_tid))
         {
             return
         }
@@ -640,6 +729,21 @@ func sc_validate_type_node(prog: ScProgram, tid: int, tp1: string, tp2: string, 
     let tn: ScTypeNode = prog.types->get(tid)
     if (tn.kind == ScTypeKind.TY_POINTER || tn.kind == ScTypeKind.TY_SLICE || tn.kind == ScTypeKind.TY_FIXED_ARRAY)
     {
+        sc_validate_type_node(prog, tn.elem_type, tp1, tp2, errors)
+        return
+    }
+    if (tn.kind == ScTypeKind.TY_FUNC)
+    {
+        if (tn.fixed_len >= 0)
+        {
+            let plist: List<int> = prog->get_expr_list(tn.fixed_len)
+            let pi: int = 0
+            while (pi < plist->len())
+            {
+                sc_validate_type_node(prog, plist->get(pi), tp1, tp2, errors)
+                pi = pi + 1
+            }
+        }
         sc_validate_type_node(prog, tn.elem_type, tp1, tp2, errors)
         return
     }

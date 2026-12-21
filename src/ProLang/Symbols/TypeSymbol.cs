@@ -101,6 +101,8 @@ namespace ProLang.Symbols
                 ["float"] = Float,
                 ["float32"] = Float32,
                 ["float64"] = Float64,
+                ["f32"] = Float32,
+                ["f64"] = Float64,
             }.ToFrozenDictionary(StringComparer.Ordinal);
         }
 

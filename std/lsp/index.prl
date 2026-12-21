@@ -1,0 +1,1091 @@
+/*
+ * Pure-ProLang workspace and per-file symbol/scope/import analyzer (`lsp/index`)
+ *
+ * Pure ProLang (zero Win32, zero OpenGL). Tokenizes ProLang source via `std/edit`
+ * (never regex over comments/strings) to extract declarations, doc comments,
+ * member owners, scoped locals/params, identifier occurrences, import resolution,
+ * and live structural diagnostics.
+ */
+
+import "fs"
+import "path"
+import "collections/list"
+import "collections/hashmap"
+import "text/builder"
+import "pkg/manifest"
+import "pkg/graph"
+import "edit/buffer"
+import "edit/syntax"
+import "lsp/protocol"
+
+struct LspFlatTok
+{
+    line: int;
+    col: int;
+    end_col: int;
+    kind: int;
+    text: string;
+}
+
+class LspDocIndex
+{
+    file: string;
+    source: string;
+    version: int;
+    imports: List<string>;
+    import_lines: List<int>;
+    symbols: List<LspSymbol>;
+    occurrences: List<LspOccurrence>;
+    diags: List<LspDiag>;
+}
+
+class LspWorkspace
+{
+    root_dir: string;
+    std_dir: string;
+    graph: PkgGraph;
+    docs: HashMap<string, LspDocIndex>;
+    doc_keys: List<string>;
+    open_files: HashMap<string, string>;
+}
+
+// Strips generic arguments (`List<string>` -> `List`) and pointer/mut qualifiers.
+func lsp_base_type_name(type_str: string) : string
+{
+    let s: string = type_str
+    let n: int = s.length()
+    let a: int = 0
+    while (a < n && (s.charCode(a) == 32 || s.charCode(a) == 9 || s.charCode(a) == '*'))
+    {
+        a = a + 1
+    }
+    if (a + 4 <= n && s.substring(a, a + 4) == "mut ")
+    {
+        a = a + 4
+    }
+    while (a < n && (s.charCode(a) == 32 || s.charCode(a) == 9))
+    {
+        a = a + 1
+    }
+    let b: int = a
+    while (b < n)
+    {
+        let ch: int = s.charCode(b)
+        if (ch == '<' || ch == ' ' || ch == '\t' || ch == '[' || ch == ']')
+        {
+            break
+        }
+        b = b + 1
+    }
+    return s.substring(a, b)
+}
+
+func lsp_path_key(file_path: string) : string
+{
+    return path_ascii_lower(path_normalize(file_path))
+}
+
+func lsp_trim_ws(s: string) : string
+{
+    let n: int = s.length()
+    let a: int = 0
+    while (a < n && (s.charCode(a) == 32 || s.charCode(a) == 9))
+    {
+        a = a + 1
+    }
+    let b: int = n
+    while (b > a && (s.charCode(b - 1) == 32 || s.charCode(b - 1) == 9))
+    {
+        b = b - 1
+    }
+    return s.substring(a, b)
+}
+
+// Extracts contiguous `//` comment lines immediately preceding `decl_line`.
+func lsp_extract_doc(buf: EditBuffer, decl_line: int) : string
+{
+    let lines: List<string> = List<string>->new()
+    let ln: int = decl_line - 1
+    while (ln >= 0)
+    {
+        let t: string = lsp_trim_ws(buf->line(ln))
+        if (t.length() >= 2 && t.charCode(0) == '/' && t.charCode(1) == '/')
+        {
+            let body: string = t.substring(2, t.length())
+            if (body.length() > 0 && body.charCode(0) == ' ')
+            {
+                body = body.substring(1, body.length())
+            }
+            lines->push(body)
+            ln = ln - 1
+        }
+        else
+        {
+            break
+        }
+    }
+    if (lines->len() == 0)
+    {
+        return ""
+    }
+    let sb: StringBuilder = StringBuilder->new()
+    let i: int = lines->len() - 1
+    while (i >= 0)
+    {
+        if (i < lines->len() - 1)
+        {
+            sb->append("\n")
+        }
+        sb->append(lines->get(i))
+        i = i - 1
+    }
+    return sb->to_string()
+}
+
+// Reads a type expression starting at `idx`, returning the type string and advancing `out_next[0]`.
+func lsp_read_type(toks: List<LspFlatTok>, idx: int, limit: int, out_next: mut [int]) : string
+{
+    let sb: StringBuilder = StringBuilder->new()
+    let i: int = idx
+    let angle: int = 0
+    let bracket: int = 0
+    while (i < limit)
+    {
+        let t: LspFlatTok = toks->get(i)
+        if (angle == 0 && bracket == 0)
+        {
+            if (t.text == "," || t.text == ")" || t.text == ";" || t.text == "=" || t.text == "{" || t.text == "}")
+            {
+                break
+            }
+            if (t.text == "func" || t.text == "extern" || t.text == "let" || t.text == "return"
+                || t.text == "if" || t.text == "elif" || t.text == "else" || t.text == "while"
+                || t.text == "for" || t.text == "struct" || t.text == "class" || t.text == "imp"
+                || t.text == "enum" || t.text == "global" || t.text == "import")
+            {
+                break
+            }
+            // Stop at a new line if we already collected a complete type token
+            if (sb->len() > 0 && i > idx && t.line > toks->get(i - 1).line)
+            {
+                break
+            }
+        }
+        if (t.text == "<") { angle = angle + 1 }
+        elif (t.text == ">" && angle > 0) { angle = angle - 1 }
+        elif (t.text == "[") { bracket = bracket + 1 }
+        elif (t.text == "]" && bracket > 0) { bracket = bracket - 1 }
+
+        if (sb->len() > 0 && t.text != "<" && t.text != ">" && t.text != "]" && t.text != "," && toks->get(i - 1).text != "<" && toks->get(i - 1).text != "[" && toks->get(i - 1).text != "*")
+        {
+            sb->append_char(' ')
+        }
+        sb->append(t.text)
+        i = i + 1
+    }
+    out_next[0] = i
+    return sb->to_string()
+}
+
+func lsp_index_body_locals(
+    doc: LspDocIndex,
+    toks: List<LspFlatTok>,
+    start_idx: int,
+    end_idx: int,
+    fn_owner: string,
+    scope_end_line: int)
+{
+    let next_buf: mut [int] = slice_alloc<int>(1)
+    let i: int = start_idx
+    while (i < end_idx)
+    {
+        let t: LspFlatTok = toks->get(i)
+        if (t.kind == EditTokKind.KEYWORD && t.text == "let" && i + 1 < end_idx)
+        {
+            let name_tok: LspFlatTok = toks->get(i + 1)
+            if (name_tok.kind == EditTokKind.IDENT || name_tok.kind == EditTokKind.TYPE)
+            {
+                let vtype: string = ""
+                let k: int = i + 2
+                if (k < end_idx && toks->get(k).text == ":")
+                {
+                    vtype = lsp_read_type(toks, k + 1, end_idx, next_buf)
+                }
+                elif (i > start_idx && toks->get(i - 1).text == "(")
+                {
+                    // `for (let i = ...)` loop counter
+                    vtype = "int"
+                }
+                let sig: string = "let " + name_tok.text
+                if (vtype.length() > 0)
+                {
+                    sig = sig + ": " + vtype
+                }
+                doc.symbols->push(LspSymbol {
+                    name: name_tok.text,
+                    kind: LspSymbolKind.LOCAL,
+                    owner: fn_owner,
+                    type_name: vtype,
+                    signature: sig,
+                    doc: "",
+                    file: doc.file,
+                    line: name_tok.line,
+                    col: name_tok.col,
+                    end_col: name_tok.end_col,
+                    scope_start_line: name_tok.line,
+                    scope_end_line: scope_end_line
+                })
+            }
+        }
+        i = i + 1
+    }
+}
+
+func lsp_index_func_decl(
+    doc: LspDocIndex,
+    buf: EditBuffer,
+    toks: List<LspFlatTok>,
+    match_brace: mut [int],
+    kw_idx: int,
+    limit: int,
+    owner: string,
+    is_extern: bool) : int
+{
+    let n: int = limit
+    if (kw_idx + 1 >= n) { return kw_idx + 1 }
+    let name_tok: LspFlatTok = toks->get(kw_idx + 1)
+    if (name_tok.kind != EditTokKind.IDENT && name_tok.kind != EditTokKind.TYPE)
+    {
+        return kw_idx + 1
+    }
+
+    let i: int = kw_idx + 2
+    // Skip optional generic parameter list `<T, U>`
+    if (i < n && toks->get(i).text == "<")
+    {
+        let ang: int = 1
+        i = i + 1
+        while (i < n && ang > 0)
+        {
+            if (toks->get(i).text == "<") { ang = ang + 1 }
+            elif (toks->get(i).text == ">") { ang = ang - 1 }
+            i = i + 1
+        }
+    }
+
+    let param_names: List<string> = List<string>->new()
+    let param_types: List<string> = List<string>->new()
+    let param_lines: List<int> = List<int>->new()
+    let param_cols: List<int> = List<int>->new()
+    let param_ends: List<int> = List<int>->new()
+    let params_sb: StringBuilder = StringBuilder->new()
+    let next_buf: mut [int] = slice_alloc<int>(1)
+
+    if (i < n && toks->get(i).text == "(")
+    {
+        i = i + 1
+        let first_p: bool = true
+        while (i < n && toks->get(i).text != ")")
+        {
+            let pt: LspFlatTok = toks->get(i)
+            if (pt.text == ",")
+            {
+                i = i + 1
+                continue
+            }
+            if ((pt.kind == EditTokKind.IDENT || pt.kind == EditTokKind.TYPE) && i + 1 < n && toks->get(i + 1).text == ":")
+            {
+                let ptype: string = lsp_read_type(toks, i + 2, n, next_buf)
+                if (!first_p) { params_sb->append(", ") }
+                params_sb->append(pt.text)
+                params_sb->append(": ")
+                params_sb->append(ptype)
+                first_p = false
+                param_names->push(pt.text)
+                param_types->push(ptype)
+                param_lines->push(pt.line)
+                param_cols->push(pt.col)
+                param_ends->push(pt.end_col)
+                i = next_buf[0]
+            }
+            else
+            {
+                i = i + 1
+            }
+        }
+        if (i < n && toks->get(i).text == ")")
+        {
+            i = i + 1
+        }
+    }
+
+    let ret_type: string = "void"
+    let has_ret: bool = false
+    if (i < n && toks->get(i).text == ":")
+    {
+        ret_type = lsp_read_type(toks, i + 1, n, next_buf)
+        i = next_buf[0]
+        has_ret = ret_type.length() > 0
+    }
+
+    let body_open: int = 0 - 1
+    let body_close: int = 0 - 1
+    let scope_end_line: int = name_tok.line
+    if (!is_extern && i < n && toks->get(i).text == "{")
+    {
+        body_open = i
+        body_close = match_brace[i]
+        if (body_close > body_open)
+        {
+            scope_end_line = toks->get(body_close).line
+        }
+    }
+
+    let sig_sb: StringBuilder = StringBuilder->new()
+    if (is_extern) { sig_sb->append("extern ") }
+    sig_sb->append("func ")
+    if (owner.length() > 0)
+    {
+        sig_sb->append(owner)
+        sig_sb->append("->")
+    }
+    sig_sb->append(name_tok.text)
+    sig_sb->append("(")
+    sig_sb->append(params_sb->to_string())
+    sig_sb->append(")")
+    if (has_ret)
+    {
+        sig_sb->append(" : ")
+        sig_sb->append(ret_type)
+    }
+
+    let sym_kind: int = LspSymbolKind.FUNC
+    if (owner.length() > 0) { sym_kind = LspSymbolKind.METHOD }
+
+    let doc_line: int = toks->get(kw_idx).line
+    if (is_extern && kw_idx > 0 && toks->get(kw_idx - 1).text == "extern")
+    {
+        doc_line = toks->get(kw_idx - 1).line
+    }
+
+    doc.symbols->push(LspSymbol {
+        name: name_tok.text,
+        kind: sym_kind,
+        owner: owner,
+        type_name: ret_type,
+        signature: sig_sb->to_string(),
+        doc: lsp_extract_doc(buf, doc_line),
+        file: doc.file,
+        line: name_tok.line,
+        col: name_tok.col,
+        end_col: name_tok.end_col,
+        scope_start_line: doc_line,
+        scope_end_line: scope_end_line
+    })
+
+    let pi: int = 0
+    while (pi < param_names->len())
+    {
+        let pn: string = param_names->get(pi)
+        let pt: string = param_types->get(pi)
+        doc.symbols->push(LspSymbol {
+            name: pn,
+            kind: LspSymbolKind.PARAM,
+            owner: name_tok.text,
+            type_name: pt,
+            signature: pn + ": " + pt,
+            doc: "",
+            file: doc.file,
+            line: param_lines->get(pi),
+            col: param_cols->get(pi),
+            end_col: param_ends->get(pi),
+            scope_start_line: doc_line,
+            scope_end_line: scope_end_line
+        })
+        pi = pi + 1
+    }
+
+    if (body_open >= 0 && body_close > body_open)
+    {
+        lsp_index_body_locals(doc, toks, body_open + 1, body_close, name_tok.text, scope_end_line)
+        return body_close + 1
+    }
+    return i
+}
+
+// Resolves the declared type name (or type/enum name itself) of identifier `ident` at `line` in `doc`.
+func lsp_doc_resolve_ident_type(doc: LspDocIndex, ident: string, line: int) : string
+{
+    let i: int = doc.symbols->len() - 1
+    while (i >= 0)
+    {
+        let sym: LspSymbol = doc.symbols->get(i)
+        if (sym.name == ident)
+        {
+            if (sym.kind == LspSymbolKind.LOCAL || sym.kind == LspSymbolKind.PARAM)
+            {
+                if (line >= sym.scope_start_line && line <= sym.scope_end_line && sym.type_name.length() > 0)
+                {
+                    return lsp_base_type_name(sym.type_name)
+                }
+            }
+            elif (sym.kind == LspSymbolKind.GLOBAL && sym.type_name.length() > 0)
+            {
+                return lsp_base_type_name(sym.type_name)
+            }
+            elif (sym.kind == LspSymbolKind.STRUCT || sym.kind == LspSymbolKind.CLASS || sym.kind == LspSymbolKind.ENUM)
+            {
+                return sym.name
+            }
+        }
+        i = i - 1
+    }
+    // Uppercase identifier not declared locally (e.g. imported Enum or Class like `List`, `GuiKind`)
+    if (ident.length() > 0)
+    {
+        let c0: int = ident.charCode(0)
+        if (c0 >= 'A' && c0 <= 'Z')
+        {
+            return ident
+        }
+    }
+    return ""
+}
+
+imp LspWorkspace
+{
+    func create(root_dir: string, std_dir: string, manifest_path: string) : LspWorkspace
+    {
+        let norm_root: string = ""
+        if (root_dir.length() > 0) { norm_root = path_normalize(root_dir) }
+        let norm_std: string = ""
+        if (std_dir.length() > 0) { norm_std = path_normalize(std_dir) }
+
+        let graph: PkgGraph = null
+        if (manifest_path.length() > 0 && fileExists(manifest_path))
+        {
+            graph = pkg_graph_resolve(manifest_path, norm_std)
+        }
+
+        return LspWorkspace {
+            root_dir: norm_root,
+            std_dir: norm_std,
+            graph: graph,
+            docs: HashMap<string, LspDocIndex>->new(),
+            doc_keys: List<string>->new(),
+            open_files: HashMap<string, string>->new()
+        }
+    }
+
+    func file_available(self: LspWorkspace, file_path: string) : bool
+    {
+        if (file_path.length() == 0) { return false }
+        let key: string = lsp_path_key(file_path)
+        if (self.open_files->contains(key))
+        {
+            return true
+        }
+        return fileExists(file_path)
+    }
+
+    func resolve_import(self: LspWorkspace, from_file: string, import_name: string) : string
+    {
+        if (import_name.length() == 0)
+        {
+            return ""
+        }
+
+        // 1. Relative file import with extension (e.g. "project.prl")
+        if (path_extension(import_name).length() > 0)
+        {
+            let base_dir: string = path_dir_of(from_file)
+            if (base_dir.length() == 0) { base_dir = self.root_dir }
+            let cand: string = path_join(base_dir, import_name)
+            if (self->file_available(cand))
+            {
+                return path_normalize(cand)
+            }
+            return ""
+        }
+
+        // Built-in compiler modules have no .prl file
+        if (pkg_is_reserved_name(import_name))
+        {
+            return ""
+        }
+
+        // 2. Package graph dependencies ("pkg" or "pkg/sub")
+        if (self.graph != null)
+        {
+            let slash: int = 0 - 1
+            let si: int = 0
+            while (si < import_name.length())
+            {
+                if (import_name.charCode(si) == '/')
+                {
+                    slash = si
+                    break
+                }
+                si = si + 1
+            }
+            let seg0: string = import_name
+            let rest: string = ""
+            if (slash > 0)
+            {
+                seg0 = import_name.substring(0, slash)
+                rest = import_name.substring(slash + 1, import_name.length())
+            }
+
+            let pi: int = 0
+            while (pi < self.graph.packages->len())
+            {
+                let pkg: PkgManifest = self.graph.packages->get(pi)
+                if (slash < 0 && pkg.name == import_name && pkg.entry.length() > 0)
+                {
+                    let ef: string = pkg->entry_file()
+                    if (self->file_available(ef)) { return path_normalize(ef) }
+                }
+                if (slash > 0 && pkg.name == seg0)
+                {
+                    let c1: string = path_join(pkg->source_dir(), rest + ".prl")
+                    if (self->file_available(c1)) { return path_normalize(c1) }
+                    let c2: string = path_join(pkg->source_dir(), rest + "/mod.prl")
+                    if (self->file_available(c2)) { return path_normalize(c2) }
+                }
+                pi = pi + 1
+            }
+        }
+
+        // 3. Standard library directory
+        if (self.std_dir.length() > 0)
+        {
+            let s1: string = path_join(self.std_dir, import_name + ".prl")
+            if (self->file_available(s1)) { return path_normalize(s1) }
+            let s2: string = path_join(self.std_dir, import_name + "/mod.prl")
+            if (self->file_available(s2)) { return path_normalize(s2) }
+        }
+
+        // 4. Workspace root fallback
+        if (self.root_dir.length() > 0)
+        {
+            let r1: string = path_join(self.root_dir, import_name + ".prl")
+            if (self->file_available(r1)) { return path_normalize(r1) }
+        }
+
+        return ""
+    }
+
+    func index_source(self: LspWorkspace, file_path: string, source: string, version: int) : LspDocIndex
+    {
+        let norm: string = path_normalize(file_path)
+        let doc: LspDocIndex = LspDocIndex {
+            file: norm,
+            source: source,
+            version: version,
+            imports: List<string>->new(),
+            import_lines: List<int>->new(),
+            symbols: List<LspSymbol>->new(),
+            occurrences: List<LspOccurrence>->new(),
+            diags: List<LspDiag>->new()
+        }
+
+        let buf: EditBuffer = EditBuffer->from_text(source)
+        let syn: EditSyntax = EditSyntax->new()
+        let line_toks: List<EditTok> = List<EditTok>->new()
+        let toks: List<LspFlatTok> = List<LspFlatTok>->new()
+
+        let open_p_ln: List<int> = List<int>->new()
+        let open_p_col: List<int> = List<int>->new()
+        let open_b_ln: List<int> = List<int>->new()
+        let open_b_col: List<int> = List<int>->new()
+        let open_k_ln: List<int> = List<int>->new()
+        let open_k_col: List<int> = List<int>->new()
+
+        let line_count: int = buf->line_count()
+        let ln: int = 0
+        while (ln < line_count)
+        {
+            let line_s: string = buf->line(ln)
+            syn->tokenize_line(buf, ln, line_toks)
+            let ti: int = 0
+            while (ti < line_toks->len())
+            {
+                let tk: EditTok = line_toks->get(ti)
+                if (tk.kind == EditTokKind.ERROR)
+                {
+                    doc.diags->push(LspDiag {
+                        file: norm,
+                        line: ln + 1,
+                        col: tk.start + 1,
+                        message: "unterminated string or character literal",
+                        severity: "error"
+                    })
+                }
+                if (tk.kind != EditTokKind.WHITESPACE && tk.kind != EditTokKind.COMMENT)
+                {
+                    let txt: string = line_s.substring(tk.start, tk.start + tk.len)
+                    toks->push(LspFlatTok {
+                        line: ln,
+                        col: tk.start,
+                        end_col: tk.start + tk.len,
+                        kind: tk.kind,
+                        text: txt
+                    })
+
+                    if (tk.kind == EditTokKind.PUNCT)
+                    {
+                        if (txt == "(") { open_p_ln->push(ln); open_p_col->push(tk.start) }
+                        elif (txt == ")")
+                        {
+                            if (open_p_ln->len() > 0) { open_p_ln->pop(); open_p_col->pop() }
+                            else { doc.diags->push(LspDiag { file: norm, line: ln + 1, col: tk.start + 1, message: "unmatched ')'", severity: "error" }) }
+                        }
+                        elif (txt == "{") { open_b_ln->push(ln); open_b_col->push(tk.start) }
+                        elif (txt == "}")
+                        {
+                            if (open_b_ln->len() > 0) { open_b_ln->pop(); open_b_col->pop() }
+                            else { doc.diags->push(LspDiag { file: norm, line: ln + 1, col: tk.start + 1, message: "unmatched '}'", severity: "error" }) }
+                        }
+                        elif (txt == "[") { open_k_ln->push(ln); open_k_col->push(tk.start) }
+                        elif (txt == "]")
+                        {
+                            if (open_k_ln->len() > 0) { open_k_ln->pop(); open_k_col->pop() }
+                            else { doc.diags->push(LspDiag { file: norm, line: ln + 1, col: tk.start + 1, message: "unmatched ']'", severity: "error" }) }
+                        }
+                    }
+                }
+                ti = ti + 1
+            }
+            ln = ln + 1
+        }
+
+        // Check unclosed multi-line comment / raw string at EOF
+        if (line_count > 0 && syn.end_states->len() >= line_count)
+        {
+            let eof_st: int = syn.end_states->get(line_count - 1)
+            if (eof_st == EditLineState.IN_BLOCK_COMMENT)
+            {
+                doc.diags->push(LspDiag { file: norm, line: line_count, col: 1, message: "unterminated block comment", severity: "error" })
+            }
+            elif (eof_st == EditLineState.IN_RAW_STRING)
+            {
+                doc.diags->push(LspDiag { file: norm, line: line_count, col: 1, message: "unterminated raw string", severity: "error" })
+            }
+        }
+        while (open_p_ln->len() > 0)
+        {
+            doc.diags->push(LspDiag { file: norm, line: open_p_ln->pop() + 1, col: open_p_col->pop() + 1, message: "unclosed '('", severity: "error" })
+        }
+        while (open_b_ln->len() > 0)
+        {
+            doc.diags->push(LspDiag { file: norm, line: open_b_ln->pop() + 1, col: open_b_col->pop() + 1, message: "unclosed '{'", severity: "error" })
+        }
+        while (open_k_ln->len() > 0)
+        {
+            doc.diags->push(LspDiag { file: norm, line: open_k_ln->pop() + 1, col: open_k_col->pop() + 1, message: "unclosed '['", severity: "error" })
+        }
+
+        // Precompute matching `{` -> `}` token indices
+        let ntok: int = toks->len()
+        let match_brace: mut [int] = slice_alloc<int>(ntok + 1)
+        let bstack: List<int> = List<int>->new()
+        let bi: int = 0
+        while (bi < ntok)
+        {
+            match_brace[bi] = 0 - 1
+            let bt: LspFlatTok = toks->get(bi)
+            if (bt.kind == EditTokKind.PUNCT && bt.text == "{")
+            {
+                bstack->push(bi)
+            }
+            elif (bt.kind == EditTokKind.PUNCT && bt.text == "}" && bstack->len() > 0)
+            {
+                let open_i: int = bstack->pop()
+                match_brace[open_i] = bi
+            }
+            bi = bi + 1
+        }
+
+        // Top-level declaration pass
+        let next_buf: mut [int] = slice_alloc<int>(1)
+        let i: int = 0
+        while (i < ntok)
+        {
+            let t: LspFlatTok = toks->get(i)
+            if (t.kind == EditTokKind.KEYWORD && t.text == "import" && i + 1 < ntok)
+            {
+                let st: LspFlatTok = toks->get(i + 1)
+                if (st.kind == EditTokKind.STRING && st.text.length() >= 2)
+                {
+                    let mod_name: string = st.text.substring(1, st.text.length() - 1)
+                    doc.imports->push(mod_name)
+                    doc.import_lines->push(st.line)
+                    doc.symbols->push(LspSymbol {
+                        name: mod_name,
+                        kind: LspSymbolKind.IMPORT,
+                        owner: "",
+                        type_name: "",
+                        signature: "import \"" + mod_name + "\"",
+                        doc: "",
+                        file: norm,
+                        line: st.line,
+                        col: st.col,
+                        end_col: st.end_col,
+                        scope_start_line: st.line,
+                        scope_end_line: st.line
+                    })
+                    if (!pkg_is_reserved_name(mod_name) && self->resolve_import(norm, mod_name).length() == 0)
+                    {
+                        doc.diags->push(LspDiag {
+                            file: norm,
+                            line: st.line + 1,
+                            col: st.col + 1,
+                            message: "unresolved import '" + mod_name + "'",
+                            severity: "error"
+                        })
+                    }
+                }
+                i = i + 2
+                continue
+            }
+
+            if (t.kind == EditTokKind.KEYWORD && t.text == "extern" && i + 1 < ntok && toks->get(i + 1).text == "func")
+            {
+                i = lsp_index_func_decl(doc, buf, toks, match_brace, i + 1, ntok, "", true)
+                continue
+            }
+
+            if (t.kind == EditTokKind.KEYWORD && t.text == "func")
+            {
+                i = lsp_index_func_decl(doc, buf, toks, match_brace, i, ntok, "", false)
+                continue
+            }
+
+            if (t.kind == EditTokKind.KEYWORD && (t.text == "struct" || t.text == "class") && i + 1 < ntok)
+            {
+                let is_class: bool = t.text == "class"
+                let nt: LspFlatTok = toks->get(i + 1)
+                let sym_kind: int = LspSymbolKind.STRUCT
+                if (is_class) { sym_kind = LspSymbolKind.CLASS }
+                let j: int = i + 2
+                while (j < ntok && toks->get(j).text != "{") { j = j + 1 }
+                let close_i: int = 0 - 1
+                let end_ln: int = nt.line
+                if (j < ntok && toks->get(j).text == "{")
+                {
+                    close_i = match_brace[j]
+                    if (close_i > j) { end_ln = toks->get(close_i).line }
+                }
+                doc.symbols->push(LspSymbol {
+                    name: nt.text,
+                    kind: sym_kind,
+                    owner: "",
+                    type_name: nt.text,
+                    signature: t.text + " " + nt.text,
+                    doc: lsp_extract_doc(buf, t.line),
+                    file: norm,
+                    line: nt.line,
+                    col: nt.col,
+                    end_col: nt.end_col,
+                    scope_start_line: t.line,
+                    scope_end_line: end_ln
+                })
+                if (close_i > j)
+                {
+                    let f: int = j + 1
+                    while (f < close_i)
+                    {
+                        let ft: LspFlatTok = toks->get(f)
+                        if ((ft.kind == EditTokKind.IDENT || ft.kind == EditTokKind.TYPE) && f + 1 < close_i && toks->get(f + 1).text == ":")
+                        {
+                            let ftype: string = lsp_read_type(toks, f + 2, close_i, next_buf)
+                            doc.symbols->push(LspSymbol {
+                                name: ft.text,
+                                kind: LspSymbolKind.FIELD,
+                                owner: nt.text,
+                                type_name: ftype,
+                                signature: nt.text + "." + ft.text + ": " + ftype,
+                                doc: lsp_extract_doc(buf, ft.line),
+                                file: norm,
+                                line: ft.line,
+                                col: ft.col,
+                                end_col: ft.end_col,
+                                scope_start_line: t.line,
+                                scope_end_line: end_ln
+                            })
+                            f = next_buf[0]
+                            if (f < close_i && toks->get(f).text == ";") { f = f + 1 }
+                            continue
+                        }
+                        f = f + 1
+                    }
+                    i = close_i + 1
+                    continue
+                }
+                i = j + 1
+                continue
+            }
+
+            if (t.kind == EditTokKind.KEYWORD && t.text == "enum" && i + 1 < ntok)
+            {
+                let nt: LspFlatTok = toks->get(i + 1)
+                let j: int = i + 2
+                while (j < ntok && toks->get(j).text != "{") { j = j + 1 }
+                let close_i: int = 0 - 1
+                let end_ln: int = nt.line
+                if (j < ntok && toks->get(j).text == "{")
+                {
+                    close_i = match_brace[j]
+                    if (close_i > j) { end_ln = toks->get(close_i).line }
+                }
+                doc.symbols->push(LspSymbol {
+                    name: nt.text,
+                    kind: LspSymbolKind.ENUM,
+                    owner: "",
+                    type_name: nt.text,
+                    signature: "enum " + nt.text,
+                    doc: lsp_extract_doc(buf, t.line),
+                    file: norm,
+                    line: nt.line,
+                    col: nt.col,
+                    end_col: nt.end_col,
+                    scope_start_line: t.line,
+                    scope_end_line: end_ln
+                })
+                if (close_i > j)
+                {
+                    let e: int = j + 1
+                    let expect_name: bool = true
+                    while (e < close_i)
+                    {
+                        let et: LspFlatTok = toks->get(e)
+                        if (et.text == ",")
+                        {
+                            expect_name = true
+                        }
+                        elif (expect_name && (et.kind == EditTokKind.IDENT || et.kind == EditTokKind.TYPE))
+                        {
+                            doc.symbols->push(LspSymbol {
+                                name: et.text,
+                                kind: LspSymbolKind.ENUM_MEMBER,
+                                owner: nt.text,
+                                type_name: nt.text,
+                                signature: nt.text + "." + et.text,
+                                doc: lsp_extract_doc(buf, et.line),
+                                file: norm,
+                                line: et.line,
+                                col: et.col,
+                                end_col: et.end_col,
+                                scope_start_line: t.line,
+                                scope_end_line: end_ln
+                            })
+                            expect_name = false
+                        }
+                        e = e + 1
+                    }
+                    i = close_i + 1
+                    continue
+                }
+                i = j + 1
+                continue
+            }
+
+            if (t.kind == EditTokKind.KEYWORD && t.text == "imp" && i + 1 < ntok)
+            {
+                let ni: int = i + 1
+                // Handle generic `imp<T, U> TypeName<T, U>`
+                if (ni < ntok && toks->get(ni).text == "<")
+                {
+                    let ang: int = 1
+                    ni = ni + 1
+                    while (ni < ntok && ang > 0)
+                    {
+                        if (toks->get(ni).text == "<") { ang = ang + 1 }
+                        elif (toks->get(ni).text == ">") { ang = ang - 1 }
+                        ni = ni + 1
+                    }
+                }
+                if (ni >= ntok)
+                {
+                    i = ni
+                    continue
+                }
+                let nt: LspFlatTok = toks->get(ni)
+                let owner_name: string = nt.text
+                let j: int = ni + 1
+                while (j < ntok && toks->get(j).text != "{") { j = j + 1 }
+                let close_i: int = 0 - 1
+                if (j < ntok && toks->get(j).text == "{")
+                {
+                    close_i = match_brace[j]
+                }
+                if (close_i > j)
+                {
+                    let m: int = j + 1
+                    while (m < close_i)
+                    {
+                        if (toks->get(m).kind == EditTokKind.KEYWORD && toks->get(m).text == "func")
+                        {
+                            m = lsp_index_func_decl(doc, buf, toks, match_brace, m, close_i, owner_name, false)
+                            continue
+                        }
+                        m = m + 1
+                    }
+                    i = close_i + 1
+                    continue
+                }
+                i = j + 1
+                continue
+            }
+
+            if (t.kind == EditTokKind.KEYWORD && t.text == "global" && i + 1 < ntok)
+            {
+                let nt: LspFlatTok = toks->get(i + 1)
+                let gtype: string = ""
+                let next_i: int = i + 2
+                if (next_i < ntok && toks->get(next_i).text == ":")
+                {
+                    gtype = lsp_read_type(toks, next_i + 1, ntok, next_buf)
+                    next_i = next_buf[0]
+                }
+                let gsig: string = "global " + nt.text
+                if (gtype.length() > 0) { gsig = gsig + ": " + gtype }
+                doc.symbols->push(LspSymbol {
+                    name: nt.text,
+                    kind: LspSymbolKind.GLOBAL,
+                    owner: "",
+                    type_name: gtype,
+                    signature: gsig,
+                    doc: lsp_extract_doc(buf, t.line),
+                    file: norm,
+                    line: nt.line,
+                    col: nt.col,
+                    end_col: nt.end_col,
+                    scope_start_line: t.line,
+                    scope_end_line: line_count - 1
+                })
+                i = next_i
+                continue
+            }
+
+            i = i + 1
+        }
+
+        // Identifier occurrence pass (with receiver type owner tagging for `.` and `->`)
+        let oi: int = 0
+        while (oi < ntok)
+        {
+            let ot: LspFlatTok = toks->get(oi)
+            if (ot.kind == EditTokKind.IDENT || ot.kind == EditTokKind.TYPE)
+            {
+                let owner: string = ""
+                let is_def: bool = false
+
+                // Check if this exact position is a declared symbol
+                let si: int = 0
+                while (si < doc.symbols->len())
+                {
+                    let sym: LspSymbol = doc.symbols->get(si)
+                    if (sym.line == ot.line && sym.col == ot.col && sym.name == ot.text)
+                    {
+                        is_def = true
+                        owner = sym.owner
+                        break
+                    }
+                    si = si + 1
+                }
+
+                // If not a def, check if preceded by `.` or `->`
+                if (!is_def && oi >= 2)
+                {
+                    let prev: LspFlatTok = toks->get(oi - 1)
+                    let recv: LspFlatTok = toks->get(oi - 2)
+                    if ((prev.text == "." || prev.text == "->") && (recv.kind == EditTokKind.IDENT || recv.kind == EditTokKind.TYPE))
+                    {
+                        owner = lsp_doc_resolve_ident_type(doc, recv.text, ot.line)
+                    }
+                }
+
+                doc.occurrences->push(LspOccurrence {
+                    file: norm,
+                    line: ot.line,
+                    col: ot.col,
+                    end_col: ot.end_col,
+                    name: ot.text,
+                    owner: owner,
+                    is_def: is_def
+                })
+            }
+            oi = oi + 1
+        }
+
+        let key: string = lsp_path_key(norm)
+        if (!self.docs->contains(key))
+        {
+            self.doc_keys->push(key)
+        }
+        self.docs->set(key, doc)
+        return doc
+    }
+
+    func get_doc(self: LspWorkspace, file_path: string) : LspDocIndex
+    {
+        if (file_path.length() == 0) { return null }
+        let norm: string = path_normalize(file_path)
+        let key: string = lsp_path_key(norm)
+        let cached: LspDocIndex = self.docs->get_or(key, null)
+        if (cached != null)
+        {
+            return cached
+        }
+        if (self.open_files->contains(key))
+        {
+            return self->index_source(norm, self.open_files->get_or(key, ""), 1)
+        }
+        if (fileExists(norm))
+        {
+            return self->index_source(norm, readFile(norm), 1)
+        }
+        return null
+    }
+
+    func set_open_text(self: LspWorkspace, file_path: string, text: string)
+    {
+        if (file_path.length() == 0) { return }
+        let norm: string = path_normalize(file_path)
+        let key: string = lsp_path_key(norm)
+        let ver: int = 1
+        let prev: LspDocIndex = self.docs->get_or(key, null)
+        if (prev != null) { ver = prev.version + 1 }
+        self.open_files->set(key, text)
+        let doc: LspDocIndex = self->index_source(norm, text, ver)
+
+        // Ensure resolved imports are indexed on demand
+        let i: int = 0
+        while (i < doc.imports->len())
+        {
+            let target: string = self->resolve_import(norm, doc.imports->get(i))
+            if (target.length() > 0)
+            {
+                self->get_doc(target)
+            }
+            i = i + 1
+        }
+    }
+
+    func close_open_file(self: LspWorkspace, file_path: string)
+    {
+        if (file_path.length() == 0) { return }
+        let norm: string = path_normalize(file_path)
+        let key: string = lsp_path_key(norm)
+        self.open_files->remove(key)
+        if (fileExists(norm))
+        {
+            self->index_source(norm, readFile(norm), 1)
+        }
+        else
+        {
+            self.docs->remove(key)
+        }
+    }
+}

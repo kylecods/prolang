@@ -1,0 +1,323 @@
+/*
+ * ProLang IDE code listings without a window (`ide/listing_model`)
+ *
+ * The IR and Assembly tabs show a `DbgListing` (`std/debug/listing`) each. Here is what they need
+ * besides its text: which build it lists and whether the source has changed since, how a place in a
+ * listing is described so that it can be found again in the next one, the way between lines of the
+ * source as it is now and as it was built, and the texts around it.
+ */
+
+import "fs"
+import "path"
+import "collections/list"
+import "os/fs"
+import "edit/marks"
+import "debug/info"
+import "debug/stack"
+import "debug/listing"
+import "debug/engine"
+import "debug/machine"
+import "breakpoints.prl"
+
+// A source file that has changed since a build, with the text it had then.
+class IdeListFile
+{
+    path: string;
+    text: string;
+}
+
+// An executable that can be listed.
+class IdeListBuild
+{
+    id: int;                        // tells builds apart
+    exe: string;
+    debug: bool;                    // the program being debugged, or the last one that was
+    changed: List<IdeListFile>;
+    info: DbgInfo;                  // what its listings have in common, null until one is opened
+    image: [uint8];
+}
+
+// A place in a listing. The first of these that is given counts: an address, a source line, the
+// name of a function. Without any it is the beginning.
+class IdeListPlace
+{
+    rva: int;           // -1 when it is not an address
+    file: string;       // with `line`, 1-based in the text the build was made from; "" for none
+    line: int;
+    whole: bool;        // the function the source line is in, not the line's own code
+    name: string;       // a function of the listing, and the line in it counted from its heading
+    offset: int;
+}
+
+func ide_list_build_new(id: int, exe: string, debug: bool) : IdeListBuild
+{
+    return IdeListBuild { id: id, exe: exe, debug: debug, changed: List<IdeListFile>->new(), info: null, image: slice_alloc<uint8>(0) }
+}
+
+imp IdeListBuild
+{
+    // A listing of the program, with `error` set when there cannot be one.
+    func open(self: IdeListBuild, kind: int) : DbgListing
+    {
+        if (self.info == null) { self.info = dbg_info_load(self.exe) }
+        if (self.image.len == 0 && os_fs_exists(self.exe)) { self.image = readFileBytes(self.exe) }
+        if (self.info.error != "" || self.image.len == 0) { return dbg_listing_load(self.exe, kind) }
+        return dbg_listing_open(self.exe, kind, self.info, self.image)
+    }
+
+    // The entry of `file` in `changed`, or null.
+    func find(self: IdeListBuild, file: string) : IdeListFile
+    {
+        let key: string = dbg_path_key(file)
+        let i: int = 0
+        while (i < self.changed->len())
+        {
+            if (dbg_path_key(self.changed->get(i).path) == key) { return self.changed->get(i) }
+            i = i + 1
+        }
+        return null
+    }
+
+    // `file` has been edited; `text` is what is still on the disk. Only the first time counts:
+    // that is the text the build was made from.
+    func note(self: IdeListBuild, file: string, text: string)
+    {
+        if (self->find(file) == null) { self.changed->push(IdeListFile { path: file, text: text }) }
+    }
+
+    // Whether a file the build was made from, according to `info`, has changed.
+    func is_stale(self: IdeListBuild, info: DbgInfo) : bool
+    {
+        let i: int = 0
+        while (i < self.changed->len())
+        {
+            if (info->find_file(self.changed->get(i).path) != 0) { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    // Gives `l` the source text the build was made from where the disk may have another by now.
+    func give_sources(self: IdeListBuild, l: DbgListing)
+    {
+        let i: int = 0
+        while (i < self.changed->len())
+        {
+            l->set_source(l.info->find_file(self.changed->get(i).path), self.changed->get(i).text)
+            i = i + 1
+        }
+    }
+
+    // Line `line` (1-based) of `file`, whose text is `now`, in the text the build was made from;
+    // 0 when it had no such line. With `or_before` the last line before it will do that it had.
+    func built_line(self: IdeListBuild, file: string, now: string, line: int, or_before: bool) : int
+    {
+        let f: IdeListFile = self->find(file)
+        if (f == null) { return line }
+        let map: mut [int] = ide_line_map(now, f.text)
+        let at: int = line - 1
+        while (or_before && at > 0 && ide_line_map_get(map, at) < 0) { at = at - 1 }
+        return ide_line_map_get(map, at) + 1
+    }
+
+    // The way back: where line `line` of the built text is in `now`; 0 when it is gone.
+    func shown_line(self: IdeListBuild, file: string, now: string, line: int) : int
+    {
+        let f: IdeListFile = self->find(file)
+        if (f == null) { return line }
+        return ide_line_map_get(ide_line_map(f.text, now), line - 1) + 1
+    }
+}
+
+// ── Places ───────────────────────────────────────────────────────────────────
+
+func ide_list_place_none() : IdeListPlace
+{
+    return IdeListPlace { rva: 0 - 1, file: "", line: 0, whole: false, name: "", offset: 0 }
+}
+
+func ide_list_place_rva(rva: int) : IdeListPlace
+{
+    let p: IdeListPlace = ide_list_place_none()
+    p.rva = rva
+    return p
+}
+
+func ide_list_place_source(file: string, line: int, whole: bool) : IdeListPlace
+{
+    let p: IdeListPlace = ide_list_place_none()
+    p.file = file
+    p.line = line
+    p.whole = whole
+    return p
+}
+
+// Line `line` of `l`, for finding it in another listing of the program.
+func ide_list_place_of(l: DbgListing, line: int) : IdeListPlace
+{
+    let p: IdeListPlace = ide_list_place_none()
+    let at: int = l->block_at(line)
+    if (at >= 0)
+    {
+        let b: DbgListingBlock = l.blocks->get(at)
+        p.name = l.info.funcs->get(b.func_idx).name
+        p.offset = line - b.first
+    }
+    return p
+}
+
+// The line of `l` at the function `func_idx`, `offset` lines from its heading; -1 when it cannot
+// be listed. A function outside the listing's scope is added to it.
+func ide_list_func_line(l: DbgListing, func_idx: int, offset: int) : int
+{
+    if (func_idx < 0) { return 0 - 1 }
+    l->include(func_idx)
+    let at: int = l->block_of(func_idx)
+    if (at < 0) { return 0 - 1 }
+    let b: DbgListingBlock = l.blocks->get(at)
+    // The last line of a function is empty
+    if (offset >= b.count - 1) { return b.first + b.count - 2 }
+    return b.first + offset
+}
+
+// The line of `l` that shows `p`, -1 when it has none. The function it is in is added to the
+// listing when it is outside its scope.
+func ide_list_find(l: DbgListing, p: IdeListPlace) : int
+{
+    if (p.rva >= 0)
+    {
+        if (ide_list_func_line(l, l.info->func_at(p.rva), 0) < 0) { return 0 - 1 }
+        return l->line_of_rva(p.rva)
+    }
+    if (p.file != "")
+    {
+        let file: int = l.info->find_file(p.file)
+        if (file == 0 || p.line <= 0) { return 0 - 1 }
+        if (p.whole) { return ide_list_func_line(l, l->func_of_source(file, p.line), 0) }
+        let bound: DbgBinding = l.info->bind(file, p.line)
+        if (bound.rvas->len() == 0) { return 0 - 1 }
+        ide_list_func_line(l, l.info->func_at(bound.rvas->get(0)), 0)
+        return l->line_of_source(file, p.line)
+    }
+    if (p.name != "") { return ide_list_func_line(l, l.info->find_func(p.name), p.offset) }
+    return 0
+}
+
+// The source position line `line` of `l` stands for, of the text the build was made from: its
+// own, or the last one above it in the same function. `line` 0 when there is none.
+func ide_list_source_of(l: DbgListing, line: int) : IdeListPlace
+{
+    let at: int = l->block_at(line)
+    if (at >= 0)
+    {
+        let first: int = l.blocks->get(at).first
+        let i: int = line
+        while (i >= first)
+        {
+            if (l.files->get(i) > 0) { return ide_list_place_source(l.info->file_name(l.files->get(i)), l.file_lines->get(i), false) }
+            i = i - 1
+        }
+    }
+    return ide_list_place_none()
+}
+
+// ── Stops and breakpoints ────────────────────────────────────────────────────
+
+// The frame a listing shows when frame `frame` is selected: that one, or the next one outward whose
+// function can be listed. -1 when there is none.
+func ide_list_frame(l: DbgListing, frames: List<DbgFrame>, frame: int) : int
+{
+    let i: int = frame
+    while (i >= 0 && i < frames->len())
+    {
+        if (l->can_list(frames->get(i).func_idx)) { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// The marks of the breakpoints `points` in `l`. One that is not where an IR instruction begins is
+// hollow in an IR listing: the program stops within that instruction.
+func ide_list_marks(l: DbgListing, points: List<DbgAddrBreakpoint>) : List<EditMark>
+{
+    let marks: List<EditMark> = List<EditMark>->new()
+    let i: int = 0
+    while (i < points->len())
+    {
+        let rva: int = points->get(i).rva
+        let line: int = l->line_of_rva(rva)
+        if (line >= 0 && l.rvas->get(line) >= 0 && edit_mark_find(marks, line) < 0)
+        {
+            let m: EditMark = edit_mark_new(line)
+            m.hollow = l.kind == DbgListingKind.IR && l->code_at(line) != rva
+            marks->push(m)
+        }
+        i = i + 1
+    }
+    return marks
+}
+
+// Removes the address breakpoints of `s` the listing shows at line `line`, or sets one there. False
+// when there is no code at or after the line in its function.
+func ide_list_toggle_mark(l: DbgListing, s: DbgSession, line: int) : bool
+{
+    let rva: int = l->code_at(line)
+    if (rva < 0) { return false }
+    let at: int = l->line_of_rva(rva)
+    let gone: bool = false
+    let i: int = s.addr_breakpoints->len() - 1
+    while (i >= 0)
+    {
+        let set_at: int = s.addr_breakpoints->get(i).rva
+        if (l->line_of_rva(set_at) == at)
+        {
+            s->clear_addr_breakpoint(set_at)
+            gone = true
+        }
+        i = i - 1
+    }
+    if (!gone) { s->set_addr_breakpoint(rva) }
+    return true
+}
+
+// What one step goes over while a listing of `kind` is the active tab, a DbgStepUnit; source
+// files have `kind` -1.
+func ide_list_step_unit(kind: int) : int
+{
+    if (kind == DbgListingKind.ASSEMBLY) { return DbgStepUnit.INSTRUCTION }
+    if (kind == DbgListingKind.IR) { return DbgStepUnit.IR }
+    return DbgStepUnit.LINE
+}
+
+// ── Texts ────────────────────────────────────────────────────────────────────
+
+func ide_list_kind_name(kind: int) : string
+{
+    if (kind == DbgListingKind.IR) { return "IR" }
+    return "Assembly"
+}
+
+// The title of a listing's tab: `shapes_app [IR]`, `shapes_app [Assembly, debug build, out of date]`.
+func ide_list_title(project: string, kind: int, debug: bool, stale: bool) : string
+{
+    let title: string = project + " [" + ide_list_kind_name(kind)
+    if (debug) { title = title + ", debug build" }
+    if (stale) { title = title + ", out of date" }
+    return title + "]"
+}
+
+// What the status bar says of a new listing: its size and how long it took, in milliseconds;
+// `build_ms` is -1 when nothing had to be built.
+func ide_list_ready_text(l: DbgListing, project: string, build_ms: int, list_ms: int) : string
+{
+    let text: string = ide_list_kind_name(l.kind) + " of " + project + ": " + string(l.lines->len()) + " lines, " + string(l.blocks->len()) + " functions ("
+    if (build_ms >= 0) { text = text + "built in " + string(build_ms) + " ms, " }
+    return text + "listed in " + string(list_ms) + " ms)"
+}
+
+// Where the program that is only built to be listed goes: beside the project's own executable, which
+// may be running, and apart from it.
+func ide_list_output_path(output_path: string) : string
+{
+    return path_join(path_join(path_dir_of(output_path), "listing"), path_file_name(output_path))
+}

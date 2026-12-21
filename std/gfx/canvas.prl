@@ -1,0 +1,1037 @@
+/*
+ * Batched 2D GPU canvas on OpenGL 1.1 (`gfx/canvas`)
+ *
+ * Native x86-64 only. Coordinates are integer pixels with top-left origin and y down;
+ * colours are `0xAARRGGBB` (alpha < 0xFF blends over what is already drawn). Solid
+ * rectangles, textured glyphs and cached coverage masks (icons, rounded-rectangle corners,
+ * shadow edges) share one `GL_ALPHA` atlas texture (`GL_MODULATE`) and one
+ * vertex/colour/texcoord batch submitted with `glDrawArrays`, preserving exact submission order
+ * without flushing between them.
+ *
+ * Atlas lifetime: glyphs and masks are packed on shelves. When the atlas cannot grow any
+ * further it is reset, which clears the glyph and the mask cache together, so no cache entry
+ * ever points at reused atlas space. Callers look an entry up (or store it) and draw it at once;
+ * entries are not kept across other atlas allocations.
+ */
+
+import "collections/hashmap"
+import "collections/list"
+import "gfx/f32"
+import "gfx/font"
+import "gfx/gl11"
+import "gfx/vector"
+import "text/utf8"
+
+struct GfxGlyphEntry
+{
+    u: int;
+    v: int;
+    w: int;
+    h: int;
+    x_off: int;
+    y_off: int;
+    advance: int;
+}
+
+// A mask cache key: `kind` (1..255) in the top byte, then `a` (24 bits), `b` and `c` (16 bits).
+// Kinds 1..15 are reserved for `GfxCanvas` shapes; other modules use 16 and above.
+func gfx_mask_key(kind: int, a: int, b: int, c: int) : uint64
+{
+    let k: uint64 = (kind as uint64) & 0xFF
+    let av: uint64 = (a as uint64) & 0xFFFFFF
+    let bv: uint64 = (b as uint64) & 0xFFFF
+    let cv: uint64 = (c as uint64) & 0xFFFF
+    return (k << 56) | (av << 32) | (bv << 16) | cv
+}
+
+// `color` with its alpha replaced by `alpha` (0..255).
+func gfx_with_alpha(color: uint32, alpha: int) : uint32
+{
+    let a: uint32 = (alpha as uint32) & 0xFF
+    return (a << 24) | (color & 0x00FFFFFF)
+}
+
+// Blends `src` over opaque `dst` the way the canvas does (`src * a + dst * (1 - a)`, each
+// channel rounded to nearest); the result is opaque.
+func gfx_blend_over(src: uint32, dst: uint32) : uint32
+{
+    let a: uint32 = (src >> 24) & 0xFF
+    let inv: uint32 = 255 - a
+    let r: uint32 = (((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv + 127) / 255
+    let g: uint32 = (((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv + 127) / 255
+    let b: uint32 = ((src & 0xFF) * a + (dst & 0xFF) * inv + 127) / 255
+    return 0xFF000000 | (r << 16) | (g << 8) | b
+}
+
+class GfxCanvas
+{
+    width: int;
+    height: int;
+    vert_count: int;
+    vert_cap: int;
+    verts: mut [int];
+    colors: mut [uint8];
+    texcoords: mut [int];
+    tex_mat: mut [f32];
+    pixel_buf: mut [uint8];
+    place_buf: mut [int];
+    clip_x0: List<int>;
+    clip_y0: List<int>;
+    clip_x1: List<int>;
+    clip_y1: List<int>;
+    atlas_tex: uint32;
+    atlas_w: int;
+    atlas_h: int;
+    atlas_gl_max: int;
+    atlas_max_dim: int;
+    atlas_pixels: mut [uint8];
+    shelf_x: int;
+    shelf_y: int;
+    shelf_h: int;
+    glyphs: HashMap<uint64, GfxGlyphEntry>;
+    masks: HashMap<uint64, GfxGlyphEntry>;
+    atlas_resets: int;
+}
+
+imp GfxCanvas
+{
+    func new() : GfxCanvas
+    {
+        let initial_verts: int = 1024 * 6
+        let aw: int = 1024
+        let ah: int = 256
+        return GfxCanvas {
+            width: 0,
+            height: 0,
+            vert_count: 0,
+            vert_cap: initial_verts,
+            verts: slice_alloc<int>(initial_verts * 2),
+            colors: slice_alloc<uint8>(initial_verts * 4),
+            texcoords: slice_alloc<int>(initial_verts * 2),
+            tex_mat: slice_alloc<f32>(16),
+            pixel_buf: slice_alloc<uint8>(4),
+            place_buf: slice_alloc<int>(2),
+            clip_x0: List<int>->new(),
+            clip_y0: List<int>->new(),
+            clip_x1: List<int>->new(),
+            clip_y1: List<int>->new(),
+            atlas_tex: 0,
+            atlas_w: aw,
+            atlas_h: ah,
+            atlas_gl_max: 2048,
+            atlas_max_dim: 2048,
+            atlas_pixels: slice_alloc<uint8>(aw * ah),
+            shelf_x: 5,
+            shelf_y: 0,
+            shelf_h: 4,
+            glyphs: HashMap<uint64, GfxGlyphEntry>->new(),
+            masks: HashMap<uint64, GfxGlyphEntry>->new(),
+            atlas_resets: 0
+        }
+    }
+
+    func stamp_white_block(self: GfxCanvas)
+    {
+        let px: mut [uint8] = self.atlas_pixels
+        let w: int = self.atlas_w
+        let y: int = 0
+        while (y < 4)
+        {
+            let x: int = 0
+            while (x < 4)
+            {
+                px[y * w + x] = 255
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+
+    func upload_full_atlas(self: GfxCanvas)
+    {
+        gl11_bind_texture(gl11_TEXTURE_2D, self.atlas_tex)
+        gl11_pixel_storei(gl11_UNPACK_ALIGNMENT, 1)
+        gl11_tex_image_2d(
+            gl11_TEXTURE_2D,
+            0,
+            gl11_ALPHA as int,
+            self.atlas_w,
+            self.atlas_h,
+            0,
+            gl11_ALPHA,
+            gl11_UNSIGNED_BYTE,
+            &mut self.atlas_pixels[0])
+    }
+
+    func ensure_atlas(self: GfxCanvas)
+    {
+        if (self.atlas_tex != 0)
+        {
+            return
+        }
+
+        let max_buf: mut [int] = slice_alloc<int>(1)
+        gl11_get_integerv(gl11_MAX_TEXTURE_SIZE, &mut max_buf[0])
+        if (max_buf[0] >= 512)
+        {
+            self.atlas_gl_max = max_buf[0]
+            self.atlas_max_dim = max_buf[0]
+        }
+
+        let tex_buf: mut [uint32] = slice_alloc<uint32>(1)
+        gl11_gen_textures(1, &mut tex_buf[0])
+        self.atlas_tex = tex_buf[0]
+
+        gl11_bind_texture(gl11_TEXTURE_2D, self.atlas_tex)
+        gl11_tex_parameteri(gl11_TEXTURE_2D, gl11_TEXTURE_MIN_FILTER, gl11_NEAREST)
+        gl11_tex_parameteri(gl11_TEXTURE_2D, gl11_TEXTURE_MAG_FILTER, gl11_NEAREST)
+        gl11_tex_parameteri(gl11_TEXTURE_2D, gl11_TEXTURE_WRAP_S, gl11_CLAMP)
+        gl11_tex_parameteri(gl11_TEXTURE_2D, gl11_TEXTURE_WRAP_T, gl11_CLAMP)
+        gl11_tex_envi(gl11_TEXTURE_ENV, gl11_TEXTURE_ENV_MODE, gl11_MODULATE)
+
+        self->stamp_white_block()
+        self->upload_full_atlas()
+    }
+
+    func grow_or_reset_atlas(self: GfxCanvas, need_y: int)
+    {
+        self->flush()
+
+        let next_h: int = self.atlas_h * 2
+        while (next_h < need_y && next_h < self.atlas_max_dim)
+        {
+            next_h = next_h * 2
+        }
+
+        if (next_h <= self.atlas_max_dim && need_y <= next_h)
+        {
+            let next_px: mut [uint8] = slice_alloc<uint8>(self.atlas_w * next_h)
+            let old_px: mut [uint8] = self.atlas_pixels
+            let old_len: int = self.atlas_w * self.atlas_h
+            let i: int = 0
+            while (i < old_len)
+            {
+                next_px[i] = old_px[i]
+                i = i + 1
+            }
+            self.atlas_pixels = next_px
+            self.atlas_h = next_h
+            self->upload_full_atlas()
+            return
+        }
+
+        // Cannot grow past GL_MAX_TEXTURE_SIZE: reset the atlas with the glyph and mask caches.
+        self->reset_atlas()
+    }
+
+    func ensure_verts(self: GfxCanvas, extra: int)
+    {
+        let needed: int = self.vert_count + extra
+        if (needed <= self.vert_cap)
+        {
+            return
+        }
+
+        let new_cap: int = self.vert_cap
+        while (new_cap < needed)
+        {
+            new_cap = new_cap * 2
+        }
+
+        let next_v: mut [int] = slice_alloc<int>(new_cap * 2)
+        let old_v: mut [int] = self.verts
+        let v_elems: int = self.vert_count * 2
+        let i: int = 0
+        while (i < v_elems)
+        {
+            next_v[i] = old_v[i]
+            i = i + 1
+        }
+
+        let next_t: mut [int] = slice_alloc<int>(new_cap * 2)
+        let old_t: mut [int] = self.texcoords
+        i = 0
+        while (i < v_elems)
+        {
+            next_t[i] = old_t[i]
+            i = i + 1
+        }
+
+        let next_c: mut [uint8] = slice_alloc<uint8>(new_cap * 4)
+        let old_c: mut [uint8] = self.colors
+        let c_elems: int = self.vert_count * 4
+        i = 0
+        while (i < c_elems)
+        {
+            next_c[i] = old_c[i]
+            i = i + 1
+        }
+
+        self.verts = next_v
+        self.texcoords = next_t
+        self.colors = next_c
+        self.vert_cap = new_cap
+    }
+
+    func push_quad(
+        self: GfxCanvas,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        u0: int,
+        v0: int,
+        u1: int,
+        v1: int,
+        color: uint32)
+    {
+        self->ensure_verts(6)
+
+        let vi: int = self.vert_count * 2
+        let v: mut [int] = self.verts
+        v[vi + 0] = x0
+        v[vi + 1] = y0
+        v[vi + 2] = x1
+        v[vi + 3] = y0
+        v[vi + 4] = x1
+        v[vi + 5] = y1
+
+        v[vi + 6] = x0
+        v[vi + 7] = y0
+        v[vi + 8] = x1
+        v[vi + 9] = y1
+        v[vi + 10] = x0
+        v[vi + 11] = y1
+
+        let t: mut [int] = self.texcoords
+        t[vi + 0] = u0
+        t[vi + 1] = v0
+        t[vi + 2] = u1
+        t[vi + 3] = v0
+        t[vi + 4] = u1
+        t[vi + 5] = v1
+
+        t[vi + 6] = u0
+        t[vi + 7] = v0
+        t[vi + 8] = u1
+        t[vi + 9] = v1
+        t[vi + 10] = u0
+        t[vi + 11] = v1
+
+        let a: uint8 = ((color >> 24) & 0xFF) as uint8
+        let r: uint8 = ((color >> 16) & 0xFF) as uint8
+        let g: uint8 = ((color >> 8) & 0xFF) as uint8
+        let b: uint8 = (color & 0xFF) as uint8
+
+        let ci: int = self.vert_count * 4
+        let c: mut [uint8] = self.colors
+        let k: int = 0
+        while (k < 6)
+        {
+            let off: int = ci + k * 4
+            c[off + 0] = r
+            c[off + 1] = g
+            c[off + 2] = b
+            c[off + 3] = a
+            k = k + 1
+        }
+
+        self.vert_count = self.vert_count + 6
+    }
+
+    func get_or_cache_glyph(self: GfxCanvas, font: GfxFont, cp: int) : GfxGlyphEntry
+    {
+        self->ensure_atlas()
+
+        let key: uint64 = ((font->id() as uint64) << 32) | ((cp as uint32) as uint64)
+        let miss: GfxGlyphEntry = GfxGlyphEntry {
+            u: 0 - 1,
+            v: 0,
+            w: 0,
+            h: 0,
+            x_off: 0,
+            y_off: 0,
+            advance: 0
+        }
+        let cached: GfxGlyphEntry = self.glyphs->get_or(key, miss)
+        if (cached.u >= 0)
+        {
+            return cached
+        }
+
+        let bmp: GfxGlyphBitmap = font->rasterize(cp)
+        let gw: int = bmp.w
+        let gh: int = bmp.h
+
+        // Empty ink or glyph larger than what can ever fit in a fresh atlas: draw nothing, still advance.
+        if (gw <= 0 || gh <= 0 || gw > self.atlas_w || gh > self.atlas_max_dim - 5)
+        {
+            let empty_entry: GfxGlyphEntry = GfxGlyphEntry {
+                u: 0,
+                v: 0,
+                w: 0,
+                h: 0,
+                x_off: 0,
+                y_off: 0,
+                advance: bmp.advance
+            }
+            self.glyphs->set(key, empty_entry)
+            return empty_entry
+        }
+
+        let xy: mut [int] = self.place_buf
+        self->atlas_place(gw, gh, xy)
+        let gx: int = xy[0]
+        let gy: int = xy[1]
+        self->atlas_upload(gx, gy, gw, gh, bmp.pixels)
+
+        let entry: GfxGlyphEntry = GfxGlyphEntry {
+            u: gx,
+            v: gy,
+            w: gw,
+            h: gh,
+            x_off: bmp.x_off,
+            y_off: bmp.y_off,
+            advance: bmp.advance
+        }
+        self.glyphs->set(key, entry)
+        return entry
+    }
+
+    // Reserves a `gw x gh` region on the atlas shelves (growing, or resetting the atlas and both
+    // caches when it cannot grow) and writes its top-left corner into `out_xy[0..1]`.
+    func atlas_place(self: GfxCanvas, gw: int, gh: int, out_xy: mut [int])
+    {
+        self->ensure_atlas()
+        if (self.shelf_x + gw > self.atlas_w)
+        {
+            self.shelf_y = self.shelf_y + self.shelf_h + 1
+            self.shelf_x = 0
+            self.shelf_h = 0
+        }
+
+        if (self.shelf_y + gh > self.atlas_h)
+        {
+            self->grow_or_reset_atlas(self.shelf_y + gh)
+            if (self.shelf_x + gw > self.atlas_w)
+            {
+                self.shelf_y = self.shelf_y + self.shelf_h + 1
+                self.shelf_x = 0
+                self.shelf_h = 0
+            }
+        }
+
+        out_xy[0] = self.shelf_x
+        out_xy[1] = self.shelf_y
+        self.shelf_x = self.shelf_x + gw + 1
+        if (gh > self.shelf_h)
+        {
+            self.shelf_h = gh
+        }
+    }
+
+    // Copies a row-major `gw x gh` coverage bitmap into the atlas at `(gx, gy)` and uploads it.
+    func atlas_upload(self: GfxCanvas, gx: int, gy: int, gw: int, gh: int, src: mut [uint8])
+    {
+        let dst: mut [uint8] = self.atlas_pixels
+        let aw: int = self.atlas_w
+        let row: int = 0
+        while (row < gh)
+        {
+            let dst_off: int = (gy + row) * aw + gx
+            let src_off: int = row * gw
+            let col: int = 0
+            while (col < gw)
+            {
+                dst[dst_off + col] = src[src_off + col]
+                col = col + 1
+            }
+            row = row + 1
+        }
+
+        gl11_bind_texture(gl11_TEXTURE_2D, self.atlas_tex)
+        gl11_pixel_storei(gl11_UNPACK_ALIGNMENT, 1)
+        gl11_tex_sub_image_2d(
+            gl11_TEXTURE_2D,
+            0,
+            gx,
+            gy,
+            gw,
+            gh,
+            gl11_ALPHA,
+            gl11_UNSIGNED_BYTE,
+            &mut src[0])
+    }
+
+    // Clears the atlas, the glyph cache and the mask cache together. Queued geometry is
+    // flushed first, so nothing drawn earlier in the frame samples the cleared texture.
+    func reset_atlas(self: GfxCanvas)
+    {
+        self->ensure_atlas()
+        self->flush()
+        self.atlas_pixels = slice_alloc<uint8>(self.atlas_w * self.atlas_h)
+        self->stamp_white_block()
+        self.shelf_x = 5
+        self.shelf_y = 0
+        self.shelf_h = 4
+        self.glyphs->clear()
+        self.masks->clear()
+        self.atlas_resets = self.atlas_resets + 1
+        self->upload_full_atlas()
+    }
+
+    // The cached mask for `key`, or an entry with `u == -1` when it is not cached.
+    func mask_get(self: GfxCanvas, key: uint64) : GfxGlyphEntry
+    {
+        let miss: GfxGlyphEntry = GfxGlyphEntry {
+            u: 0 - 1,
+            v: 0,
+            w: 0,
+            h: 0,
+            x_off: 0,
+            y_off: 0,
+            advance: 0
+        }
+        return self.masks->get_or(key, miss)
+    }
+
+    // Caches the `w x h` coverage bitmap `pixels` under `key` and returns its atlas entry.
+    // Bitmaps that can never fit return an empty entry (`w == 0`), which draws nothing.
+    func mask_put(self: GfxCanvas, key: uint64, w: int, h: int, pixels: mut [uint8]) : GfxGlyphEntry
+    {
+        self->ensure_atlas()
+        if (w <= 0 || h <= 0 || w > self.atlas_w || h > self.atlas_max_dim - 5)
+        {
+            let empty: GfxGlyphEntry = GfxGlyphEntry {
+                u: 0,
+                v: 0,
+                w: 0,
+                h: 0,
+                x_off: 0,
+                y_off: 0,
+                advance: 0
+            }
+            self.masks->set(key, empty)
+            return empty
+        }
+        let xy: mut [int] = self.place_buf
+        self->atlas_place(w, h, xy)
+        self->atlas_upload(xy[0], xy[1], w, h, pixels)
+        let entry: GfxGlyphEntry = GfxGlyphEntry {
+            u: xy[0],
+            v: xy[1],
+            w: w,
+            h: h,
+            x_off: 0,
+            y_off: 0,
+            advance: w
+        }
+        self.masks->set(key, entry)
+        return entry
+    }
+
+    func mask_count(self: GfxCanvas) : int
+    {
+        return self.masks->len()
+    }
+
+    func atlas_reset_count(self: GfxCanvas) : int
+    {
+        return self.atlas_resets
+    }
+
+    // Draws mask `e` with its top-left at `(x, y)`, tinted with `color` (alpha multiplies).
+    func draw_mask(self: GfxCanvas, e: GfxGlyphEntry, x: int, y: int, color: uint32)
+    {
+        if (e.w <= 0 || e.h <= 0)
+        {
+            return
+        }
+        self->push_quad(x, y, x + e.w, y + e.h, e.u, e.v, e.u + e.w, e.v + e.h, color)
+    }
+
+    // Draws mask `e` into `(x, y, w, h)`, mirrored horizontally and/or vertically.
+    func draw_mask_flipped(self: GfxCanvas, e: GfxGlyphEntry, x: int, y: int, flip_x: bool, flip_y: bool, color: uint32)
+    {
+        if (e.w <= 0 || e.h <= 0)
+        {
+            return
+        }
+        let u0: int = e.u
+        let u1: int = e.u + e.w
+        let v0: int = e.v
+        let v1: int = e.v + e.h
+        if (flip_x)
+        {
+            u0 = e.u + e.w
+            u1 = e.u
+        }
+        if (flip_y)
+        {
+            v0 = e.v + e.h
+            v1 = e.v
+        }
+        self->push_quad(x, y, x + e.w, y + e.h, u0, v0, u1, v1, color)
+    }
+
+    // Stretches the mask texel region `[u0, u1) x [v0, v1)` (relative to `e`, which may be
+    // reversed to mirror) over `(x, y, w, h)`.
+    func draw_mask_region(self: GfxCanvas, e: GfxGlyphEntry, x: int, y: int, w: int, h: int, u0: int, v0: int, u1: int, v1: int, color: uint32)
+    {
+        if (e.w <= 0 || e.h <= 0 || w <= 0 || h <= 0)
+        {
+            return
+        }
+        self->push_quad(x, y, x + w, y + h, e.u + u0, e.v + v0, e.u + u1, e.v + v1, color)
+    }
+
+    // A 1-pixel horizontal line of width `w` starting at `(x, y)`.
+    func hline(self: GfxCanvas, x: int, y: int, w: int, color: uint32)
+    {
+        self->fill_rect(x, y, w, 1, color)
+    }
+
+    // A 1-pixel vertical line of height `h` starting at `(x, y)`.
+    func vline(self: GfxCanvas, x: int, y: int, h: int, color: uint32)
+    {
+        self->fill_rect(x, y, 1, h, color)
+    }
+
+    func corner_entry(self: GfxCanvas, r: int, thickness: int) : GfxGlyphEntry
+    {
+        let kind: int = 1
+        let t: int = thickness
+        if (t > 0)
+        {
+            kind = 2
+        }
+        else
+        {
+            t = 0
+        }
+        let key: uint64 = gfx_mask_key(kind, r, t, 0)
+        let e: GfxGlyphEntry = self->mask_get(key)
+        if (e.u >= 0)
+        {
+            return e
+        }
+        return self->mask_put(key, r, r, gfx_vec_corner_mask(r, t))
+    }
+
+    // Fills `[x, x+w) x [y, y+h)` with corners rounded to radius `radius` (anti-aliased).
+    func fill_round_rect(self: GfxCanvas, x: int, y: int, w: int, h: int, radius: int, color: uint32)
+    {
+        if (w <= 0 || h <= 0)
+        {
+            return
+        }
+        let r: int = radius
+        if (r * 2 > w) { r = w / 2 }
+        if (r * 2 > h) { r = h / 2 }
+        if (r <= 0)
+        {
+            self->fill_rect(x, y, w, h, color)
+            return
+        }
+        let e: GfxGlyphEntry = self->corner_entry(r, 0)
+        self->draw_mask_flipped(e, x, y, false, false, color)
+        self->draw_mask_flipped(e, x + w - r, y, true, false, color)
+        self->draw_mask_flipped(e, x, y + h - r, false, true, color)
+        self->draw_mask_flipped(e, x + w - r, y + h - r, true, true, color)
+        self->fill_rect(x + r, y, w - r * 2, r, color)
+        self->fill_rect(x, y + r, w, h - r * 2, color)
+        self->fill_rect(x + r, y + h - r, w - r * 2, r, color)
+    }
+
+    // Strokes the inside of `[x, x+w) x [y, y+h)` with `thickness` pixels and rounded corners.
+    func stroke_round_rect(self: GfxCanvas, x: int, y: int, w: int, h: int, radius: int, thickness: int, color: uint32)
+    {
+        if (w <= 0 || h <= 0 || thickness <= 0)
+        {
+            return
+        }
+        let r: int = radius
+        if (r * 2 > w) { r = w / 2 }
+        if (r * 2 > h) { r = h / 2 }
+        if (r < thickness)
+        {
+            self->stroke_rect(x, y, w, h, thickness, color)
+            return
+        }
+        let e: GfxGlyphEntry = self->corner_entry(r, thickness)
+        self->draw_mask_flipped(e, x, y, false, false, color)
+        self->draw_mask_flipped(e, x + w - r, y, true, false, color)
+        self->draw_mask_flipped(e, x, y + h - r, false, true, color)
+        self->draw_mask_flipped(e, x + w - r, y + h - r, true, true, color)
+        self->fill_rect(x + r, y, w - r * 2, thickness, color)
+        self->fill_rect(x + r, y + h - thickness, w - r * 2, thickness, color)
+        self->fill_rect(x, y + r, thickness, h - r * 2, color)
+        self->fill_rect(x + w - thickness, y + r, thickness, h - r * 2, color)
+    }
+
+    // Draws a soft shadow for a rounded rectangle `(x, y, w, h, radius)`: full `color` under
+    // the shape, fading to transparent `blur` pixels outside it.
+    func draw_shadow(self: GfxCanvas, x: int, y: int, w: int, h: int, radius: int, blur: int, color: uint32)
+    {
+        if (w <= 0 || h <= 0)
+        {
+            return
+        }
+        if (blur <= 0)
+        {
+            self->fill_round_rect(x, y, w, h, radius, color)
+            return
+        }
+        let r: int = radius
+        if (r < 0) { r = 0 }
+        if (r * 2 > w) { r = w / 2 }
+        if (r * 2 > h) { r = h / 2 }
+        let s: int = r + blur
+        let ckey: uint64 = gfx_mask_key(3, r, blur, 0)
+        let ce: GfxGlyphEntry = self->mask_get(ckey)
+        if (ce.u < 0)
+        {
+            ce = self->mask_put(ckey, s, s, gfx_vec_shadow_corner_mask(r, blur))
+        }
+        self->draw_mask_flipped(ce, x - blur, y - blur, false, false, color)
+        self->draw_mask_flipped(ce, x + w - r, y - blur, true, false, color)
+        self->draw_mask_flipped(ce, x - blur, y + h - r, false, true, color)
+        self->draw_mask_flipped(ce, x + w - r, y + h - r, true, true, color)
+
+        // The edge profile is cached as a 1 x blur column (top/bottom) and a blur x 1 row (sides).
+        let vkey: uint64 = gfx_mask_key(4, blur, 0, 0)
+        let ve: GfxGlyphEntry = self->mask_get(vkey)
+        if (ve.u < 0)
+        {
+            ve = self->mask_put(vkey, 1, blur, gfx_vec_shadow_edge_mask(blur))
+        }
+        self->draw_mask_region(ve, x + r, y - blur, w - r * 2, blur, 0, 0, 1, blur, color)
+        self->draw_mask_region(ve, x + r, y + h, w - r * 2, blur, 0, blur, 1, 0, color)
+        let hkey: uint64 = gfx_mask_key(5, blur, 0, 0)
+        let he: GfxGlyphEntry = self->mask_get(hkey)
+        if (he.u < 0)
+        {
+            he = self->mask_put(hkey, blur, 1, gfx_vec_shadow_edge_mask(blur))
+        }
+        self->draw_mask_region(he, x - blur, y + r, blur, h - r * 2, 0, 0, blur, 1, color)
+        self->draw_mask_region(he, x + w, y + r, blur, h - r * 2, blur, 0, 0, 1, color)
+
+        // Under the shape itself.
+        self->fill_rect(x + r, y, w - r * 2, r, color)
+        self->fill_rect(x, y + r, w, h - r * 2, color)
+        self->fill_rect(x + r, y + h - r, w - r * 2, r, color)
+    }
+    func apply_clip(self: GfxCanvas)
+    {
+        let depth: int = self.clip_x0->len()
+        if (depth == 0)
+        {
+            gl11_disable(gl11_SCISSOR_TEST)
+            return
+        }
+
+        let top: int = depth - 1
+        let x0: int = self.clip_x0->get(top)
+        let y0: int = self.clip_y0->get(top)
+        let x1: int = self.clip_x1->get(top)
+        let y1: int = self.clip_y1->get(top)
+        let sw: int = x1 - x0
+        let sh: int = y1 - y0
+        gl11_enable(gl11_SCISSOR_TEST)
+        if (sw <= 0 || sh <= 0)
+        {
+            gl11_scissor(0, 0, 0, 0)
+        }
+        else
+        {
+            gl11_scissor(x0, self.height - y1, sw, sh)
+        }
+    }
+
+    // Begins a frame for a viewport of `width x height` pixels.
+    func begin(self: GfxCanvas, width: int, height: int)
+    {
+        self.width = width
+        self.height = height
+        self.vert_count = 0
+        self.clip_x0->clear()
+        self.clip_y0->clear()
+        self.clip_x1->clear()
+        self.clip_y1->clear()
+
+        if (width <= 0 || height <= 0)
+        {
+            return
+        }
+
+        self->ensure_atlas()
+
+        gl11_viewport(0, 0, width, height)
+        gl11_disable(gl11_DEPTH_TEST)
+        gl11_disable(gl11_CULL_FACE)
+        gl11_disable(gl11_SCISSOR_TEST)
+        gl11_enable(gl11_TEXTURE_2D)
+        gl11_bind_texture(gl11_TEXTURE_2D, self.atlas_tex)
+        gl11_tex_envi(gl11_TEXTURE_ENV, gl11_TEXTURE_ENV_MODE, gl11_MODULATE)
+        gl11_enable(gl11_BLEND)
+        gl11_blend_func(gl11_SRC_ALPHA, gl11_ONE_MINUS_SRC_ALPHA)
+
+        // Orthographic projection: [0, width] -> [-1, 1], [0, height] -> [1, -1].
+        gl11_matrix_mode(gl11_PROJECTION)
+        gl11_load_identity()
+        gl11_ortho(0.0, width as f64, height as f64, 0.0, -1.0, 1.0)
+        gl11_matrix_mode(gl11_MODELVIEW)
+        gl11_load_identity()
+    }
+
+    // Clears the entire viewport to `color` (0xAARRGGBB) using `glClearColor` + `glClear`.
+    func clear(self: GfxCanvas, color: uint32)
+    {
+        if (self.width <= 0 || self.height <= 0)
+        {
+            return
+        }
+        self->flush()
+        gl11_disable(gl11_SCISSOR_TEST)
+        let a: f32 = (((color >> 24) & 0xFF) as f32) / 255.0f
+        let r: f32 = (((color >> 16) & 0xFF) as f32) / 255.0f
+        let g: f32 = (((color >> 8) & 0xFF) as f32) / 255.0f
+        let b: f32 = ((color & 0xFF) as f32) / 255.0f
+        gl11_clear_color(r, g, b, a)
+        gl11_clear(gl11_COLOR_BUFFER_BIT)
+        self->apply_clip()
+    }
+
+    // Appends a filled rectangle [x, x+w) x [y, y+h) to the current batch.
+    func fill_rect(self: GfxCanvas, x: int, y: int, w: int, h: int, color: uint32)
+    {
+        if (w <= 0 || h <= 0)
+        {
+            return
+        }
+        // Sample the centre (2, 2) of the reserved 4x4 fully-opaque block in the atlas.
+        self->push_quad(x, y, x + w, y + h, 2, 2, 2, 2, color)
+    }
+
+    // Appends a rectangle border of `thickness` pixels inside [x, x+w) x [y, y+h).
+    func stroke_rect(self: GfxCanvas, x: int, y: int, w: int, h: int, thickness: int, color: uint32)
+    {
+        if (w <= 0 || h <= 0 || thickness <= 0)
+        {
+            return
+        }
+        if (thickness * 2 >= w || thickness * 2 >= h)
+        {
+            self->fill_rect(x, y, w, h, color)
+            return
+        }
+
+        self->fill_rect(x, y, w, thickness, color)
+        self->fill_rect(x, y + h - thickness, w, thickness, color)
+        self->fill_rect(x, y + thickness, thickness, h - thickness * 2, color)
+        self->fill_rect(x + w - thickness, y + thickness, thickness, h - thickness * 2, color)
+    }
+
+    // Draws UTF-8 `text` in `font` with top-left of the line box at `(x, y)` (baseline at
+    // `y + font->ascent()`), batched with rectangles in submission order. Returns x after last glyph.
+    func draw_text(self: GfxCanvas, font: GfxFont, x: int, y: int, text: string, color: uint32) : int
+    {
+        if (!font->ok())
+        {
+            return x
+        }
+
+        let n: int = text.length()
+        let at: int = 0
+        let pen_x: int = x
+        while (at < n)
+        {
+            let cp: int = utf8_decode(text, at)
+            let step: int = utf8_step(text, at)
+            if (cp < 0)
+            {
+                cp = utf8_replacement()
+            }
+            if (cp >= 32 && cp != 127)
+            {
+                let entry: GfxGlyphEntry = self->get_or_cache_glyph(font, cp)
+                if (entry.w > 0 && entry.h > 0)
+                {
+                    let qx: int = pen_x + entry.x_off
+                    let qy: int = y + entry.y_off
+                    self->push_quad(
+                        qx,
+                        qy,
+                        qx + entry.w,
+                        qy + entry.h,
+                        entry.u,
+                        entry.v,
+                        entry.u + entry.w,
+                        entry.v + entry.h,
+                        color)
+                }
+                pen_x = pen_x + entry.advance
+            }
+            at = at + step
+        }
+        return pen_x
+    }
+
+    func glyph_count(self: GfxCanvas) : int
+    {
+        return self.glyphs->len()
+    }
+
+    func atlas_height(self: GfxCanvas) : int
+    {
+        return self.atlas_h
+    }
+
+    // Caps the maximum atlas height (clamped to `[atlas_height(), GL_MAX_TEXTURE_SIZE]`).
+    func set_atlas_limit(self: GfxCanvas, max_height: int)
+    {
+        self->ensure_atlas()
+        let limit: int = max_height
+        if (limit < self.atlas_h)
+        {
+            limit = self.atlas_h
+        }
+        if (limit > self.atlas_gl_max)
+        {
+            limit = self.atlas_gl_max
+        }
+        self.atlas_max_dim = limit
+    }
+
+    // Pushes a clip rectangle, intersected with any active clip. Flushes first.
+    func push_clip(self: GfxCanvas, x: int, y: int, w: int, h: int)
+    {
+        self->flush()
+
+        let nx0: int = x
+        let ny0: int = y
+        let nx1: int = x
+        let ny1: int = y
+        if (w > 0)
+        {
+            nx1 = x + w
+        }
+        if (h > 0)
+        {
+            ny1 = y + h
+        }
+
+        let depth: int = self.clip_x0->len()
+        if (depth > 0)
+        {
+            let top: int = depth - 1
+            let px0: int = self.clip_x0->get(top)
+            let py0: int = self.clip_y0->get(top)
+            let px1: int = self.clip_x1->get(top)
+            let py1: int = self.clip_y1->get(top)
+            if (px0 > nx0) { nx0 = px0 }
+            if (py0 > ny0) { ny0 = py0 }
+            if (px1 < nx1) { nx1 = px1 }
+            if (py1 < ny1) { ny1 = py1 }
+            if (nx1 < nx0) { nx1 = nx0 }
+            if (ny1 < ny0) { ny1 = ny0 }
+        }
+
+        self.clip_x0->push(nx0)
+        self.clip_y0->push(ny0)
+        self.clip_x1->push(nx1)
+        self.clip_y1->push(ny1)
+        self->apply_clip()
+    }
+
+    // Restores the previous clip rectangle (or disables scissoring when empty). Flushes first.
+    func pop_clip(self: GfxCanvas)
+    {
+        self->flush()
+        if (self.clip_x0->len() > 0)
+        {
+            self.clip_x0->pop()
+            self.clip_y0->pop()
+            self.clip_x1->pop()
+            self.clip_y1->pop()
+        }
+        self->apply_clip()
+    }
+
+    // Submits all queued vertices (rectangles and text together) in one `glDrawArrays` call.
+    func flush(self: GfxCanvas)
+    {
+        if (self.vert_count == 0)
+        {
+            return
+        }
+
+        self->ensure_atlas()
+
+        gl11_enable(gl11_TEXTURE_2D)
+        gl11_bind_texture(gl11_TEXTURE_2D, self.atlas_tex)
+        gl11_tex_envi(gl11_TEXTURE_ENV, gl11_TEXTURE_ENV_MODE, gl11_MODULATE)
+
+        let tm: mut [f32] = self.tex_mat
+        let i: int = 0
+        while (i < 16)
+        {
+            tm[i] = 0.0f
+            i = i + 1
+        }
+        tm[0] = 1.0f / (self.atlas_w as f32)
+        tm[5] = 1.0f / (self.atlas_h as f32)
+        tm[10] = 1.0f
+        tm[15] = 1.0f
+        gl11_matrix_mode(gl11_TEXTURE)
+        gl11_load_matrixf_f32(&mut tm[0])
+        gl11_matrix_mode(gl11_MODELVIEW)
+
+        gl11_enable_client_state(gl11_VERTEX_ARRAY)
+        gl11_enable_client_state(gl11_COLOR_ARRAY)
+        gl11_enable_client_state(gl11_TEXTURE_COORD_ARRAY)
+        let vp: *mut int = &mut self.verts[0]
+        let cp: *mut uint8 = &mut self.colors[0]
+        let tp: *mut int = &mut self.texcoords[0]
+        gl11_vertex_pointer(2, gl11_INT, 0, vp as *uint8)
+        gl11_color_pointer(4, gl11_UNSIGNED_BYTE, 0, cp as *uint8)
+        gl11_tex_coord_pointer(2, gl11_INT, 0, tp as *uint8)
+        gl11_draw_arrays(gl11_TRIANGLES, 0, self.vert_count)
+        gl11_disable_client_state(gl11_TEXTURE_COORD_ARRAY)
+        gl11_disable_client_state(gl11_COLOR_ARRAY)
+        gl11_disable_client_state(gl11_VERTEX_ARRAY)
+        self.vert_count = 0
+    }
+
+    // Ends the frame, flushing any remaining geometry and clearing active clips.
+    func end(self: GfxCanvas)
+    {
+        self->flush()
+        self.clip_x0->clear()
+        self.clip_y0->clear()
+        self.clip_x1->clear()
+        self.clip_y1->clear()
+        gl11_disable(gl11_SCISSOR_TEST)
+    }
+
+    // Reads one pixel from the back buffer at top-left coordinates `(x, y)` as `0xAARRGGBB`.
+    // Returns 0 without calling GL when `(x, y)` is outside the current viewport.
+    func read_pixel(self: GfxCanvas, x: int, y: int) : uint32
+    {
+        if (x < 0 || y < 0 || x >= self.width || y >= self.height)
+        {
+            return 0
+        }
+        self->flush()
+        gl11_read_buffer(gl11_BACK)
+        gl11_pixel_storei(gl11_PACK_ALIGNMENT, 1)
+        let gl_y: int = self.height - 1 - y
+        let buf: mut [uint8] = self.pixel_buf
+        gl11_read_pixels(x, gl_y, 1, 1, gl11_RGBA, gl11_UNSIGNED_BYTE, &mut buf[0])
+        let r: uint32 = buf[0] as uint32
+        let g: uint32 = buf[1] as uint32
+        let b: uint32 = buf[2] as uint32
+        let a: uint32 = buf[3] as uint32
+        return (a << 24) | (r << 16) | (g << 8) | b
+    }
+}

@@ -1,0 +1,1389 @@
+/*
+ * Menu bar model, routing state machine, and painting (`gui/menu`)
+ *
+ * Native x86-64 only. A `GuiMenuBar` holds top-level menus and their submenus (one level).
+ * Items carry a label with an optional `&` mnemonic, an optional Lucide icon, a right-aligned
+ * shortcut text, an enabled flag, a check mark, separators, and an application command id.
+ *
+ * The bar is hosted by a `GuiKind.MENUBAR` widget (`GuiForm.add_menubar`). The form routes
+ * mouse and keyboard input to the bar first while a menu is open or the bar is keyboard-active,
+ * and paints open popups above every other widget. Activating an item stores the command id in
+ * `pending_command`; the form turns it into one `GuiEventKind.MENU` event whose `value` is the
+ * command id.
+ *
+ * A context menu (`add_context_menu`) is a menu without a title in the bar. `open_context` opens
+ * it at a point, flipped to the other side of the point where it would leave the window; the form
+ * does this with `GuiForm.show_context_menu`. It shares items, state, keys, dismissal and painting
+ * with the menus of the bar. The bar's widget may be hidden when only context menus are wanted.
+ *
+ * Keyboard: Alt (pressed and released alone) or F10 toggles keyboard activation of the bar, with
+ * mnemonics underlined; Alt+mnemonic opens a menu; Left/Right switch menus (Right opens a
+ * submenu); Up/Down move; Enter activates; Esc closes one level at a time (submenu, menu, bar).
+ * Left/Right have no other menu to go to from a context menu, and Esc closes it.
+ */
+
+import "collections/list"
+import "os/win32"
+import "gfx/window"
+import "gfx/canvas"
+import "gfx/font"
+import "gui/theme"
+import "gui/icons"
+import "gui/lucide"
+
+class GuiMenuItem
+{
+    label: string;
+    mn_index: int;
+    mnemonic: int;
+    shortcut: string;
+    command: int;
+    icon: int;
+    enabled: bool;
+    checked: bool;
+    separator: bool;
+    submenu: int;
+}
+
+class GuiMenu
+{
+    title: string;
+    mn_index: int;
+    mnemonic: int;
+    items: List<GuiMenuItem>;
+    is_sub: bool;
+}
+
+// Highlight of a menu-bar title (`GuiMenuBar.title_state`).
+enum GuiMenuTitleState
+{
+    NONE = 0,
+    HOVER = 1,
+    OPEN = 2
+}
+
+class GuiMenuBar
+{
+    menus: List<GuiMenu>;
+    top: List<int>;
+
+    // State
+    open_top: int;
+    hot_item: int;
+    sub_menu: int;
+    sub_hot: int;
+    kb_active: bool;
+    bar_hot: int;
+    mouse_title: int;
+    alt_armed: bool;
+    pending_command: int;
+    pending_owner: int;     // what the context menu of `pending_command` was opened on, or 0
+    press_inside: bool;
+
+    // The open context menu, or -1; the point it was opened at and its owner's widget id
+    ctx_menu: int;
+    ctx_x: int;
+    ctx_y: int;
+    ctx_owner: int;
+
+    // Geometry (window client pixels), refreshed by `layout`
+    theme: GuiTheme;
+    bar_x: int;
+    bar_y: int;
+    bar_w: int;
+    bar_h: int;
+    client_w: int;
+    client_h: int;
+    title_x: List<int>;
+    title_w: List<int>;
+    pop_x: int;
+    pop_y: int;
+    pop_w: int;
+    pop_h: int;
+    sub_x: int;
+    sub_y: int;
+    sub_w: int;
+    sub_h: int;
+}
+
+// Strips the `&` mnemonic marker from `label` (`&&` is a literal `&`). Writes the index of the
+// mnemonic character in the stripped text to `out[0]` (or -1) and its upper-case code to `out[1]`.
+func gui_menu_parse_label(label: string, out: mut [int]) : string
+{
+    out[0] = 0 - 1
+    out[1] = 0
+    let res: string = ""
+    let i: int = 0
+    let n: int = label.length()
+    let seg: int = 0
+    while (i < n)
+    {
+        if (label.charCode(i) == 38)
+        {
+            res = res + label.substring(seg, i)
+            if (i + 1 < n && label.charCode(i + 1) == 38)
+            {
+                res = res + "&"
+                i = i + 2
+                seg = i
+            }
+            else
+            {
+                if (i + 1 < n && out[0] < 0)
+                {
+                    out[0] = res.length()
+                    out[1] = gui_menu_upper(label.charCode(i + 1))
+                }
+                i = i + 1
+                seg = i
+            }
+        }
+        else
+        {
+            i = i + 1
+        }
+    }
+    if (seg < n)
+    {
+        res = res + label.substring(seg, n)
+    }
+    return res
+}
+
+func gui_menu_upper(c: int) : int
+{
+    if (c >= 97 && c <= 122)
+    {
+        return c - 32
+    }
+    return c
+}
+
+imp GuiMenuBar
+{
+    func new() : GuiMenuBar
+    {
+        return GuiMenuBar {
+            menus: List<GuiMenu>->new(),
+            top: List<int>->new(),
+            open_top: 0 - 1,
+            hot_item: 0 - 1,
+            sub_menu: 0 - 1,
+            sub_hot: 0 - 1,
+            kb_active: false,
+            bar_hot: 0 - 1,
+            mouse_title: 0 - 1,
+            alt_armed: false,
+            pending_command: 0,
+            pending_owner: 0,
+            press_inside: false,
+            ctx_menu: 0 - 1,
+            ctx_x: 0,
+            ctx_y: 0,
+            ctx_owner: 0,
+            theme: null,
+            bar_x: 0,
+            bar_y: 0,
+            bar_w: 0,
+            bar_h: 0,
+            client_w: 0,
+            client_h: 0,
+            title_x: List<int>->new(),
+            title_w: List<int>->new(),
+            pop_x: 0,
+            pop_y: 0,
+            pop_w: 0,
+            pop_h: 0,
+            sub_x: 0,
+            sub_y: 0,
+            sub_w: 0,
+            sub_h: 0
+        }
+    }
+
+    // ── Model ────────────────────────────────────────────────────────────────
+
+    func new_menu(self: GuiMenuBar, title: string, is_sub: bool) : int
+    {
+        let mn: mut [int] = slice_alloc<int>(2)
+        let text: string = gui_menu_parse_label(title, mn)
+        self.menus->push(GuiMenu {
+            title: text,
+            mn_index: mn[0],
+            mnemonic: mn[1],
+            items: List<GuiMenuItem>->new(),
+            is_sub: is_sub
+        })
+        return self.menus->len() - 1
+    }
+
+    // Adds a top-level menu; returns its menu index.
+    func add_menu(self: GuiMenuBar, title: string) : int
+    {
+        let idx: int = self->new_menu(title, false)
+        self.top->push(idx)
+        return idx
+    }
+
+    // Adds a menu that `open_context` shows at a point; returns its menu index.
+    func add_context_menu(self: GuiMenuBar) : int
+    {
+        return self->new_menu("", false)
+    }
+
+    func push_item(self: GuiMenuBar, menu: int, label: string, shortcut: string, command: int, icon: int, separator: bool, submenu: int) : int
+    {
+        let mn: mut [int] = slice_alloc<int>(2)
+        let text: string = gui_menu_parse_label(label, mn)
+        let m: GuiMenu = self.menus->get(menu)
+        m.items->push(GuiMenuItem {
+            label: text,
+            mn_index: mn[0],
+            mnemonic: mn[1],
+            shortcut: shortcut,
+            command: command,
+            icon: icon,
+            enabled: true,
+            checked: false,
+            separator: separator,
+            submenu: submenu
+        })
+        return m.items->len() - 1
+    }
+
+    // Adds a command item to `menu`; returns the item index.
+    func add_item(self: GuiMenuBar, menu: int, label: string, shortcut: string, command: int, icon: int) : int
+    {
+        return self->push_item(menu, label, shortcut, command, icon, false, 0 - 1)
+    }
+
+    func add_separator(self: GuiMenuBar, menu: int)
+    {
+        self->push_item(menu, "", "", 0, 0, true, 0 - 1)
+    }
+
+    // Adds an item that opens a submenu; returns the submenu's menu index.
+    func add_submenu(self: GuiMenuBar, menu: int, label: string, icon: int) : int
+    {
+        let sub: int = self->new_menu(label, true)
+        self->push_item(menu, label, "", 0, icon, false, sub)
+        return sub
+    }
+
+    func menu_count(self: GuiMenuBar) : int
+    {
+        return self.top->len()
+    }
+
+    func menu_at(self: GuiMenuBar, top_index: int) : GuiMenu
+    {
+        return self.menus->get(self.top->get(top_index))
+    }
+
+    // Sets the enabled flag of every item with `command`.
+    func set_enabled(self: GuiMenuBar, command: int, enabled: bool) : bool
+    {
+        let changed: bool = false
+        let mi: int = 0
+        while (mi < self.menus->len())
+        {
+            let m: GuiMenu = self.menus->get(mi)
+            let i: int = 0
+            while (i < m.items->len())
+            {
+                let it: GuiMenuItem = m.items->get(i)
+                if (!it.separator && it.submenu < 0 && it.command == command && it.enabled != enabled)
+                {
+                    it.enabled = enabled
+                    changed = true
+                }
+                i = i + 1
+            }
+            mi = mi + 1
+        }
+        return changed
+    }
+
+    // Changes the label of every item with `command`.
+    func set_label(self: GuiMenuBar, command: int, label: string) : bool
+    {
+        let mn: mut [int] = slice_alloc<int>(2)
+        let text: string = gui_menu_parse_label(label, mn)
+        let changed: bool = false
+        let mi: int = 0
+        while (mi < self.menus->len())
+        {
+            let m: GuiMenu = self.menus->get(mi)
+            let i: int = 0
+            while (i < m.items->len())
+            {
+                let it: GuiMenuItem = m.items->get(i)
+                if (!it.separator && it.command == command && it.label != text)
+                {
+                    it.label = text
+                    it.mn_index = mn[0]
+                    it.mnemonic = mn[1]
+                    changed = true
+                }
+                i = i + 1
+            }
+            mi = mi + 1
+        }
+        return changed
+    }
+
+    func set_checked(self: GuiMenuBar, command: int, checked: bool) : bool
+    {
+        let changed: bool = false
+        let mi: int = 0
+        while (mi < self.menus->len())
+        {
+            let m: GuiMenu = self.menus->get(mi)
+            let i: int = 0
+            while (i < m.items->len())
+            {
+                let it: GuiMenuItem = m.items->get(i)
+                if (!it.separator && it.command == command && it.checked != checked)
+                {
+                    it.checked = checked
+                    changed = true
+                }
+                i = i + 1
+            }
+            mi = mi + 1
+        }
+        return changed
+    }
+
+    // The first item with `command`, or null.
+    func find_item(self: GuiMenuBar, command: int) : GuiMenuItem
+    {
+        let mi: int = 0
+        while (mi < self.menus->len())
+        {
+            let m: GuiMenu = self.menus->get(mi)
+            let i: int = 0
+            while (i < m.items->len())
+            {
+                let it: GuiMenuItem = m.items->get(i)
+                if (!it.separator && it.submenu < 0 && it.command == command)
+                {
+                    return it
+                }
+                i = i + 1
+            }
+            mi = mi + 1
+        }
+        return null
+    }
+
+    // ── State queries ───────────────────────────────────────────────────────
+
+    // True while a menu is open or the bar has keyboard focus (input goes to the bar first).
+    func is_active(self: GuiMenuBar) : bool
+    {
+        return self->is_open() || self.kb_active
+    }
+
+    func is_open(self: GuiMenuBar) : bool
+    {
+        return self.open_top >= 0 || self.ctx_menu >= 0
+    }
+
+    // The menu index of the open menu (without its submenu), or -1.
+    func shown_menu(self: GuiMenuBar) : int
+    {
+        if (self.ctx_menu >= 0)
+        {
+            return self.ctx_menu
+        }
+        if (self.open_top >= 0)
+        {
+            return self.top->get(self.open_top)
+        }
+        return 0 - 1
+    }
+
+    // Returns and clears the command activated since the last call (0 when none).
+    func take_command(self: GuiMenuBar) : int
+    {
+        let c: int = self.pending_command
+        self.pending_command = 0
+        return c
+    }
+
+    func close_all(self: GuiMenuBar)
+    {
+        self.open_top = 0 - 1
+        self.hot_item = 0 - 1
+        self.sub_menu = 0 - 1
+        self.sub_hot = 0 - 1
+        self.kb_active = false
+        self.bar_hot = 0 - 1
+        self.alt_armed = false
+        self.press_inside = false
+        self.ctx_menu = 0 - 1
+        self.ctx_owner = 0
+    }
+
+    // ── Geometry ────────────────────────────────────────────────────────────
+
+    func sep_height(self: GuiMenuBar) : int
+    {
+        return gfx_scale(9, self.theme.dpi)
+    }
+
+    func pop_pad(self: GuiMenuBar) : int
+    {
+        return gfx_scale(4, self.theme.dpi)
+    }
+
+    // Lays out the bar's titles inside the bar rectangle; `client_w/h` bound the popups.
+    func layout(self: GuiMenuBar, theme: GuiTheme, x: int, y: int, w: int, h: int, client_w: int, client_h: int)
+    {
+        self.theme = theme
+        self.bar_x = x
+        self.bar_y = y
+        self.bar_w = w
+        self.bar_h = h
+        self.client_w = client_w
+        self.client_h = client_h
+        self.title_x->clear()
+        self.title_w->clear()
+        let tx: int = x + gfx_scale(4, theme.dpi)
+        let i: int = 0
+        while (i < self.top->len())
+        {
+            let tw: int = theme.ui_font->measure(self->menu_at(i).title) + gfx_scale(10, theme.dpi) * 2
+            self.title_x->push(tx)
+            self.title_w->push(tw)
+            tx = tx + tw
+            i = i + 1
+        }
+        if (self->is_open())
+        {
+            self->place_popup()
+            if (self.sub_menu >= 0)
+            {
+                self->place_sub()
+            }
+        }
+    }
+
+    func title_at(self: GuiMenuBar, px: int, py: int) : int
+    {
+        if (self.theme == null || py < self.bar_y || py >= self.bar_y + self.bar_h)
+        {
+            return 0 - 1
+        }
+        let i: int = 0
+        while (i < self.title_x->len())
+        {
+            let tx: int = self.title_x->get(i)
+            if (px >= tx && px < tx + self.title_w->get(i))
+            {
+                return i
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    // Width and height of the popup for `menu` into `out[0..1]`.
+    func popup_size(self: GuiMenuBar, menu: int, out: mut [int])
+    {
+        let t: GuiTheme = self.theme
+        let m: GuiMenu = self.menus->get(menu)
+        let pad: int = self->pop_pad()
+        let max_label: int = 0
+        let max_short: int = 0
+        let h: int = pad * 2
+        let i: int = 0
+        while (i < m.items->len())
+        {
+            let it: GuiMenuItem = m.items->get(i)
+            if (it.separator)
+            {
+                h = h + self->sep_height()
+            }
+            else
+            {
+                h = h + t.menu_row_height
+                let lw: int = t.ui_font->measure(it.label)
+                if (lw > max_label) { max_label = lw }
+                let sw: int = t.ui_font->measure(it.shortcut)
+                if (sw > max_short) { max_short = sw }
+            }
+            i = i + 1
+        }
+        let w: int = pad * 2 + self->label_x_offset() + max_label + gfx_scale(40, t.dpi) + max_short + gfx_scale(24, t.dpi)
+        let min_w: int = gfx_scale(220, t.dpi)
+        if (w < min_w) { w = min_w }
+        out[0] = w
+        out[1] = h
+    }
+
+    // Offset from the popup's inner left edge to the label text (icon column included).
+    func label_x_offset(self: GuiMenuBar) : int
+    {
+        return gfx_scale(8, self.theme.dpi) + self.theme.icon_size + gfx_scale(10, self.theme.dpi)
+    }
+
+    // Where a popup of length `len` opened at `at` begins on one axis: at `at`, or ending there
+    // when it would pass `limit`, or as far inside `margin..limit` as it goes when neither fits.
+    func context_pos(self: GuiMenuBar, at: int, len: int, margin: int, limit: int) : int
+    {
+        let p: int = at
+        if (p + len > limit) { p = at - len }
+        if (p < margin) { p = limit - len }
+        if (p > at) { p = at }
+        if (p < margin) { p = margin }
+        return p
+    }
+
+    func place_context(self: GuiMenuBar)
+    {
+        let sz: mut [int] = slice_alloc<int>(2)
+        self->popup_size(self.ctx_menu, sz)
+        self.pop_w = sz[0]
+        self.pop_h = sz[1]
+        let margin: int = gfx_scale(4, self.theme.dpi)
+        self.pop_x = self->context_pos(self.ctx_x, self.pop_w, margin, self.client_w - margin)
+        self.pop_y = self->context_pos(self.ctx_y, self.pop_h, margin, self.client_h - margin)
+    }
+
+    func place_popup(self: GuiMenuBar)
+    {
+        if (self.ctx_menu >= 0)
+        {
+            self->place_context()
+            return
+        }
+        if (self.open_top < 0 || self.open_top >= self.title_x->len())
+        {
+            return
+        }
+        let sz: mut [int] = slice_alloc<int>(2)
+        self->popup_size(self.top->get(self.open_top), sz)
+        self.pop_w = sz[0]
+        self.pop_h = sz[1]
+        self.pop_x = self.title_x->get(self.open_top)
+        self.pop_y = self.bar_y + self.bar_h + gfx_scale(2, self.theme.dpi)
+        let margin: int = gfx_scale(4, self.theme.dpi)
+        if (self.client_w > 0 && self.pop_x + self.pop_w > self.client_w - margin)
+        {
+            self.pop_x = self.client_w - margin - self.pop_w
+        }
+        if (self.pop_x < margin) { self.pop_x = margin }
+    }
+
+    // Top of item `idx` in the popup for `menu` placed at `top_y`.
+    func item_y(self: GuiMenuBar, menu: int, top_y: int, idx: int) : int
+    {
+        let m: GuiMenu = self.menus->get(menu)
+        let y: int = top_y + self->pop_pad()
+        let i: int = 0
+        while (i < idx && i < m.items->len())
+        {
+            if (m.items->get(i).separator)
+            {
+                y = y + self->sep_height()
+            }
+            else
+            {
+                y = y + self.theme.menu_row_height
+            }
+            i = i + 1
+        }
+        return y
+    }
+
+    func place_sub(self: GuiMenuBar)
+    {
+        if (self.sub_menu < 0 || !self->is_open())
+        {
+            return
+        }
+        let sz: mut [int] = slice_alloc<int>(2)
+        self->popup_size(self.sub_menu, sz)
+        self.sub_w = sz[0]
+        self.sub_h = sz[1]
+        let parent: int = self->shown_menu()
+        let owner: int = self->sub_owner_index()
+        self.sub_x = self.pop_x + self.pop_w - gfx_scale(4, self.theme.dpi)
+        self.sub_y = self->item_y(parent, self.pop_y, owner) - self->pop_pad()
+        let margin: int = gfx_scale(4, self.theme.dpi)
+        if (self.client_w > 0 && self.sub_x + self.sub_w > self.client_w - margin)
+        {
+            self.sub_x = self.pop_x - self.sub_w + gfx_scale(4, self.theme.dpi)
+        }
+        if (self.sub_x < margin) { self.sub_x = margin }
+        if (self.client_h > 0 && self.sub_y + self.sub_h > self.client_h - margin)
+        {
+            self.sub_y = self.client_h - margin - self.sub_h
+        }
+        if (self.sub_y < margin) { self.sub_y = margin }
+    }
+
+    // Index (in the open menu) of the item owning the open submenu, or -1.
+    func sub_owner_index(self: GuiMenuBar) : int
+    {
+        if (!self->is_open() || self.sub_menu < 0)
+        {
+            return 0 - 1
+        }
+        let m: GuiMenu = self.menus->get(self->shown_menu())
+        let i: int = 0
+        while (i < m.items->len())
+        {
+            if (m.items->get(i).submenu == self.sub_menu)
+            {
+                return i
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    // Item index under `(px, py)` in a popup at `(x, y, w, h)` showing `menu`, or -1.
+    func item_at(self: GuiMenuBar, menu: int, x: int, y: int, w: int, h: int, px: int, py: int) : int
+    {
+        if (px < x || px >= x + w || py < y || py >= y + h)
+        {
+            return 0 - 1
+        }
+        let m: GuiMenu = self.menus->get(menu)
+        let cy: int = y + self->pop_pad()
+        let i: int = 0
+        while (i < m.items->len())
+        {
+            let it: GuiMenuItem = m.items->get(i)
+            let rh: int = self.theme.menu_row_height
+            if (it.separator)
+            {
+                rh = self->sep_height()
+            }
+            if (py >= cy && py < cy + rh)
+            {
+                if (it.separator)
+                {
+                    return 0 - 1
+                }
+                return i
+            }
+            cy = cy + rh
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    func in_popup(self: GuiMenuBar, px: int, py: int) : bool
+    {
+        if (!self->is_open())
+        {
+            return false
+        }
+        if (px >= self.pop_x && px < self.pop_x + self.pop_w && py >= self.pop_y && py < self.pop_y + self.pop_h)
+        {
+            return true
+        }
+        if (self.sub_menu >= 0 && px >= self.sub_x && px < self.sub_x + self.sub_w && py >= self.sub_y && py < self.sub_y + self.sub_h)
+        {
+            return true
+        }
+        return false
+    }
+
+    // ── Navigation ──────────────────────────────────────────────────────────
+
+    // Next non-separator item after `from` in direction `dir` (wrapping), or -1.
+    func next_item(self: GuiMenuBar, menu: int, from: int, dir: int) : int
+    {
+        let m: GuiMenu = self.menus->get(menu)
+        let n: int = m.items->len()
+        if (n == 0)
+        {
+            return 0 - 1
+        }
+        let i: int = from
+        let steps: int = 0
+        while (steps < n)
+        {
+            i = i + dir
+            if (i >= n) { i = 0 }
+            if (i < 0) { i = n - 1 }
+            if (!m.items->get(i).separator)
+            {
+                return i
+            }
+            steps = steps + 1
+        }
+        return 0 - 1
+    }
+
+    // Opens top-level menu `top_index`; `select_first` highlights its first item (keyboard).
+    func open(self: GuiMenuBar, top_index: int, select_first: bool)
+    {
+        if (top_index < 0 || top_index >= self.top->len())
+        {
+            return
+        }
+        self.ctx_menu = 0 - 1
+        self.ctx_owner = 0
+        self.open_top = top_index
+        self.bar_hot = top_index
+        self.sub_menu = 0 - 1
+        self.sub_hot = 0 - 1
+        self.hot_item = 0 - 1
+        if (select_first)
+        {
+            self.hot_item = self->next_item(self.top->get(top_index), 0 - 1, 1)
+        }
+        if (self.theme != null)
+        {
+            self->place_popup()
+        }
+    }
+
+    // Opens context menu `menu` at client point `(x, y)` for the widget with id `owner`;
+    // `select_first` highlights its first item (keyboard).
+    func open_context(self: GuiMenuBar, menu: int, x: int, y: int, owner: int, select_first: bool)
+    {
+        self->close_all()
+        if (menu < 0 || menu >= self.menus->len() || self.theme == null)
+        {
+            return
+        }
+        self.ctx_menu = menu
+        self.ctx_x = x
+        self.ctx_y = y
+        self.ctx_owner = owner
+        if (select_first)
+        {
+            self.hot_item = self->next_item(menu, 0 - 1, 1)
+        }
+        self->place_popup()
+    }
+
+    func open_submenu(self: GuiMenuBar, item_index: int, select_first: bool)
+    {
+        if (!self->is_open())
+        {
+            return
+        }
+        let m: GuiMenu = self.menus->get(self->shown_menu())
+        if (item_index < 0 || item_index >= m.items->len())
+        {
+            return
+        }
+        let it: GuiMenuItem = m.items->get(item_index)
+        if (it.submenu < 0 || !it.enabled)
+        {
+            return
+        }
+        self.hot_item = item_index
+        self.sub_menu = it.submenu
+        self.sub_hot = 0 - 1
+        if (select_first)
+        {
+            self.sub_hot = self->next_item(it.submenu, 0 - 1, 1)
+        }
+        if (self.theme != null)
+        {
+            self->place_sub()
+        }
+    }
+
+    func close_sub(self: GuiMenuBar)
+    {
+        self.sub_menu = 0 - 1
+        self.sub_hot = 0 - 1
+    }
+
+    // Activates `item` of `menu`: opens its submenu or records its command and closes the bar.
+    func activate(self: GuiMenuBar, menu: int, item: int, from_keyboard: bool) : bool
+    {
+        let m: GuiMenu = self.menus->get(menu)
+        if (item < 0 || item >= m.items->len())
+        {
+            return false
+        }
+        let it: GuiMenuItem = m.items->get(item)
+        if (it.separator || !it.enabled)
+        {
+            return false
+        }
+        if (it.submenu >= 0)
+        {
+            self->open_submenu(item, from_keyboard)
+            return false
+        }
+        self.pending_command = it.command
+        self.pending_owner = self.ctx_owner
+        self->close_all()
+        return true
+    }
+
+    // Esc: closes one level (submenu, menu, keyboard-active bar). Returns false when nothing was open.
+    func escape(self: GuiMenuBar) : bool
+    {
+        if (self.sub_menu >= 0)
+        {
+            self->close_sub()
+            return true
+        }
+        if (self.ctx_menu >= 0)
+        {
+            self->close_all()
+            return true
+        }
+        if (self.open_top >= 0)
+        {
+            let was: int = self.open_top
+            self.open_top = 0 - 1
+            self.hot_item = 0 - 1
+            self.kb_active = true
+            self.bar_hot = was
+            return true
+        }
+        if (self.kb_active)
+        {
+            self->close_all()
+            return true
+        }
+        return false
+    }
+
+    // Finds the top-level menu whose mnemonic is `key` (upper-case virtual key), or -1.
+    func top_by_mnemonic(self: GuiMenuBar, key: int) : int
+    {
+        let i: int = 0
+        while (i < self.top->len())
+        {
+            if (self->menu_at(i).mnemonic == key)
+            {
+                return i
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    func item_by_mnemonic(self: GuiMenuBar, menu: int, key: int) : int
+    {
+        let m: GuiMenu = self.menus->get(menu)
+        let i: int = 0
+        while (i < m.items->len())
+        {
+            let it: GuiMenuItem = m.items->get(i)
+            if (!it.separator && it.mnemonic == key)
+            {
+                return i
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    // ── Keyboard ────────────────────────────────────────────────────────────
+
+    // Alt pressed alone arms the bar toggle; any other key or click disarms it.
+    func alt_down(self: GuiMenuBar)
+    {
+        self.alt_armed = true
+    }
+
+    func disarm(self: GuiMenuBar)
+    {
+        self.alt_armed = false
+    }
+
+    // Alt released: toggles keyboard activation when the press was not part of a chord.
+    func alt_up(self: GuiMenuBar) : bool
+    {
+        if (!self.alt_armed)
+        {
+            return false
+        }
+        self.alt_armed = false
+        self->toggle_keyboard()
+        return true
+    }
+
+    func toggle_keyboard(self: GuiMenuBar)
+    {
+        if (self->is_active())
+        {
+            self->close_all()
+        }
+        elif (self.top->len() > 0)
+        {
+            self.kb_active = true
+            self.bar_hot = 0
+        }
+    }
+
+    // Handles a key while the bar is active or for Alt+mnemonic. `key` is a virtual-key code and
+    // `mods` the `gfx_MOD_*` mask. Returns true when the key was consumed.
+    func key(self: GuiMenuBar, key: int, mods: int) : bool
+    {
+        let alt_only: bool = mods == gfx_MOD_ALT
+        let is_letter: bool = (key >= 65 && key <= 90) || (key >= 48 && key <= 57)
+
+        if (!self->is_active())
+        {
+            if (alt_only && is_letter)
+            {
+                let t: int = self->top_by_mnemonic(key)
+                if (t >= 0)
+                {
+                    self.kb_active = true
+                    self->open(t, true)
+                    self.alt_armed = false
+                    return true
+                }
+            }
+            if (key == 121 && mods == 0)
+            {
+                self->toggle_keyboard()
+                return true
+            }
+            return false
+        }
+
+        // Ctrl/Alt chords other than Alt+mnemonic close the bar and fall through (e.g. Alt+F4).
+        if ((mods & gfx_MOD_CTRL) != 0 || ((mods & gfx_MOD_ALT) != 0 && !is_letter))
+        {
+            if (key == 16 || key == 17 || key == 18)
+            {
+                return true
+            }
+            self->close_all()
+            return false
+        }
+
+        if (key == 27)
+        {
+            self->escape()
+            return true
+        }
+        if (key == 121 || (key == win32_VK_APPS && self.ctx_menu >= 0))
+        {
+            self->close_all()
+            return true
+        }
+
+        if (!self->is_open())
+        {
+            // Bar focused, no menu open.
+            let n: int = self.top->len()
+            if (key == 37)
+            {
+                self.bar_hot = self.bar_hot - 1
+                if (self.bar_hot < 0) { self.bar_hot = n - 1 }
+            }
+            elif (key == 39)
+            {
+                self.bar_hot = self.bar_hot + 1
+                if (self.bar_hot >= n) { self.bar_hot = 0 }
+            }
+            elif (key == 40 || key == 13 || key == 32 || key == 38)
+            {
+                self->open(self.bar_hot, true)
+            }
+            elif (is_letter)
+            {
+                let t: int = self->top_by_mnemonic(key)
+                if (t >= 0)
+                {
+                    self->open(t, true)
+                }
+            }
+            return true
+        }
+
+        let menu: int = self->shown_menu()
+        if (self.sub_menu >= 0)
+        {
+            if (key == 38)
+            {
+                self.sub_hot = self->next_item(self.sub_menu, self.sub_hot, 0 - 1)
+            }
+            elif (key == 40)
+            {
+                self.sub_hot = self->next_item(self.sub_menu, self.sub_hot, 1)
+            }
+            elif (key == 37)
+            {
+                self->close_sub()
+            }
+            elif (key == 39)
+            {
+                self->switch_top(1)
+            }
+            elif (key == 13 || key == 32)
+            {
+                self->activate(self.sub_menu, self.sub_hot, true)
+            }
+            elif (is_letter)
+            {
+                let si: int = self->item_by_mnemonic(self.sub_menu, key)
+                if (si >= 0)
+                {
+                    self->activate(self.sub_menu, si, true)
+                }
+            }
+            return true
+        }
+
+        if (key == 38)
+        {
+            self.hot_item = self->next_item(menu, self.hot_item, 0 - 1)
+        }
+        elif (key == 40)
+        {
+            self.hot_item = self->next_item(menu, self.hot_item, 1)
+        }
+        elif (key == 37)
+        {
+            self->switch_top(0 - 1)
+        }
+        elif (key == 39)
+        {
+            let m: GuiMenu = self.menus->get(menu)
+            if (self.hot_item >= 0 && self.hot_item < m.items->len() && m.items->get(self.hot_item).submenu >= 0)
+            {
+                self->open_submenu(self.hot_item, true)
+            }
+            else
+            {
+                self->switch_top(1)
+            }
+        }
+        elif (key == 13 || key == 32)
+        {
+            self->activate(menu, self.hot_item, true)
+        }
+        elif (is_letter)
+        {
+            let mi: int = self->item_by_mnemonic(menu, key)
+            if (mi >= 0)
+            {
+                self->activate(menu, mi, true)
+            }
+        }
+        return true
+    }
+
+    func switch_top(self: GuiMenuBar, dir: int)
+    {
+        let n: int = self.top->len()
+        if (n == 0 || self.ctx_menu >= 0)
+        {
+            return
+        }
+        let t: int = self.open_top + dir
+        if (t < 0) { t = n - 1 }
+        if (t >= n) { t = 0 }
+        self->open(t, true)
+    }
+
+    // ── Mouse ───────────────────────────────────────────────────────────────
+
+    // Mouse move; returns true when the bar's appearance changed.
+    func mouse_move(self: GuiMenuBar, px: int, py: int) : bool
+    {
+        let changed: bool = false
+        let t: int = self->title_at(px, py)
+        if (t != self.mouse_title)
+        {
+            self.mouse_title = t
+            changed = true
+        }
+        if (!self->is_open())
+        {
+            return changed
+        }
+        if (t >= 0 && self.open_top >= 0 && t != self.open_top)
+        {
+            self->open(t, false)
+            return true
+        }
+        if (self.sub_menu >= 0)
+        {
+            let si: int = self->item_at(self.sub_menu, self.sub_x, self.sub_y, self.sub_w, self.sub_h, px, py)
+            if (si >= 0 || (px >= self.sub_x && px < self.sub_x + self.sub_w && py >= self.sub_y && py < self.sub_y + self.sub_h))
+            {
+                if (si != self.sub_hot)
+                {
+                    self.sub_hot = si
+                    changed = true
+                }
+                return changed
+            }
+        }
+        let menu: int = self->shown_menu()
+        let ii: int = self->item_at(menu, self.pop_x, self.pop_y, self.pop_w, self.pop_h, px, py)
+        if (ii >= 0 && ii != self.hot_item)
+        {
+            self.hot_item = ii
+            let it: GuiMenuItem = self.menus->get(menu).items->get(ii)
+            if (it.submenu >= 0 && it.enabled)
+            {
+                self->open_submenu(ii, false)
+            }
+            else
+            {
+                self->close_sub()
+            }
+            changed = true
+        }
+        return changed
+    }
+
+    // Mouse button down anywhere in the window; returns true when the bar consumed it.
+    func mouse_down(self: GuiMenuBar, px: int, py: int) : bool
+    {
+        self.alt_armed = false
+        // A context menu may lie over the bar's titles
+        if (self.ctx_menu >= 0 && self->in_popup(px, py))
+        {
+            self.press_inside = true
+            return true
+        }
+        let t: int = self->title_at(px, py)
+        if (t >= 0)
+        {
+            self.press_inside = true
+            if (self.open_top == t)
+            {
+                self->close_all()
+            }
+            else
+            {
+                self->open(t, false)
+            }
+            return true
+        }
+        if (self->is_open())
+        {
+            if (self->in_popup(px, py))
+            {
+                self.press_inside = true
+                return true
+            }
+            // Click outside closes the menu and is consumed.
+            self->close_all()
+            return true
+        }
+        if (self.kb_active)
+        {
+            self->close_all()
+        }
+        return false
+    }
+
+    // Mouse button up; activates the item under the pointer. Returns true when consumed.
+    func mouse_up(self: GuiMenuBar, px: int, py: int) : bool
+    {
+        let consumed: bool = self.press_inside
+        self.press_inside = false
+        if (!self->is_open())
+        {
+            return consumed
+        }
+        if (self.sub_menu >= 0)
+        {
+            let si: int = self->item_at(self.sub_menu, self.sub_x, self.sub_y, self.sub_w, self.sub_h, px, py)
+            if (si >= 0)
+            {
+                self->activate(self.sub_menu, si, false)
+                return true
+            }
+        }
+        let menu: int = self->shown_menu()
+        let ii: int = self->item_at(menu, self.pop_x, self.pop_y, self.pop_w, self.pop_h, px, py)
+        if (ii >= 0)
+        {
+            self->activate(menu, ii, false)
+            return true
+        }
+        return consumed
+    }
+
+    func mouse_leave(self: GuiMenuBar) : bool
+    {
+        if (self.mouse_title >= 0)
+        {
+            self.mouse_title = 0 - 1
+            return true
+        }
+        return false
+    }
+
+    // How title `i` is highlighted (`GuiMenuTitleState`). While a menu is open only its title is
+    // highlighted; the pointer's hover is ignored then, since moving onto another title switches
+    // menus anyway. With no menu open, the keyboard-hot title (bar focused) or the hovered title
+    // (bar `enabled`) gets the hover highlight. A context menu leaves the bar unhighlighted.
+    func title_state(self: GuiMenuBar, i: int, enabled: bool) : int
+    {
+        if (self.open_top >= 0)
+        {
+            if (self.open_top == i)
+            {
+                return GuiMenuTitleState.OPEN
+            }
+            return GuiMenuTitleState.NONE
+        }
+        if (self.ctx_menu >= 0)
+        {
+            return GuiMenuTitleState.NONE
+        }
+        if ((self.kb_active && self.bar_hot == i) || (self.mouse_title == i && enabled))
+        {
+            return GuiMenuTitleState.HOVER
+        }
+        return GuiMenuTitleState.NONE
+    }
+}
+
+// ── Painting ────────────────────────────────────────────────────────────────
+
+// Draws `text` with the character at `mn_index` underlined when `underline` is set.
+func gui_menu_draw_label(canvas: GfxCanvas, font: GfxFont, x: int, y: int, text: string, mn_index: int, underline: bool, color: uint32, dpi: int)
+{
+    canvas->draw_text(font, x, y, text, color)
+    if (underline && mn_index >= 0 && mn_index < text.length())
+    {
+        let ux: int = x + font->measure(text.substring(0, mn_index))
+        let uw: int = font->measure(text.substring(mn_index, mn_index + 1))
+        let uy: int = y + font->line_height() - gfx_scale(2, dpi)
+        let th: int = gfx_scale(1, dpi)
+        if (th < 1) { th = 1 }
+        canvas->fill_rect(ux, uy, uw, th, color)
+    }
+}
+
+// Paints the bar's titles (the `MENUBAR` widget body).
+func gui_menubar_paint(canvas: GfxCanvas, theme: GuiTheme, bar: GuiMenuBar, enabled: bool)
+{
+    if (bar.theme == null)
+    {
+        return
+    }
+    let ty: int = bar.bar_y + (bar.bar_h - theme.ui_font->line_height()) / 2
+    let pad_y: int = gfx_scale(4, theme.dpi)
+    let i: int = 0
+    while (i < bar.title_x->len())
+    {
+        let m: GuiMenu = bar->menu_at(i)
+        let tx: int = bar.title_x->get(i)
+        let tw: int = bar.title_w->get(i)
+        let fg: uint32 = theme.text
+        if (!enabled)
+        {
+            fg = theme.text_disabled
+        }
+        let state: int = bar->title_state(i, enabled)
+        if (state == GuiMenuTitleState.OPEN)
+        {
+            canvas->fill_round_rect(tx, bar.bar_y + pad_y, tw, bar.bar_h - pad_y * 2, theme.radius, theme.bg_active)
+        }
+        elif (state == GuiMenuTitleState.HOVER)
+        {
+            canvas->fill_round_rect(tx, bar.bar_y + pad_y, tw, bar.bar_h - pad_y * 2, theme.radius, theme.bg_hover)
+        }
+        let lx: int = tx + gfx_scale(10, theme.dpi)
+        gui_menu_draw_label(canvas, theme.ui_font, lx, ty, m.title, m.mn_index, bar.kb_active, fg, theme.dpi)
+        i = i + 1
+    }
+}
+
+// Draws one popup (`menu` at `x, y, w, h` with `hot` highlighted).
+func gui_menu_paint_popup(canvas: GfxCanvas, theme: GuiTheme, bar: GuiMenuBar, menu: int, x: int, y: int, w: int, h: int, hot: int, open_sub: int)
+{
+    let r: int = theme.popup_radius
+    canvas->draw_shadow(x, y + gfx_scale(2, theme.dpi), w, h, r, theme.shadow_blur, theme.shadow)
+    canvas->fill_round_rect(x, y, w, h, r, theme.bg_elevated)
+    canvas->stroke_round_rect(x, y, w, h, r, theme.border_width, theme.separator)
+
+    let m: GuiMenu = bar.menus->get(menu)
+    let pad: int = bar->pop_pad()
+    let ix: int = x + pad
+    let iw: int = w - pad * 2
+    let cy: int = y + pad
+    let isz: int = theme.icon_size
+    let lh: int = theme.ui_font->line_height()
+    let i: int = 0
+    while (i < m.items->len())
+    {
+        let it: GuiMenuItem = m.items->get(i)
+        if (it.separator)
+        {
+            let sh: int = bar->sep_height()
+            canvas->hline(ix + gfx_scale(8, theme.dpi), cy + sh / 2, iw - gfx_scale(16, theme.dpi), theme.separator)
+            cy = cy + sh
+        }
+        else
+        {
+            let rh: int = theme.menu_row_height
+            let fg: uint32 = theme.text
+            let dim: uint32 = theme.text_dim
+            if (!it.enabled)
+            {
+                fg = theme.text_disabled
+                dim = theme.text_disabled
+            }
+            if (i == hot || (it.submenu >= 0 && it.submenu == open_sub))
+            {
+                let hb: uint32 = theme.bg_hover
+                if (it.enabled)
+                {
+                    hb = theme.accent_soft
+                }
+                canvas->fill_round_rect(ix, cy, iw, rh, theme.radius, hb)
+            }
+            let icx: int = ix + gfx_scale(8, theme.dpi)
+            let icy: int = cy + (rh - isz) / 2
+            if (it.checked)
+            {
+                let cc: uint32 = theme.accent
+                if (!it.enabled) { cc = theme.text_disabled }
+                gui_draw_icon_tinted(canvas, GuiIcon.CHECK, icx, icy, isz, cc)
+            }
+            elif (it.icon != 0)
+            {
+                gui_draw_icon(canvas, it.icon, icx, icy, isz, theme, it.enabled)
+            }
+            let ty: int = cy + (rh - lh) / 2
+            gui_menu_draw_label(canvas, theme.ui_font, ix + bar->label_x_offset(), ty, it.label, it.mn_index, bar.kb_active, fg, theme.dpi)
+            if (it.submenu >= 0)
+            {
+                let csz: int = gfx_scale(14, theme.dpi)
+                gui_draw_icon_tinted(canvas, GuiIcon.CHEVRON_RIGHT, ix + iw - gfx_scale(8, theme.dpi) - csz, cy + (rh - csz) / 2, csz, dim)
+            }
+            elif (it.shortcut.length() > 0)
+            {
+                let sw: int = theme.ui_font->measure(it.shortcut)
+                canvas->draw_text(theme.ui_font, ix + iw - gfx_scale(12, theme.dpi) - sw, ty, it.shortcut, dim)
+            }
+            cy = cy + rh
+        }
+        i = i + 1
+    }
+}
+
+// Paints the open popups of `bar` (call after every widget so they sit on top).
+func gui_menu_paint_overlay(canvas: GfxCanvas, theme: GuiTheme, bar: GuiMenuBar)
+{
+    if (!bar->is_open() || bar.theme == null)
+    {
+        return
+    }
+    let menu: int = bar->shown_menu()
+    gui_menu_paint_popup(canvas, theme, bar, menu, bar.pop_x, bar.pop_y, bar.pop_w, bar.pop_h, bar.hot_item, bar.sub_menu)
+    if (bar.sub_menu >= 0)
+    {
+        gui_menu_paint_popup(canvas, theme, bar, bar.sub_menu, bar.sub_x, bar.sub_y, bar.sub_w, bar.sub_h, bar.sub_hot, 0 - 1)
+    }
+}

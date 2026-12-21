@@ -383,7 +383,10 @@ namespace ProLang.Tests.Compiler
                     "here 2.0.1 (.)",
                     "  std >=0.2.0 <1.0.0 -> std 0.2.0",
                     $"std 0.2.0 ({Fwd(_fixture.StdDir)})",
-                    "  kernel32 -> native kernel32.dll"),
+                    "  kernel32 -> native kernel32.dll",
+                    "  user32 -> native user32.dll",
+                    "  gdi32 -> native gdi32.dll",
+                    "  opengl32 -> native opengl32.dll"),
                 Normalize(deps.StandardOutput));
 
             // `bin/out` does not exist yet: a package build creates the output's directory.
@@ -701,7 +704,10 @@ namespace ProLang.Tests.Compiler
                     "  winapi -> native kernel32.dll",
                     $"mathx 1.2.0 ({Fwd(mathx)})",
                     $"std 0.2.0 ({Fwd(_fixture.StdDir)})",
-                    "  kernel32 -> native kernel32.dll"),
+                    "  kernel32 -> native kernel32.dll",
+                    "  user32 -> native user32.dll",
+                    "  gdi32 -> native gdi32.dll",
+                    "  opengl32 -> native opengl32.dll"),
                 Normalize(deps.StandardOutput));
 
             RunResult build = Run(_fixture.Stage2Exe, ["build", app, "--std", _fixture.StdDir]);
@@ -767,7 +773,10 @@ namespace ProLang.Tests.Compiler
                 "  std ^0.2.0 -> std 0.2.0",
                 "  kernel32 -> native kernel32.dll",
                 $"std 0.2.0 ({Fwd(_fixture.StdDir)})",
-                "  kernel32 -> native kernel32.dll");
+                "  kernel32 -> native kernel32.dll",
+                "  user32 -> native user32.dll",
+                "  gdi32 -> native gdi32.dll",
+                "  opengl32 -> native opengl32.dll");
 
             RunResult stage2 = Run(_fixture.Stage2Exe, ["deps", _fixture.CompilerDir]);
             Assert.True(stage2.Succeeded, stage2.Describe() + Environment.NewLine + stage2.StandardOutput);
@@ -845,6 +854,92 @@ namespace ProLang.Tests.Compiler
 
         #endregion
 
+        #region Internal Methods
+
+        /// <summary>One line ending, no trailing newline.</summary>
+        internal static string Normalize(string text)
+        {
+            return text.ReplaceLineEndings("\n").TrimEnd('\n');
+        }
+
+        /// <summary>
+        /// The library names in a PE file's import directory, in the order the file lists them.
+        /// </summary>
+        /// <param name="exePath">A PE32+ executable.</param>
+        internal static string[] ReadImportedLibraries(string exePath)
+        {
+            using FileStream stream = File.OpenRead(exePath);
+            using PEReader reader = new PEReader(stream);
+            DirectoryEntry imports = reader.PEHeaders.PEHeader!.ImportTableDirectory;
+            Assert.True(imports.Size > 0, $"{exePath} has no import directory.");
+
+            List<string> names = [];
+            System.Reflection.Metadata.BlobReader descriptors = reader.GetSectionData(imports.RelativeVirtualAddress).GetReader();
+            while (true)
+            {
+                uint lookupTable = descriptors.ReadUInt32();
+                uint timestamp = descriptors.ReadUInt32();
+                uint forwarderChain = descriptors.ReadUInt32();
+                uint nameRva = descriptors.ReadUInt32();
+                uint addressTable = descriptors.ReadUInt32();
+                if (lookupTable == 0 && timestamp == 0 && forwarderChain == 0 && nameRva == 0 && addressTable == 0)
+                {
+                    break;
+                }
+
+                System.Reflection.Metadata.BlobReader name = reader.GetSectionData((int)nameRva).GetReader();
+                StringBuilder text = new StringBuilder();
+                for (byte b = name.ReadByte(); b != 0; b = name.ReadByte())
+                {
+                    text.Append((char)b);
+                }
+
+                names.Add(text.ToString());
+            }
+
+            return [.. names];
+        }
+
+        internal static RunResult Run(string executablePath, string[] arguments, string? workingDirectory = null, TimeSpan? timeout = null)
+        {
+            ProcessStartInfo startInfo = new ProcessStartInfo
+            {
+                FileName = executablePath,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = workingDirectory ?? Path.GetDirectoryName(executablePath)!,
+            };
+            foreach (string arg in arguments)
+            {
+                startInfo.ArgumentList.Add(arg);
+            }
+
+            using Process process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException($"Failed to start '{executablePath}'.");
+
+            StringBuilder stdout = new StringBuilder();
+            StringBuilder stderr = new StringBuilder();
+            process.OutputDataReceived += (_, e) => { if (e.Data is not null) { stdout.AppendLine(e.Data); } };
+            process.ErrorDataReceived += (_, e) => { if (e.Data is not null) { stderr.AppendLine(e.Data); } };
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            process.StandardInput.Close();
+
+            if (!process.WaitForExit((int)(timeout ?? TimeSpan.FromMinutes(2)).TotalMilliseconds))
+            {
+                process.Kill(entireProcessTree: true);
+                return new RunResult(-1, stdout.ToString(), stderr.ToString(), TimedOut: true);
+            }
+
+            process.WaitForExit();
+            return new RunResult(process.ExitCode, stdout.ToString(), stderr.ToString(), TimedOut: false);
+        }
+
+        #endregion
+
         #region Private Methods
 
         /// <summary>
@@ -916,88 +1011,6 @@ namespace ProLang.Tests.Compiler
         private static string Fwd(string path)
         {
             return path.Replace('\\', '/');
-        }
-
-        /// <summary>One line ending, no trailing newline.</summary>
-        private static string Normalize(string text)
-        {
-            return text.ReplaceLineEndings("\n").TrimEnd('\n');
-        }
-
-        /// <summary>
-        /// The library names in a PE file's import directory, in the order the file lists them.
-        /// </summary>
-        /// <param name="exePath">A PE32+ executable.</param>
-        private static string[] ReadImportedLibraries(string exePath)
-        {
-            using FileStream stream = File.OpenRead(exePath);
-            using PEReader reader = new PEReader(stream);
-            DirectoryEntry imports = reader.PEHeaders.PEHeader!.ImportTableDirectory;
-            Assert.True(imports.Size > 0, $"{exePath} has no import directory.");
-
-            List<string> names = [];
-            System.Reflection.Metadata.BlobReader descriptors = reader.GetSectionData(imports.RelativeVirtualAddress).GetReader();
-            while (true)
-            {
-                uint lookupTable = descriptors.ReadUInt32();
-                uint timestamp = descriptors.ReadUInt32();
-                uint forwarderChain = descriptors.ReadUInt32();
-                uint nameRva = descriptors.ReadUInt32();
-                uint addressTable = descriptors.ReadUInt32();
-                if (lookupTable == 0 && timestamp == 0 && forwarderChain == 0 && nameRva == 0 && addressTable == 0)
-                {
-                    break;
-                }
-
-                System.Reflection.Metadata.BlobReader name = reader.GetSectionData((int)nameRva).GetReader();
-                StringBuilder text = new StringBuilder();
-                for (byte b = name.ReadByte(); b != 0; b = name.ReadByte())
-                {
-                    text.Append((char)b);
-                }
-
-                names.Add(text.ToString());
-            }
-
-            return [.. names];
-        }
-
-        private static RunResult Run(string executablePath, string[] arguments, string? workingDirectory = null, TimeSpan? timeout = null)
-        {
-            ProcessStartInfo startInfo = new ProcessStartInfo
-            {
-                FileName = executablePath,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                RedirectStandardInput = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = workingDirectory ?? Path.GetDirectoryName(executablePath)!,
-            };
-            foreach (string arg in arguments)
-            {
-                startInfo.ArgumentList.Add(arg);
-            }
-
-            using Process process = Process.Start(startInfo)
-                ?? throw new InvalidOperationException($"Failed to start '{executablePath}'.");
-
-            StringBuilder stdout = new StringBuilder();
-            StringBuilder stderr = new StringBuilder();
-            process.OutputDataReceived += (_, e) => { if (e.Data is not null) { stdout.AppendLine(e.Data); } };
-            process.ErrorDataReceived += (_, e) => { if (e.Data is not null) { stderr.AppendLine(e.Data); } };
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-            process.StandardInput.Close();
-
-            if (!process.WaitForExit((int)(timeout ?? TimeSpan.FromMinutes(2)).TotalMilliseconds))
-            {
-                process.Kill(entireProcessTree: true);
-                return new RunResult(-1, stdout.ToString(), stderr.ToString(), TimedOut: true);
-            }
-
-            process.WaitForExit();
-            return new RunResult(process.ExitCode, stdout.ToString(), stderr.ToString(), TimedOut: false);
         }
 
         /// <summary>

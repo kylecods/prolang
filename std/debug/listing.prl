@@ -1,0 +1,726 @@
+/*
+ * IR and assembly listings of an executable (`debug/listing`)
+ *
+ * Turns an executable, its `.prldbg` metadata and, for IR, the `.prlir` text that `prolangc build
+ * --listing` writes beside it, into text for people: a heading with the source position of every
+ * function, each source line before the code it became, names for branch targets, called
+ * functions, imports and globals. The IR itself is the compiler's text and the instructions are
+ * `x64/disasm`'s; this module only puts names and source lines to them.
+ *
+ *   square:  ; flow.prl:9
+ *     ; flow.prl:11  let r: int = n * n
+ *     00001d79  4c 63 55 f8                     movsxd r10, dword ptr [rbp - 8]
+ *     00001d7d  e8 4e 00 00 00                  call __prl_slice_alloc
+ *   L1:
+ *
+ * Addresses are RVAs, as in the metadata. Every line remembers what it stands for, so a listing
+ * also answers where an address, an IR instruction or a source line is in it.
+ *
+ *   let l: DbgListing = dbg_listing_load("app.exe", DbgListingKind.ASSEMBLY)
+ *   l->begin("C:/work/app", "C:/prolang/std", false, true)
+ *   while (l->advance()) { }
+ *
+ * `advance` does one function at a time, so a caller with a window can stay responsive.
+ */
+
+import "fs"
+import "path"
+import "collections/list"
+import "x64/inst"
+import "x64/disasm"
+import "debug/info"
+
+enum DbgListingKind
+{
+    ASSEMBLY = 0,
+    IR = 1
+}
+
+// The lines of one function: `first` .. `first + count - 1`, the last of them empty.
+class DbgListingBlock
+{
+    func_idx: int;
+    first: int;
+    count: int;
+}
+
+class DbgSourceText
+{
+    known: bool;                // `lines` has been filled, maybe with nothing
+    lines: List<string>;
+}
+
+class DbgListing
+{
+    error: string;              // why there is no listing, or ""
+    kind: int;
+    info: DbgInfo;
+    image: [uint8];             // the executable file
+    text_off: int;              // where its code is in it
+    ir_text: string;
+    ir_at: mut [int];           // where each function begins in `ir_text`, or -1
+    sources: List<DbgSourceText>;   // file 1 is sources[0]
+    own_dir: string;            // folder of the program's own files
+    std_dir: string;            // folder within it that does not count, or ""
+    all: bool;                  // every function is listed, not only the program's own
+    show_bytes: bool;
+    next_func: int;
+    lines: List<string>;
+    rvas: List<int>;            // per line: the address of its code, or -1
+    irs: List<int>;             // per line: the IR instruction, or -1
+    files: List<int>;           // per line: the source line it belongs to, 0 for none
+    file_lines: List<int>;
+    blocks: List<DbgListingBlock>;  // in address order
+}
+
+func dbg_ir_path(exe: string) : string
+{
+    return exe + ".prlir"
+}
+
+// Width of the column of instruction bytes: ten bytes, the longest instruction the compiler emits.
+func dbg_listing_byte_columns() : int
+{
+    return 30
+}
+
+func dbg_listing_empty(info: DbgInfo, kind: int, error: string) : DbgListing
+{
+    return DbgListing {
+        error: error, kind: kind, info: info, image: slice_alloc<uint8>(0), text_off: 0, ir_text: "",
+        ir_at: slice_alloc<int>(0), sources: List<DbgSourceText>->new(), own_dir: "", std_dir: "",
+        all: true, show_bytes: true, next_func: 0,
+        lines: List<string>->new(), rvas: List<int>->new(), irs: List<int>->new(),
+        files: List<int>->new(), file_lines: List<int>->new(), blocks: List<DbgListingBlock>->new()
+    }
+}
+
+func dbg_listing_u32(b: [uint8], at: int) : int
+{
+    if (at < 0 || at + 4 > b.len) { return 0 }
+    return (b[at] as int) + (b[at + 1] as int) * 256 + (b[at + 2] as int) * 65536 + (b[at + 3] as int) * 16777216
+}
+
+// Where the section loaded at `rva` begins in the PE file `image`, or -1.
+func dbg_listing_section(image: [uint8], rva: int) : int
+{
+    let pe: int = dbg_listing_u32(image, 60)
+    if (dbg_listing_u32(image, pe) != 0x4550 || pe + 24 > image.len) { return 0 - 1 }
+    let count: int = (image[pe + 6] as int) + (image[pe + 7] as int) * 256
+    let at: int = pe + 24 + (image[pe + 20] as int) + (image[pe + 21] as int) * 256
+    let i: int = 0
+    while (i < count)
+    {
+        if (dbg_listing_u32(image, at + 12) == rva) { return dbg_listing_u32(image, at + 20) }
+        at = at + 40
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// A listing of kind `kind` of the program whose file is `image` and whose metadata is `info`.
+// `ir_text` is its `.prlir` text, which only an IR listing needs.
+func dbg_listing_new(info: DbgInfo, kind: int, image: [uint8], ir_text: string) : DbgListing
+{
+    let l: DbgListing = dbg_listing_empty(info, kind, info.error)
+    if (info.error != "") { return l }
+    l.image = image
+    l.ir_text = ir_text
+    l.text_off = dbg_listing_section(image, info.text_rva)
+    if (l.text_off < 0 || l.text_off + info.text_size > image.len)
+    {
+        l.error = "the executable does not match its debug info"
+        return l
+    }
+    let i: int = 0
+    while (i < info.files->len())
+    {
+        l.sources->push(DbgSourceText { known: false, lines: List<string>->new() })
+        i = i + 1
+    }
+    if (kind == DbgListingKind.IR) { l->index_ir() }
+    return l
+}
+
+// The listing of `exe` from the files beside it.
+func dbg_listing_load(exe: string, kind: int) : DbgListing
+{
+    let info: DbgInfo = dbg_info_load(exe)
+    if (info.error == "" && !fileExists(exe)) { info = dbg_info_empty(exe + " does not exist") }
+    if (info.error != "") { return dbg_listing_empty(info, kind, info.error) }
+    return dbg_listing_open(exe, kind, info, readFileBytes(exe))
+}
+
+// Like `dbg_listing_load` for a program whose debug info and bytes have been read before, so that
+// its listings can have them in common.
+func dbg_listing_open(exe: string, kind: int, info: DbgInfo, image: [uint8]) : DbgListing
+{
+    let ir_text: string = ""
+    if (kind == DbgListingKind.IR)
+    {
+        if (!fileExists(dbg_ir_path(exe)))
+        {
+            return dbg_listing_empty(info, kind, "no IR: " + dbg_ir_path(exe) + " does not exist (build with prolangc build --listing)")
+        }
+        ir_text = readFile(dbg_ir_path(exe))
+    }
+    return dbg_listing_new(info, kind, image, ir_text)
+}
+
+// `text` without the white space around it.
+func dbg_listing_trim(text: string) : string
+{
+    let a: int = 0
+    let b: int = text.length()
+    while (a < b && text.charCode(a) <= 32) { a = a + 1 }
+    while (b > a && text.charCode(b - 1) <= 32) { b = b - 1 }
+    return text.substring(a, b)
+}
+
+// Whether `text` has `part` at `at`.
+func dbg_listing_has_at(text: string, at: int, part: string) : bool
+{
+    if (at < 0 || at + part.length() > text.length()) { return false }
+    let i: int = 0
+    while (i < part.length())
+    {
+        if (text.charCode(at + i) != part.charCode(i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Where the line of `text` that `from_pos` is in ends: at its line feed, or at the end.
+func dbg_listing_line_end(text: string, from_pos: int) : int
+{
+    let i: int = from_pos
+    while (i < text.length() && text.charCode(i) != 10) { i = i + 1 }
+    return i
+}
+
+imp DbgListing
+{
+    // ── Making the text ──────────────────────────────────────────────────────
+
+    // Finds where every function is in the IR text. The compiler writes them in address order.
+    func index_ir(self: DbgListing)
+    {
+        let funcs: List<DbgFunc> = self.info.funcs
+        let at: mut [int] = slice_alloc<int>(funcs->len())
+        let fi: int = 0
+        while (fi < funcs->len())
+        {
+            at[fi] = 0 - 1
+            fi = fi + 1
+        }
+        fi = 0
+        let ok: bool = true
+        let i: int = 0
+        while (i < self.ir_text.length())
+        {
+            if (dbg_listing_has_at(self.ir_text, i, "func "))
+            {
+                while (fi < funcs->len() && funcs->get(fi).ir == null) { fi = fi + 1 }
+                if (fi < funcs->len()) { at[fi] = i }
+                else { ok = false }
+                fi = fi + 1
+            }
+            i = dbg_listing_line_end(self.ir_text, i) + 1
+        }
+        while (fi < funcs->len() && funcs->get(fi).ir == null) { fi = fi + 1 }
+        if (!ok || fi < funcs->len()) { self.error = "the IR text does not match the debug info" }
+        self.ir_at = at
+    }
+
+    // Uses `text` for source file number `file` instead of reading it from the disk.
+    func set_source(self: DbgListing, file: int, text: string)
+    {
+        if (file < 1 || file > self.sources->len()) { return }
+        let src: DbgSourceText = self.sources->get(file - 1)
+        src.known = true
+        src.lines = List<string>->new()
+        let start: int = 0
+        while (start <= text.length())
+        {
+            let stop: int = dbg_listing_line_end(text, start)
+            src.lines->push(text.substring(start, stop))
+            start = stop + 1
+        }
+    }
+
+    // Line `line` of source file `file` without its indentation, or "".
+    func source_text(self: DbgListing, file: int, line: int) : string
+    {
+        if (file < 1 || file > self.sources->len()) { return "" }
+        let src: DbgSourceText = self.sources->get(file - 1)
+        if (!src.known)
+        {
+            src.known = true
+            let path: string = self.info->file_name(file)
+            if (fileExists(path)) { self->set_source(file, readFile(path)) }
+        }
+        if (line < 1 || line > src.lines->len()) { return "" }
+        return dbg_listing_trim(src.lines->get(line - 1))
+    }
+
+    // Starts over. Listed is the program's own code, which is in the files under the folder
+    // `own_dir` but not under `std_dir`, or with `all` every function there is; an IR listing has
+    // no functions the runtime writes in machine code. `bytes` shows the instructions' bytes.
+    func begin(self: DbgListing, own_dir: string, std_dir: string, all: bool, bytes: bool)
+    {
+        self.own_dir = own_dir
+        self.std_dir = std_dir
+        self.all = all
+        self.show_bytes = bytes
+        self.next_func = 0
+        self->clear()
+    }
+
+    // Empties the lines and blocks, into lists of their own: a view may still show the old ones.
+    func clear(self: DbgListing)
+    {
+        self.lines = List<string>->new()
+        self.rvas = List<int>->new()
+        self.irs = List<int>->new()
+        self.files = List<int>->new()
+        self.file_lines = List<int>->new()
+        self.blocks = List<DbgListingBlock>->new()
+    }
+
+    // Whether there is anything to list of function `func_idx`.
+    func can_list(self: DbgListing, func_idx: int) : bool
+    {
+        if (self.error != "" || func_idx < 0) { return false }
+        return self.kind == DbgListingKind.ASSEMBLY || self.info.funcs->get(func_idx).ir != null
+    }
+
+    // Whether function `func_idx` is the program's own, by the file it comes from.
+    func is_own(self: DbgListing, func_idx: int) : bool
+    {
+        let file: int = self.info.funcs->get(func_idx).file
+        if (file == 0) { return false }
+        let path: string = self.info->file_name(file)
+        if (!path_is_within(path, self.own_dir)) { return false }
+        return self.std_dir == "" || !path_is_within(path, self.std_dir)
+    }
+
+    // Adds the next function that belongs in the listing. False when there is none left.
+    func advance(self: DbgListing) : bool
+    {
+        let funcs: int = self.info.funcs->len()
+        while (self.error == "" && self.next_func < funcs)
+        {
+            let idx: int = self.next_func
+            self.next_func = idx + 1
+            if (self->can_list(idx) && (self.all || self->is_own(idx)))
+            {
+                self->write_func(idx)
+                return true
+            }
+        }
+        return false
+    }
+
+    // Adds function `func_idx`, whether or not it is the program's own, where its address belongs.
+    // False when it is there already or cannot be listed.
+    func include(self: DbgListing, func_idx: int) : bool
+    {
+        if (!self->can_list(func_idx) || self->block_of(func_idx) >= 0) { return false }
+        let lines: List<string> = self.lines
+        let rvas: List<int> = self.rvas
+        let irs: List<int> = self.irs
+        let files: List<int> = self.files
+        let file_lines: List<int> = self.file_lines
+        let blocks: List<DbgListingBlock> = self.blocks
+        self->clear()
+        let placed: bool = false
+        let i: int = 0
+        while (i < blocks->len())
+        {
+            let b: DbgListingBlock = blocks->get(i)
+            if (!placed && b.func_idx > func_idx)
+            {
+                self->write_func(func_idx)
+                placed = true
+            }
+            self.blocks->push(DbgListingBlock { func_idx: b.func_idx, first: self.lines->len(), count: b.count })
+            let k: int = b.first
+            while (k < b.first + b.count)
+            {
+                self->put(lines->get(k), rvas->get(k), irs->get(k), files->get(k), file_lines->get(k))
+                k = k + 1
+            }
+            i = i + 1
+        }
+        if (!placed) { self->write_func(func_idx) }
+        return true
+    }
+
+    func put(self: DbgListing, text: string, rva: int, ir: int, file: int, line: int)
+    {
+        self.lines->push(text)
+        self.rvas->push(rva)
+        self.irs->push(ir)
+        self.files->push(file)
+        self.file_lines->push(line)
+    }
+
+    func write_func(self: DbgListing, func_idx: int)
+    {
+        let fn: DbgFunc = self.info.funcs->get(func_idx)
+        let b: DbgListingBlock = DbgListingBlock { func_idx: func_idx, first: self.lines->len(), count: 0 }
+        let place: string = ""
+        if (fn.file != 0) { place = "  ; " + self->place(fn.file, fn.line) }
+        if (self.kind == DbgListingKind.IR) { self->write_ir(func_idx, fn, place) }
+        else { self->write_code(fn, place) }
+        self->put("", 0 - 1, 0 - 1, 0, 0)
+        b.count = self.lines->len() - b.first
+        self.blocks->push(b)
+    }
+
+    // `main.prl:12`.
+    func place(self: DbgListing, file: int, line: int) : string
+    {
+        return path_file_name(self.info->file_name(file)) + ":" + string(line)
+    }
+
+    // The comment before the code of a source line.
+    func annotation(self: DbgListing, file: int, line: int) : string
+    {
+        if (file == 0) { return "  ; no source line" }
+        let text: string = self->source_text(file, line)
+        if (text == "") { return "  ; " + self->place(file, line) }
+        return "  ; " + self->place(file, line) + "  " + text
+    }
+
+    // Numbers the bytes of `code`, which starts at `start`, that something in it jumps to: 1, 2, 3
+    // in address order, 0 for the others.
+    func find_labels(self: DbgListing, code: [uint8], start: int) : mut [int]
+    {
+        let labels: mut [int] = slice_alloc<int>(code.len + 1)
+        let at: int = 0
+        while (at < code.len)
+        {
+            let inst: X64Inst = x64_decode_one(code, at, (start + at) as uint64)
+            if (inst.kind == X64OpKind.JMP_REL32 || inst.kind == X64OpKind.JCC_REL32)
+            {
+                let dest: int = (inst.target as int) - start
+                if (dest >= 0 && dest < code.len) { labels[dest] = 1 }
+            }
+            at = at + inst.len
+        }
+        let count: int = 0
+        at = 0
+        while (at < code.len)
+        {
+            if (labels[at] != 0)
+            {
+                count = count + 1
+                labels[at] = count
+            }
+            at = at + 1
+        }
+        return labels
+    }
+
+    func write_code(self: DbgListing, fn: DbgFunc, place: string)
+    {
+        self->put(fn.name + ":" + place, 0 - 1, 0 - 1, fn.file, fn.line)
+        // The slice ends with the function, so that a cut instruction reads nothing after it
+        let image: [uint8] = self.image
+        let shift: int = self.text_off - self.info.text_rva
+        let code: [uint8] = image[(fn.start + shift)..(fn.end + shift)]
+        let labels: mut [int] = self->find_labels(code, fn.start)
+        let li: int = fn.line_from
+        let file: int = 0
+        let line: int = 0
+        let at: int = 0
+        while (at < code.len)
+        {
+            let rva: int = fn.start + at
+            if (labels[at] != 0) { self->put("L" + string(labels[at]) + ":", 0 - 1, 0 - 1, file, line) }
+            while (li < fn.line_to && self.info.lines->get(li).rva <= rva)
+            {
+                file = self.info.lines->get(li).file
+                line = self.info.lines->get(li).line
+                self->put(self->annotation(file, line), 0 - 1, 0 - 1, file, line)
+                li = li + 1
+            }
+            let inst: X64Inst = x64_decode_one(code, at, rva as uint64)
+            self->put(self->code_line(code, at, inst, fn.start, labels), rva, 0 - 1, file, line)
+            at = at + inst.len
+        }
+    }
+
+    // One instruction: address, bytes and text.
+    func code_line(self: DbgListing, code: [uint8], at: int, inst: X64Inst, start: int, labels: mut [int]) : string
+    {
+        let text: string = self->inst_text(inst, start, labels)
+        let width: int = 12
+        if (self.show_bytes) { width = 12 + dbg_listing_byte_columns() + 2 }
+        let digits: string = "0123456789abcdef"
+        let chars: mut [char] = slice_alloc<char>(width + text.length())
+        let i: int = 0
+        while (i < width)
+        {
+            chars[i] = ' '
+            i = i + 1
+        }
+        let v: int = inst.pc as int
+        i = 9
+        while (i >= 2)
+        {
+            chars[i] = digits.charAt(v & 15)
+            v = v >> 4
+            i = i - 1
+        }
+        i = 0
+        while (self.show_bytes && i < inst.len && i * 3 < dbg_listing_byte_columns() && at + i < code.len)
+        {
+            let b: int = code[at + i] as int
+            chars[12 + i * 3] = digits.charAt(b >> 4)
+            chars[13 + i * 3] = digits.charAt(b & 15)
+            i = i + 1
+        }
+        i = 0
+        while (i < text.length())
+        {
+            chars[width + i] = text.charAt(i)
+            i = i + 1
+        }
+        return string_from_chars(chars)
+    }
+
+    // An instruction of the function at `start` with names for the addresses in it.
+    func inst_text(self: DbgListing, inst: X64Inst, start: int, labels: mut [int]) : string
+    {
+        let k: int = inst.kind
+        if (k == X64OpKind.CALL_REL32) { return "call " + self->code_name(inst.target as int) }
+        if (k == X64OpKind.JMP_REL32 || k == X64OpKind.JCC_REL32)
+        {
+            let op: string = "jmp "
+            if (k == X64OpKind.JCC_REL32) { op = "j" + x64_cc_name(inst.cc) + " " }
+            let dest: int = (inst.target as int) - start
+            if (dest >= 0 && dest < labels.len - 1) { return op + "L" + string(labels[dest]) }
+            return op + self->code_name(inst.target as int)
+        }
+        if (k == X64OpKind.CALL_RIP_IND)
+        {
+            let name: string = self.info->import_at(inst.target as int)
+            if (name != "") { return "call [" + name + "]" }
+        }
+        if (k == X64OpKind.LEA_RIP)
+        {
+            let name: string = self->address_name(inst.target as int)
+            if (name != "") { return "lea " + x64_reg64_name(inst.dst) + ", [" + name + "]" }
+        }
+        return x64_format_inst(inst)
+    }
+
+    // The function at `rva`, with the distance from its start when that is not 0.
+    func code_name(self: DbgListing, rva: int) : string
+    {
+        let idx: int = self.info->func_at(rva)
+        if (idx < 0) { return "0x" + x64_hex_u64(rva as uint64) }
+        let fn: DbgFunc = self.info.funcs->get(idx)
+        if (rva == fn.start) { return fn.name }
+        return fn.name + "+" + string(rva - fn.start)
+    }
+
+    // What an instruction that takes the address `rva` is after: a function, a global, or a place
+    // in the data, named as the IR names it. "" when it is something else.
+    func address_name(self: DbgListing, rva: int) : string
+    {
+        let info: DbgInfo = self.info
+        if (rva >= info.text_rva && rva < info.text_rva + info.text_size) { return self->code_name(rva) }
+        if (rva < info.data_rva || rva >= info.data_rva + info.data_size) { return "" }
+        let i: int = 0
+        while (i < info.globals->len())
+        {
+            if (info.globals->get(i).rva == rva) { return info.globals->get(i).name }
+            i = i + 1
+        }
+        return "data+" + string(rva - info.data_rva)
+    }
+
+    // The compiler's text for a function. Line n of it that is not a comment is instruction n.
+    func write_ir(self: DbgListing, func_idx: int, fn: DbgFunc, place: string)
+    {
+        let text: string = self.ir_text
+        let i: int = self.ir_at[func_idx]
+        let stop: int = dbg_listing_line_end(text, i)
+        self->put(text.substring(i, stop) + place, 0 - 1, 0 - 1, fn.file, fn.line)
+        let rvas: mut [int] = fn.ir.rvas
+        let file: int = 0
+        let line: int = 0
+        let n: int = 0
+        i = stop + 1
+        while (i < text.length() && text.charCode(i) != 10)
+        {
+            stop = dbg_listing_line_end(text, i)
+            // A text of another build may have more instructions than the metadata
+            let rva: int = rvas[rvas.len - 1]
+            if (n < rvas.len) { rva = rvas[n] }
+            if (dbg_listing_has_at(text, i, "    ; "))
+            {
+                let at: int = self->marker_line(fn, rva, text.substring(i + 6, stop))
+                if (at >= 0)
+                {
+                    file = self.info.lines->get(at).file
+                    line = self.info.lines->get(at).line
+                    self->put(self->annotation(file, line), 0 - 1, 0 - 1, file, line)
+                }
+                else { self->put("  " + text.substring(i + 4, stop), 0 - 1, 0 - 1, file, line) }
+            }
+            else
+            {
+                self->put(text.substring(i, stop), rva, n, file, line)
+                n = n + 1
+            }
+            i = stop + 1
+        }
+    }
+
+    // When the comment `note` of the IR text begins the code of a source line, as `main.prl:12`
+    // does: the line table's entry for it, else -1. Two source files may have the same name, so
+    // the entry is the last one of that name at or before the code at `rva`, if there is one.
+    func marker_line(self: DbgListing, fn: DbgFunc, rva: int, note: string) : int
+    {
+        let colon: int = note.length() - 1
+        while (colon > 0 && note.charCode(colon) >= '0' && note.charCode(colon) <= '9') { colon = colon - 1 }
+        if (colon <= 0 || colon == note.length() - 1 || note.charCode(colon) != ':') { return 0 - 1 }
+        let want: int = 0
+        let i: int = colon + 1
+        while (i < note.length())
+        {
+            want = want * 10 + note.charCode(i) - '0'
+            i = i + 1
+        }
+        let best: int = 0 - 1
+        i = fn.line_from
+        while (i < fn.line_to)
+        {
+            let ln: DbgLine = self.info.lines->get(i)
+            if (ln.rva > rva && best >= 0) { return best }
+            if (ln.file != 0 && ln.line == want && self->place(ln.file, ln.line) == note) { best = i }
+            i = i + 1
+        }
+        return best
+    }
+
+    // ── Finding things in it ─────────────────────────────────────────────────
+
+    // Index of the block of function `func_idx`, or -1.
+    func block_of(self: DbgListing, func_idx: int) : int
+    {
+        let lo: int = 0
+        let hi: int = self.blocks->len() - 1
+        while (lo <= hi)
+        {
+            let mid: int = (lo + hi) / 2
+            let idx: int = self.blocks->get(mid).func_idx
+            if (idx == func_idx) { return mid }
+            if (idx < func_idx) { lo = mid + 1 }
+            else { hi = mid - 1 }
+        }
+        return 0 - 1
+    }
+
+    // Index of the block line `line` is in, or -1.
+    func block_at(self: DbgListing, line: int) : int
+    {
+        let lo: int = 0
+        let hi: int = self.blocks->len() - 1
+        while (lo <= hi)
+        {
+            let mid: int = (lo + hi) / 2
+            let b: DbgListingBlock = self.blocks->get(mid)
+            if (line < b.first) { hi = mid - 1 }
+            else if (line >= b.first + b.count) { lo = mid + 1 }
+            else { return mid }
+        }
+        return 0 - 1
+    }
+
+    // The line of the instruction the code at `rva` belongs to, or -1 when its function is not
+    // listed. In an IR listing code before the first IR instruction gives the function's heading.
+    func line_of_rva(self: DbgListing, rva: int) : int
+    {
+        let at: int = self->block_of(self.info->func_at(rva))
+        if (at < 0) { return 0 - 1 }
+        let b: DbgListingBlock = self.blocks->get(at)
+        let ir: int = 0 - 1
+        if (self.kind == DbgListingKind.IR) { ir = self.info->ir_of(b.func_idx)->at(rva) }
+        let best: int = b.first
+        let i: int = b.first
+        while (i < b.first + b.count)
+        {
+            if (self.kind == DbgListingKind.IR)
+            {
+                if (ir >= 0 && self.irs->get(i) == ir) { return i }
+            }
+            else if (self.rvas->get(i) >= 0 && self.rvas->get(i) <= rva) { best = i }
+            i = i + 1
+        }
+        return best
+    }
+
+    // The address a program can be stopped at for line `line`: its own code or that of the next
+    // instruction of the function. -1 when there is none.
+    func code_at(self: DbgListing, line: int) : int
+    {
+        let at: int = self->block_at(line)
+        if (at < 0) { return 0 - 1 }
+        let b: DbgListingBlock = self.blocks->get(at)
+        let i: int = line
+        while (i < b.first + b.count)
+        {
+            if (self.rvas->get(i) >= 0)
+            {
+                if (self.kind == DbgListingKind.ASSEMBLY) { return self.rvas->get(i) }
+                return self.info->ir_of(b.func_idx)->code_of(self.irs->get(i))
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    // The line of the comment above the first code of source line `line` of file `file`, or of the
+    // next line with code in the same function. -1 when that is not listed.
+    func line_of_source(self: DbgListing, file: int, line: int) : int
+    {
+        let bound: DbgBinding = self.info->bind(file, line)
+        let i: int = 0
+        while (i < bound.rvas->len())
+        {
+            let at: int = self->line_of_rva(bound.rvas->get(i))
+            if (at >= 0)
+            {
+                while (at > 0 && self.rvas->get(at - 1) < 0 && self.files->get(at - 1) == file && self.file_lines->get(at - 1) == bound.line) { at = at - 1 }
+                return at
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    // The function line `line` of file `file` is in: of those that begin at or before it the last
+    // one. -1 when there is none.
+    func func_of_source(self: DbgListing, file: int, line: int) : int
+    {
+        let best: int = 0 - 1
+        let best_line: int = 0
+        let i: int = 0
+        while (i < self.info.funcs->len())
+        {
+            let fn: DbgFunc = self.info.funcs->get(i)
+            if (fn.file == file && file != 0 && fn.line <= line && fn.line > best_line)
+            {
+                best = i
+                best_line = fn.line
+            }
+            i = i + 1
+        }
+        return best
+    }
+}

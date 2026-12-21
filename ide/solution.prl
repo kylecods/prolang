@@ -1,0 +1,494 @@
+/*
+ * ProLang IDE solutions (`ide/solution`)
+ *
+ * A solution groups one or more packages under one root directory, described by a
+ * `prolang.sln.json` file in that directory:
+ *
+ *   {
+ *     "name": "my_solution",
+ *     "projects": ["app", "mylib"],
+ *     "startup": "app"
+ *   }
+ *
+ * `projects` lists package directories relative to the solution directory ("." is the
+ * solution directory itself). `startup` names the project the IDE builds and runs first,
+ * either by its `projects` entry or by its package name. Each project is opened with
+ * `ide_project_open`, so it is classified as `EXECUTABLE`, `LIBRARY`, or `SINGLE_FILE`.
+ *
+ * A path without a solution file (a package directory, a `prolang.json`, or a `.prl` file)
+ * opens as a one-project solution, so the IDE always works with an `IdeSolution`.
+ * `ide_solution_create` writes a new solution with one executable or library package.
+ */
+
+import "fs"
+import "path"
+import "json"
+import "collections/list"
+import "pkg/manifest"
+import "os/fs"
+import "project.prl"
+
+class IdeSolution
+{
+    name: string;
+    root_dir: string;
+    sln_path: string;
+    has_sln_file: bool;
+    projects: List<IdeProject>;
+    active_project: int;
+    errors: List<string>;
+}
+
+imp IdeSolution
+{
+    // The project the IDE builds and runs, or null when the solution has none.
+    func active(self: IdeSolution) : IdeProject
+    {
+        if (self.active_project < 0 || self.active_project >= self.projects->len())
+        {
+            return null
+        }
+        return self.projects->get(self.active_project)
+    }
+
+    // Makes project `index` the active one. Returns false when `index` is out of range.
+    func set_active(self: IdeSolution, index: int) : bool
+    {
+        if (index < 0 || index >= self.projects->len())
+        {
+            return false
+        }
+        self.active_project = index
+        return true
+    }
+}
+
+func ide_solution_file_name() : string
+{
+    return "prolang.sln.json"
+}
+
+func ide_solution_is_sln_file(file_path: string) : bool
+{
+    let name: string = path_ascii_lower(path_file_name(file_path))
+    let suffix: string = ".sln.json"
+    if (name.length() < suffix.length())
+    {
+        return false
+    }
+    return name.substring(name.length() - suffix.length(), name.length()) == suffix
+}
+
+func ide_solution_absolute(target_path: string) : string
+{
+    if (target_path.length() == 0)
+    {
+        return os_fs_current_dir()
+    }
+    if (path_is_absolute(target_path))
+    {
+        return path_normalize(target_path)
+    }
+    return path_join(os_fs_current_dir(), target_path)
+}
+
+// Wraps a single package, `prolang.json`, or `.prl` file as a one-project solution.
+func ide_solution_single(target_path: string, exe_path: string) : IdeSolution
+{
+    let proj: IdeProject = ide_project_open(target_path, exe_path)
+    let projects: List<IdeProject> = List<IdeProject>->new()
+    projects->push(proj)
+    return IdeSolution {
+        name: proj.name,
+        root_dir: proj.root_dir,
+        sln_path: "",
+        has_sln_file: false,
+        projects: projects,
+        active_project: 0,
+        errors: List<string>->new()
+    }
+}
+
+// Opens `target_path`: a `*.sln.json` file or a directory holding `prolang.sln.json` opens
+// every listed project; anything else opens as a one-project solution. Problems in the
+// solution file are collected in `errors`; when no listed project could be opened, the
+// solution directory itself is opened as its only project.
+func ide_solution_open(target_path: string, exe_path: string) : IdeSolution
+{
+    let norm: string = ide_solution_absolute(target_path)
+    let sln_path: string = ""
+    if (ide_solution_is_sln_file(norm))
+    {
+        sln_path = norm
+    }
+    elif (os_fs_is_dir(norm))
+    {
+        let cand: string = path_join(norm, ide_solution_file_name())
+        if (os_fs_exists(cand) && !os_fs_is_dir(cand))
+        {
+            sln_path = cand
+        }
+    }
+    if (sln_path.length() == 0)
+    {
+        return ide_solution_single(norm, exe_path)
+    }
+
+    let root_dir: string = path_dir_of(sln_path)
+    let sol: IdeSolution = IdeSolution {
+        name: path_file_name(root_dir),
+        root_dir: root_dir,
+        sln_path: sln_path,
+        has_sln_file: true,
+        projects: List<IdeProject>->new(),
+        active_project: 0,
+        errors: List<string>->new()
+    }
+    let entries: List<string> = List<string>->new()
+
+    if (!os_fs_exists(sln_path) || os_fs_is_dir(sln_path))
+    {
+        sol.errors->push(sln_path + ": file not found")
+    }
+    else
+    {
+        let doc: JsonDoc = json_parse(readFile(sln_path))
+        if (!doc->ok())
+        {
+            sol.errors->push(sln_path + ": " + doc.error)
+        }
+        elif (doc->kind(doc.root) != JsonKind.JSON_OBJECT)
+        {
+            sol.errors->push(sln_path + ": the solution must be a JSON object")
+        }
+        else
+        {
+            let name_node: int = doc->member(doc.root, "name")
+            if (name_node >= 0)
+            {
+                if (doc->kind(name_node) == JsonKind.JSON_STRING && doc->text(name_node).length() > 0)
+                {
+                    sol.name = doc->text(name_node)
+                }
+                else
+                {
+                    sol.errors->push(sln_path + ": 'name' must be a non-empty string")
+                }
+            }
+
+            let projects_node: int = doc->member(doc.root, "projects")
+            if (projects_node < 0)
+            {
+                sol.errors->push(sln_path + ": missing 'projects'")
+            }
+            elif (doc->kind(projects_node) != JsonKind.JSON_ARRAY)
+            {
+                sol.errors->push(sln_path + ": 'projects' must be an array of directories")
+            }
+            else
+            {
+                let item: int = doc->first(projects_node)
+                while (item >= 0)
+                {
+                    if (doc->kind(item) != JsonKind.JSON_STRING)
+                    {
+                        sol.errors->push(sln_path + ": every 'projects' entry must be a string")
+                    }
+                    else
+                    {
+                        let rel: string = doc->text(item)
+                        let dir: string = path_join(root_dir, rel)
+                        if (!os_fs_is_dir(dir))
+                        {
+                            sol.errors->push(sln_path + ": project directory '" + rel + "' not found")
+                        }
+                        else
+                        {
+                            sol.projects->push(ide_project_open(dir, exe_path))
+                            entries->push(rel)
+                        }
+                    }
+                    item = doc->next(item)
+                }
+            }
+
+            let startup_node: int = doc->member(doc.root, "startup")
+            if (startup_node >= 0)
+            {
+                if (doc->kind(startup_node) != JsonKind.JSON_STRING)
+                {
+                    sol.errors->push(sln_path + ": 'startup' must be a string")
+                }
+                else
+                {
+                    let startup: string = doc->text(startup_node)
+                    let found: int = ide_solution_find_startup(sol, entries, startup)
+                    if (found >= 0)
+                    {
+                        sol.active_project = found
+                    }
+                    else
+                    {
+                        sol.errors->push(sln_path + ": startup project '" + startup + "' is not in 'projects'")
+                    }
+                }
+            }
+        }
+    }
+
+    if (sol.projects->len() == 0)
+    {
+        sol.projects->push(ide_project_open(root_dir, exe_path))
+        sol.active_project = 0
+    }
+    return sol
+}
+
+func ide_solution_find_startup(sol: IdeSolution, entries: List<string>, startup: string) : int
+{
+    let want: string = path_ascii_lower(path_join(sol.root_dir, startup))
+    let i: int = 0
+    while (i < entries->len())
+    {
+        if (path_ascii_lower(path_join(sol.root_dir, entries->get(i))) == want)
+        {
+            return i
+        }
+        i = i + 1
+    }
+    i = 0
+    while (i < sol.projects->len())
+    {
+        if (sol.projects->get(i).name == startup)
+        {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// The path of `to_dir` relative to `from_dir` ("../std"), or `to_dir` itself when the two
+// do not share a root. Both are normalized absolute directory paths.
+func ide_solution_relative_path(from_dir: string, to_dir: string) : string
+{
+    let a: string = path_normalize(from_dir)
+    let b: string = path_normalize(to_dir)
+    if (path_ascii_lower(path_root(a)) != path_ascii_lower(path_root(b)))
+    {
+        return b
+    }
+    let a_parts: List<string> = ide_solution_split(a.substring(path_root_length(a), a.length()))
+    let b_parts: List<string> = ide_solution_split(b.substring(path_root_length(b), b.length()))
+    let common: int = 0
+    while (common < a_parts->len() && common < b_parts->len())
+    {
+        if (path_ascii_lower(a_parts->get(common)) != path_ascii_lower(b_parts->get(common)))
+        {
+            break
+        }
+        common = common + 1
+    }
+    let rel: string = ""
+    let i: int = common
+    while (i < a_parts->len())
+    {
+        if (rel.length() > 0) { rel = rel + "/" }
+        rel = rel + ".."
+        i = i + 1
+    }
+    i = common
+    while (i < b_parts->len())
+    {
+        if (rel.length() > 0) { rel = rel + "/" }
+        rel = rel + b_parts->get(i)
+        i = i + 1
+    }
+    if (rel.length() == 0)
+    {
+        return "."
+    }
+    return rel
+}
+
+func ide_solution_split(text: string) : List<string>
+{
+    let parts: List<string> = List<string>->new()
+    let start: int = 0
+    let i: int = 0
+    while (i <= text.length())
+    {
+        if (i == text.length() || text.charCode(i) == '/')
+        {
+            if (i > start)
+            {
+                parts->push(text.substring(start, i))
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return parts
+}
+
+func ide_solution_write_text(file_path: string, text: string) : bool
+{
+    let n: int = text.length()
+    let bytes: mut [uint8] = slice_alloc<uint8>(n)
+    let i: int = 0
+    while (i < n)
+    {
+        bytes[i] = text.charCode(i) as uint8
+        i = i + 1
+    }
+    return os_fs_write_file(file_path, bytes)
+}
+
+// The identifier prefix for a package name: '-' is not valid in identifiers.
+func ide_solution_ident(name: string) : string
+{
+    let out: string = ""
+    let i: int = 0
+    while (i < name.length())
+    {
+        if (name.charCode(i) == '-')
+        {
+            out = out + "_"
+        }
+        else
+        {
+            out = out + name.substring(i, i + 1)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// What prevents creating solution `sln_name` in `parent_dir`, or "" when nothing does.
+func ide_solution_create_error(parent_dir: string, sln_name: string, kind: int) : string
+{
+    let name_err: string = pkg_name_error(sln_name)
+    if (name_err.length() > 0)
+    {
+        return "invalid solution name '" + sln_name + "': " + name_err
+    }
+    if (kind != IdePackageKind.EXECUTABLE && kind != IdePackageKind.LIBRARY)
+    {
+        return "a new solution must be an executable or a library"
+    }
+    if (parent_dir.length() == 0 || !os_fs_is_dir(parent_dir))
+    {
+        return "parent folder '" + parent_dir + "' does not exist"
+    }
+    let target: string = path_join(ide_solution_absolute(parent_dir), sln_name)
+    if (os_fs_exists(target))
+    {
+        return "'" + target + "' already exists"
+    }
+    return ""
+}
+
+// Creates `<parent_dir>/<sln_name>/` with `prolang.sln.json`, a `prolang.json` package, and a
+// starter `main.prl` (`kind == EXECUTABLE`) or `lib.prl` (`kind == LIBRARY`). When `std_dir`
+// is not "", the package depends on that standard library by relative path (absolute when on
+// another drive); otherwise the compiler supplies its own. Returns the normalized path of the
+// new `prolang.sln.json`, or "" when `ide_solution_create_error` reports a problem or a file
+// could not be written.
+func ide_solution_create(parent_dir: string, sln_name: string, kind: int, std_dir: string) : string
+{
+    if (ide_solution_create_error(parent_dir, sln_name, kind).length() > 0)
+    {
+        return ""
+    }
+    let dir: string = path_join(ide_solution_absolute(parent_dir), sln_name)
+    if (!os_fs_create_dir(dir))
+    {
+        return ""
+    }
+
+    let nl: string = "\r\n"
+    let entry: string = "main.prl"
+    let desc: string = "ProLang executable"
+    if (kind == IdePackageKind.LIBRARY)
+    {
+        entry = "lib.prl"
+        desc = "ProLang library"
+    }
+
+    let manifest: string = "{" + nl
+        + "  \"name\": " + json_quote(sln_name) + "," + nl
+        + "  \"version\": \"0.1.0\"," + nl
+        + "  \"description\": " + json_quote(desc) + "," + nl
+        + "  \"entry\": " + json_quote(entry)
+    if (std_dir.length() > 0)
+    {
+        let std_rel: string = ide_solution_relative_path(dir, ide_solution_absolute(std_dir))
+        let std_version: string = ""
+        let std_manifest: string = path_join(std_dir, "prolang.json")
+        if (os_fs_exists(std_manifest))
+        {
+            let m: PkgManifest = pkg_manifest_load(std_manifest)
+            if (m.errors->len() == 0 && m.version.length() > 0)
+            {
+                std_version = m.version
+            }
+        }
+        manifest = manifest + "," + nl
+            + "  \"dependencies\": {" + nl
+            + "    \"std\": { \"path\": " + json_quote(std_rel)
+        if (std_version.length() > 0)
+        {
+            manifest = manifest + ", \"version\": " + json_quote("^" + std_version)
+        }
+        manifest = manifest + " }" + nl + "  }"
+    }
+    manifest = manifest + nl + "}" + nl
+
+    let source: string = ""
+    if (kind == IdePackageKind.EXECUTABLE)
+    {
+        source = "import \"io\"" + nl
+            + nl
+            + "func main()" + nl
+            + "{" + nl
+            + "    print(\"Hello from " + sln_name + "!\")" + nl
+            + "}" + nl
+    }
+    else
+    {
+        let prefix: string = ide_solution_ident(sln_name)
+        source = "/*" + nl
+            + " * " + sln_name + " - a ProLang library package." + nl
+            + " *" + nl
+            + " * Every name in a program shares one namespace, so library functions carry the" + nl
+            + " * `" + prefix + "_` prefix." + nl
+            + " */" + nl
+            + nl
+            + "// Returns the sum of `a` and `b`." + nl
+            + "func " + prefix + "_add(a: int, b: int) : int" + nl
+            + "{" + nl
+            + "    return a + b" + nl
+            + "}" + nl
+    }
+
+    let sln_file: string = path_join(dir, ide_solution_file_name())
+    let sln_text: string = "{" + nl
+        + "  \"name\": " + json_quote(sln_name) + "," + nl
+        + "  \"projects\": [\".\"]," + nl
+        + "  \"startup\": " + json_quote(sln_name) + nl
+        + "}" + nl
+
+    if (!ide_solution_write_text(path_join(dir, "prolang.json"), manifest))
+    {
+        return ""
+    }
+    if (!ide_solution_write_text(path_join(dir, entry), source))
+    {
+        return ""
+    }
+    if (!ide_solution_write_text(sln_file, sln_text))
+    {
+        return ""
+    }
+    return path_normalize(sln_file)
+}

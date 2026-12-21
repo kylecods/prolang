@@ -1,0 +1,898 @@
+/*
+ * Headless native tests for `ide/project`, `ide/diagnostics`, `ide/solution`, and the
+ * window-free document save path of `ide/build` (`ide_doc_write`, `ide_write_text_file`).
+ *
+ * No window, no OpenGL. Deterministic output, exits non-zero on failure.
+ */
+
+import "io"
+import "fs"
+import "path"
+import "testing"
+import "collections/list"
+import "os/fs"
+import "os/process"
+import "gui/widget"
+import "gui/icons"
+import "ide/project"
+import "ide/diagnostics"
+import "ide/solution"
+import "ide/build"
+import "ide/commands"
+import "ide/welcome"
+import "gui/menu"
+import "gfx/window"
+import "os/win32"
+import "edit/editor"
+import "edit/syntax"
+import "debugger.prl"
+import "explorer.prl"
+import "listing.prl"
+
+func test_ide_write_file(file_path: string, text: string)
+{
+    let n: int = text.length()
+    let bytes: mut [uint8] = slice_alloc<uint8>(n)
+    let i: int = 0
+    while (i < n)
+    {
+        bytes[i] = text.charCode(i) as uint8
+        i = i + 1
+    }
+    writeFileBytes(file_path, bytes)
+}
+
+func test_ide_find_repo_root() : string
+{
+    let from_cwd: string = ide_find_upward_file(os_fs_current_dir(), "ide/prolang.json", 6)
+    if (from_cwd.length() > 0)
+    {
+        return path_dir_of(path_dir_of(from_cwd))
+    }
+    let from_exe: string = ide_find_upward_file(path_dir_of(os_fs_exe_path()), "ide/prolang.json", 6)
+    if (from_exe.length() > 0)
+    {
+        return path_dir_of(path_dir_of(from_exe))
+    }
+    return ""
+}
+
+func test_ide_source_main()
+{
+    t_true("main() detected", ide_source_defines_main("func main()\n{\n}\n"))
+    t_true("main(args) detected", ide_source_defines_main("import \"io\"\nfunc main(args: [string])\n{\n}\n"))
+    t_false("line comment ignored", ide_source_defines_main("// func main()\nfunc helper() {}\n"))
+    t_false("block comment ignored", ide_source_defines_main("/*\nfunc main()\n*/\nfunc helper() {}\n"))
+    t_false("string literal ignored", ide_source_defines_main("func f() : string { return \"func main()\" }\n"))
+    t_false("raw string ignored", ide_source_defines_main("func f() : string\n{\n    return \"\"\"\nfunc main()\n\"\"\"\n}\n"))
+    t_false("main_helper ignored", ide_source_defines_main("func main_helper()\n{\n}\n"))
+    t_false("method main inside imp ignored", ide_source_defines_main("imp Foo\n{\n    func main(self: Foo) {}\n}\n"))
+    t_true("method main then top-level main detected", ide_source_defines_main("imp Foo\n{\n    func main(self: Foo) {}\n}\nfunc main()\n{\n}\n"))
+}
+
+func test_ide_project_open(repo: string)
+{
+    t_true("found repo root", repo.length() > 0)
+    let exe: string = os_fs_exe_path()
+
+    // ide/ -> EXECUTABLE
+    let p_ide: IdeProject = ide_project_open(path_join(repo, "ide"), exe)
+    t_true("ide has_manifest", p_ide.has_manifest)
+    t_eq_str("ide name", p_ide.name, "ide")
+    t_eq_int("ide kind EXECUTABLE", p_ide.kind, IdePackageKind.EXECUTABLE)
+    t_eq_int("ide graph_errors 0", p_ide.graph_errors->len(), 0)
+
+    // std/ -> LIBRARY (no entry)
+    let p_std: IdeProject = ide_project_open(path_join(repo, "std"), exe)
+    t_true("std has_manifest", p_std.has_manifest)
+    t_eq_str("std name", p_std.name, "std")
+    t_eq_int("std kind LIBRARY", p_std.kind, IdePackageKind.LIBRARY)
+
+    // tests/edit/ -> EXECUTABLE
+    let p_edit: IdeProject = ide_project_open(path_join(repo, "tests/edit"), exe)
+    t_true("tests/edit has_manifest", p_edit.has_manifest)
+    t_eq_str("tests/edit name", p_edit.name, "edit-tests")
+    t_eq_int("tests/edit kind EXECUTABLE", p_edit.kind, IdePackageKind.EXECUTABLE)
+
+    // Temporary library package WITH an entry file that has NO main() -> LIBRARY
+    let scratch_base: string = path_dir_of(exe)
+    let lib_dir: string = path_join(scratch_base, "_ide_test_lib_pkg")
+    t_true("create temp lib dir", os_fs_create_dir(lib_dir))
+    test_ide_write_file(
+        path_join(lib_dir, "prolang.json"),
+        "{\n  \"name\": \"mylib\",\n  \"version\": \"0.1.0\",\n  \"entry\": \"lib.prl\"\n}\n")
+    test_ide_write_file(
+        path_join(lib_dir, "lib.prl"),
+        "// func main() in comment only\nfunc mylib_add(a: int, b: int) : int { return a + b }\n")
+    let p_lib: IdeProject = ide_project_open(lib_dir, exe)
+    t_true("temp lib has_manifest", p_lib.has_manifest)
+    t_eq_str("temp lib name", p_lib.name, "mylib")
+    t_eq_int("temp lib kind LIBRARY", p_lib.kind, IdePackageKind.LIBRARY)
+
+    // Single .prl file outside any package -> SINGLE_FILE
+    let solo_dir: string = path_join(scratch_base, "_ide_test_solo")
+    t_true("create temp solo dir", os_fs_create_dir(solo_dir))
+    let solo_file: string = path_join(solo_dir, "solo.prl")
+    test_ide_write_file(solo_file, "func main() {}\n")
+    let p_solo: IdeProject = ide_project_open(solo_file, exe)
+    t_false("solo has_manifest false", p_solo.has_manifest)
+    t_eq_int("solo kind SINGLE_FILE", p_solo.kind, IdePackageKind.SINGLE_FILE)
+    t_eq_str("solo name", p_solo.name, "solo.prl")
+
+    // Clean up temporary directories created during test
+    t_true("remove temp lib manifest", os_fs_remove_file(path_join(lib_dir, "prolang.json")))
+    t_true("remove temp lib source", os_fs_remove_file(path_join(lib_dir, "lib.prl")))
+    t_true("remove temp lib dir", os_fs_remove_dir(lib_dir))
+    t_false("temp lib dir removed", os_fs_exists(lib_dir))
+    t_true("remove temp solo file", os_fs_remove_file(solo_file))
+    t_true("remove temp solo dir", os_fs_remove_dir(solo_dir))
+    t_false("temp solo dir removed", os_fs_exists(solo_dir))
+
+    // Tree scan on ide/
+    let nodes: List<GuiTreeNode> = List<GuiTreeNode>->new()
+    let paths: List<string> = List<string>->new()
+    ide_project_scan_tree(path_join(repo, "ide"), nodes, paths)
+    t_true("ide tree non-empty", nodes->len() >= 4)
+    if (nodes->len() > 0)
+    {
+        t_eq_str("ide tree root label", nodes->get(0).label, "ide")
+        t_true("ide tree root expanded", nodes->get(0).expanded)
+        t_eq_int("ide tree root icon", nodes->get(0).icon, GuiIcon.FOLDER_OPEN)
+    }
+    let found_main: bool = false
+    let found_manifest: bool = false
+    let ni: int = 0
+    while (ni < nodes->len())
+    {
+        let n: GuiTreeNode = nodes->get(ni)
+        if (n.parent == 0 && n.label == "main.prl")
+        {
+            found_main = true
+            t_eq_int("ide tree main.prl icon", n.icon, GuiIcon.FILE_PROLANG)
+        }
+        if (n.parent == 0 && n.label == "prolang.json")
+        {
+            found_manifest = true
+            t_eq_int("ide tree prolang.json icon", n.icon, GuiIcon.FILE_MANIFEST)
+        }
+        ni = ni + 1
+    }
+    t_true("ide tree has main.prl", found_main)
+    t_true("ide tree has prolang.json", found_manifest)
+}
+
+func test_ide_diagnostics()
+{
+    // Manifest error with Windows drive path D:/...
+    let d1: List<IdeDiagnostic> = ide_parse_diagnostics(
+        "manifest error: D:/work/app/prolang.json: line 12, column 4: unknown field 'bad'\nASSERTION FAILED: manifest failed\n",
+        "fallback.prl")
+    t_eq_int("manifest diag count (skips dup ASSERTION)", d1->len(), 1)
+    t_eq_str("manifest diag file", d1->get(0).file, "D:/work/app/prolang.json")
+    t_eq_int("manifest diag line", d1->get(0).line, 12)
+    t_eq_int("manifest diag col", d1->get(0).col, 4)
+    t_eq_str("manifest diag msg", d1->get(0).message, "unknown field 'bad'")
+
+    // Parse error with Windows backslash path + parse error without file path
+    let d2: List<IdeDiagnostic> = ide_parse_diagnostics(
+        "parse error: C:\\repo\\main.prl: line 7: expected ')'\r\nparse error: line 19: unexpected token\r\n",
+        "D:/repo/default.prl")
+    t_eq_int("parse diag count", d2->len(), 2)
+    t_eq_str("parse diag 0 file", d2->get(0).file, "C:/repo/main.prl")
+    t_eq_int("parse diag 0 line", d2->get(0).line, 7)
+    t_eq_str("parse diag 0 msg", d2->get(0).message, "expected ')'")
+    t_eq_str("parse diag 1 default file", d2->get(1).file, "D:/repo/default.prl")
+    t_eq_int("parse diag 1 line", d2->get(1).line, 19)
+    t_eq_str("parse diag 1 msg", d2->get(1).message, "unexpected token")
+
+    // Codegen & validate errors
+    let d3: List<IdeDiagnostic> = ide_parse_diagnostics(
+        "codegen error: unknown symbol 'foo'\nvalidate error: bad reg\n",
+        "D:/repo/app.prl")
+    t_eq_int("codegen+validate count", d3->len(), 2)
+    t_eq_str("codegen msg", d3->get(0).message, "unknown symbol 'foo'")
+    t_eq_str("validate msg", d3->get(1).message, "bad reg")
+
+    // Standalone ASSERTION FAILED captured when no finer diagnostics exist
+    let d4: List<IdeDiagnostic> = ide_parse_diagnostics("ASSERTION FAILED: internal crash\n", "app.prl")
+    t_eq_int("assertion fallback count", d4->len(), 1)
+    t_eq_str("assertion fallback msg", d4->get(0).message, "internal crash")
+
+    // Clean build output returns 0 diagnostics
+    let d5: List<IdeDiagnostic> = ide_parse_diagnostics(
+        "wrote 78848 bytes (PE32+ x86_64 .exe) -> out.exe\ncompiled app 0.1.0: 100 instructions\n",
+        "app.prl")
+    t_eq_int("clean build 0 diags", d5->len(), 0)
+}
+
+func test_ide_remove_tree(dir: string) : bool
+{
+    if (!os_fs_is_dir(dir))
+    {
+        return !os_fs_exists(dir)
+    }
+    let entries: List<OsDirEntry> = os_fs_list_dir(dir)
+    let i: int = 0
+    while (i < entries->len())
+    {
+        let e: OsDirEntry = entries->get(i)
+        if (e.is_dir)
+        {
+            test_ide_remove_tree(e.path)
+        }
+        else
+        {
+            os_fs_remove_file(e.path)
+        }
+        i = i + 1
+    }
+    os_fs_remove_dir(dir)
+    return !os_fs_exists(dir)
+}
+
+func test_ide_solution(repo: string, compiler: string)
+{
+    let exe: string = os_fs_exe_path()
+    let base: string = path_join(path_dir_of(exe), "_ide_test_solutions")
+    test_ide_remove_tree(base)
+    t_true("create solutions base dir", os_fs_create_dir(base))
+    let std_dir: string = path_join(repo, "std")
+
+    // Relative paths between directories.
+    t_eq_str("rel sibling", ide_solution_relative_path("D:/a/b/c", "D:/a/std"), "../../std")
+    t_eq_str("rel same", ide_solution_relative_path("D:/a", "D:/A"), ".")
+    t_eq_str("rel child", ide_solution_relative_path("D:/a", "D:/a/b"), "b")
+    t_eq_str("rel other drive", ide_solution_relative_path("C:/x", "D:/a/std"), "D:/a/std")
+
+    // Executable solution: create, open, build with prolangc, run.
+    let app_sln: string = ide_solution_create(base, "hello_app", IdePackageKind.EXECUTABLE, std_dir)
+    t_eq_str("exe sln path", app_sln, path_join(base, "hello_app/prolang.sln.json"))
+    t_true("exe main.prl written", os_fs_exists(path_join(base, "hello_app/main.prl")))
+    let app: IdeSolution = ide_solution_open(path_join(base, "hello_app"), exe)
+    t_true("exe has_sln_file", app.has_sln_file)
+    t_eq_str("exe sln name", app.name, "hello_app")
+    t_eq_str("exe sln_path", app.sln_path, app_sln)
+    t_eq_int("exe errors", app.errors->len(), 0)
+    t_eq_int("exe projects", app.projects->len(), 1)
+    t_eq_int("exe active", app.active_project, 0)
+    let app_proj: IdeProject = app->active()
+    t_eq_int("exe kind EXECUTABLE", app_proj.kind, IdePackageKind.EXECUTABLE)
+    t_eq_str("exe project name", app_proj.name, "hello_app")
+    t_eq_int("exe graph errors", app_proj.graph_errors->len(), 0)
+    t_eq_str("exe entry", app_proj.entry_path, path_join(base, "hello_app/main.prl"))
+
+    t_true("compiler found", compiler.length() > 0 && os_fs_exists(compiler))
+    let out_exe: string = path_join(base, "hello_app.exe")
+    let bargs: List<string> = List<string>->new()
+    bargs->push("build")
+    bargs->push(app_proj.root_dir)
+    bargs->push("-o")
+    bargs->push(out_exe)
+    let br: OsProcessResult = os_proc_run(compiler, bargs, app_proj.root_dir)
+    t_true("exe build ran", br.ok)
+    t_eq_int("exe build exit 0", br.exit_code, 0)
+    if (br.exit_code != 0)
+    {
+        print(br.stdout)
+        print(br.stderr)
+    }
+    let rr: OsProcessResult = os_proc_run(out_exe, List<string>->new(), app_proj.root_dir)
+    t_true("exe run ok", rr.ok)
+    t_eq_int("exe run exit 0", rr.exit_code, 0)
+    t_eq_str("exe run stdout", rr.stdout, "Hello from hello_app!\n")
+    t_eq_str("exe run stderr", rr.stderr, "")
+
+    // Opening the solution file itself is the same as opening its directory.
+    let app2: IdeSolution = ide_solution_open(app_sln, exe)
+    t_true("open by sln file", app2.has_sln_file)
+    t_eq_int("open by sln file projects", app2.projects->len(), 1)
+
+    // Library solution.
+    let lib_sln: string = ide_solution_create(base, "util-lib", IdePackageKind.LIBRARY, "")
+    t_eq_str("lib sln path", lib_sln, path_join(base, "util-lib/prolang.sln.json"))
+    t_true("lib lib.prl written", os_fs_exists(path_join(base, "util-lib/lib.prl")))
+    t_false("lib has no main.prl", os_fs_exists(path_join(base, "util-lib/main.prl")))
+    let lib: IdeSolution = ide_solution_open(lib_sln, exe)
+    t_true("lib has_sln_file", lib.has_sln_file)
+    t_eq_int("lib projects", lib.projects->len(), 1)
+    t_eq_int("lib kind LIBRARY", lib->active().kind, IdePackageKind.LIBRARY)
+    t_eq_str("lib project name", lib->active().name, "util-lib")
+    let dargs: List<string> = List<string>->new()
+    dargs->push("deps")
+    dargs->push(lib->active().root_dir)
+    let dr: OsProcessResult = os_proc_run(compiler, dargs, lib->active().root_dir)
+    t_eq_int("lib deps exit 0", dr.exit_code, 0)
+
+    // Rejected requests create nothing.
+    t_eq_str("reject bad name", ide_solution_create(base, "Bad Name", IdePackageKind.EXECUTABLE, ""), "")
+    t_eq_str("reject reserved name", ide_solution_create(base, "io", IdePackageKind.EXECUTABLE, ""), "")
+    t_eq_str("reject existing dir", ide_solution_create(base, "hello_app", IdePackageKind.EXECUTABLE, ""), "")
+    t_eq_str("reject single-file kind", ide_solution_create(base, "solo", IdePackageKind.SINGLE_FILE, ""), "")
+    t_eq_str("reject missing parent", ide_solution_create(path_join(base, "missing"), "x", IdePackageKind.LIBRARY, ""), "")
+    t_eq_str("existing dir error", ide_solution_create_error(base, "hello_app", IdePackageKind.EXECUTABLE), "'" + path_join(base, "hello_app") + "' already exists")
+    t_false("bad name dir absent", os_fs_exists(path_join(base, "Bad Name")))
+
+    // Multi-project solution: one library and one executable, startup by directory.
+    let multi: string = path_join(base, "multi")
+    t_true("create multi dir", os_fs_create_dir(multi))
+    t_true("create multi/mylib", os_fs_create_dir(path_join(multi, "mylib")))
+    t_true("create multi/app", os_fs_create_dir(path_join(multi, "app")))
+    test_ide_write_file(path_join(multi, "prolang.sln.json"), "{\n  \"name\": \"my_solution\",\n  \"projects\": [\"mylib\", \"app\"],\n  \"startup\": \"app\"\n}\n")
+    test_ide_write_file(path_join(multi, "mylib/prolang.json"), "{\n  \"name\": \"mylib\",\n  \"version\": \"0.1.0\",\n  \"entry\": \"lib.prl\"\n}\n")
+    test_ide_write_file(path_join(multi, "mylib/lib.prl"), "func mylib_twice(x: int) : int\n{\n    return x * 2\n}\n")
+    test_ide_write_file(path_join(multi, "app/prolang.json"), "{\n  \"name\": \"app\",\n  \"version\": \"0.1.0\",\n  \"entry\": \"main.prl\"\n}\n")
+    test_ide_write_file(path_join(multi, "app/main.prl"), "import \"io\"\nfunc main()\n{\n    print(\"app\")\n}\n")
+    let ms: IdeSolution = ide_solution_open(multi, exe)
+    t_true("multi has_sln_file", ms.has_sln_file)
+    t_eq_str("multi name", ms.name, "my_solution")
+    t_eq_int("multi errors", ms.errors->len(), 0)
+    t_eq_int("multi projects", ms.projects->len(), 2)
+    t_eq_str("multi project 0 name", ms.projects->get(0).name, "mylib")
+    t_eq_int("multi project 0 LIBRARY", ms.projects->get(0).kind, IdePackageKind.LIBRARY)
+    t_eq_str("multi project 1 name", ms.projects->get(1).name, "app")
+    t_eq_int("multi project 1 EXECUTABLE", ms.projects->get(1).kind, IdePackageKind.EXECUTABLE)
+    t_eq_int("multi startup active", ms.active_project, 1)
+    t_true("multi set_active", ms->set_active(0))
+    t_eq_str("multi active after set", ms->active().name, "mylib")
+    t_false("multi set_active out of range", ms->set_active(2))
+
+    // Broken solution file: errors are reported and the directory still opens as a project.
+    test_ide_write_file(path_join(multi, "prolang.sln.json"), "{\n  \"name\": \"broken\",\n  \"projects\": [\"nope\"],\n  \"startup\": \"zzz\"\n}\n")
+    let bs: IdeSolution = ide_solution_open(multi, exe)
+    t_eq_int("broken errors", bs.errors->len(), 2)
+    if (bs.errors->len() == 2)
+    {
+        t_eq_str("broken error 0", bs.errors->get(0), path_join(multi, "prolang.sln.json") + ": project directory 'nope' not found")
+        t_eq_str("broken error 1", bs.errors->get(1), path_join(multi, "prolang.sln.json") + ": startup project 'zzz' is not in 'projects'")
+    }
+    t_eq_int("broken fallback projects", bs.projects->len(), 1)
+
+    // A plain package directory opens as a one-project solution.
+    let plain: IdeSolution = ide_solution_open(path_join(repo, "ide"), exe)
+    t_false("plain has_sln_file", plain.has_sln_file)
+    t_eq_str("plain name", plain.name, "ide")
+    t_eq_int("plain projects", plain.projects->len(), 1)
+    t_eq_int("plain kind", plain->active().kind, IdePackageKind.EXECUTABLE)
+
+    t_true("remove solutions base dir", test_ide_remove_tree(base))
+}
+
+func test_ide_save()
+{
+    let base: string = path_join(path_dir_of(os_fs_exe_path()), "_ide_test_save")
+    test_ide_remove_tree(base)
+    t_true("save base dir", os_fs_create_dir(base))
+    let f: string = path_join(base, "doc.prl")
+    test_ide_write_file(f, "orig\n")
+
+    let doc: IdeDoc = IdeDoc {
+        path: f,
+        name: "doc.prl",
+        editor: EditEditor->create("orig\n", false),
+        syntax: EditSyntax->new(),
+        scroll_x: 0,
+        scroll_y: 0
+    }
+    t_true("save edit applied", doc.editor->insert_text("new "))
+    t_true("save doc modified", doc.editor.hist->is_modified())
+
+    // Read-only file: the write fails, the document stays modified, the file is untouched.
+    t_true("save set read-only", os_fs_set_read_only(f, true))
+    t_false("save read-only fails", ide_doc_write(doc))
+    t_true("save read-only still modified", doc.editor.hist->is_modified())
+    t_eq_str("save read-only file intact", readFile(f), "orig\n")
+    t_false("write_text read-only fails", ide_write_text_file(f, "x"))
+
+    // Writable again: the save succeeds and clears the modified state.
+    t_true("save clear read-only", os_fs_set_read_only(f, false))
+    t_true("save writable succeeds", ide_doc_write(doc))
+    t_false("save writable not modified", doc.editor.hist->is_modified())
+    t_eq_str("save writable content", readFile(f), "new orig\n")
+
+    // No file path and a missing directory fail without ending the process.
+    let scratch: IdeDoc = IdeDoc {
+        path: "",
+        name: "sample.prl",
+        editor: EditEditor->create("x", false),
+        syntax: EditSyntax->new(),
+        scroll_x: 0,
+        scroll_y: 0
+    }
+    t_false("save no path fails", ide_doc_write(scratch))
+    t_false("write_text missing dir fails", ide_write_text_file(path_join(base, "missing/doc.prl"), "x"))
+
+    t_true("save cleanup", test_ide_remove_tree(base))
+}
+
+// The items of menu `m` as `label[shortcut]` joined by `|` (`-` for separators, `>` before a submenu).
+func ide_test_menu_text(bar: GuiMenuBar, m: GuiMenu) : string
+{
+    let s: string = ""
+    let i: int = 0
+    while (i < m.items->len())
+    {
+        let it: GuiMenuItem = m.items->get(i)
+        if (i > 0)
+        {
+            s = s + "|"
+        }
+        if (it.separator)
+        {
+            s = s + "-"
+        }
+        elif (it.submenu >= 0)
+        {
+            s = s + ">" + it.label
+        }
+        else
+        {
+            s = s + it.label
+            if (it.shortcut.length() > 0)
+            {
+                s = s + "[" + it.shortcut + "]"
+            }
+        }
+        i = i + 1
+    }
+    return s
+}
+
+func ide_test_state() : IdeCmdState
+{
+    return IdeCmdState {
+        has_folder: true,
+        has_doc: true,
+        doc_modified: false,
+        any_modified: false,
+        doc_is_prl: true,
+        listing: 0 - 1,
+        has_listing: false,
+        is_library: false,
+        running: false,
+        debugging: false,
+        debug_running: false,
+        debug_stopped: false,
+        debug_can_step: false,
+        on_disk: false,
+        can_break: false,
+        has_breakpoints: false,
+        problem_count: 0,
+        multi_project: false,
+        can_undo: false,
+        can_redo: false,
+        has_selection: false,
+        focus_is_text: true
+    }
+}
+
+func test_ide_commands()
+{
+    let table: List<IdeCmdDef> = ide_cmd_table()
+
+    // Unique ids and unique key bindings (primary and secondary) across the whole table.
+    let dup_ids: int = 0
+    let dup_keys: string = ""
+    let i: int = 0
+    while (i < table->len())
+    {
+        let a: IdeCmdDef = table->get(i)
+        let j: int = i + 1
+        while (j < table->len())
+        {
+            let b: IdeCmdDef = table->get(j)
+            if (a.id == b.id)
+            {
+                dup_ids = dup_ids + 1
+            }
+            let clash: bool = false
+            if (a.key != 0 && ((a.key == b.key && a.mods == b.mods) || (a.key == b.key2 && b.key2 != 0 && a.mods == b.mods2)))
+            {
+                clash = true
+            }
+            if (a.key2 != 0 && ((a.key2 == b.key && a.mods2 == b.mods) || (a.key2 == b.key2 && a.mods2 == b.mods2)))
+            {
+                clash = true
+            }
+            if (clash)
+            {
+                dup_keys = dup_keys + " " + a.shortcut + "=" + b.shortcut
+            }
+            j = j + 1
+        }
+        if ((a.key != 0) != (a.shortcut.length() > 0))
+        {
+            dup_keys = dup_keys + " unbound:" + a.label
+        }
+        i = i + 1
+    }
+    t_eq_int("command ids unique", dup_ids, 0)
+    t_eq_str("key bindings unique and shown", dup_keys, "")
+
+    // Menus: exact titles, items, shortcuts and order.
+    let bar: GuiMenuBar = GuiMenuBar->new()
+    ide_build_menus(bar, table)
+    t_eq_int("menu count", bar->menu_count(), 7)
+    let titles: string = ""
+    let k: int = 0
+    while (k < bar->menu_count())
+    {
+        titles = titles + bar->menu_at(k).title + ";"
+        k = k + 1
+    }
+    t_eq_str("menu titles", titles, "File;Edit;View;Go;Build;Debug;Help;")
+    t_eq_str("File menu", ide_test_menu_text(bar, bar->menu_at(0)), "New File...[Ctrl+N]|New Folder...|-|New Solution...[Ctrl+Shift+N]|Open...[Ctrl+O]|-|Save[Ctrl+S]|Save All[Ctrl+Shift+S]|-|Close Tab[Ctrl+W]|-|Exit[Alt+F4]")
+    t_eq_str("Edit menu", ide_test_menu_text(bar, bar->menu_at(1)), "Undo[Ctrl+Z]|Redo[Ctrl+Y]|-|Cut[Ctrl+X]|Copy[Ctrl+C]|Paste[Ctrl+V]|Select All[Ctrl+A]|-|Find[Ctrl+F]|Find Next[F3]|-|Format Document[Shift+Alt+F]")
+    t_eq_str("View menu", ide_test_menu_text(bar, bar->menu_at(2)), "Explorer[Ctrl+Shift+E]|Outline|Refresh Explorer|-|Output[Ctrl+Shift+U]|Problems[Ctrl+Shift+M]|References|-|IR[Ctrl+Shift+I]|Assembly[Ctrl+Shift+A]|Include Library and Runtime Code|Show Instruction Bytes|-|Toggle Sidebar[Ctrl+Alt+B]|Toggle Bottom Panel[Ctrl+J]|-|>Theme")
+    t_eq_str("Go menu", ide_test_menu_text(bar, bar->menu_at(3)), "Go to Definition[F12]|Find References[Shift+F12]|-|Show in IR|Show in Assembly|-|Next Problem[F8]|Previous Problem[Shift+F8]")
+    t_eq_str("Build menu", ide_test_menu_text(bar, bar->menu_at(4)), "Build[Ctrl+B]|-|Next Project")
+    t_eq_str("Debug menu", ide_test_menu_text(bar, bar->menu_at(5)), "Start Debugging[F5]|Run Without Debugging[Ctrl+F5]|Stop[Shift+F5]|Pause[F6]|-|Step Over[F10]|Step Into[F11]|Step Out[Shift+F11]|-|Toggle Breakpoint[F9]|Remove All Breakpoints")
+    t_eq_str("Help menu", ide_test_menu_text(bar, bar->menu_at(6)), "Keyboard Shortcuts[F1]|-|About ProLang IDE")
+    let context: int = ide_build_explorer_menu(bar, table)
+    t_eq_str("Explorer context menu", ide_test_menu_text(bar, bar.menus->get(context)), "New File...[Ctrl+N]|New Folder...|-|Reveal in File Explorer|Refresh Explorer")
+    ide_build_editor_menu(bar, table, false)
+    ide_build_editor_menu(bar, table, true)
+    t_eq_int("which are not in the bar", bar->menu_count(), 7)
+    let clashes: string = ""
+    let ci: int = 0
+    while (ci < bar.menus->len())
+    {
+        let cm: GuiMenu = bar.menus->get(ci)
+        let ca: int = 0
+        while (ca < cm.items->len())
+        {
+            let cb: int = ca + 1
+            while (cb < cm.items->len())
+            {
+                if (cm.items->get(ca).mnemonic != 0 && cm.items->get(ca).mnemonic == cm.items->get(cb).mnemonic)
+                {
+                    clashes = clashes + " " + cm.items->get(ca).label + "=" + cm.items->get(cb).label
+                }
+                cb = cb + 1
+            }
+            ca = ca + 1
+        }
+        ci = ci + 1
+    }
+    t_eq_str("mnemonics unique in each menu", clashes, "")
+    let view: GuiMenu = bar->menu_at(2)
+    let theme_sub: GuiMenu = bar.menus->get(view.items->get(view.items->len() - 1).submenu)
+    t_eq_str("Theme submenu", ide_test_menu_text(bar, theme_sub), "Catppuccin Mocha|Light|Nord|Monokai|Gruvbox|Tokyo Night")
+    t_true("theme check set", bar->set_checked(IdeCmd.THEME_2, true))
+    t_true("theme check shown", theme_sub.items->get(2).checked)
+
+    // Every menu item maps to exactly one table action.
+    let missing: string = ""
+    let mi: int = 0
+    while (mi < bar.menus->len())
+    {
+        let m: GuiMenu = bar.menus->get(mi)
+        let ii: int = 0
+        while (ii < m.items->len())
+        {
+            let it: GuiMenuItem = m.items->get(ii)
+            if (!it.separator && it.submenu < 0 && ide_cmd_find(table, it.command) == null)
+            {
+                missing = missing + " " + it.label
+            }
+            ii = ii + 1
+        }
+        mi = mi + 1
+    }
+    t_eq_str("menu items map to actions", missing, "")
+
+    // Key lookup.
+    t_eq_int("Ctrl+N", ide_cmd_for_key(table, 'N', gfx_MOD_CTRL), IdeCmd.NEW_FILE)
+    t_eq_int("Ctrl+Shift+N", ide_cmd_for_key(table, 'N', gfx_MOD_CTRL | gfx_MOD_SHIFT), IdeCmd.NEW_SOLUTION)
+    t_eq_int("Ctrl+O", ide_cmd_for_key(table, 'O', gfx_MOD_CTRL), IdeCmd.OPEN)
+    t_eq_int("Ctrl+S", ide_cmd_for_key(table, 'S', gfx_MOD_CTRL), IdeCmd.SAVE)
+    t_eq_int("Ctrl+Shift+S", ide_cmd_for_key(table, 'S', gfx_MOD_CTRL | gfx_MOD_SHIFT), IdeCmd.SAVE_ALL)
+    t_eq_int("Ctrl+Alt+B", ide_cmd_for_key(table, 'B', gfx_MOD_CTRL | gfx_MOD_ALT), IdeCmd.TOGGLE_SIDEBAR)
+    t_eq_int("Ctrl+B", ide_cmd_for_key(table, 'B', gfx_MOD_CTRL), IdeCmd.BUILD)
+    t_eq_int("F7", ide_cmd_for_key(table, win32_VK_F7, 0), IdeCmd.BUILD)
+    t_eq_int("F5", ide_cmd_for_key(table, win32_VK_F5, 0), IdeCmd.DEBUG)
+    t_eq_int("Ctrl+F5", ide_cmd_for_key(table, win32_VK_F5, gfx_MOD_CTRL), IdeCmd.RUN)
+    t_eq_int("Shift+F5", ide_cmd_for_key(table, win32_VK_F5, gfx_MOD_SHIFT), IdeCmd.STOP)
+    t_eq_int("F6", ide_cmd_for_key(table, win32_VK_F6, 0), IdeCmd.PAUSE)
+    t_eq_int("F9", ide_cmd_for_key(table, win32_VK_F9, 0), IdeCmd.TOGGLE_BREAKPOINT)
+    t_eq_int("F10", ide_cmd_for_key(table, win32_VK_F10, 0), IdeCmd.STEP_OVER)
+    t_eq_int("F11", ide_cmd_for_key(table, win32_VK_F11, 0), IdeCmd.STEP_INTO)
+    t_eq_int("Shift+F11", ide_cmd_for_key(table, win32_VK_F11, gfx_MOD_SHIFT), IdeCmd.STEP_OUT)
+    t_eq_int("Ctrl+J", ide_cmd_for_key(table, 'J', gfx_MOD_CTRL), IdeCmd.TOGGLE_PANEL)
+    t_eq_int("Esc", ide_cmd_for_key(table, win32_VK_ESCAPE, 0), IdeCmd.ESCAPE)
+    t_eq_int("unbound key", ide_cmd_for_key(table, 'Q', gfx_MOD_CTRL), 0)
+    t_eq_int("no key", ide_cmd_for_key(table, 0, 0), 0)
+
+    // Tooltips: label without mnemonic and ellipsis, plus the shortcut.
+    t_eq_str("tooltip Open", ide_cmd_tooltip(table, IdeCmd.OPEN, false), "Open (Ctrl+O)")
+    t_eq_str("tooltip New Solution", ide_cmd_tooltip(table, IdeCmd.NEW_SOLUTION, false), "New Solution (Ctrl+Shift+N)")
+    t_eq_str("tooltip New File", ide_cmd_tooltip(table, IdeCmd.NEW_FILE, false), "New File (Ctrl+N)")
+    t_eq_str("tooltip New Folder", ide_cmd_tooltip(table, IdeCmd.NEW_FOLDER, false), "New Folder")
+    t_eq_str("tooltip Refresh Explorer", ide_cmd_tooltip(table, IdeCmd.REFRESH_EXPLORER, false), "Refresh Explorer")
+    t_eq_str("tooltip Reveal", ide_cmd_tooltip(table, IdeCmd.REVEAL, false), "Reveal in File Explorer")
+    t_eq_str("tooltip Save All", ide_cmd_tooltip(table, IdeCmd.SAVE_ALL, true), "Save All (Ctrl+Shift+S)")
+    t_eq_str("tooltip Next Project", ide_cmd_tooltip(table, IdeCmd.NEXT_PROJECT, false), "Next Project")
+    t_eq_str("tooltip unknown", ide_cmd_tooltip(table, 999, false), "")
+    t_eq_str("tooltip Start Debugging", ide_cmd_tooltip(table, IdeCmd.DEBUG, false), "Start Debugging (F5)")
+    t_eq_str("tooltip Continue", ide_cmd_tooltip(table, IdeCmd.DEBUG, true), "Continue (F5)")
+    t_eq_str("tooltip Run", ide_cmd_tooltip(table, IdeCmd.RUN, false), "Run Without Debugging (Ctrl+F5)")
+
+    // Enable rules.
+    let st: IdeCmdState = ide_test_state()
+    t_true("Run enabled for an idle executable", ide_cmd_enabled(IdeCmd.RUN, st))
+    t_false("Stop disabled while idle", ide_cmd_enabled(IdeCmd.STOP, st))
+    t_true("Build enabled while idle", ide_cmd_enabled(IdeCmd.BUILD, st))
+    t_false("Save disabled when unmodified", ide_cmd_enabled(IdeCmd.SAVE, st))
+    t_false("Save All disabled when nothing modified", ide_cmd_enabled(IdeCmd.SAVE_ALL, st))
+    t_false("Next Problem disabled with no problems", ide_cmd_enabled(IdeCmd.NEXT_PROBLEM, st))
+    t_false("Next Project disabled for one project", ide_cmd_enabled(IdeCmd.NEXT_PROJECT, st))
+    t_true("Exit always enabled", ide_cmd_enabled(IdeCmd.EXIT, st))
+    t_true("About always enabled", ide_cmd_enabled(IdeCmd.ABOUT, st))
+    st.is_library = true
+    t_false("Run disabled for a library", ide_cmd_enabled(IdeCmd.RUN, st))
+    t_true("Build enabled for a library", ide_cmd_enabled(IdeCmd.BUILD, st))
+    st.is_library = false
+    st.running = true
+    t_false("Run disabled while running", ide_cmd_enabled(IdeCmd.RUN, st))
+    t_true("Stop enabled while running", ide_cmd_enabled(IdeCmd.STOP, st))
+    t_false("Build disabled while running", ide_cmd_enabled(IdeCmd.BUILD, st))
+    st.running = false
+    st.doc_modified = true
+    st.any_modified = true
+    t_true("Save enabled when modified", ide_cmd_enabled(IdeCmd.SAVE, st))
+    t_true("Save All enabled when modified", ide_cmd_enabled(IdeCmd.SAVE_ALL, st))
+    st.debugging = true
+    t_true("New File enabled while debugging", ide_cmd_enabled(IdeCmd.NEW_FILE, st))
+    t_true("New Folder enabled while debugging", ide_cmd_enabled(IdeCmd.NEW_FOLDER, st))
+    st.debugging = false
+    st.has_folder = false
+    t_false("New File disabled without a folder", ide_cmd_enabled(IdeCmd.NEW_FILE, st))
+    t_false("New Folder disabled without a folder", ide_cmd_enabled(IdeCmd.NEW_FOLDER, st))
+    t_false("Reveal disabled without a folder", ide_cmd_enabled(IdeCmd.REVEAL, st))
+    t_true("Refresh always enabled", ide_cmd_enabled(IdeCmd.REFRESH_EXPLORER, st))
+    st.has_folder = true
+    st.has_doc = false
+    t_false("Save disabled without a document", ide_cmd_enabled(IdeCmd.SAVE, st))
+    t_false("Go to Definition disabled without a document", ide_cmd_enabled(IdeCmd.GOTO_DEF, st))
+    t_false("Close Tab disabled without a document", ide_cmd_enabled(IdeCmd.CLOSE_TAB, st))
+    st.has_doc = true
+    st.doc_is_prl = false
+    t_false("Format disabled for non-ProLang files", ide_cmd_enabled(IdeCmd.FORMAT, st))
+    st.problem_count = 2
+    t_true("Next Problem enabled with problems", ide_cmd_enabled(IdeCmd.NEXT_PROBLEM, st))
+
+    // Applying the state to the menus reports changes only once.
+    let st2: IdeCmdState = ide_test_state()
+    t_true("apply state changes items", ide_menus_apply_state(bar, table, st2))
+    t_false("Save item disabled", bar->find_item(IdeCmd.SAVE).enabled)
+    t_false("Stop item disabled", bar->find_item(IdeCmd.STOP).enabled)
+    t_true("Run item enabled", bar->find_item(IdeCmd.RUN).enabled)
+    t_false("same state changes nothing", ide_menus_apply_state(bar, table, st2))
+    st2.running = true
+    t_true("running changes items", ide_menus_apply_state(bar, table, st2))
+    t_true("Stop item enabled while running", bar->find_item(IdeCmd.STOP).enabled)
+    t_false("Run item disabled while running", bar->find_item(IdeCmd.RUN).enabled)
+    st2.running = false
+    st2.debugging = true
+    t_true("debugging changes items", ide_menus_apply_state(bar, table, st2))
+    t_eq_str("F5 continues", bar->find_item(IdeCmd.DEBUG).label, "Continue")
+    t_false("same debugging state changes nothing", ide_menus_apply_state(bar, table, st2))
+    st2.debugging = false
+    t_true("ending the session changes items", ide_menus_apply_state(bar, table, st2))
+    t_eq_str("F5 starts again", bar->find_item(IdeCmd.DEBUG).label, "Start Debugging")
+
+    // Keyboard Shortcuts view lists every bound command.
+    let help: string = ide_shortcuts_text(table)
+    let head: string = "ProLang IDE keyboard shortcuts\n\nCtrl+N            New File...\nCtrl+Shift+N      New Solution...\nCtrl+O            Open...\nCtrl+S            Save\nCtrl+Shift+S      Save All\n"
+    t_eq_str("shortcuts first rows", help.substring(0, head.length()), head)
+    let keys: string = "Ctrl+B, F7        Build\nF5                Start Debugging / Continue\nCtrl+F5           Run Without Debugging\nShift+F5          Stop\nF6                Pause\nF10               Step Over\nF11               Step Into\nShift+F11         Step Out\nF9                Toggle Breakpoint\n"
+    t_true("shortcuts list the build and debug keys", help.indexOf(keys) > 0)
+    let last: string = "\n\nAlt               Focus the menu bar (Alt+letter opens a menu)\nCtrl+Click        Go to Definition, from IR and Assembly to the source\nGutter click      Toggle Breakpoint\nRight click       Context menu (also Shift+F10)\n\nWhile a program is stopped, F10 and F11 step by source line in a file, by machine\ninstruction in the Assembly tab and by IR instruction in the IR tab.\n"
+    t_eq_str("shortcuts last rows", help.substring(help.length() - last.length(), help.length()), last)
+}
+
+func test_ide_status()
+{
+    // Failed builds show the error icon and a correctly pluralised count.
+    let failed1: IdeStatus = ide_build_status(1, 1, false, "app")
+    t_eq_int("failed build kind", failed1.kind, IdeStatusKind.ERROR)
+    t_eq_int("failed build icon", ide_status_icon(failed1.kind), GuiIcon.DIAG_ERR)
+    t_eq_str("failed build text 1", failed1.text, "Build failed (1 problem)")
+    t_eq_str("failed build text 2", ide_build_status(2, 1, false, "app").text, "Build failed (2 problems)")
+    let failed_exit: IdeStatus = ide_build_status(0, 3, false, "app")
+    t_eq_int("failed build exit icon", ide_status_icon(failed_exit.kind), GuiIcon.DIAG_ERR)
+    t_eq_str("failed build exit text", failed_exit.text, "Build failed (exit 3)")
+
+    // Successful builds keep the green check.
+    let ok: IdeStatus = ide_build_status(0, 0, false, "app")
+    t_eq_int("successful build icon", ide_status_icon(ok.kind), GuiIcon.SUCCESS)
+    t_eq_str("successful build text", ok.text, "Build succeeded")
+    let lib: IdeStatus = ide_build_status(0, 0, true, "mylib")
+    t_eq_int("library verified icon", ide_status_icon(lib.kind), GuiIcon.SUCCESS)
+    t_eq_str("library verified text", lib.text, "Library 'mylib' verified")
+
+    // Failed save.
+    let save: IdeStatus = ide_save_failed_status("C:/p/main.prl")
+    t_eq_int("failed save icon", ide_status_icon(save.kind), GuiIcon.DIAG_ERR)
+    t_eq_str("failed save text", save.text, "Save failed: C:/p/main.prl")
+
+    // Theme change is a neutral note.
+    let theme: IdeStatus = ide_theme_status("Nord")
+    t_eq_int("theme change icon", ide_status_icon(theme.kind), GuiIcon.DIAG_INFO)
+    t_eq_str("theme change text", theme.text, "Theme: Nord")
+
+    // Running: the start message and the idle state while a program runs.
+    let run: IdeStatus = ide_running_status("app.exe")
+    t_eq_int("running icon", ide_status_icon(run.kind), GuiIcon.RUNNING)
+    t_eq_str("running text", run.text, "Running app.exe (Shift+F5 stops it)")
+    let idle_run: IdeStatus = ide_status_resolve(IdeStatusKind.OK, "", true, 0, "app")
+    t_eq_int("idle while running icon", ide_status_icon(idle_run.kind), GuiIcon.RUNNING)
+    t_eq_str("idle while running text", idle_run.text, "Running app")
+    let note_run: IdeStatus = ide_status_resolve(IdeStatusKind.INFO, "Theme: Nord", true, 0, "app")
+    t_eq_int("note while running keeps its kind", note_run.kind, IdeStatusKind.INFO)
+    t_eq_str("note while running keeps its text", note_run.text, "Theme: Nord")
+
+    // Ready is a success only when no errors are listed.
+    let ready: IdeStatus = ide_status_resolve(IdeStatusKind.OK, "", false, 0, "app")
+    t_eq_int("ready clean icon", ide_status_icon(ready.kind), GuiIcon.SUCCESS)
+    t_eq_str("ready clean text", ready.text, "Ready")
+    let ready_err: IdeStatus = ide_status_resolve(IdeStatusKind.OK, "", false, 2, "app")
+    t_eq_int("ready with errors icon", ide_status_icon(ready_err.kind), GuiIcon.DIAG_INFO)
+    t_eq_str("ready with errors text", ready_err.text, "Ready")
+
+    // Run exit, warning icon, severity mapping and plurals.
+    t_eq_int("run finished 0 icon", ide_status_icon(ide_run_finished_status(0).kind), GuiIcon.SUCCESS)
+    t_eq_int("run finished 1 icon", ide_status_icon(ide_run_finished_status(1).kind), GuiIcon.DIAG_WARN)
+    t_eq_str("run finished text", ide_run_finished_status(1).text, "Run finished (exit 1)")
+    t_eq_int("severity error", ide_status_kind_for_severity("error"), IdeStatusKind.ERROR)
+    t_eq_int("severity warning", ide_status_kind_for_severity("warning"), IdeStatusKind.WARN)
+    t_eq_int("severity other", ide_status_kind_for_severity("note"), IdeStatusKind.INFO)
+    t_eq_str("plural 0", ide_plural(0, "reference"), "0 references")
+    t_eq_str("plural 1", ide_plural(1, "project"), "1 project")
+    t_eq_str("plural 3", ide_plural(3, "project"), "3 projects")
+}
+
+func test_ide_welcome()
+{
+    // Logo 88, title 32, text 19, action rows 36, shortcut rows every 27, gap 16, 5 shortcuts:
+    // 430 px of content.
+    let tall: IdeWelcomeLayout = ide_welcome_layout(100, 600, 88, 32, 19, 36, 27, 16, 5)
+    t_eq_int("tall logo centred", tall.logo_y, 185)
+    t_eq_int("tall title", tall.title_y, 289)
+    t_eq_int("tall subtitle", tall.sub_y, 325)
+    t_eq_int("tall actions y", tall.act_y, 376)
+    t_eq_int("tall action rows", tall.act_rows, 2)
+    t_eq_int("tall shortcuts y", tall.keys_y, 480)
+    t_eq_int("tall shortcut rows", tall.key_rows, 5)
+
+    // Too short for everything: content starts at top + gap and only whole shortcut rows are kept.
+    let short: IdeWelcomeLayout = ide_welcome_layout(100, 340, 88, 32, 19, 36, 27, 16, 5)
+    t_eq_int("short logo at top + gap", short.logo_y, 116)
+    t_eq_int("short action rows", short.act_rows, 2)
+    t_eq_int("short shortcuts y", short.keys_y, 411)
+    t_eq_int("short shortcut rows", short.key_rows, 1)
+    t_true("short last shortcut row complete", short.keys_y + (short.key_rows - 1) * 27 + 19 <= 440)
+
+    // Shorter still: the second action row does not fit, so it is neither drawn nor clickable.
+    let one: IdeWelcomeLayout = ide_welcome_layout(100, 260, 88, 32, 19, 36, 27, 16, 5)
+    t_eq_int("one action row", one.act_rows, 1)
+    t_eq_int("one no shortcuts", one.key_rows, 0)
+    t_eq_int("hit drawn row", ide_welcome_hit(500, one.act_y, 300, 36, one.act_rows, 600, one.act_y + 3), 0)
+    t_eq_int("no hit on undrawn row", ide_welcome_hit(500, one.act_y, 300, 36, one.act_rows, 600, one.act_y + 40), 0 - 1)
+    t_eq_int("hit second row when drawn", ide_welcome_hit(500, tall.act_y, 300, 36, tall.act_rows, 600, tall.act_y + 40), 1)
+    t_eq_int("no hit left of rows", ide_welcome_hit(500, tall.act_y, 300, 36, tall.act_rows, 499, tall.act_y + 3), 0 - 1)
+    t_eq_int("no hit above rows", ide_welcome_hit(500, tall.act_y, 300, 36, tall.act_rows, 600, tall.act_y - 1), 0 - 1)
+
+    // No room for the action rows at all.
+    let tiny: IdeWelcomeLayout = ide_welcome_layout(100, 200, 88, 32, 19, 36, 27, 16, 5)
+    t_eq_int("tiny subtitle still fits", tiny.sub_y, 256)
+    t_eq_int("tiny no action rows", tiny.act_rows, 0)
+    t_eq_int("tiny no hit", ide_welcome_hit(500, tiny.act_y, 300, 36, tiny.act_rows, 600, tiny.act_y + 3), 0 - 1)
+    let none: IdeWelcomeLayout = ide_welcome_layout(100, 60, 88, 32, 19, 36, 27, 16, 5)
+    t_eq_int("no logo when it cannot fit", none.logo_y, 0 - 1)
+    t_eq_int("no title when the logo is dropped", none.title_y, 0 - 1)
+}
+
+func main(args: [string])
+{
+    let repo: string = ""
+    if (args.len > 0 && args[0].length() > 0)
+    {
+        repo = path_normalize(args[0])
+    }
+    else
+    {
+        repo = test_ide_find_repo_root()
+    }
+    let compiler: string = ""
+    if (args.len > 1 && args[1].length() > 0)
+    {
+        compiler = path_normalize(args[1])
+    }
+    else
+    {
+        compiler = ide_find_compiler(repo, os_fs_exe_path())
+    }
+
+    t_reset()
+
+    t_begin_module()
+    test_ide_source_main()
+    t_end_module("ide/main-detect")
+
+    t_begin_module()
+    test_ide_project_open(repo)
+    t_end_module("ide/project")
+
+    t_begin_module()
+    test_ide_diagnostics()
+    t_end_module("ide/diagnostics")
+
+    t_begin_module()
+    test_ide_solution(repo, compiler)
+    t_end_module("ide/solution")
+
+    t_begin_module()
+    test_ide_save()
+    t_end_module("ide/save")
+
+    t_begin_module()
+    test_ide_commands()
+    t_end_module("ide/commands")
+
+    t_begin_module()
+    test_ide_explorer(repo)
+    t_end_module("ide/explorer")
+
+    t_begin_module()
+    test_ide_status()
+    t_end_module("ide/status")
+
+    t_begin_module()
+    test_ide_welcome()
+    t_end_module("ide/welcome")
+
+    t_begin_module()
+    test_ide_line_map()
+    t_end_module("ide/line-map")
+
+    t_begin_module()
+    test_ide_breakpoint_store()
+    test_ide_breakpoint_session(repo, compiler)
+    t_end_module("ide/breakpoints")
+
+    t_begin_module()
+    test_ide_debug_commands()
+    t_end_module("ide/debug-commands")
+
+    t_begin_module()
+    test_ide_debug_status()
+    t_end_module("ide/debug-status")
+
+    t_begin_module()
+    test_ide_call_stack()
+    t_end_module("ide/call-stack")
+
+    t_begin_module()
+    test_ide_locals()
+    t_end_module("ide/locals")
+
+    t_begin_module()
+    test_ide_debug_hover()
+    t_end_module("ide/debug-hover")
+
+    t_begin_module()
+    test_ide_listing_model(repo, compiler)
+    test_ide_listing_texts()
+    t_end_module("ide/listing")
+
+    t_begin_module()
+    test_ide_listing_commands()
+    t_end_module("ide/listing-commands")
+
+    t_begin_module()
+    test_ide_registers()
+    test_ide_ir_values()
+    t_end_module("ide/registers")
+
+    t_report()
+}

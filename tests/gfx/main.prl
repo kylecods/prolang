@@ -1,0 +1,1070 @@
+/*
+ * Native tests for std/gfx (f32, unicode/wstr, window, canvas, text, events).
+ *
+ * Uses `std/testing` for deterministic pass/fail reporting and non-zero exit on failure.
+ * Output contains no machine-specific text.
+ */
+
+import "io"
+import "testing"
+import "collections/list"
+import "text/utf8"
+import "os/win32"
+import "gfx/gl11"
+import "gfx/f32"
+import "gfx/window"
+import "gfx/font"
+import "gfx/canvas"
+import "gfx/vector"
+import "gui/lucide"
+
+func gfx_test_eq_u32(name: string, actual: uint32, expected: uint32)
+{
+    if (actual == expected)
+    {
+        t_pass()
+        return
+    }
+    t_fail(name, "expected " + string(expected) + " but got " + string(actual))
+}
+
+func gfx_test_eq_rgb(name: string, actual: uint32, expected: uint32)
+{
+    let a_rgb: uint32 = actual & 0x00FFFFFF
+    let e_rgb: uint32 = expected & 0x00FFFFFF
+    if (a_rgb == e_rgb)
+    {
+        t_pass()
+        return
+    }
+    t_fail(name, "expected rgb " + string(e_rgb) + " but got " + string(a_rgb))
+}
+
+func gfx_test_near_channel(name: string, actual: int, expected: int)
+{
+    let diff: int = actual - expected
+    if (diff < 0)
+    {
+        diff = 0 - diff
+    }
+    if (diff <= 1)
+    {
+        t_pass()
+        return
+    }
+    t_fail(name, "expected " + string(expected) + " +-1 but got " + string(actual))
+}
+
+func gfx_pack_lparam(x: int, y: int) : uint64
+{
+    let lx: uint64 = (x as uint32) & 0xFFFF
+    let ly: uint64 = (y as uint32) & 0xFFFF
+    return lx | (ly << 16)
+}
+
+func gfx_pack_wheel_wparam(delta: int) : uint64
+{
+    let ld: uint64 = (delta as uint32) & 0xFFFF
+    return ld << 16
+}
+
+/*
+ * Expected IEEE-754 binary32 bit patterns below were computed with Python:
+ *   struct.unpack('<I', struct.pack('<f', float(Fraction(num, den))))[0]
+ */
+func test_f32()
+{
+    gfx_test_eq_u32("f32 0", f32_from_int(0), 0x00000000)
+    gfx_test_eq_u32("f32 1", f32_from_int(1), 0x3F800000)
+    gfx_test_eq_u32("f32 -1", f32_from_int(0 - 1), 0xBF800000)
+    gfx_test_eq_u32("f32 2", f32_from_int(2), 0x40000000)
+    gfx_test_eq_u32("f32 1/2", f32_from_ratio(1, 2), 0x3F000000)
+    gfx_test_eq_u32("f32 1/3", f32_from_ratio(1, 3), 0x3EAAAAAB)
+    gfx_test_eq_u32("f32 2/3", f32_from_ratio(2, 3), 0x3F2AAAAB)
+    gfx_test_eq_u32("f32 -2/700", f32_from_ratio(0 - 2, 700), 0xBB3B3EE7)
+    gfx_test_eq_u32("f32 2/1100", f32_from_ratio(2, 1100), 0x3AEE500F)
+    gfx_test_eq_u32("f32 1/10", f32_from_ratio(1, 10), 0x3DCCCCCD)
+    gfx_test_eq_u32("f32 16777217/1 tie-to-even", f32_from_ratio(16777217, 1), 0x4B800000)
+    gfx_test_eq_u32("f32 16777219/1 tie-to-even", f32_from_ratio(16777219, 1), 0x4B800002)
+    gfx_test_eq_u32("f32 2147483647/1", f32_from_ratio(2147483647, 1), 0x4F000000)
+    let i32_min: int = 0 - 2147483647 - 1
+    gfx_test_eq_u32("f32 -2147483648/1", f32_from_ratio(i32_min, 1), 0xCF000000)
+    gfx_test_eq_u32("f32 1/2147483647", f32_from_ratio(1, 2147483647), 0x30000000)
+    gfx_test_eq_u32("f32 16777217/2 exact tie down", f32_from_ratio(16777217, 2), 0x4B000000)
+    gfx_test_eq_u32("f32 16777219/2 exact tie up", f32_from_ratio(16777219, 2), 0x4B000002)
+
+    // Native f32 / f64 arithmetic and bit-cast helpers
+    let fa: f32 = 1.5f
+    let fb: f32 = 2.25f
+    let fsum: f32 = fa + fb
+    gfx_test_eq_u32("f32 native add 1.5+2.25", f32_to_bits(fsum), 0x40700000)
+    let fmul: f32 = f32_from_bits(0x3FC00000) * 4.0f
+    gfx_test_eq_u32("f32 from_bits*4", f32_to_bits(fmul), 0x40C00000)
+    let d1: f64 = 3.5
+    let d2: f64 = d1 * 2.0 - 0.75
+    let d_expected: uint64 = (0x40190000 as uint64) << 32
+    t_true("f64 arithmetic 3.5*2-0.75==6.25", f64_to_bits(d2) == d_expected)
+    let d_rt: f64 = f64_from_bits(d_expected)
+    t_true("f64 roundtrip equality", d_rt == 6.25)
+    t_eq_str("f32 string format", string(fsum), "3.75")
+    t_eq_str("f64 string format", string(d2), "6.25")
+}
+
+func test_unicode_wstr()
+{
+    // ASCII
+    let w1: mut [uint16] = win32_to_wstr("Hi")
+    t_eq_int("wstr ascii len", w1.len, 3)
+    t_eq_int("wstr ascii [0]", w1[0] as int, 0x0048)
+    t_eq_int("wstr ascii [1]", w1[1] as int, 0x0069)
+    t_eq_int("wstr ascii nul", w1[2] as int, 0)
+    t_eq_str("wstr ascii roundtrip", win32_from_wstr(&mut w1[0]), "Hi")
+
+    // 2-byte UTF-8: U+00E9 (LATIN SMALL LETTER E WITH ACUTE)
+    let s2: string = utf8_encode(0x00E9)
+    let w2: mut [uint16] = win32_to_wstr(s2)
+    t_eq_int("wstr 2-byte len", w2.len, 2)
+    t_eq_int("wstr 2-byte [0]", w2[0] as int, 0x00E9)
+    t_eq_int("wstr 2-byte nul", w2[1] as int, 0)
+    t_eq_str("wstr 2-byte roundtrip", win32_from_wstr(&mut w2[0]), s2)
+
+    // 3-byte UTF-8: U+2588 (FULL BLOCK)
+    let s3: string = utf8_encode(0x2588)
+    let w3: mut [uint16] = win32_to_wstr(s3)
+    t_eq_int("wstr 3-byte len", w3.len, 2)
+    t_eq_int("wstr 3-byte [0]", w3[0] as int, 0x2588)
+    t_eq_int("wstr 3-byte nul", w3[1] as int, 0)
+    t_eq_str("wstr 3-byte roundtrip", win32_from_wstr(&mut w3[0]), s3)
+
+    // 4-byte UTF-8: U+1F600 (GRINNING FACE -> D83D DE00)
+    let s4: string = utf8_encode(0x1F600)
+    let w4: mut [uint16] = win32_to_wstr(s4)
+    t_eq_int("wstr 4-byte len", w4.len, 3)
+    t_eq_int("wstr 4-byte high surrogate", w4[0] as int, 0xD83D)
+    t_eq_int("wstr 4-byte low surrogate", w4[1] as int, 0xDE00)
+    t_eq_int("wstr 4-byte nul", w4[2] as int, 0)
+    t_eq_str("wstr 4-byte roundtrip", win32_from_wstr(&mut w4[0]), s4)
+
+    // Combined 1+2+3+4 byte string
+    let combo: string = "A" + s2 + s3 + s4 + "Z"
+    let wc: mut [uint16] = win32_to_wstr(combo)
+    t_eq_str("wstr combo roundtrip", win32_from_wstr(&mut wc[0]), combo)
+}
+
+func test_window_canvas_and_text()
+{
+    let win: GfxWindow = GfxWindow->create("ProLang Gfx Test", 320, 200, false)
+    t_true("window is_open", win->is_open())
+    t_eq_str("window error empty", win->error(), "")
+    t_eq_int("window client_width", win->client_width(), 320)
+    t_eq_int("window client_height", win->client_height(), 200)
+    t_true("window dpi >= 96", win->dpi() >= 96)
+    t_eq_int("gfx_scale 96", gfx_scale(100, 96), 100)
+    t_eq_int("gfx_scale 144", gfx_scale(100, 144), 150)
+    t_eq_int("gfx_scale round nearest", gfx_scale(1, 144), 2)
+    t_true("context is current", gl11_wgl_get_current_context() != 0)
+    t_true("make_current", win->make_current())
+    t_true("window is_accelerated", win->is_accelerated())
+    t_true("renderer non-empty", win->renderer().length() > 0)
+
+    // A7: Window outer rect sits entirely inside the monitor work area
+    let outer_rect: mut [uint8] = slice_alloc<uint8>(16)
+    let work_rect: mut [uint8] = slice_alloc<uint8>(16)
+    win32_get_window_rect(win->hwnd(), &mut outer_rect[0])
+    win32_system_parameters_info(win32_SPI_GETWORKAREA, 0, &mut work_rect[0], 0)
+    t_true("window left >= work left", win32_read_i32(outer_rect, 0) >= win32_read_i32(work_rect, 0))
+    t_true("window top >= work top", win32_read_i32(outer_rect, 4) >= win32_read_i32(work_rect, 4))
+    t_true("window right <= work right", win32_read_i32(outer_rect, 8) <= win32_read_i32(work_rect, 8))
+    t_true("window bottom <= work bottom", win32_read_i32(outer_rect, 12) <= win32_read_i32(work_rect, 12))
+
+    // set_title with non-ASCII text read back with GetWindowTextW
+    let uni_title: string = "ProLang " + utf8_encode(0x00E9) + " " + utf8_encode(0x2588) + " " + utf8_encode(0x1F600)
+    win->set_title(uni_title)
+    let tlen: int = win32_get_window_text_length(win->hwnd())
+    let tbuf: mut [uint16] = slice_alloc<uint16>(tlen + 2)
+    win32_get_window_text(win->hwnd(), &mut tbuf[0], tlen + 2)
+    t_eq_str("set_title unicode roundtrip", win32_from_wstr(&mut tbuf[0]), uni_title)
+
+    t_end_module("gfx/window")
+    t_begin_module()
+
+    let canvas: GfxCanvas = GfxCanvas->new()
+    canvas->begin(320, 200)
+
+    // Out-of-viewport read_pixel guard
+    gfx_test_eq_u32("read_pixel x < 0", canvas->read_pixel(0 - 1, 0), 0)
+    gfx_test_eq_u32("read_pixel y < 0", canvas->read_pixel(0, 0 - 1), 0)
+    gfx_test_eq_u32("read_pixel x >= w", canvas->read_pixel(320, 0), 0)
+    gfx_test_eq_u32("read_pixel y >= h", canvas->read_pixel(0, 200), 0)
+
+    // Clear check
+    let bg: uint32 = 0xFF102030
+    canvas->clear(bg)
+    gfx_test_eq_rgb("clear top-left", canvas->read_pixel(0, 0), bg)
+    gfx_test_eq_rgb("clear center", canvas->read_pixel(160, 100), bg)
+    gfx_test_eq_rgb("clear bottom-right", canvas->read_pixel(319, 199), bg)
+
+    // Opaque fill_rect pixel accuracy: inside, 4 inner corners, 1px outside each edge
+    let red: uint32 = 0xFFE04020
+    canvas->fill_rect(20, 30, 50, 40, red)
+    gfx_test_eq_rgb("fill inside", canvas->read_pixel(45, 50), red)
+    gfx_test_eq_rgb("fill corner TL", canvas->read_pixel(20, 30), red)
+    gfx_test_eq_rgb("fill corner TR", canvas->read_pixel(69, 30), red)
+    gfx_test_eq_rgb("fill corner BL", canvas->read_pixel(20, 69), red)
+    gfx_test_eq_rgb("fill corner BR", canvas->read_pixel(69, 69), red)
+    gfx_test_eq_rgb("fill outside left", canvas->read_pixel(19, 30), bg)
+    gfx_test_eq_rgb("fill outside right", canvas->read_pixel(70, 30), bg)
+    gfx_test_eq_rgb("fill outside top", canvas->read_pixel(20, 29), bg)
+    gfx_test_eq_rgb("fill outside bottom", canvas->read_pixel(20, 70), bg)
+
+    // stroke_rect thickness check
+    let green: uint32 = 0xFF20C040
+    canvas->stroke_rect(100, 20, 40, 30, 3, green)
+    gfx_test_eq_rgb("stroke top outer", canvas->read_pixel(120, 20), green)
+    gfx_test_eq_rgb("stroke top inner edge", canvas->read_pixel(120, 22), green)
+    gfx_test_eq_rgb("stroke hollow interior", canvas->read_pixel(120, 23), bg)
+    gfx_test_eq_rgb("stroke bottom inner edge", canvas->read_pixel(120, 47), green)
+    gfx_test_eq_rgb("stroke bottom outer", canvas->read_pixel(120, 49), green)
+    gfx_test_eq_rgb("stroke left outer", canvas->read_pixel(100, 35), green)
+    gfx_test_eq_rgb("stroke left inner edge", canvas->read_pixel(102, 35), green)
+    gfx_test_eq_rgb("stroke left hollow", canvas->read_pixel(103, 35), bg)
+    gfx_test_eq_rgb("stroke right inner edge", canvas->read_pixel(137, 35), green)
+    gfx_test_eq_rgb("stroke right outer", canvas->read_pixel(139, 35), green)
+
+    // Overlapping rects in submission order
+    let c1: uint32 = 0xFF112233
+    let c2: uint32 = 0xFFAA55CC
+    canvas->fill_rect(160, 20, 30, 30, c1)
+    canvas->fill_rect(170, 30, 30, 30, c2)
+    gfx_test_eq_rgb("overlap first only", canvas->read_pixel(165, 25), c1)
+    gfx_test_eq_rgb("overlap intersection wins second", canvas->read_pixel(175, 35), c2)
+    gfx_test_eq_rgb("overlap second only", canvas->read_pixel(195, 55), c2)
+
+    // 50% alpha blend over known background: bg=(20, 40, 200), src=(220, 100, 40) at alpha=128
+    canvas->fill_rect(220, 20, 30, 30, 0xFF1428C8)
+    canvas->fill_rect(220, 20, 30, 30, 0x80DC6428)
+    let blended: uint32 = canvas->read_pixel(235, 35)
+    let br: int = ((blended >> 16) & 0xFF) as int
+    let bg_ch: int = ((blended >> 8) & 0xFF) as int
+    let bb: int = (blended & 0xFF) as int
+    gfx_test_near_channel("blend R", br, 120)
+    gfx_test_near_channel("blend G", bg_ch, 70)
+    gfx_test_near_channel("blend B", bb, 120)
+
+    // Nested clips intersect and pop_clip restores
+    let yellow: uint32 = 0xFFE8D020
+    let cyan: uint32 = 0xFF20D0E8
+    canvas->clear(bg)
+    canvas->push_clip(40, 40, 100, 100)
+    canvas->push_clip(80, 70, 100, 100)
+    canvas->fill_rect(0, 0, 320, 200, yellow)
+    gfx_test_eq_rgb("clip inner TL", canvas->read_pixel(80, 70), yellow)
+    gfx_test_eq_rgb("clip inner BR", canvas->read_pixel(139, 139), yellow)
+    gfx_test_eq_rgb("clip left of inner", canvas->read_pixel(79, 70), bg)
+    gfx_test_eq_rgb("clip above inner", canvas->read_pixel(80, 69), bg)
+    gfx_test_eq_rgb("clip right of outer", canvas->read_pixel(140, 100), bg)
+    gfx_test_eq_rgb("clip below outer", canvas->read_pixel(100, 140), bg)
+
+    canvas->pop_clip()
+    canvas->fill_rect(40, 40, 20, 20, cyan)
+    gfx_test_eq_rgb("clip restored inside", canvas->read_pixel(50, 50), cyan)
+    canvas->fill_rect(20, 20, 10, 10, cyan)
+    gfx_test_eq_rgb("clip restored still clips outside", canvas->read_pixel(25, 25), bg)
+
+    canvas->pop_clip()
+    canvas->fill_rect(10, 10, 10, 10, cyan)
+    gfx_test_eq_rgb("clip popped fully", canvas->read_pixel(15, 15), cyan)
+
+    // Batch of 10,000 rectangles in one frame (100x100 grid of 2x2 rects)
+    canvas->clear(bg)
+    let gx: int = 0
+    while (gx < 100)
+    {
+        let gy: int = 0
+        while (gy < 100)
+        {
+            let cr: uint32 = (gx * 2 + 20) as uint32
+            let cg: uint32 = (gy * 2 + 20) as uint32
+            let cb: uint32 = 0x80
+            let col: uint32 = 0xFF000000 | (cr << 16) | (cg << 8) | cb
+            canvas->fill_rect(gx * 2, gy * 2, 2, 2, col)
+            gy = gy + 1
+        }
+        gx = gx + 1
+    }
+    gfx_test_eq_rgb("batch 10k rect (0,0)", canvas->read_pixel(0, 0), 0xFF141480)
+    gfx_test_eq_rgb("batch 10k rect (50,25)", canvas->read_pixel(100, 50), 0xFF784680)
+    gfx_test_eq_rgb("batch 10k rect (99,99)", canvas->read_pixel(198, 198), 0xFFDADA80)
+    gfx_test_eq_rgb("batch 10k outside grid", canvas->read_pixel(250, 100), bg)
+
+    t_end_module("gfx/canvas")
+    t_begin_module()
+
+    // B1: Font metrics (Consolas)
+    let font: GfxFont = GfxFont->create("Consolas", 18, false, false)
+    t_true("font ok", font->ok())
+    t_true("font ascent > 0", font->ascent() > 0)
+    t_true("font descent > 0", font->descent() > 0)
+    t_eq_int("font ascent + descent == line_height", font->ascent() + font->descent(), font->line_height())
+    t_true("font is_fixed_pitch", font->is_fixed_pitch())
+    t_eq_int("measure empty", font->measure(""), 0)
+    let adv_a: int = font->advance(97)
+    t_true("advance('a') > 0", adv_a > 0)
+    t_eq_int("measure abc == 3 * advance('a')", font->measure("abc"), 3 * adv_a)
+    let utf8_pair: string = utf8_encode(0x00E9) + utf8_encode(0x2588)
+    t_eq_int("measure counts scalars not bytes", font->measure(utf8_pair), font->advance(0x00E9) + font->advance(0x2588))
+    let ret_x: int = canvas->draw_text(font, 10, 10, "abc", 0xFFFFFFFF)
+    t_eq_int("draw_text returns x + measure", ret_x, 10 + font->measure("abc"))
+
+    // B2: Coverage (U+2588 FULL BLOCK, space, 'I')
+    let full_block: string = utf8_encode(0x2588)
+    let blk_adv: int = font->advance(0x2588)
+    let lh: int = font->line_height()
+    canvas->clear(bg)
+    let tx: int = 30
+    let ty: int = 30
+    let fg: uint32 = 0xFFE86020
+    canvas->draw_text(font, tx, ty, full_block, fg)
+    let inner_ok: bool = true
+    let py: int = ty + 1
+    while (py < ty + lh - 1)
+    {
+        let px: int = tx + 1
+        while (px < tx + blk_adv - 1)
+        {
+            if ((canvas->read_pixel(px, py) & 0x00FFFFFF) != (fg & 0x00FFFFFF))
+            {
+                inner_ok = false
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    t_true("full block fills interior", inner_ok)
+    gfx_test_eq_rgb("full block outside left", canvas->read_pixel(tx - 1, ty + lh / 2), bg)
+    gfx_test_eq_rgb("full block outside right", canvas->read_pixel(tx + blk_adv, ty + lh / 2), bg)
+    gfx_test_eq_rgb("full block outside top", canvas->read_pixel(tx + blk_adv / 2, ty - 1), bg)
+    gfx_test_eq_rgb("full block outside bottom", canvas->read_pixel(tx + blk_adv / 2, ty + lh), bg)
+
+    // Space draws nothing
+    canvas->clear(bg)
+    let sp_adv: int = font->advance(32)
+    canvas->draw_text(font, tx, ty, " ", fg)
+    let space_clean: bool = true
+    py = ty
+    while (py < ty + lh)
+    {
+        let px: int = tx
+        while (px < tx + sp_adv)
+        {
+            if ((canvas->read_pixel(px, py) & 0x00FFFFFF) != (bg & 0x00FFFFFF))
+            {
+                space_clean = false
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    t_true("space draws nothing", space_clean)
+
+    // "I" puts ink inside its cell and none outside
+    canvas->clear(bg)
+    let i_adv: int = font->advance(73)
+    canvas->draw_text(font, tx, ty, "I", fg)
+    let ink_inside: int = 0
+    py = ty
+    while (py < ty + lh)
+    {
+        let px: int = tx
+        while (px < tx + i_adv)
+        {
+            if ((canvas->read_pixel(px, py) & 0x00FFFFFF) != (bg & 0x00FFFFFF))
+            {
+                ink_inside = ink_inside + 1
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    t_true("'I' puts ink inside cell", ink_inside > 0)
+    let ink_outside: int = 0
+    py = ty - 1
+    while (py <= ty + lh)
+    {
+        if ((canvas->read_pixel(tx - 1, py) & 0x00FFFFFF) != (bg & 0x00FFFFFF)) { ink_outside = ink_outside + 1 }
+        if ((canvas->read_pixel(tx + i_adv, py) & 0x00FFFFFF) != (bg & 0x00FFFFFF)) { ink_outside = ink_outside + 1 }
+        py = py + 1
+    }
+    let ox: int = tx
+    while (ox < tx + i_adv)
+    {
+        if ((canvas->read_pixel(ox, ty - 1) & 0x00FFFFFF) != (bg & 0x00FFFFFF)) { ink_outside = ink_outside + 1 }
+        if ((canvas->read_pixel(ox, ty + lh) & 0x00FFFFFF) != (bg & 0x00FFFFFF)) { ink_outside = ink_outside + 1 }
+        ox = ox + 1
+    }
+    t_eq_int("'I' puts no ink outside cell", ink_outside, 0)
+
+    // B3: Tint and 50% alpha blend
+    canvas->clear(bg)
+    let tint1: uint32 = 0xFF33AA55
+    let tint2: uint32 = 0xFFCC44DD
+    canvas->draw_text(font, 20, 20, full_block, tint1)
+    canvas->draw_text(font, 60, 20, full_block, tint2)
+    gfx_test_eq_rgb("tint colour 1", canvas->read_pixel(20 + blk_adv / 2, 20 + lh / 2), tint1)
+    gfx_test_eq_rgb("tint colour 2", canvas->read_pixel(60 + blk_adv / 2, 20 + lh / 2), tint2)
+
+    canvas->fill_rect(100, 20, 40, 40, 0xFF1428C8)
+    canvas->draw_text(font, 105, 25, full_block, 0x80DC6428)
+    let tb: uint32 = canvas->read_pixel(105 + blk_adv / 2, 25 + lh / 2)
+    gfx_test_near_channel("text blend R", ((tb >> 16) & 0xFF) as int, 120)
+    gfx_test_near_channel("text blend G", ((tb >> 8) & 0xFF) as int, 70)
+    gfx_test_near_channel("text blend B", (tb & 0xFF) as int, 120)
+
+    // B4: Ordering inside one batch (no flush/read_pixel between calls)
+    canvas->clear(bg)
+    let col_rect: uint32 = 0xFF2050E0
+    let col_glyph: uint32 = 0xFFE0B020
+    // Rect then block glyph -> glyph wins
+    canvas->fill_rect(20, 80, blk_adv, lh, col_rect)
+    canvas->draw_text(font, 20, 80, full_block, col_glyph)
+    // Block glyph then rect -> rect wins
+    canvas->draw_text(font, 80, 80, full_block, col_glyph)
+    canvas->fill_rect(80, 80, blk_adv, lh, col_rect)
+    gfx_test_eq_rgb("batch order rect then glyph", canvas->read_pixel(20 + blk_adv / 2, 80 + lh / 2), col_glyph)
+    gfx_test_eq_rgb("batch order glyph then rect", canvas->read_pixel(80 + blk_adv / 2, 80 + lh / 2), col_rect)
+
+    // B5: Clipping applies to text
+    canvas->clear(bg)
+    let two_blocks: string = full_block + full_block
+    canvas->push_clip(40, 120, blk_adv, lh)
+    canvas->draw_text(font, 40, 120, two_blocks, fg)
+    gfx_test_eq_rgb("text clip inside", canvas->read_pixel(40 + blk_adv / 2, 120 + lh / 2), fg)
+    gfx_test_eq_rgb("text clip outside", canvas->read_pixel(40 + blk_adv + blk_adv / 2, 120 + lh / 2), bg)
+    canvas->pop_clip()
+
+    // B6: Cache behaviour
+    canvas->draw_text(font, 10, 150, "Hello", fg)
+    let count_after_first: int = canvas->glyph_count()
+    canvas->draw_text(font, 10, 150, "Hello", fg)
+    t_eq_int("cache stable on repeat", canvas->glyph_count(), count_after_first)
+
+    let font_big: GfxFont = GfxFont->create("Consolas", 26, false, false)
+    canvas->draw_text(font_big, 10, 150, "H", fg)
+    t_eq_int("cache separates sizes", canvas->glyph_count(), count_after_first + 1)
+
+    // B7: Atlas growth preserves existing glyph rendering and solid rects
+    canvas->clear(bg)
+    let a_adv: int = font->advance(65)
+    canvas->draw_text(font, 10, 10, "A", 0xFFFFFFFF)
+    let snap: mut [uint32] = slice_alloc<uint32>(a_adv * lh)
+    py = 0
+    while (py < lh)
+    {
+        let px: int = 0
+        while (px < a_adv)
+        {
+            snap[py * a_adv + px] = canvas->read_pixel(10 + px, 10 + py) & 0x00FFFFFF
+            px = px + 1
+        }
+        py = py + 1
+    }
+
+    let initial_h: int = canvas->atlas_height()
+    let f2: GfxFont = GfxFont->create("Consolas", 22, false, false)
+    let f3: GfxFont = GfxFont->create("Consolas", 28, false, false)
+    let f4: GfxFont = GfxFont->create("Consolas", 34, false, false)
+    let cp: int = 33
+    while (cp < 1000)
+    {
+        if (cp != 127)
+        {
+            let ch_str: string = utf8_encode(cp)
+            canvas->draw_text(font_big, 0, 0, ch_str, 0xFFFFFFFF)
+            canvas->draw_text(f2, 0, 0, ch_str, 0xFFFFFFFF)
+            canvas->draw_text(f3, 0, 0, ch_str, 0xFFFFFFFF)
+            canvas->draw_text(f4, 0, 0, ch_str, 0xFFFFFFFF)
+        }
+        cp = cp + 1
+    }
+    t_true("atlas_height grew", canvas->atlas_height() > initial_h)
+
+    // Redraw 'A' in original font and verify pixel-for-pixel identity
+    canvas->clear(bg)
+    canvas->draw_text(font, 10, 10, "A", 0xFFFFFFFF)
+    let snap_match: bool = true
+    py = 0
+    while (py < lh)
+    {
+        let px: int = 0
+        while (px < a_adv)
+        {
+            let cur_px: uint32 = canvas->read_pixel(10 + px, 10 + py) & 0x00FFFFFF
+            if (cur_px != snap[py * a_adv + px])
+            {
+                snap_match = false
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    t_true("glyph identical after atlas growth", snap_match)
+
+    // Solid rect still draws exactly after atlas growth
+    canvas->fill_rect(120, 40, 30, 30, red)
+    gfx_test_eq_rgb("solid rect exact after growth", canvas->read_pixel(135, 55), red)
+
+    // A1: Tight ink box + bearings — Times New Roman italic 'f' at large size has ink
+    // left of pen_x and at or beyond pen_x + advance, with background beyond outer ink edges.
+    let tnr_it: GfxFont = GfxFont->create("Times New Roman", 72, false, true)
+    t_true("Times New Roman italic ok", tnr_it->ok())
+    let f_adv: int = tnr_it->advance(102)
+    let f_lh: int = tnr_it->line_height()
+    canvas->clear(bg)
+    let f_pen_x: int = 120
+    let f_pen_y: int = 40
+    canvas->draw_text(tnr_it, f_pen_x, f_pen_y, "f", 0xFFFFFFFF)
+    let f_min_x: int = 320
+    let f_max_x: int = 0 - 1
+    py = f_pen_y
+    while (py < f_pen_y + f_lh && py < 200)
+    {
+        let px: int = 40
+        while (px < 260)
+        {
+            if ((canvas->read_pixel(px, py) & 0x00FFFFFF) != (bg & 0x00FFFFFF))
+            {
+                if (px < f_min_x) { f_min_x = px }
+                if (px > f_max_x) { f_max_x = px }
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    t_true("italic 'f' has ink left of pen_x", f_min_x < f_pen_x)
+    t_true("italic 'f' has ink at or beyond pen_x + advance", f_max_x >= f_pen_x + f_adv)
+    let f_left_bg: bool = true
+    let f_right_bg: bool = true
+    py = f_pen_y
+    while (py < f_pen_y + f_lh && py < 200)
+    {
+        if ((canvas->read_pixel(f_min_x - 1, py) & 0x00FFFFFF) != (bg & 0x00FFFFFF)) { f_left_bg = false }
+        if ((canvas->read_pixel(f_max_x + 1, py) & 0x00FFFFFF) != (bg & 0x00FFFFFF)) { f_right_bg = false }
+        py = py + 1
+    }
+    t_true("italic 'f' background beyond left ink edge", f_left_bg)
+    t_true("italic 'f' background beyond right ink edge", f_right_bg)
+    tnr_it->destroy()
+
+    // A2: Oversized glyph guard — font taller than capped atlas height draws nothing, still advances, no crash.
+    let reset_canvas: GfxCanvas = GfxCanvas->new()
+    reset_canvas->begin(320, 200)
+    reset_canvas->set_atlas_limit(256)
+    let huge_font: GfxFont = GfxFont->create("Consolas", 320, false, false)
+    reset_canvas->clear(bg)
+    let huge_ret: int = reset_canvas->draw_text(huge_font, 10, 10, "A", 0xFFFFFFFF)
+    t_eq_int("oversized glyph still advances", huge_ret, 10 + huge_font->advance(65))
+    reset_canvas->fill_rect(200, 100, 30, 30, green)
+    gfx_test_eq_rgb("drawing exact after oversized glyph", reset_canvas->read_pixel(215, 115), green)
+    huge_font->destroy()
+
+    // A3: Atlas reset path — capped at 256px, pre-reset queued rect survives and post-reset glyph is identical.
+    reset_canvas->clear(bg)
+    reset_canvas->draw_text(font, 10, 10, "A", 0xFFFFFFFF)
+    let pre_snap: mut [uint32] = slice_alloc<uint32>(a_adv * lh)
+    py = 0
+    while (py < lh)
+    {
+        let px: int = 0
+        while (px < a_adv)
+        {
+            pre_snap[py * a_adv + px] = reset_canvas->read_pixel(10 + px, 10 + py) & 0x00FFFFFF
+            px = px + 1
+        }
+        py = py + 1
+    }
+
+    reset_canvas->clear(bg)
+    // Queue a solid rect BEFORE triggering reset in the same frame (no flush in between).
+    reset_canvas->fill_rect(250, 120, 40, 40, yellow)
+    let peak_glyphs: int = 0
+    let did_drop: bool = false
+    cp = 33
+    while (cp < 900)
+    {
+        if (cp != 127)
+        {
+            let ch_str: string = utf8_encode(cp)
+            reset_canvas->draw_text(f3, 0, 0, ch_str, 0xFFFFFFFF)
+            reset_canvas->draw_text(f4, 0, 0, ch_str, 0xFFFFFFFF)
+            let gc: int = reset_canvas->glyph_count()
+            if (gc > peak_glyphs)
+            {
+                peak_glyphs = gc
+            }
+            elif (gc < peak_glyphs)
+            {
+                did_drop = true
+                break
+            }
+        }
+        cp = cp + 1
+    }
+    t_true("atlas reset dropped glyph_count", did_drop)
+    gfx_test_eq_rgb("pre-reset rect survived flush", reset_canvas->read_pixel(270, 140), yellow)
+
+    reset_canvas->clear(bg)
+    reset_canvas->draw_text(font, 10, 10, "A", 0xFFFFFFFF)
+    let post_match: bool = true
+    py = 0
+    while (py < lh)
+    {
+        let px: int = 0
+        while (px < a_adv)
+        {
+            let cur_px: uint32 = reset_canvas->read_pixel(10 + px, 10 + py) & 0x00FFFFFF
+            if (cur_px != pre_snap[py * a_adv + px])
+            {
+                post_match = false
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    t_true("glyph identical after atlas reset", post_match)
+    reset_canvas->end()
+
+    f4->destroy()
+    f3->destroy()
+    f2->destroy()
+    font_big->destroy()
+    font->destroy()
+    canvas->end()
+    win->close()
+}
+
+func test_events()
+{
+    let win: GfxWindow = GfxWindow->create("ProLang Event Test", 320, 200, false)
+    let hwnd: uint64 = win->hwnd()
+    let events: List<GfxEvent> = List<GfxEvent>->new()
+
+    // Move window to a known non-zero screen position so ScreenToClient is genuinely exercised.
+    win32_set_window_pos(hwnd, 0, 120, 80, 0, 0, win32_SWP_NOSIZE | win32_SWP_NOZORDER | win32_SWP_NOACTIVATE)
+
+    // Drain any initial creation/move messages
+    win->poll(events)
+    events->clear()
+
+    // Derive screen coordinates for chosen client points (90, 95) and (91, 96)
+    let pt1: mut [uint8] = slice_alloc<uint8>(8)
+    win32_write_i32(pt1, 0, 90)
+    win32_write_i32(pt1, 4, 95)
+    win32_client_to_screen(hwnd, &mut pt1[0])
+    let sx1: int = win32_read_i32(pt1, 0)
+    let sy1: int = win32_read_i32(pt1, 4)
+
+    let pt2: mut [uint8] = slice_alloc<uint8>(8)
+    win32_write_i32(pt2, 0, 91)
+    win32_write_i32(pt2, 4, 96)
+    win32_client_to_screen(hwnd, &mut pt2[0])
+    let sx2: int = win32_read_i32(pt2, 0)
+    let sy2: int = win32_read_i32(pt2, 4)
+
+    // Post synthetic input messages. Use VK_F1 (0x70) for keydown/keyup so TranslateMessage
+    // does not synthesize an extra WM_CHAR.
+    win32_post_message(hwnd, win32_WM_KEYDOWN, 0x70, 0)
+    win32_post_message(hwnd, win32_WM_KEYUP, 0x70, 0)
+    win32_post_message(hwnd, win32_WM_CHAR, 65, 0)
+    win32_post_message(hwnd, win32_WM_CHAR, 0x00E9, 0)
+    win32_post_message(hwnd, win32_WM_CHAR, 0xD83D, 0)
+    win32_post_message(hwnd, win32_WM_CHAR, 0xDE00, 0)
+    // Unpaired high surrogate followed by 'Z' -> drops surrogate, emits 'Z'
+    win32_post_message(hwnd, win32_WM_CHAR, 0xD83D, 0)
+    win32_post_message(hwnd, win32_WM_CHAR, 90, 0)
+    // Unpaired low surrogate -> dropped
+    win32_post_message(hwnd, win32_WM_CHAR, 0xDC00, 0)
+    win32_post_message(hwnd, win32_WM_MOUSEMOVE, 0, gfx_pack_lparam(0 - 12, 34))
+    win32_post_message(hwnd, win32_WM_LBUTTONDOWN, 0, gfx_pack_lparam(50, 60))
+    win32_post_message(hwnd, win32_WM_LBUTTONUP, 0, gfx_pack_lparam(52, 62))
+    win32_post_message(hwnd, win32_WM_RBUTTONDOWN, 0, gfx_pack_lparam(70, 80))
+    win32_post_message(hwnd, win32_WM_MOUSEWHEEL, gfx_pack_wheel_wparam(120), gfx_pack_lparam(sx1, sy1))
+    win32_post_message(hwnd, win32_WM_MOUSEWHEEL, gfx_pack_wheel_wparam(0 - 240), gfx_pack_lparam(sx2, sy2))
+    // Note: WM_MOUSEMOVE arms TrackMouseEvent(TME_LEAVE); because this window is hidden,
+    // Windows posts a real WM_MOUSELEAVE to the back of the queue, arriving as event 12.
+
+    win->poll(events)
+    t_eq_int("event count", events->len(), 13)
+
+    let e0: GfxEvent = events->get(0)
+    t_eq_int("e0 kind KEY_DOWN", e0.kind, GfxEventKind.KEY_DOWN)
+    t_eq_int("e0 key", e0.key, 0x70)
+
+    let e1: GfxEvent = events->get(1)
+    t_eq_int("e1 kind KEY_UP", e1.kind, GfxEventKind.KEY_UP)
+    t_eq_int("e1 key", e1.key, 0x70)
+
+    let e2: GfxEvent = events->get(2)
+    t_eq_int("e2 kind CHAR ASCII", e2.kind, GfxEventKind.CHAR)
+    t_eq_int("e2 key", e2.key, 65)
+
+    let e3: GfxEvent = events->get(3)
+    t_eq_int("e3 kind CHAR 0xE9", e3.kind, GfxEventKind.CHAR)
+    t_eq_int("e3 key 0xE9", e3.key, 0x00E9)
+
+    let e4: GfxEvent = events->get(4)
+    t_eq_int("e4 kind CHAR surrogate pair", e4.kind, GfxEventKind.CHAR)
+    t_eq_int("e4 key 0x1F600", e4.key, 0x1F600)
+
+    let e5: GfxEvent = events->get(5)
+    t_eq_int("e5 kind CHAR after dropped high surrogate", e5.kind, GfxEventKind.CHAR)
+    t_eq_int("e5 key Z", e5.key, 90)
+
+    let e6: GfxEvent = events->get(6)
+    t_eq_int("e6 kind MOUSE_MOVE", e6.kind, GfxEventKind.MOUSE_MOVE)
+    t_eq_int("e6 x negative", e6.x, 0 - 12)
+    t_eq_int("e6 y", e6.y, 34)
+
+    let e7: GfxEvent = events->get(7)
+    t_eq_int("e7 kind MOUSE_DOWN L", e7.kind, GfxEventKind.MOUSE_DOWN)
+    t_eq_int("e7 button L", e7.key, gfx_MOUSE_LEFT)
+    t_eq_int("e7 x", e7.x, 50)
+    t_eq_int("e7 y", e7.y, 60)
+
+    let e8: GfxEvent = events->get(8)
+    t_eq_int("e8 kind MOUSE_UP L", e8.kind, GfxEventKind.MOUSE_UP)
+    t_eq_int("e8 button L", e8.key, gfx_MOUSE_LEFT)
+    t_eq_int("e8 x", e8.x, 52)
+    t_eq_int("e8 y", e8.y, 62)
+
+    let e9: GfxEvent = events->get(9)
+    t_eq_int("e9 kind MOUSE_DOWN R", e9.kind, GfxEventKind.MOUSE_DOWN)
+    t_eq_int("e9 button R", e9.key, gfx_MOUSE_RIGHT)
+    t_eq_int("e9 x", e9.x, 70)
+    t_eq_int("e9 y", e9.y, 80)
+
+    let e10: GfxEvent = events->get(10)
+    t_eq_int("e10 kind WHEEL pos", e10.kind, GfxEventKind.WHEEL)
+    t_eq_int("e10 delta +120", e10.delta, 120)
+    t_eq_int("e10 client x", e10.x, 90)
+    t_eq_int("e10 client y", e10.y, 95)
+
+    let e11: GfxEvent = events->get(11)
+    t_eq_int("e11 kind WHEEL neg", e11.kind, GfxEventKind.WHEEL)
+    t_eq_int("e11 delta -240", e11.delta, 0 - 240)
+    t_eq_int("e11 client x", e11.x, 91)
+    t_eq_int("e11 client y", e11.y, 96)
+
+    let e12: GfxEvent = events->get(12)
+    t_eq_int("e12 kind MOUSE_LEAVE", e12.kind, GfxEventKind.MOUSE_LEAVE)
+
+    // Resize via SetWindowPos to target physical client size 480x260
+    events->clear()
+    let rect: mut [uint8] = slice_alloc<uint8>(16)
+    win32_write_i32(rect, 0, 0)
+    win32_write_i32(rect, 4, 0)
+    win32_write_i32(rect, 8, 480)
+    win32_write_i32(rect, 12, 260)
+    win32_adjust_window_rect_ex_for_dpi(&mut rect[0], win32_WS_OVERLAPPEDWINDOW, 0, 0, win->dpi() as uint32)
+    let new_w: int = win32_read_i32(rect, 8) - win32_read_i32(rect, 0)
+    let new_h: int = win32_read_i32(rect, 12) - win32_read_i32(rect, 4)
+    win32_set_window_pos(hwnd, 0, 0, 0, new_w, new_h, win32_SWP_NOMOVE | win32_SWP_NOZORDER | win32_SWP_NOACTIVATE)
+
+    win->poll(events)
+    t_eq_int("resize event count", events->len(), 1)
+    let er: GfxEvent = events->get(0)
+    t_eq_int("resize kind", er.kind, GfxEventKind.RESIZE)
+    t_eq_int("resize x", er.x, 480)
+    t_eq_int("resize y", er.y, 260)
+    t_eq_int("window client_width after resize", win->client_width(), 480)
+    t_eq_int("window client_height after resize", win->client_height(), 260)
+
+    // Keyboard focus: one event per change since the last poll, the latest state last
+    events->clear()
+    win32_post_message(hwnd, win32_WM_SETFOCUS, 0, 0)
+    win->poll(events)
+    t_eq_int("focus gained event count", events->len(), 1)
+    t_eq_int("focus gained kind", events->get(0).kind, GfxEventKind.FOCUS_GAINED)
+    events->clear()
+    win32_post_message(hwnd, win32_WM_KILLFOCUS, 0, 0)
+    win32_post_message(hwnd, win32_WM_SETFOCUS, 0, 0)
+    win->poll(events)
+    t_eq_int("lost and gained event count", events->len(), 2)
+    t_eq_int("lost first", events->get(0).kind, GfxEventKind.FOCUS_LOST)
+    t_eq_int("then gained", events->get(1).kind, GfxEventKind.FOCUS_GAINED)
+    events->clear()
+    win32_post_message(hwnd, win32_WM_SETFOCUS, 0, 0)
+    win32_post_message(hwnd, win32_WM_KILLFOCUS, 0, 0)
+    win->poll(events)
+    t_eq_int("gained and lost at once: lost only", events->len(), 1)
+    t_eq_int("lost kind", events->get(0).kind, GfxEventKind.FOCUS_LOST)
+
+    // WM_CLOSE interception via ProLang WndProc: emits CLOSE while keeping window alive
+    events->clear()
+    win32_post_message(hwnd, win32_WM_CLOSE, 0, 0)
+    win->poll(events)
+    t_eq_int("wm_close event count", events->len(), 1)
+    let e_wm_close: GfxEvent = events->get(0)
+    t_eq_int("wm_close kind", e_wm_close.kind, GfxEventKind.CLOSE)
+    t_true("window remains open after WM_CLOSE", win->is_open())
+    t_true("hwnd remains alive after WM_CLOSE", win32_is_window(hwnd) != 0)
+
+    // Destroy window and assert Close event + is_open() == false
+    events->clear()
+    win32_destroy_window(hwnd)
+    win->poll(events)
+    t_eq_int("close event count", events->len(), 1)
+    let ec: GfxEvent = events->get(0)
+    t_eq_int("close kind", ec.kind, GfxEventKind.CLOSE)
+    t_false("window is_open after destroy", win->is_open())
+
+    win->close()
+}
+
+// Lucide `square` geometry in hundredths of the 24-unit box: an 18x18 rect at (3, 3) with rx 2
+// (cubic corners, kappa 0.55).
+func gfx_test_square_path() : string
+{
+    return "M500 300L1900 300C2010 300 2100 390 2100 500L2100 1900C2100 2010 2010 2100 1900 2100L500 2100C390 2100 300 2010 300 1900L300 500C300 390 390 300 500 300Z"
+}
+
+func gfx_test_mask_at(mask: mut [uint8], w: int, x: int, y: int) : int
+{
+    return mask[y * w + x] as int
+}
+
+// Square of the vector rasteriser: exact coverage where the geometry fixes it.
+func test_vector()
+{
+    t_eq_int("sqrt 4 bits", f32_to_bits(gfx_vec_sqrt(4.0f)) as int, 0x40000000)
+    t_eq_int("sqrt 9 bits", f32_to_bits(gfx_vec_sqrt(9.0f)) as int, 0x40400000)
+    t_eq_int("sqrt 2.25 bits", f32_to_bits(gfx_vec_sqrt(2.25f)) as int, 0x3FC00000)
+    t_eq_int("sqrt 0", f32_to_bits(gfx_vec_sqrt(0.0f)) as int, 0)
+    t_eq_int("sqrt negative is 0", f32_to_bits(gfx_vec_sqrt(0.0f - 1.0f)) as int, 0)
+    t_eq_int("floor 1.5", gfx_vec_floor(1.5f), 1)
+    t_eq_int("floor -0.5", gfx_vec_floor(0.0f - 0.5f), 0 - 1)
+    t_eq_int("floor -2", gfx_vec_floor(0.0f - 2.0f), 0 - 2)
+
+    // Lucide `square` geometry: an 18x18 rect at (3, 3) with rx 2, stroke width 2 (half width 1 at 24 px).
+    let sq: mut [uint8] = gfx_vec_render_stroke(gfx_test_square_path(), 2400, 24, 200.0f, 1.25f)
+    t_eq_int("square 24 mask length", sq.len, 576)
+    t_eq_int("square top centre line above", gfx_test_mask_at(sq, 24, 12, 2), 255)
+    t_eq_int("square top centre line below", gfx_test_mask_at(sq, 24, 12, 3), 255)
+    t_eq_int("square left centre line", gfx_test_mask_at(sq, 24, 2, 12), 255)
+    t_eq_int("square right centre line", gfx_test_mask_at(sq, 24, 21, 12), 255)
+    t_eq_int("square bottom centre line", gfx_test_mask_at(sq, 24, 12, 20), 255)
+    t_eq_int("square outside above", gfx_test_mask_at(sq, 24, 12, 1), 0)
+    t_eq_int("square outside top row", gfx_test_mask_at(sq, 24, 12, 0), 0)
+    t_eq_int("square inside next to stroke", gfx_test_mask_at(sq, 24, 12, 4), 0)
+    t_eq_int("square middle", gfx_test_mask_at(sq, 24, 12, 12), 0)
+    t_eq_int("square outside corner", gfx_test_mask_at(sq, 24, 0, 0), 0)
+
+    // At 16 px the stroke is 2 * 16 / 24 = 1.333 px wide: smooth 8-bit edges, not 1-bit.
+    let sq16: mut [uint8] = gfx_vec_render_stroke(gfx_test_square_path(), 2400, 16, 200.0f, 1.25f)
+    // The edge lies at y = 3 * 16 / 24 = 2.0, so rows 1 and 2 are each 0.5 px from it: 2/3 covered.
+    t_eq_int("square 16 edge row above (2/3)", gfx_test_mask_at(sq16, 16, 8, 1), 170)
+    t_eq_int("square 16 edge row below (2/3)", gfx_test_mask_at(sq16, 16, 8, 2), 170)
+    t_eq_int("square 16 outside", gfx_test_mask_at(sq16, 16, 8, 0), 0)
+    t_eq_int("square 16 middle empty", gfx_test_mask_at(sq16, 16, 8, 8), 0)
+
+    // The minimum stroke width: at 14 px 2 * 14 / 24 = 1.17 is raised to 1.25 px.
+    let thin: mut [uint8] = gfx_vec_render_stroke("M0 1200L2400 1200", 2400, 14, 200.0f, 1.25f)
+    // Line at y = 7.0: rows 6 and 7 are 0.5 px from it, coverage 0.625 + 0.5 - 0.5 = 0.625.
+    t_eq_int("min width row 6", gfx_test_mask_at(thin, 14, 7, 6), 159)
+    t_eq_int("min width row 7", gfx_test_mask_at(thin, 14, 7, 7), 159)
+    t_eq_int("min width row 5", gfx_test_mask_at(thin, 14, 7, 5), 0)
+
+    // Mirror symmetry of symmetric icons at several sizes.
+    let sizes: mut [int] = slice_alloc<int>(4)
+    sizes[0] = 14
+    sizes[1] = 16
+    sizes[2] = 24
+    sizes[3] = 32
+    let si: int = 0
+    while (si < 4)
+    {
+        let n: int = sizes[si]
+        let xm: mut [uint8] = gfx_vec_render_stroke(gui_lucide_path(GuiIcon.CLOSE), 2400, n, 200.0f, 1.25f)
+        let mirror_x: int = 0
+        let mirror_y: int = 0
+        let ink: int = 0
+        let y: int = 0
+        while (y < n)
+        {
+            let x: int = 0
+            while (x < n)
+            {
+                let v: int = gfx_test_mask_at(xm, n, x, y)
+                if (v != gfx_test_mask_at(xm, n, n - 1 - x, y)) { mirror_x = mirror_x + 1 }
+                if (v != gfx_test_mask_at(xm, n, x, n - 1 - y)) { mirror_y = mirror_y + 1 }
+                if (v > 0) { ink = ink + 1 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        t_eq_int("x icon " + string(n) + " horizontal mirror mismatches", mirror_x, 0)
+        t_eq_int("x icon " + string(n) + " vertical mirror mismatches", mirror_y, 0)
+        t_true("x icon " + string(n) + " has ink", ink > 0)
+        si = si + 1
+    }
+
+    // Nonzero fill: the top-left 12x12 quadrant, then a half-covered column.
+    let quad: mut [uint8] = gfx_vec_render_fill("M0 0L1200 0L1200 1200L0 1200Z", 2400, 24)
+    t_eq_int("fill inside", gfx_test_mask_at(quad, 24, 5, 5), 255)
+    t_eq_int("fill last inside", gfx_test_mask_at(quad, 24, 11, 11), 255)
+    t_eq_int("fill outside right", gfx_test_mask_at(quad, 24, 12, 5), 0)
+    t_eq_int("fill outside below", gfx_test_mask_at(quad, 24, 5, 12), 0)
+    let half: mut [uint8] = gfx_vec_render_fill("M0 0L1250 0L1250 2400L0 2400Z", 2400, 24)
+    t_eq_int("fill half column", gfx_test_mask_at(half, 24, 12, 3), 128)
+    // Open subpaths are closed for filling; a reversed (clockwise vs counter) square still fills.
+    let rev: mut [uint8] = gfx_vec_render_fill("M0 0L0 1200L1200 1200L1200 0", 2400, 24)
+    t_eq_int("fill reversed open contour", gfx_test_mask_at(rev, 24, 5, 5), 255)
+
+    // Rounded-rectangle corner mask, radius 8: empty outside the arc, full inside, partial on it.
+    let cm: mut [uint8] = gfx_vec_corner_mask(8, 0)
+    t_eq_int("corner mask outside arc", gfx_test_mask_at(cm, 8, 0, 0), 0)
+    t_eq_int("corner mask inside", gfx_test_mask_at(cm, 8, 7, 7), 255)
+    // Pixel (7, 0) is 8.5 - sqrt(0.5^2 + 7.5^2) = 0.983 covered.
+    t_eq_int("corner mask arc end pixel", gfx_test_mask_at(cm, 8, 7, 0), 251)
+    t_eq_int("corner mask next row full", gfx_test_mask_at(cm, 8, 7, 1), 255)
+    let edge_v: int = gfx_test_mask_at(cm, 8, 3, 1)
+    t_true("corner mask partial on the arc", edge_v > 0 && edge_v < 255)
+    let asym: int = 0
+    let cy: int = 0
+    while (cy < 8)
+    {
+        let cx: int = 0
+        while (cx < 8)
+        {
+            if (gfx_test_mask_at(cm, 8, cx, cy) != gfx_test_mask_at(cm, 8, cy, cx)) { asym = asym + 1 }
+            cx = cx + 1
+        }
+        cy = cy + 1
+    }
+    t_eq_int("corner mask diagonal symmetry mismatches", asym, 0)
+    let ring: mut [uint8] = gfx_vec_corner_mask(8, 1)
+    t_eq_int("ring corner hollow inside", gfx_test_mask_at(ring, 8, 7, 7), 0)
+    t_eq_int("ring corner arc end pixel", gfx_test_mask_at(ring, 8, 7, 0), 251)
+
+    // Alpha blend of a known colour over a known background.
+    t_eq_int("blend over computed", gfx_blend_over(0x80DC6428, 0xFF1428C8) as int, 0xFF784678 as int)
+    t_eq_int("blend opaque src", gfx_blend_over(0xFF102030, 0xFFFFFFFF) as int, 0xFF102030 as int)
+    t_eq_int("blend transparent src", gfx_blend_over(0x00102030, 0xFF405060) as int, 0xFF405060 as int)
+    t_eq_int("with_alpha", gfx_with_alpha(0xFF112233, 0x40) as int, 0x40112233)
+    t_true("mask keys differ by kind", gfx_mask_key(1, 8, 0, 0) != gfx_mask_key(2, 8, 0, 0))
+}
+
+func test_canvas_shapes()
+{
+    let win: GfxWindow = GfxWindow->create("ProLang Gfx Shapes", 200, 120, false)
+    t_true("shapes window open", win->is_open())
+    let canvas: GfxCanvas = GfxCanvas->new()
+    canvas->begin(200, 120)
+    let bg: uint32 = 0xFF102030
+    let fg: uint32 = 0xFFE0C080
+    canvas->clear(bg)
+
+    // Rounded rectangle (10, 10, 60, 40) with radius 8.
+    canvas->fill_round_rect(10, 10, 60, 40, 8, fg)
+    gfx_test_eq_rgb("round rect corner pixel outside arc", canvas->read_pixel(10, 10), bg)
+    gfx_test_eq_rgb("round rect corner pixel BR outside arc", canvas->read_pixel(69, 49), bg)
+    gfx_test_eq_rgb("round rect inside corner box", canvas->read_pixel(17, 17), fg)
+    gfx_test_eq_rgb("round rect straight top edge", canvas->read_pixel(40, 10), fg)
+    gfx_test_eq_rgb("round rect centre", canvas->read_pixel(40, 30), fg)
+    gfx_test_eq_rgb("round rect outside left", canvas->read_pixel(9, 30), bg)
+    let partial: uint32 = canvas->read_pixel(13, 11)
+    t_true("round rect arc pixel partial", (partial & 0x00FFFFFF) != (bg & 0x00FFFFFF) && (partial & 0x00FFFFFF) != (fg & 0x00FFFFFF))
+    t_eq_int("corner mask cached once", canvas->mask_count(), 1)
+    canvas->fill_round_rect(80, 10, 60, 40, 8, fg)
+    t_eq_int("same radius reuses the cached corner", canvas->mask_count(), 1)
+
+    // Stroked rounded rectangle and hairlines.
+    canvas->stroke_round_rect(10, 60, 60, 40, 8, 1, fg)
+    gfx_test_eq_rgb("stroke round rect top edge", canvas->read_pixel(40, 60), fg)
+    gfx_test_eq_rgb("stroke round rect hollow", canvas->read_pixel(40, 61), bg)
+    gfx_test_eq_rgb("stroke round rect left edge", canvas->read_pixel(10, 80), fg)
+    canvas->hline(80, 70, 20, fg)
+    canvas->vline(110, 60, 20, fg)
+    gfx_test_eq_rgb("hline pixel", canvas->read_pixel(90, 70), fg)
+    gfx_test_eq_rgb("hline 1px tall", canvas->read_pixel(90, 71), bg)
+    gfx_test_eq_rgb("vline pixel", canvas->read_pixel(110, 70), fg)
+    gfx_test_eq_rgb("vline 1px wide", canvas->read_pixel(111, 70), bg)
+
+    // Alpha-blended fill over a known background (GL rounding may differ by 1 per channel).
+    canvas->fill_rect(150, 60, 20, 20, 0xFF1428C8)
+    canvas->fill_rect(150, 60, 20, 20, 0x80DC6428)
+    let blended: uint32 = canvas->read_pixel(160, 70)
+    let want: uint32 = gfx_blend_over(0x80DC6428, 0xFF1428C8)
+    gfx_test_near_channel("alpha fill R", ((blended >> 16) & 0xFF) as int, ((want >> 16) & 0xFF) as int)
+    gfx_test_near_channel("alpha fill G", ((blended >> 8) & 0xFF) as int, ((want >> 8) & 0xFF) as int)
+    gfx_test_near_channel("alpha fill B", (blended & 0xFF) as int, (want & 0xFF) as int)
+
+    // Soft shadow: full colour under the shape, nothing beyond the blur, fading in between.
+    canvas->clear(bg)
+    canvas->draw_shadow(60, 30, 80, 50, 8, 12, 0xFF000000)
+    gfx_test_eq_rgb("shadow under shape", canvas->read_pixel(100, 55), 0xFF000000)
+    gfx_test_eq_rgb("shadow beyond blur", canvas->read_pixel(100, 30 - 13), bg)
+    let fade: uint32 = canvas->read_pixel(100, 30 - 6)
+    t_true("shadow fades in the blur band", (fade & 0x00FFFFFF) != (bg & 0x00FFFFFF) && (fade & 0x00FFFFFF) != 0)
+
+    // Clips still apply to masks.
+    canvas->clear(bg)
+    canvas->push_clip(0, 0, 40, 120)
+    canvas->fill_round_rect(20, 20, 60, 40, 6, fg)
+    canvas->pop_clip()
+    gfx_test_eq_rgb("round rect clipped inside", canvas->read_pixel(35, 40), fg)
+    gfx_test_eq_rgb("round rect clipped away", canvas->read_pixel(45, 40), bg)
+
+    // Icons: cached per (icon, size); an atlas reset clears the cache and redraws identically.
+    canvas->clear(bg)
+    let before_masks: int = canvas->mask_count()
+    let e1: GfxGlyphEntry = canvas->mask_put(gfx_mask_key(16, 4, 24, 0), 24, 24, gfx_vec_render_stroke(gfx_test_square_path(), 2400, 24, 200.0f, 1.25f))
+    canvas->draw_mask(e1, 100, 40, fg)
+    t_eq_int("icon mask cached", canvas->mask_count(), before_masks + 1)
+    let px_before: uint32 = canvas->read_pixel(112, 42)
+    let px_mid: uint32 = canvas->read_pixel(112, 52)
+    gfx_test_eq_rgb("icon stroke pixel", px_before, fg)
+    gfx_test_eq_rgb("icon interior pixel", px_mid, bg)
+    canvas->reset_atlas()
+    t_eq_int("atlas reset clears masks", canvas->mask_count(), 0)
+    t_eq_int("atlas reset counted", canvas->atlas_reset_count(), 1)
+    t_true("cleared key misses", canvas->mask_get(gfx_mask_key(16, 4, 24, 0)).u < 0)
+    canvas->clear(bg)
+    let e2: GfxGlyphEntry = canvas->mask_put(gfx_mask_key(16, 4, 24, 0), 24, 24, gfx_vec_render_stroke(gfx_test_square_path(), 2400, 24, 200.0f, 1.25f))
+    canvas->draw_mask(e2, 100, 40, fg)
+    gfx_test_eq_rgb("icon after reset stroke pixel", canvas->read_pixel(112, 42), px_before)
+    gfx_test_eq_rgb("icon after reset interior", canvas->read_pixel(112, 52), px_mid)
+    // A glyph drawn after the reset still renders (the glyph cache was cleared with it).
+    canvas->end()
+    win->close()
+}
+
+func main()
+{
+    t_reset()
+
+    t_begin_module()
+    test_f32()
+    t_end_module("gfx/f32")
+
+    t_begin_module()
+    test_unicode_wstr()
+    t_end_module("os/wstr")
+
+    t_begin_module()
+    test_window_canvas_and_text()
+    t_end_module("gfx/text")
+
+    t_begin_module()
+    test_events()
+    t_end_module("gfx/events")
+
+    t_begin_module()
+    test_vector()
+    t_end_module("gfx/vector")
+
+    t_begin_module()
+    test_canvas_shapes()
+    t_end_module("gfx/shapes")
+
+    t_report()
+}

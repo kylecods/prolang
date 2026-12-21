@@ -113,6 +113,8 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
     let start: int = off
     let pos: int = off
     let has66: bool = false
+    let hasF2: bool = false
+    let hasF3: bool = false
     let rex_w: int = 0
     let rex_r: int = 0
     let rex_b: int = 0
@@ -120,6 +122,16 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
     if (pos < bytes.len && bytes[pos] == 0x66)
     {
         has66 = true
+        pos = pos + 1
+    }
+    else if (pos < bytes.len && bytes[pos] == 0xF2)
+    {
+        hasF2 = true
+        pos = pos + 1
+    }
+    else if (pos < bytes.len && bytes[pos] == 0xF3)
+    {
+        hasF3 = true
         pos = pos + 1
     }
     if (pos < bytes.len && bytes[pos] >= 0x40 && bytes[pos] <= 0x4F)
@@ -194,6 +206,13 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
         let ilen: int = (pos + 5) - start
         let target: uint64 = pc + ilen + disp
         return x64_make_inst(pc, ilen, X64OpKind.CALL_RIP_IND, 0, 0, 5, disp, 0, 0, target)
+    }
+
+    // call r64 ([REX.B] FF /2, mod == 3)
+    if (op == 0xFF && pos < bytes.len && ((bytes[pos] >> 6) & 3) == 3 && ((bytes[pos] >> 3) & 7) == 2)
+    {
+        let reg_rm: int = (bytes[pos] & 7) | (rex_b << 3)
+        return x64_make_inst(pc, (pos + 1) - start, X64OpKind.CALL_REG, reg_rm, 0, 0, 0, 0, 0, 0)
     }
 
     // Two-byte 0x0F escape opcodes
@@ -305,6 +324,44 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
                 if (op2 == 0xB7) { kind = X64OpKind.MOVZX_W }
                 return x64_make_inst(pc, mem.next_off - start, kind, reg, 0, mem.base, mem.disp, 0, 0, 0)
             }
+        }
+        // SSE2 register-register ops (mod == 3)
+        if (pos < bytes.len && ((bytes[pos] >> 6) & 3) == 3)
+        {
+            let modrm: int = bytes[pos]
+            let sreg: int = ((modrm >> 3) & 7) | (rex_r << 3)
+            let srm: int = (modrm & 7) | (rex_b << 3)
+            let slen: int = (pos + 1) - start
+            if (op2 == 0x6E && has66)
+            {
+                let k: int = X64OpKind.MOVD_XR
+                if (rex_w != 0) { k = X64OpKind.MOVQ_XR }
+                return x64_make_inst(pc, slen, k, sreg, srm, 0, 0, 0, 0, 0)
+            }
+            if (op2 == 0x7E && has66)
+            {
+                let k: int = X64OpKind.MOVD_RX
+                if (rex_w != 0) { k = X64OpKind.MOVQ_RX }
+                return x64_make_inst(pc, slen, k, srm, sreg, 0, 0, 0, 0, 0)
+            }
+            if (op2 == 0x58 && hasF3) { return x64_make_inst(pc, slen, X64OpKind.ADDSS, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x5C && hasF3) { return x64_make_inst(pc, slen, X64OpKind.SUBSS, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x59 && hasF3) { return x64_make_inst(pc, slen, X64OpKind.MULSS, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x5E && hasF3) { return x64_make_inst(pc, slen, X64OpKind.DIVSS, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x58 && hasF2) { return x64_make_inst(pc, slen, X64OpKind.ADDSD, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x5C && hasF2) { return x64_make_inst(pc, slen, X64OpKind.SUBSD, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x59 && hasF2) { return x64_make_inst(pc, slen, X64OpKind.MULSD, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x5E && hasF2) { return x64_make_inst(pc, slen, X64OpKind.DIVSD, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x2E && has66) { return x64_make_inst(pc, slen, X64OpKind.UCOMISD, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x2E && !has66 && !hasF2 && !hasF3) { return x64_make_inst(pc, slen, X64OpKind.UCOMISS, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x2A && hasF3 && rex_w != 0) { return x64_make_inst(pc, slen, X64OpKind.CVTSI2SS, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x2A && hasF2 && rex_w != 0) { return x64_make_inst(pc, slen, X64OpKind.CVTSI2SD, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x2C && hasF3 && rex_w != 0) { return x64_make_inst(pc, slen, X64OpKind.CVTTSS2SI, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x2C && hasF2 && rex_w != 0) { return x64_make_inst(pc, slen, X64OpKind.CVTTSD2SI, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x5A && hasF3) { return x64_make_inst(pc, slen, X64OpKind.CVTSS2SD, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x5A && hasF2) { return x64_make_inst(pc, slen, X64OpKind.CVTSD2SS, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x10 && hasF3) { return x64_make_inst(pc, slen, X64OpKind.MOVSS_RR, sreg, srm, 0, 0, 0, 0, 0) }
+            if (op2 == 0x10 && hasF2) { return x64_make_inst(pc, slen, X64OpKind.MOVSD_RR, sreg, srm, 0, 0, 0, 0, 0) }
         }
         return x64_make_inst(pc, 1, X64OpKind.UNKNOWN, 0, 0, 0, 0, 0, 0, 0)
     }
@@ -587,6 +644,30 @@ func x64_format_inst(inst: X64Inst) : string
     if (k == X64OpKind.JCC_REL32)    { return "j" + x64_cc_name(inst.cc) + " 0x" + x64_hex_u64(inst.target) }
     if (k == X64OpKind.CALL_REL32)   { return "call 0x" + x64_hex_u64(inst.target) }
     if (k == X64OpKind.CALL_RIP_IND) { return "call qword ptr [rip + " + string(inst.disp) + "] ; 0x" + x64_hex_u64(inst.target) }
+    if (k == X64OpKind.CALL_REG)     { return "call " + x64_reg64_name(inst.dst) }
+
+    if (k == X64OpKind.MOVD_XR)   { return "movd " + x64_xmm_name(inst.dst) + ", " + x64_reg32_name(inst.src) }
+    if (k == X64OpKind.MOVD_RX)   { return "movd " + x64_reg32_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.MOVQ_XR)   { return "movq " + x64_xmm_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
+    if (k == X64OpKind.MOVQ_RX)   { return "movq " + x64_reg64_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.ADDSS)     { return "addss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.SUBSS)     { return "subss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.MULSS)     { return "mulss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.DIVSS)     { return "divss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.ADDSD)     { return "addsd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.SUBSD)     { return "subsd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.MULSD)     { return "mulsd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.DIVSD)     { return "divsd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.UCOMISS)   { return "ucomiss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.UCOMISD)   { return "ucomisd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.CVTSI2SS)  { return "cvtsi2ss " + x64_xmm_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
+    if (k == X64OpKind.CVTSI2SD)  { return "cvtsi2sd " + x64_xmm_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
+    if (k == X64OpKind.CVTTSS2SI) { return "cvttss2si " + x64_reg64_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.CVTTSD2SI) { return "cvttsd2si " + x64_reg64_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.CVTSS2SD)  { return "cvtss2sd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.CVTSD2SS)  { return "cvtsd2ss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.MOVSS_RR)  { return "movss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
+    if (k == X64OpKind.MOVSD_RR)  { return "movsd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
 
     return ".byte"
 }

@@ -1,0 +1,1115 @@
+/*
+ * Code editor (`CODE`) and single-line (`TEXTBOX`) widgets (`gui/codeview`)
+ *
+ * Native x86-64 only. Implements painting, monospace cell layout with tab stops,
+ * proportional single-line layout, caret-into-view scrolling, mouse selection
+ * (click, shift-click, drag with auto-scroll, double/triple-click), clipboard,
+ * and full Windows keyboard shortcuts over `std/edit`.
+ */
+
+import "collections/list"
+import "os/win32"
+import "os/clipboard"
+import "text/utf8"
+import "gfx/window"
+import "gfx/canvas"
+import "gfx/font"
+import "edit/buffer"
+import "edit/marks"
+import "edit/syntax"
+import "edit/editor"
+import "gui/theme"
+import "gui/icons"
+import "gui/lucide"
+import "gui/widget"
+
+func gui_code_line_has_diag(w: GuiWidget, ln: int) : bool
+{
+    let i: int = 0
+    while (i < w.diag_lines->len())
+    {
+        if (w.diag_lines->get(i) == ln)
+        {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func gui_code_digits(n: int) : int
+{
+    let v: int = n
+    if (v < 1) { return 1 }
+    let d: int = 0
+    while (v > 0)
+    {
+        v = v / 10
+        d = d + 1
+    }
+    return d
+}
+
+func gui_code_syn_color(theme: GuiTheme, tok_kind: int) : uint32
+{
+    if (tok_kind == EditTokKind.KEYWORD) { return theme.syn_keyword }
+    if (tok_kind == EditTokKind.TYPE) { return theme.syn_type }
+    if (tok_kind == EditTokKind.NUMBER) { return theme.syn_number }
+    if (tok_kind == EditTokKind.STRING || tok_kind == EditTokKind.CHAR) { return theme.syn_string }
+    if (tok_kind == EditTokKind.COMMENT) { return theme.syn_comment }
+    if (tok_kind == EditTokKind.OPERATOR) { return theme.syn_operator }
+    if (tok_kind == EditTokKind.ATTR) { return theme.syn_attr }
+    if (tok_kind == EditTokKind.ERROR) { return theme.syn_error }
+    if (tok_kind == EditTokKind.LABEL) { return theme.syn_attr }
+    if (tok_kind == EditTokKind.DIM) { return theme.text_dim }
+    return theme.text
+}
+
+// Editor line pitch: 1.4 times the code font height (text is centred in the line).
+func gui_code_line_height(theme: GuiTheme) : int
+{
+    let fh: int = theme.code_font->line_height()
+    let lh: int = (fh * 14 + 5) / 10
+    if (lh < 12) { lh = 12 }
+    return lh
+}
+
+// Vertical offset of the code text inside a line of `gui_code_line_height`.
+func gui_code_text_dy(theme: GuiTheme) : int
+{
+    return (gui_code_line_height(theme) - theme.code_font->line_height()) / 2
+}
+
+func gui_code_cell_width(theme: GuiTheme) : int
+{
+    let cw: int = theme.code_font->advance(77)
+    if (cw < 4) { cw = 8 }
+    return cw
+}
+
+// Width of the column left of the line numbers that shows `editor.marks` and the current line's
+// arrow; 0 unless the widget has `gutter_marks`.
+func gui_code_mark_width(w: GuiWidget, theme: GuiTheme) : int
+{
+    if (!w.gutter_marks) { return 0 }
+    return gfx_scale(20, theme.dpi)
+}
+
+func gui_code_gutter_width(w: GuiWidget, theme: GuiTheme) : int
+{
+    let cw: int = gui_code_cell_width(theme)
+    let digits: int = gui_code_digits(w.editor.buf->line_count())
+    if (digits < 3) { digits = 3 }
+    return gui_code_mark_width(w, theme) + (digits + 1) * cw + theme.item_pad_x * 2
+}
+
+// Computes layout metrics for a `CODE` widget into `out[0..9]`:
+// 0:text_x, 1:text_y, 2:text_w, 3:text_h, 4:has_vsb, 5:has_hsb, 6:total_h, 7:total_w, 8:gutter_w, 9:line_h
+func gui_code_layout_metrics(w: GuiWidget, theme: GuiTheme, out: mut [int])
+{
+    let bw: int = theme.border_width
+    let ix: int = w.abs_x + bw
+    let iy: int = w.abs_y + bw
+    let iw: int = w.abs_w - bw * 2
+    let ih: int = w.abs_h - bw * 2
+    if (iw < 0) { iw = 0 }
+    if (ih < 0) { ih = 0 }
+
+    let lh: int = gui_code_line_height(theme)
+    let cw: int = gui_code_cell_width(theme)
+    let gw: int = gui_code_gutter_width(w, theme)
+    if (gw > iw) { gw = iw }
+
+    let total_h: int = w.editor.buf->line_count() * lh + theme.padding * 2
+    let has_vsb: int = 0
+    if (total_h > ih && iw > gw + theme.scrollbar_thickness)
+    {
+        has_vsb = 1
+    }
+
+    let text_w: int = iw - gw
+    if (has_vsb != 0)
+    {
+        text_w = text_w - theme.scrollbar_thickness
+    }
+    if (text_w < 0) { text_w = 0 }
+
+    // Estimate max visible line width in O(visible lines) so 100k-line files stay O(1).
+    let first_ln: int = w.scroll_y / lh
+    if (first_ln < 0) { first_ln = 0 }
+    let vis_rows: int = ih / lh + 2
+    let last_ln: int = first_ln + vis_rows
+    if (last_ln > w.editor.buf->line_count()) { last_ln = w.editor.buf->line_count() }
+    let max_cells: int = 0
+    let ln: int = first_ln
+    while (ln < last_ln)
+    {
+        let s: string = w.editor.buf->line(ln)
+        let c: int = w.editor.buf->column_to_cells(ln, s.length())
+        if (c > max_cells) { max_cells = c }
+        ln = ln + 1
+    }
+    let total_w: int = (max_cells + 4) * cw + theme.item_pad_x
+    if (w.scroll_x + text_w > total_w)
+    {
+        total_w = w.scroll_x + text_w
+    }
+
+    let has_hsb: int = 0
+    let text_h: int = ih
+    if (total_w > text_w && ih > theme.scrollbar_thickness * 2)
+    {
+        has_hsb = 1
+        text_h = ih - theme.scrollbar_thickness
+        if (total_h > text_h && has_vsb == 0 && iw > gw + theme.scrollbar_thickness)
+        {
+            has_vsb = 1
+            text_w = text_w - theme.scrollbar_thickness
+            if (text_w < 0) { text_w = 0 }
+        }
+    }
+
+    out[0] = ix + gw
+    out[1] = iy
+    out[2] = text_w
+    out[3] = text_h
+    out[4] = has_vsb
+    out[5] = has_hsb
+    out[6] = total_h
+    out[7] = total_w
+    out[8] = gw
+    out[9] = lh
+}
+
+func gui_code_scroll_caret_into_view(w: GuiWidget, theme: GuiTheme, metrics_buf: mut [int])
+{
+    gui_code_layout_metrics(w, theme, metrics_buf)
+    let text_w: int = metrics_buf[2]
+    let text_h: int = metrics_buf[3]
+    let total_h: int = metrics_buf[6]
+    let lh: int = metrics_buf[9]
+    let cw: int = gui_code_cell_width(theme)
+    let pad_y: int = theme.padding
+
+    let cy_top: int = pad_y + w.editor.caret.line * lh
+    let cy_bot: int = cy_top + lh
+    if (cy_top < w.scroll_y)
+    {
+        w.scroll_y = cy_top
+    }
+    elif (cy_bot > w.scroll_y + text_h)
+    {
+        w.scroll_y = cy_bot - text_h
+    }
+    let max_sy: int = total_h - text_h
+    if (max_sy < 0) { max_sy = 0 }
+    w.scroll_y = gui_clamp_int(w.scroll_y, 0, max_sy)
+
+    let caret_cells: int = w.editor.buf->column_to_cells(w.editor.caret.line, w.editor.caret.col)
+    let cx: int = theme.item_pad_x + caret_cells * cw
+    if (cx < w.scroll_x + theme.item_pad_x)
+    {
+        w.scroll_x = cx - theme.item_pad_x
+    }
+    elif (cx + cw > w.scroll_x + text_w)
+    {
+        w.scroll_x = cx + cw - text_w
+    }
+    if (w.scroll_x < 0) { w.scroll_x = 0 }
+}
+
+// The line whose mark column is at `(px, py)`, or -1.
+func gui_code_mark_line_at(w: GuiWidget, theme: GuiTheme, px: int, py: int, metrics_buf: mut [int]) : int
+{
+    if (!w.gutter_marks || w.editor == null) { return 0 - 1 }
+    gui_code_layout_metrics(w, theme, metrics_buf)
+    let gx: int = metrics_buf[0] - metrics_buf[8]
+    let top: int = metrics_buf[1]
+    if (px < gx || px >= gx + gui_code_mark_width(w, theme) || py < top || py >= top + metrics_buf[3]) { return 0 - 1 }
+    let y: int = py - top + w.scroll_y - theme.padding
+    if (y < 0 || y / metrics_buf[9] >= w.editor.buf->line_count()) { return 0 - 1 }
+    return y / metrics_buf[9]
+}
+
+// Paints the mark column of line `ln`, whose row starts at `y`: a dot for a mark, an outline for
+// a hollow one, and the arrow of the current line with the mark inside it.
+func gui_code_paint_mark(canvas: GfxCanvas, theme: GuiTheme, w: GuiWidget, ln: int, x: int, y: int, lh: int)
+{
+    let col_w: int = gui_code_mark_width(w, theme)
+    let at: int = edit_mark_find(w.editor.marks, ln)
+    let size: int = gfx_scale(12, theme.dpi)
+    if (ln == w.exec_line)
+    {
+        let color: uint32 = theme.exec_arrow
+        if (w.exec_kind == GuiExecKind.OUTER) { color = theme.exec_outer_arrow }
+        if (w.exec_kind == GuiExecKind.FAILED) { color = theme.syn_error }
+        let arrow: int = gfx_scale(16, theme.dpi)
+        gui_draw_exec_arrow(canvas, x + (col_w - arrow) / 2, y + (lh - arrow) / 2, arrow, color)
+        // The arrow is a few pixels wider than the dot it holds, and the dot sits in its body
+        size = gfx_scale(6, theme.dpi)
+        col_w = col_w - gfx_scale(4, theme.dpi)
+    }
+    if (at < 0) { return }
+    let dx: int = x + (col_w - size) / 2
+    let dy: int = y + (lh - size) / 2
+    if (w.editor.marks->get(at).hollow)
+    {
+        canvas->stroke_round_rect(dx, dy, size, size, size / 2, gfx_scale(2, theme.dpi), theme.breakpoint)
+    }
+    else { canvas->fill_round_rect(dx, dy, size, size, size / 2, theme.breakpoint) }
+}
+
+func gui_code_hit_pos(w: GuiWidget, theme: GuiTheme, px: int, py: int, metrics_buf: mut [int]) : EditPos
+{
+    gui_code_layout_metrics(w, theme, metrics_buf)
+    let text_x: int = metrics_buf[0]
+    let text_y: int = metrics_buf[1]
+    let lh: int = metrics_buf[9]
+    let cw: int = gui_code_cell_width(theme)
+    let pad_y: int = theme.padding
+
+    let ln: int = (py - text_y + w.scroll_y - pad_y) / lh
+    if (ln < 0) { ln = 0 }
+    if (ln >= w.editor.buf->line_count()) { ln = w.editor.buf->line_count() - 1 }
+
+    let rel_x: int = px - text_x + w.scroll_x - theme.item_pad_x
+    let cells: int = 0
+    if (rel_x > 0)
+    {
+        cells = (rel_x + cw / 2) / cw
+    }
+    let col: int = w.editor.buf->cells_to_column(ln, cells)
+    return edit_pos(ln, col)
+}
+
+func gui_code_draw_token_slice(
+    canvas: GfxCanvas,
+    font: GfxFont,
+    buf: EditBuffer,
+    line_idx: int,
+    line_str: string,
+    start: int,
+    len: int,
+    base_x: int,
+    y: int,
+    cw: int,
+    color: uint32)
+{
+    let end: int = start + len
+    let seg_start: int = start
+    let i: int = start
+    while (i < end)
+    {
+        if (line_str.charCode(i) == 9)
+        {
+            if (i > seg_start)
+            {
+                let cells: int = buf->column_to_cells(line_idx, seg_start)
+                canvas->draw_text(font, base_x + cells * cw, y, line_str.substring(seg_start, i), color)
+            }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+    if (end > seg_start)
+    {
+        let cells: int = buf->column_to_cells(line_idx, seg_start)
+        canvas->draw_text(font, base_x + cells * cw, y, line_str.substring(seg_start, end), color)
+    }
+}
+
+// Draws a rounded scrollbar thumb inside a lane (no track). `hot` widens and brightens it.
+func gui_paint_thumb(canvas: GfxCanvas, theme: GuiTheme, lane_x: int, lane_y: int, lane_w: int, lane_h: int, vertical: bool, pos: int, len: int, hot: bool)
+{
+    if (len <= 0)
+    {
+        return
+    }
+    let col: uint32 = theme.scrollbar_thumb
+    let thick: int = gfx_scale(6, theme.dpi)
+    if (hot)
+    {
+        col = theme.scrollbar_thumb_hover
+        thick = gfx_scale(8, theme.dpi)
+    }
+    if (vertical)
+    {
+        if (thick > lane_w) { thick = lane_w }
+        let x: int = lane_x + (lane_w - thick) / 2
+        canvas->fill_round_rect(x, lane_y + pos, thick, len, thick / 2, col)
+    }
+    else
+    {
+        if (thick > lane_h) { thick = lane_h }
+        let y: int = lane_y + (lane_h - thick) / 2
+        canvas->fill_round_rect(lane_x + pos, y, len, thick, thick / 2, col)
+    }
+}
+
+func gui_code_paint(
+    canvas: GfxCanvas,
+    theme: GuiTheme,
+    w: GuiWidget,
+    is_focus: bool,
+    geom_buf: mut [int],
+    metrics_buf: mut [int],
+    toks_buf: List<EditTok>)
+{
+    if (w.editor == null || w.syntax == null)
+    {
+        return
+    }
+
+    let bw: int = theme.border_width
+    canvas->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.bg_editor)
+
+    gui_code_layout_metrics(w, theme, metrics_buf)
+    let text_x: int = metrics_buf[0]
+    let text_y: int = metrics_buf[1]
+    let text_w: int = metrics_buf[2]
+    let text_h: int = metrics_buf[3]
+    let has_vsb: int = metrics_buf[4]
+    let has_hsb: int = metrics_buf[5]
+    let total_h: int = metrics_buf[6]
+    let total_w: int = metrics_buf[7]
+    let gw: int = metrics_buf[8]
+    let lh: int = metrics_buf[9]
+    let cw: int = gui_code_cell_width(theme)
+    let pad_y: int = theme.padding
+    let dy: int = gui_code_text_dy(theme)
+
+    let gx: int = w.abs_x + bw
+    if (gw > 0 && text_h > 0)
+    {
+        canvas->fill_rect(gx, text_y, gw, text_h, theme.gutter_bg)
+    }
+
+    let ed: EditEditor = w.editor
+    let buf: EditBuffer = ed.buf
+    let line_count: int = buf->line_count()
+
+    let max_sy: int = total_h - text_h
+    if (max_sy < 0) { max_sy = 0 }
+    w.scroll_y = gui_clamp_int(w.scroll_y, 0, max_sy)
+
+    let first_ln: int = (w.scroll_y - pad_y) / lh
+    if (first_ln < 0) { first_ln = 0 }
+    let last_ln: int = (w.scroll_y + text_h - pad_y + lh - 1) / lh
+    if (last_ln > line_count) { last_ln = line_count }
+    if (last_ln < first_ln) { last_ln = first_ln }
+
+    w.last_painted_lines = 0
+    w.last_tokenized_lines = 0
+
+    let has_sel: bool = ed->has_selection()
+    let s_start: EditPos = ed->sel_start()
+    let s_end: EditPos = ed->sel_end()
+    let base_x: int = text_x + theme.item_pad_x - w.scroll_x
+
+    // Current-line highlight spans gutter and text.
+    if (!has_sel && ed.caret.line >= first_ln && ed.caret.line < last_ln && text_h > 0)
+    {
+        let cly: int = text_y + pad_y + ed.caret.line * lh - w.scroll_y
+        canvas->push_clip(gx, text_y, gw + text_w, text_h)
+        canvas->fill_rect(gx, cly, gw + text_w, lh, theme.line_highlight)
+        canvas->pop_clip()
+    }
+
+    // The line a program is stopped at, over the caret line's highlight.
+    if (w.exec_line >= first_ln && w.exec_line < last_ln && text_h > 0)
+    {
+        let ely: int = text_y + pad_y + w.exec_line * lh - w.scroll_y
+        let fill: uint32 = theme.exec_line
+        if (w.exec_kind == GuiExecKind.OUTER) { fill = theme.exec_outer }
+        if (w.exec_kind == GuiExecKind.FAILED) { fill = theme.exec_error }
+        canvas->push_clip(gx, text_y, gw + text_w, text_h)
+        canvas->fill_rect(gx, ely, gw + text_w, lh, fill)
+        canvas->pop_clip()
+    }
+
+    // Gutter line numbers: dim, the caret line brighter; diagnostics get a coloured dot.
+    if (gw > 0 && text_h > 0)
+    {
+        canvas->push_clip(gx, text_y, gw, text_h)
+        let ln: int = first_ln
+        let dot: int = gfx_scale(6, theme.dpi)
+        let mark_w: int = gui_code_mark_width(w, theme)
+        while (ln < last_ln)
+        {
+            let ly: int = text_y + pad_y + ln * lh - w.scroll_y
+            if (mark_w > 0) { gui_code_paint_mark(canvas, theme, w, ln, gx, ly, lh) }
+            let num_s: string = string(ln + 1)
+            let num_w: int = theme.code_font->measure(num_s)
+            let num_col: uint32 = theme.text_disabled
+            if (ln == ed.caret.line) { num_col = theme.text_dim }
+            if (gui_code_line_has_diag(w, ln))
+            {
+                canvas->fill_round_rect(gx + mark_w + gfx_scale(5, theme.dpi), ly + (lh - dot) / 2, dot, dot, dot / 2, theme.syn_error)
+                num_col = theme.syn_error
+            }
+            canvas->draw_text(theme.code_font, gx + gw - theme.item_pad_x - gfx_scale(4, theme.dpi) - num_w, ly + dy, num_s, num_col)
+            ln = ln + 1
+        }
+        canvas->pop_clip()
+    }
+
+    // Visible code lines
+    if (text_w > 0 && text_h > 0)
+    {
+        canvas->push_clip(text_x, text_y, text_w, text_h)
+        let ln: int = first_ln
+        while (ln < last_ln)
+        {
+            let ly: int = text_y + pad_y + ln * lh - w.scroll_y
+            let line_s: string = buf->line(ln)
+
+            if (has_sel && ln >= s_start.line && ln <= s_end.line)
+            {
+                let c0: int = 0
+                if (ln == s_start.line) { c0 = buf->column_to_cells(ln, s_start.col) }
+                let c1: int = buf->column_to_cells(ln, line_s.length()) + 1
+                if (ln == s_end.line) { c1 = buf->column_to_cells(ln, s_end.col) }
+                let sx: int = base_x + c0 * cw
+                let sw: int = (c1 - c0) * cw
+                if (sw > 0)
+                {
+                    canvas->fill_rect(sx, ly, sw, lh, theme.selection)
+                }
+            }
+
+            if (w.plain_text)
+            {
+                toks_buf->clear()
+                toks_buf->push(EditTok { start: 0, len: line_s.length(), kind: EditTokKind.PLAIN })
+            }
+            else
+            {
+                w.syntax->tokenize_line(buf, ln, toks_buf)
+                w.last_tokenized_lines = w.last_tokenized_lines + 1
+            }
+            let ti: int = 0
+            while (ti < toks_buf->len())
+            {
+                let tok: EditTok = toks_buf->get(ti)
+                if (tok.kind != EditTokKind.WHITESPACE)
+                {
+                    let tcol: uint32 = gui_code_syn_color(theme, tok.kind)
+                    gui_code_draw_token_slice(canvas, theme.code_font, buf, ln, line_s, tok.start, tok.len, base_x, ly + dy, cw, tcol)
+                }
+                ti = ti + 1
+            }
+
+            // Squiggle-style underline for diagnostic lines.
+            if (gui_code_line_has_diag(w, ln))
+            {
+                let lw: int = buf->column_to_cells(ln, line_s.length()) * cw
+                if (lw < cw) { lw = cw }
+                canvas->fill_rect(base_x, ly + lh - gfx_scale(3, theme.dpi), lw, gfx_scale(2, theme.dpi), theme.syn_error)
+            }
+
+            // Ctrl link underline
+            if (ln == w.link_line && w.link_c1 > w.link_c0)
+            {
+                let lx0: int = base_x + buf->column_to_cells(ln, w.link_c0) * cw
+                let lx1: int = base_x + buf->column_to_cells(ln, w.link_c1) * cw
+                let uy: int = ly + dy + theme.code_font->line_height() - gfx_scale(1, theme.dpi)
+                canvas->fill_rect(lx0, uy, lx1 - lx0, gfx_scale(1, theme.dpi) + 0, theme.accent)
+            }
+
+            w.last_painted_lines = w.last_painted_lines + 1
+            ln = ln + 1
+        }
+
+        // Caret
+        if (is_focus && w.caret_visible && ed.caret.line >= first_ln && ed.caret.line < last_ln)
+        {
+            let cy: int = text_y + pad_y + ed.caret.line * lh - w.scroll_y
+            let cx: int = base_x + buf->column_to_cells(ed.caret.line, ed.caret.col) * cw
+            canvas->fill_rect(cx, cy + gfx_scale(2, theme.dpi), gfx_scale(2, theme.dpi), lh - gfx_scale(4, theme.dpi), theme.caret)
+        }
+        canvas->pop_clip()
+    }
+
+    // Scrollbars: thumb only, brighter on hover and drag.
+    if (has_vsb != 0 && text_h > 0)
+    {
+        let sbx: int = text_x + text_w
+        gui_scrollbar_thumb_geom(text_h, 0, total_h, text_h, w.scroll_y, theme.scrollbar_thickness * 2, geom_buf)
+        gui_paint_thumb(canvas, theme, sbx, text_y, theme.scrollbar_thickness, text_h, true, geom_buf[0], geom_buf[1], w.sb_hover == 1)
+    }
+    if (has_hsb != 0 && text_w > 0)
+    {
+        let sby: int = text_y + text_h
+        gui_scrollbar_thumb_geom(text_w, 0, total_w, text_w, w.scroll_x, theme.scrollbar_thickness * 2, geom_buf)
+        gui_paint_thumb(canvas, theme, text_x, sby, text_w, theme.scrollbar_thickness, false, geom_buf[0], geom_buf[1], w.sb_hover == 2)
+    }
+}
+
+// The completion list rectangle of `w` in `out[0..3]` (x, y, width, height) and its visible row
+// count in `out[4]`: under the caret line, above it when there is no room, clamped to the window.
+// Returns false when no list is showing.
+func gui_code_completion_geom(w: GuiWidget, theme: GuiTheme, metrics_buf: mut [int], client_w: int, client_h: int, out: mut [int]) : bool
+{
+    if (!w.popup_visible || w.popup_labels->len() == 0 || w.editor == null || w.abs_w <= 40 || w.abs_h <= 40)
+    {
+        return false
+    }
+    gui_code_layout_metrics(w, theme, metrics_buf)
+    let text_x: int = metrics_buf[0]
+    let text_y: int = metrics_buf[1]
+    let lh: int = metrics_buf[9]
+    let cw: int = gui_code_cell_width(theme)
+    let ed: EditEditor = w.editor
+    let base_x: int = text_x + theme.item_pad_x - w.scroll_x
+    let vis_n: int = w.popup_labels->len()
+    if (vis_n > 10) { vis_n = 10 }
+    let pad: int = gfx_scale(4, theme.dpi)
+    let pop_w: int = gfx_scale(380, theme.dpi)
+    if (pop_w > client_w - 16) { pop_w = client_w - 16 }
+    let pop_h: int = vis_n * theme.row_height + pad * 2
+    let cy: int = text_y + theme.padding + ed.caret.line * lh - w.scroll_y
+    let cx: int = base_x + ed.buf->column_to_cells(ed.caret.line, ed.caret.col) * cw - gfx_scale(26, theme.dpi)
+    let margin: int = gfx_scale(4, theme.dpi)
+    let pop_x: int = cx
+    if (pop_x + pop_w > client_w - margin) { pop_x = client_w - margin - pop_w }
+    if (pop_x < margin) { pop_x = margin }
+    let pop_y: int = cy + lh + gfx_scale(2, theme.dpi)
+    if (pop_y + pop_h > client_h - margin)
+    {
+        pop_y = cy - pop_h - gfx_scale(2, theme.dpi)
+    }
+    if (pop_y < margin) { pop_y = margin }
+    out[0] = pop_x
+    out[1] = pop_y
+    out[2] = pop_w
+    out[3] = pop_h
+    out[4] = vis_n
+    return true
+}
+
+// Paints the completion list of `w` (an overlay above every widget), anchored at the caret.
+func gui_code_paint_completion(canvas: GfxCanvas, theme: GuiTheme, w: GuiWidget, metrics_buf: mut [int], client_w: int, client_h: int)
+{
+    let geom: mut [int] = slice_alloc<int>(5)
+    if (!gui_code_completion_geom(w, theme, metrics_buf, client_w, client_h, geom))
+    {
+        return
+    }
+    let pop_x: int = geom[0]
+    let pop_y: int = geom[1]
+    let pop_w: int = geom[2]
+    let pop_h: int = geom[3]
+    let vis_n: int = geom[4]
+    let total_items: int = w.popup_labels->len()
+    let sel: int = gui_clamp_int(w.popup_selected, 0, total_items - 1)
+    let first_idx: int = 0
+    if (sel >= vis_n) { first_idx = sel - vis_n + 1 }
+    let pad: int = gfx_scale(4, theme.dpi)
+    let rh: int = theme.row_height
+
+    let r: int = theme.popup_radius
+    canvas->draw_shadow(pop_x, pop_y + gfx_scale(2, theme.dpi), pop_w, pop_h, r, theme.shadow_blur, theme.shadow)
+    canvas->fill_round_rect(pop_x, pop_y, pop_w, pop_h, r, theme.bg_elevated)
+    canvas->stroke_round_rect(pop_x, pop_y, pop_w, pop_h, r, theme.border_width, theme.separator)
+
+    let pix: int = pop_x + pad
+    let piy: int = pop_y + pad
+    let piw: int = pop_w - pad * 2
+    canvas->push_clip(pix, piy, piw, vis_n * rh)
+    let isz: int = gfx_scale(16, theme.dpi)
+    let row: int = 0
+    while (row < vis_n)
+    {
+        let idx: int = first_idx + row
+        let ry: int = piy + row * rh
+        let fg: uint32 = theme.text
+        let det_fg: uint32 = theme.text_dim
+        if (idx == sel)
+        {
+            canvas->fill_round_rect(pix, ry, piw, rh, theme.radius, theme.accent_soft)
+        }
+        let tx: int = pix + gfx_scale(8, theme.dpi)
+        if (idx < w.popup_icons->len() && w.popup_icons->get(idx) != 0)
+        {
+            gui_draw_icon(canvas, w.popup_icons->get(idx), tx, ry + (rh - isz) / 2, isz, theme, true)
+        }
+        tx = tx + isz + gfx_scale(8, theme.dpi)
+        let ty: int = ry + (rh - theme.ui_font->line_height()) / 2
+        let lbl: string = w.popup_labels->get(idx)
+        canvas->draw_text(theme.code_font, tx, ry + (rh - theme.code_font->line_height()) / 2, lbl, fg)
+        if (idx < w.popup_details->len())
+        {
+            let det: string = w.popup_details->get(idx)
+            let dw: int = theme.ui_font->measure(det)
+            let lw: int = theme.code_font->measure(lbl)
+            let dx: int = pix + piw - gfx_scale(10, theme.dpi) - dw
+            if (det.length() > 0 && dx > tx + lw + gfx_scale(16, theme.dpi))
+            {
+                canvas->draw_text(theme.ui_font, dx, ty, det, det_fg)
+            }
+        }
+        row = row + 1
+    }
+    canvas->pop_clip()
+}
+
+// ── Hover card ─────────────────────────────────────────────────────────────
+
+// Finds the identifier under `(px, py)` in a CODE widget: writes line, first column and end
+// column (exclusive) to `out[0..2]` and returns true. False when the point is not on an
+// identifier character inside the text area.
+func gui_code_ident_at(w: GuiWidget, theme: GuiTheme, px: int, py: int, metrics_buf: mut [int], out: mut [int]) : bool
+{
+    if (w.editor == null)
+    {
+        return false
+    }
+    gui_code_layout_metrics(w, theme, metrics_buf)
+    let text_x: int = metrics_buf[0]
+    let text_y: int = metrics_buf[1]
+    let text_w: int = metrics_buf[2]
+    let text_h: int = metrics_buf[3]
+    let lh: int = metrics_buf[9]
+    if (px < text_x || px >= text_x + text_w || py < text_y || py >= text_y + text_h)
+    {
+        return false
+    }
+    let rel_y: int = py - text_y + w.scroll_y - theme.padding
+    if (rel_y < 0)
+    {
+        return false
+    }
+    let ln: int = rel_y / lh
+    let buf: EditBuffer = w.editor.buf
+    if (ln >= buf->line_count())
+    {
+        return false
+    }
+    let cw: int = gui_code_cell_width(theme)
+    let rel_x: int = px - text_x + w.scroll_x - theme.item_pad_x
+    if (rel_x < 0)
+    {
+        return false
+    }
+    let cells: int = rel_x / cw
+    let s: string = buf->line(ln)
+    let col: int = buf->cells_to_column(ln, cells)
+    if (col >= s.length())
+    {
+        return false
+    }
+    if (!edit_syn_is_ident_cont(s.charCode(col)))
+    {
+        return false
+    }
+    let c0: int = col
+    while (c0 > 0 && edit_syn_is_ident_cont(s.charCode(c0 - 1)))
+    {
+        c0 = c0 - 1
+    }
+    let c1: int = col + 1
+    while (c1 < s.length() && edit_syn_is_ident_cont(s.charCode(c1)))
+    {
+        c1 = c1 + 1
+    }
+    if (!edit_syn_is_ident_start(s.charCode(c0)))
+    {
+        // A number such as `123` or `0x1F` is not an identifier.
+        return false
+    }
+    out[0] = ln
+    out[1] = c0
+    out[2] = c1
+    return true
+}
+
+func gui_card_pad(theme: GuiTheme) : int
+{
+    return gfx_scale(10, theme.dpi)
+}
+
+func gui_card_max_width(theme: GuiTheme, client_w: int) : int
+{
+    let mw: int = gfx_scale(560, theme.dpi)
+    if (mw > client_w - gfx_scale(16, theme.dpi))
+    {
+        mw = client_w - gfx_scale(16, theme.dpi)
+    }
+    if (mw < gfx_scale(120, theme.dpi))
+    {
+        mw = gfx_scale(120, theme.dpi)
+    }
+    return mw
+}
+
+// Greedy word wrap of `text` to `max_w` pixels with `font`; appends lines of `kind` to `out`.
+func gui_card_wrap(font: GfxFont, text: string, max_w: int, kind: int, out: List<GuiCardLine>)
+{
+    let n: int = text.length()
+    if (n == 0)
+    {
+        out->push(GuiCardLine { kind: kind, text: "" })
+        return
+    }
+    let line_start: int = 0
+    let last_break: int = 0 - 1
+    let i: int = 0
+    while (i <= n)
+    {
+        let at_end: bool = i == n
+        let is_space: bool = false
+        if (!at_end)
+        {
+            is_space = text.charCode(i) == 32
+        }
+        if (at_end || is_space)
+        {
+            let cand: string = text.substring(line_start, i)
+            if (font->measure(cand) > max_w && last_break > line_start)
+            {
+                out->push(GuiCardLine { kind: kind, text: text.substring(line_start, last_break) })
+                line_start = last_break + 1
+            }
+            last_break = i
+        }
+        i = i + 1
+    }
+    if (line_start < n)
+    {
+        out->push(GuiCardLine { kind: kind, text: text.substring(line_start, n) })
+    }
+}
+
+// Stores `lines` on `w` with prose and diagnostics wrapped to the card's maximum width.
+func gui_code_card_set_lines(w: GuiWidget, theme: GuiTheme, lines: List<GuiCardLine>, client_w: int)
+{
+    w.card_lines->clear()
+    let inner: int = gui_card_max_width(theme, client_w) - gui_card_pad(theme) * 2
+    let icon_w: int = gfx_scale(16, theme.dpi) + gfx_scale(6, theme.dpi)
+    let i: int = 0
+    while (i < lines->len())
+    {
+        let ln: GuiCardLine = lines->get(i)
+        if (ln.kind == GuiCardKind.PROSE)
+        {
+            gui_card_wrap(theme.ui_font, ln.text, inner, GuiCardKind.PROSE, w.card_lines)
+        }
+        elif (ln.kind == GuiCardKind.ERROR || ln.kind == GuiCardKind.WARNING)
+        {
+            gui_card_wrap(theme.ui_font, ln.text, inner - icon_w, ln.kind, w.card_lines)
+        }
+        else
+        {
+            w.card_lines->push(ln)
+        }
+        i = i + 1
+    }
+}
+
+func gui_card_line_height(theme: GuiTheme, kind: int) : int
+{
+    if (kind == GuiCardKind.CODE)
+    {
+        return theme.code_font->line_height() + gfx_scale(3, theme.dpi)
+    }
+    if (kind == GuiCardKind.RULE)
+    {
+        return gfx_scale(13, theme.dpi)
+    }
+    return theme.ui_font->line_height() + gfx_scale(3, theme.dpi)
+}
+
+// Computes the card rectangle of `w`: under the token, above it when there is no room,
+// clamped to the window.
+func gui_code_card_place(w: GuiWidget, theme: GuiTheme, metrics_buf: mut [int], client_w: int, client_h: int)
+{
+    let pad: int = gui_card_pad(theme)
+    let icon_w: int = gfx_scale(16, theme.dpi) + gfx_scale(6, theme.dpi)
+    let max_w: int = gui_card_max_width(theme, client_w)
+    let cw_px: int = 0
+    let ch_px: int = pad * 2
+    let i: int = 0
+    while (i < w.card_lines->len())
+    {
+        let ln: GuiCardLine = w.card_lines->get(i)
+        let lw: int = 0
+        if (ln.kind == GuiCardKind.CODE)
+        {
+            lw = theme.code_font->measure(ln.text)
+        }
+        elif (ln.kind == GuiCardKind.ERROR || ln.kind == GuiCardKind.WARNING)
+        {
+            lw = icon_w + theme.ui_font->measure(ln.text)
+        }
+        elif (ln.kind != GuiCardKind.RULE)
+        {
+            lw = theme.ui_font->measure(ln.text)
+        }
+        if (lw > cw_px) { cw_px = lw }
+        ch_px = ch_px + gui_card_line_height(theme, ln.kind)
+        i = i + 1
+    }
+    let cw2: int = cw_px + pad * 2
+    if (cw2 > max_w) { cw2 = max_w }
+    let min_w: int = gfx_scale(160, theme.dpi)
+    if (cw2 < min_w) { cw2 = min_w }
+    w.card_w = cw2
+    w.card_h = ch_px
+
+    gui_code_layout_metrics(w, theme, metrics_buf)
+    let text_x: int = metrics_buf[0]
+    let text_y: int = metrics_buf[1]
+    let lh: int = metrics_buf[9]
+    let cw: int = gui_code_cell_width(theme)
+    let base_x: int = text_x + theme.item_pad_x - w.scroll_x
+    let tok_x: int = base_x
+    if (w.card_line >= 0 && w.card_line < w.editor.buf->line_count())
+    {
+        tok_x = base_x + w.editor.buf->column_to_cells(w.card_line, w.card_c0) * cw
+    }
+    let tok_y: int = text_y + theme.padding + w.card_line * lh - w.scroll_y
+    let gap: int = gfx_scale(2, theme.dpi)
+    let margin: int = gfx_scale(4, theme.dpi)
+    let x: int = tok_x - pad
+    let y: int = tok_y + lh + gap
+    if (y + w.card_h > client_h - margin && tok_y - gap - w.card_h >= margin)
+    {
+        y = tok_y - gap - w.card_h
+    }
+    if (x + w.card_w > client_w - margin) { x = client_w - margin - w.card_w }
+    if (x < margin) { x = margin }
+    if (y + w.card_h > client_h - margin) { y = client_h - margin - w.card_h }
+    if (y < margin) { y = margin }
+    w.card_x = x
+    w.card_y = y
+}
+
+// True when `(px, py)` is on the card of `w` or in the gap between the card and its token.
+func gui_code_point_on_card(w: GuiWidget, theme: GuiTheme, px: int, py: int) : bool
+{
+    if (!w.card_visible)
+    {
+        return false
+    }
+    let slack: int = gfx_scale(6, theme.dpi)
+    return px >= w.card_x && px < w.card_x + w.card_w && py >= w.card_y - slack && py < w.card_y + w.card_h + slack
+}
+
+// Paints the hover card of `w` (an overlay above every widget).
+func gui_code_paint_card(canvas: GfxCanvas, theme: GuiTheme, w: GuiWidget, toks_buf: List<EditTok>)
+{
+    let x: int = w.card_x
+    let y: int = w.card_y
+    let cw: int = w.card_w
+    let ch: int = w.card_h
+    if (cw <= 0 || ch <= 0)
+    {
+        return
+    }
+    let r: int = theme.popup_radius
+    canvas->draw_shadow(x, y + gfx_scale(2, theme.dpi), cw, ch, r, theme.shadow_blur, theme.shadow)
+    canvas->fill_round_rect(x, y, cw, ch, r, theme.bg_elevated)
+    canvas->stroke_round_rect(x, y, cw, ch, r, theme.border_width, theme.separator)
+
+    let pad: int = gui_card_pad(theme)
+    canvas->push_clip(x + pad, y + gfx_scale(2, theme.dpi), cw - pad * 2, ch - gfx_scale(4, theme.dpi))
+    let cy: int = y + pad
+    let state: int = 0
+    let isz: int = gfx_scale(16, theme.dpi)
+    let i: int = 0
+    while (i < w.card_lines->len())
+    {
+        let ln: GuiCardLine = w.card_lines->get(i)
+        let lh: int = gui_card_line_height(theme, ln.kind)
+        if (ln.kind == GuiCardKind.CODE)
+        {
+            toks_buf->clear()
+            state = edit_syn_scan_line(ln.text, state, true, toks_buf)
+            let ty: int = cy + (lh - theme.code_font->line_height()) / 2
+            let ti: int = 0
+            while (ti < toks_buf->len())
+            {
+                let tok: EditTok = toks_buf->get(ti)
+                if (tok.kind != EditTokKind.WHITESPACE)
+                {
+                    let tx: int = x + pad + theme.code_font->measure(ln.text.substring(0, tok.start))
+                    canvas->draw_text(theme.code_font, tx, ty, ln.text.substring(tok.start, tok.start + tok.len), gui_code_syn_color(theme, tok.kind))
+                }
+                ti = ti + 1
+            }
+        }
+        elif (ln.kind == GuiCardKind.RULE)
+        {
+            canvas->hline(x + 1, cy + lh / 2, cw - 2, theme.separator)
+        }
+        elif (ln.kind == GuiCardKind.ERROR || ln.kind == GuiCardKind.WARNING)
+        {
+            let ty: int = cy + (lh - theme.ui_font->line_height()) / 2
+            let first: bool = i == 0 || w.card_lines->get(i - 1).kind != ln.kind
+            if (first)
+            {
+                let ic: int = GuiIcon.DIAG_ERR
+                let col: uint32 = theme.syn_error
+                if (ln.kind == GuiCardKind.WARNING)
+                {
+                    ic = GuiIcon.DIAG_WARN
+                    col = theme.icon_warn
+                }
+                gui_draw_icon_tinted(canvas, ic, x + pad, cy + (lh - isz) / 2, isz, col)
+            }
+            canvas->draw_text(theme.ui_font, x + pad + isz + gfx_scale(6, theme.dpi), ty, ln.text, theme.text)
+        }
+        elif (ln.kind == GuiCardKind.FOOTER)
+        {
+            let ty: int = cy + (lh - theme.ui_font->line_height()) / 2
+            canvas->draw_text(theme.ui_font, x + pad, ty, ln.text, theme.text_dim)
+        }
+        else
+        {
+            let ty: int = cy + (lh - theme.ui_font->line_height()) / 2
+            canvas->draw_text(theme.ui_font, x + pad, ty, ln.text, theme.text)
+        }
+        cy = cy + lh
+        i = i + 1
+    }
+    canvas->pop_clip()
+}
+
+// Paints a tooltip bubble (an overlay above every widget).
+func gui_paint_tooltip(canvas: GfxCanvas, theme: GuiTheme, x: int, y: int, w: int, h: int, text: string)
+{
+    let r: int = theme.radius
+    canvas->draw_shadow(x, y + gfx_scale(1, theme.dpi), w, h, r, theme.shadow_blur / 2, theme.shadow)
+    canvas->fill_round_rect(x, y, w, h, r, theme.bg_elevated)
+    canvas->stroke_round_rect(x, y, w, h, r, theme.border_width, theme.separator)
+    canvas->draw_text(theme.ui_font, x + gfx_scale(10, theme.dpi), y + (h - theme.ui_font->line_height()) / 2, text, theme.text)
+}
+
+// ── TEXTBOX (single-line proportional UI font) ───────────────────────────────
+
+// Offset from the textbox's left edge to its text (room for the optional leading icon).
+func gui_textbox_text_left(w: GuiWidget, theme: GuiTheme) : int
+{
+    let left: int = theme.border_width + theme.item_pad_x
+    if (w.icon != 0)
+    {
+        left = left + gfx_scale(16, theme.dpi) + gfx_scale(6, theme.dpi)
+    }
+    return left
+}
+
+func gui_textbox_scroll_caret(w: GuiWidget, theme: GuiTheme)
+{
+    if (w.editor == null) { return }
+    let bw: int = theme.border_width
+    let inner_w: int = w.abs_w - gui_textbox_text_left(w, theme) - bw - theme.item_pad_x
+    if (inner_w < 8) { inner_w = 8 }
+    let s: string = w.editor.buf->line(0)
+    let cpx: int = theme.ui_font->measure(s.substring(0, w.editor.caret.col))
+    if (cpx < w.scroll_x)
+    {
+        w.scroll_x = cpx
+    }
+    elif (cpx + 2 > w.scroll_x + inner_w)
+    {
+        w.scroll_x = cpx + 2 - inner_w
+    }
+    if (w.scroll_x < 0) { w.scroll_x = 0 }
+}
+
+func gui_textbox_hit_col(w: GuiWidget, theme: GuiTheme, px: int) : int
+{
+    let bw: int = theme.border_width
+    let rel_x: int = px - (w.abs_x + gui_textbox_text_left(w, theme)) + w.scroll_x
+    if (rel_x <= 0) { return 0 }
+    let s: string = w.editor.buf->line(0)
+    let n: int = s.length()
+    let at: int = 0
+    let prev_w: int = 0
+    while (at < n)
+    {
+        let step: int = utf8_step(s, at)
+        if (step < 1) { step = 1 }
+        let next_w: int = theme.ui_font->measure(s.substring(0, at + step))
+        if (rel_x < next_w)
+        {
+            if (rel_x - prev_w >= next_w - rel_x)
+            {
+                return at + step
+            }
+            return at
+        }
+        prev_w = next_w
+        at = at + step
+    }
+    return n
+}
+
+func gui_textbox_paint(canvas: GfxCanvas, theme: GuiTheme, w: GuiWidget, is_focus: bool)
+{
+    if (w.editor == null) { return }
+    let bw: int = theme.border_width
+    let bg: uint32 = theme.bg_editor
+    let fg: uint32 = theme.text
+    let edge: uint32 = theme.border
+    if (!w.enabled)
+    {
+        bg = theme.bg_disabled
+        fg = theme.text_disabled
+    }
+    elif (is_focus)
+    {
+        edge = theme.accent
+    }
+    if (w.invalid)
+    {
+        edge = theme.syn_error
+    }
+    canvas->fill_round_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.radius, bg)
+    canvas->stroke_round_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.radius, bw, edge)
+
+    if (w.icon != 0)
+    {
+        let isz: int = gfx_scale(16, theme.dpi)
+        gui_draw_icon_tinted(canvas, w.icon, w.abs_x + bw + theme.item_pad_x, w.abs_y + (w.abs_h - isz) / 2, isz, theme.text_dim)
+    }
+
+    let left: int = gui_textbox_text_left(w, theme)
+    let ix: int = w.abs_x + left
+    let iy: int = w.abs_y + bw
+    let iw: int = w.abs_w - left - bw - theme.item_pad_x
+    let ih: int = w.abs_h - bw * 2
+    if (iw <= 0 || ih <= 0) { return }
+
+    canvas->push_clip(ix, iy, iw, ih)
+    let s: string = w.editor.buf->line(0)
+    let ty: int = iy + (ih - theme.ui_font->line_height()) / 2
+    let base_x: int = ix - w.scroll_x
+
+    if (s.length() == 0 && w.placeholder.length() > 0)
+    {
+        canvas->draw_text(theme.ui_font, ix, ty, w.placeholder, theme.text_disabled)
+    }
+    else
+    {
+        if (w.editor->has_selection())
+        {
+            let sa: int = w.editor->sel_start().col
+            let sb: int = w.editor->sel_end().col
+            let x0: int = base_x + theme.ui_font->measure(s.substring(0, sa))
+            let x1: int = base_x + theme.ui_font->measure(s.substring(0, sb))
+            if (x1 > x0)
+            {
+                canvas->fill_rect(x0, iy + gfx_scale(4, theme.dpi), x1 - x0, ih - gfx_scale(8, theme.dpi), theme.selection)
+            }
+        }
+        canvas->draw_text(theme.ui_font, base_x, ty, s, fg)
+    }
+
+    if (is_focus && w.caret_visible)
+    {
+        let cpx: int = base_x + theme.ui_font->measure(s.substring(0, w.editor.caret.col))
+        canvas->fill_rect(cpx, iy + gfx_scale(5, theme.dpi), gfx_scale(1, theme.dpi) + 1, ih - gfx_scale(10, theme.dpi), theme.caret)
+    }
+    canvas->pop_clip()
+}

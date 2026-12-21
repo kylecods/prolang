@@ -1,0 +1,812 @@
+/*
+ * ProLang IDE debugger (`ide/debug`)
+ *
+ * Connects a `DbgSession` to the window: starting and ending it, streaming the program's output,
+ * showing where it stopped, Call Stack, Locals, Registers, values on hover, and breakpoints. What is
+ * shown is computed in `ide/debug_model` and `ide/breakpoints`, which need no window.
+ *
+ * The active tab decides what a step is: a source line in a file, a machine instruction in the
+ * Assembly tab, an IR instruction in the IR tab (`ide/listing`). A stop shows in the active tab too.
+ * While that is a listing, the innermost frame is the function the program is really in, with or
+ * without source; in a file it is the nearest one that has source.
+ *
+ * Nothing here waits for the program. The main loop calls `ide_dbg_poll` and asks
+ * `ide_dbg_wake_ms` how soon it wants to be called again.
+ */
+
+import "path"
+import "collections/list"
+import "os/win32"
+import "os/fs"
+import "os/process"
+import "edit/buffer"
+import "edit/marks"
+import "edit/syntax"
+import "edit/editor"
+import "gui/theme"
+import "gui/icons"
+import "gui/widget"
+import "gui/codeview"
+import "gui/form"
+import "lsp/protocol"
+import "lsp/index"
+import "lsp/service"
+import "debug/info"
+import "debug/stack"
+import "debug/inspect"
+import "debug/engine"
+import "project.prl"
+import "build.prl"
+import "breakpoints.prl"
+import "debug_model.prl"
+import "debug/machine"
+import "listing_model.prl"
+import "listing.prl"
+
+// The bottom tabs that exist while a program is debugged.
+enum IdeDbgTab
+{
+    CALL_STACK = 3,
+    LOCALS = 4,
+    REGISTERS = 5
+}
+
+enum IdeDbgStep
+{
+    OVER = 0,
+    INTO = 1,
+    OUT = 2
+}
+
+func ide_dbg_new() : IdeDebug
+{
+    return IdeDebug {
+        session: null,
+        points: IdeBpStore->new(),
+        status: null,
+        stale: false,
+        showing: false,
+        stop_state: DbgState.IDLE,
+        live: false,
+        waiting: false,
+        waiting_since: 0,
+        had_output: false,
+        stops: 0,
+        frames: List<DbgFrame>->new(),
+        frame: 0,
+        first_frame: 0,
+        vars: IdeVarModel->new(),
+        regs: null,
+        regs_before: null,
+        ir_shown: false,
+        reveal_due: false
+    }
+}
+
+// ── Starting and ending ──────────────────────────────────────────────────────
+
+func ide_dbg_show_group(app: IdeApp, show: bool)
+{
+    let i: int = 0
+    while (i < app.dbg_group->len())
+    {
+        app.form->set_visible(app.dbg_group->get(i), show)
+        i = i + 1
+    }
+    app.form->invalidate_layout()
+}
+
+// Saves modified files, builds the active project for the debugger and starts it. It runs until
+// a breakpoint; `ide_dbg_poll` does the rest.
+func ide_dbg_start(app: IdeApp)
+{
+    if (app.project.kind == IdePackageKind.LIBRARY)
+    {
+        ide_set_status(app, IdeStatusKind.WARN, "Library packages cannot be debugged directly")
+        return
+    }
+    if (ide_is_running(app) || ide_is_debugging(app))
+    {
+        ide_set_status(app, IdeStatusKind.WARN, "A program is already running (Shift+F5 stops it)")
+        return
+    }
+    let exe: string = ide_debug_output_path(app.project.output_path)
+    if (!ide_build_to(app, exe, true))
+    {
+        return
+    }
+    if (!os_fs_exists(exe))
+    {
+        app.output_list.items->push("error: built executable missing: " + exe)
+        ide_set_status(app, IdeStatusKind.ERROR, "Debug failed: executable missing")
+        app.form->invalidate()
+        return
+    }
+
+    let dbg: IdeDebug = app.dbg
+    let s: DbgSession = dbg_session_new(exe)
+    let no_args: List<string> = List<string>->new()
+    app.output_list.items->push("")
+    app.output_list.items->push("$ " + os_proc_build_cmdline(exe, no_args))
+
+    // The program was built from what is in the editors now
+    let i: int = 0
+    while (i < app.docs->len())
+    {
+        let doc: IdeDoc = app.docs->get(i)
+        if (ide_doc_can_break(doc)) { dbg.points->file(doc.path)->set_built(doc.editor.buf->to_text()) }
+        doc.seen_revision = doc.editor.revision
+        i = i + 1
+    }
+    dbg.points->begin()
+    dbg.points->sync(s)
+    if (!s->start(no_args, app.project.root_dir))
+    {
+        dbg.points->end()
+        app.output_list.items->push(s.error)
+        ide_output_settle(app, true)
+        ide_select_bottom_tab(app, 0)
+        ide_set_status(app, IdeStatusKind.ERROR, "Debug failed: " + s.error)
+        return
+    }
+
+    dbg.session = s
+    dbg.stale = false
+    dbg.showing = false
+    dbg.stop_state = DbgState.IDLE
+    dbg.live = true
+    dbg.waiting = false
+    dbg.had_output = false
+    dbg.stops = 0
+    dbg.vars = IdeVarModel->new()
+    dbg.regs = null
+    dbg.regs_before = null
+    dbg.ir_shown = false
+    dbg.reveal_due = false
+    dbg.status = IdeStatus { kind: IdeStatusKind.RUNNING, text: ide_dbg_running_text(app.project.name) }
+    app.bottom_tabs->tabs_add_icon("Call Stack", false, GuiIcon.CALL_STACK)
+    app.bottom_tabs->tabs_add_icon("Locals", false, GuiIcon.SYM_LOCAL)
+    app.bottom_tabs->tabs_add_icon("Registers", false, GuiIcon.SYM_MEMBER)
+    ide_list_session_begin(app, exe)
+    ide_dbg_show_group(app, true)
+    ide_select_bottom_tab(app, 0)
+    ide_output_settle(app, true)
+    ide_set_status(app, IdeStatusKind.INFO, "")
+}
+
+// Takes everything about the session off the window. The program is gone already.
+func ide_dbg_finish(app: IdeApp)
+{
+    let dbg: IdeDebug = app.dbg
+    ide_dbg_clear_stop(app)
+    dbg.session = null
+    app.lister.session = null
+    dbg.status = null
+    dbg.stale = false
+    dbg.live = false
+    dbg.waiting = false
+    dbg.points->end()
+    let tab: int = app.bottom_tabs.selected_index
+    app.bottom_tabs->tabs_remove(IdeDbgTab.REGISTERS)
+    app.bottom_tabs->tabs_remove(IdeDbgTab.LOCALS)
+    app.bottom_tabs->tabs_remove(IdeDbgTab.CALL_STACK)
+    if (tab >= IdeDbgTab.CALL_STACK) { ide_select_bottom_tab(app, 0) }
+    ide_dbg_show_group(app, false)
+    ide_refresh_exec_marker(app)
+}
+
+// Ends the session because the user asked for it.
+func ide_dbg_stop(app: IdeApp)
+{
+    let s: DbgSession = app.dbg.session
+    if (s == null)
+    {
+        return
+    }
+    let follow: bool = ide_output_at_end(app)
+    s->stop()
+    ide_dbg_take_output(app)
+    app.output_list.items->push("[process stopped by user]")
+    ide_dbg_finish(app)
+    ide_select_bottom_tab(app, 0)
+    ide_output_settle(app, follow)
+    ide_set_status(app, IdeStatusKind.INFO, "Process stopped")
+}
+
+// Ends the session, if there is one, without a word: the workspace is closed, or the IDE is.
+func ide_dbg_close(app: IdeApp)
+{
+    if (app.dbg.session != null)
+    {
+        app.dbg.session->stop()
+        ide_dbg_finish(app)
+    }
+}
+
+// ── Running and stepping ─────────────────────────────────────────────────────
+
+func ide_dbg_continue(app: IdeApp)
+{
+    let s: DbgSession = app.dbg.session
+    if (s == null)
+    {
+        return
+    }
+    if (s->resume())
+    {
+        app.dbg.live = true
+        app.dbg.waiting = false
+        ide_dbg_show_running(app)
+    }
+}
+
+// One step of `kind`, an IdeDbgStep, in `unit`, a DbgStepUnit.
+func ide_dbg_begin_step(s: DbgSession, kind: int, unit: int) : bool
+{
+    if (unit == DbgStepUnit.INSTRUCTION)
+    {
+        if (kind == IdeDbgStep.INTO) { return s->step_inst_into() }
+        if (kind == IdeDbgStep.OUT) { return s->step_inst_out() }
+        return s->step_inst_over()
+    }
+    if (unit == DbgStepUnit.IR)
+    {
+        if (kind == IdeDbgStep.INTO) { return s->step_ir_into() }
+        if (kind == IdeDbgStep.OUT) { return s->step_ir_out() }
+        return s->step_ir_over()
+    }
+    if (kind == IdeDbgStep.INTO) { return s->step_into() }
+    if (kind == IdeDbgStep.OUT) { return s->step_out() }
+    return s->step_over()
+}
+
+func ide_dbg_step(app: IdeApp, kind: int)
+{
+    let dbg: IdeDebug = app.dbg
+    if (dbg.session == null)
+    {
+        return
+    }
+    if (ide_dbg_begin_step(dbg.session, kind, ide_list_step_unit(ide_list_active_kind(app))))
+    {
+        app.form->hide_hover_card()
+        dbg.live = true
+        dbg.waiting = true
+        dbg.waiting_since = win32_get_tick_count64()
+    }
+}
+
+func ide_dbg_pause(app: IdeApp)
+{
+    let dbg: IdeDebug = app.dbg
+    if (dbg.session == null)
+    {
+        return
+    }
+    if (!dbg.session->pause())
+    {
+        ide_set_status(app, IdeStatusKind.WARN, "The program could not be paused")
+        return
+    }
+    dbg.waiting = true
+    dbg.waiting_since = win32_get_tick_count64()
+}
+
+// Moves the output the session has read into Output. Returns true when there was any.
+func ide_dbg_take_output(app: IdeApp) : bool
+{
+    let s: DbgSession = app.dbg.session
+    let any: bool = s.out_lines->len() > 0 || s.err_lines->len() > 0 || s.debug_lines->len() > 0
+    if (!any)
+    {
+        return false
+    }
+    ide_output_push(app, s.out_lines)
+    ide_output_push(app, s.err_lines)
+    let i: int = 0
+    while (i < s.debug_lines->len())
+    {
+        ide_output_push(app, ide_dbg_debug_lines(s.debug_lines->get(i)))
+        i = i + 1
+    }
+    s.out_lines->clear()
+    s.err_lines->clear()
+    s.debug_lines->clear()
+    return true
+}
+
+// Handles what the program has done since the last call: output, a stop, its end.
+func ide_dbg_poll(app: IdeApp)
+{
+    let dbg: IdeDebug = app.dbg
+    let s: DbgSession = dbg.session
+    if (s == null)
+    {
+        return
+    }
+    let follow: bool = ide_output_at_end(app)
+    let active: bool = s->poll()
+    dbg.had_output = ide_dbg_take_output(app)
+    if (!active)
+    {
+        let code: int = s.exit_code
+        app.output_list.items->push("exit code: " + string(code))
+        ide_dbg_finish(app)
+        ide_output_settle(app, follow)
+        ide_show_status(app, ide_run_finished_status(code))
+        return
+    }
+    if (dbg.had_output) { ide_output_settle(app, follow) }
+    if (dbg.live && s->is_stopped()) { ide_dbg_show_stop(app) }
+    elif (dbg.waiting && win32_get_tick_count64() - dbg.waiting_since > (ide_dbg_step_grace() as uint64))
+    {
+        dbg.waiting = false
+        if (dbg.showing) { ide_dbg_show_running(app) }
+    }
+}
+
+func ide_dbg_wake_ms(app: IdeApp) : int
+{
+    return ide_dbg_wake(app.dbg.live, app.dbg.waiting, app.dbg.had_output)
+}
+
+// ── Showing a stop ───────────────────────────────────────────────────────────
+
+// Empties the panels and takes the markers out of the editor.
+func ide_dbg_clear_stop(app: IdeApp)
+{
+    let dbg: IdeDebug = app.dbg
+    app.form->hide_hover_card()
+    dbg.showing = false
+    dbg.stop_state = DbgState.IDLE
+    dbg.frames = List<DbgFrame>->new()
+    dbg.frame = 0
+    dbg.first_frame = 0
+    dbg.vars->clear()
+    app.stack_list.items->clear()
+    app.stack_list.item_icons->clear()
+    app.stack_list.selected_index = 0 - 1
+    app.stack_list.scroll_y = 0
+    app.locals_tree.tree_nodes->clear()
+    app.locals_tree.selected_index = 0 - 1
+    app.regs_list.items->clear()
+    app.regs_list.item_marked->clear()
+    ide_refresh_exec_marker(app)
+}
+
+// The program runs again.
+func ide_dbg_show_running(app: IdeApp)
+{
+    ide_dbg_clear_stop(app)
+    app.dbg.status = IdeStatus { kind: IdeStatusKind.RUNNING, text: ide_dbg_running_text(app.project.name) }
+    ide_set_status(app, IdeStatusKind.INFO, "")
+}
+
+// The line of `f` in the text shown now, 1-based; 0 when it has none.
+func ide_dbg_frame_line(app: IdeApp, f: DbgFrame) : int
+{
+    if (f.line <= 0) { return 0 }
+    let points: IdeBpFile = app.dbg.points->find(f.file)
+    if (points == null) { return f.line }
+    let line: int = points->shown_line(f.line - 1)
+    if (line < 0) { return f.line }
+    return line + 1
+}
+
+// What the session is stopped for, and where; with a listing in the active tab also what the steps
+// are.
+func ide_dbg_stop_status(app: IdeApp) : IdeStatus
+{
+    let s: DbgSession = app.dbg.session
+    let file: string = ""
+    let line: int = 0
+    if (app.dbg.first_frame < app.dbg.frames->len())
+    {
+        let f: DbgFrame = app.dbg.frames->get(app.dbg.first_frame)
+        file = f.file
+        line = ide_dbg_frame_line(app, f)
+    }
+    let text: string = ide_dbg_paused_text(s.reason, file, line)
+    if (s.state == DbgState.CRASHED) { text = ide_dbg_crash_text(s.crash_code, file, line) }
+    elif (s.state == DbgState.FAILED) { text = ide_dbg_failure_text(s.failure_text, file, line) }
+    elif (ide_list_active(app) != null)
+    {
+        if (app.dbg.frames->len() > 0)
+        {
+            // Where it really is: the source line only if it is this function's
+            let f: DbgFrame = app.dbg.frames->get(0)
+            text = ide_dbg_paused_in_text(s.reason, f.name, f.file, ide_dbg_frame_line(app, f))
+        }
+        text = text + ide_dbg_unit_text(ide_list_step_unit(ide_list_active_kind(app)))
+    }
+    return IdeStatus { kind: ide_dbg_stop_kind(s.state), text: text }
+}
+
+func ide_dbg_fill_stack(app: IdeApp)
+{
+    let list: GuiWidget = app.stack_list
+    list.items->clear()
+    list.item_icons->clear()
+    let i: int = 0
+    while (i < app.dbg.frames->len())
+    {
+        let f: DbgFrame = app.dbg.frames->get(i)
+        list.items->push(ide_dbg_stack_row(f.name, f.file, ide_dbg_frame_line(app, f)))
+        if (f.line > 0) { list.item_icons->push(GuiIcon.SYM_FUNC) }
+        else { list.item_icons->push(GuiIcon.NONE) }
+        i = i + 1
+    }
+}
+
+// The program has stopped: show where and why.
+func ide_dbg_show_stop(app: IdeApp)
+{
+    let dbg: IdeDebug = app.dbg
+    let s: DbgSession = dbg.session
+    dbg.live = false
+    dbg.waiting = false
+    dbg.showing = true
+    dbg.stop_state = s.state
+    dbg.stops = dbg.stops + 1
+    dbg.frames = s->stack()
+    dbg.first_frame = ide_dbg_first_frame(dbg.frames)
+    dbg.status = ide_dbg_stop_status(app)
+    dbg.reveal_due = true
+    dbg.regs_before = dbg.regs
+    dbg.regs = s->registers()
+    ide_dbg_fill_registers(app)
+    if (dbg.stops == 1)
+    {
+        app.form->set_visible(app.bottom_panel, true)
+        app.form->set_visible(app.bottom_splitter, true)
+        ide_select_bottom_tab(app, IdeDbgTab.LOCALS)
+        app.form->run_layout()
+    }
+    app.form->hide_hover_card()
+    ide_dbg_fill_stack(app)
+    if (ide_list_active(app) != null) { ide_dbg_select_frame(app, 0) }
+    else { ide_dbg_select_frame(app, dbg.first_frame) }
+}
+
+func ide_dbg_fill_registers(app: IdeApp)
+{
+    let list: GuiWidget = app.regs_list
+    list.items->clear()
+    list.item_marked->clear()
+    if (app.dbg.regs == null) { return }
+    let place: string = ""
+    let rva: int = app.dbg.session->pc_rva()
+    if (rva >= 0)
+    {
+        let info: DbgInfo = app.dbg.session.info
+        let fn: DbgFunc = info.funcs->get(info->func_at(rva))
+        place = fn.name
+        if (rva != fn.start) { place = place + "+" + string(rva - fn.start) }
+    }
+    let rows: List<IdeRegRow> = ide_reg_rows(app.dbg.regs, app.dbg.regs_before, place)
+    let i: int = 0
+    while (i < rows->len())
+    {
+        list.items->push(rows->get(i).text)
+        if (rows->get(i).changed) { list.item_marked->push(i) }
+        i = i + 1
+    }
+}
+
+// Makes frame `idx` the one Locals shows.
+func ide_dbg_set_frame(app: IdeApp, idx: int)
+{
+    app.dbg.frame = idx
+    app.stack_list.selected_index = idx
+    app.form->listbox_ensure_visible(app.stack_list, idx)
+    let f: DbgFrame = app.dbg.frames->get(idx)
+    ide_dbg_fill_locals(app, f.name, app.dbg.session->locals(f))
+}
+
+// Another tab of the editor is active now. If the program is stopped, that tab shows where: a listing
+// in the innermost function, a file in the nearest one with source.
+func ide_dbg_tab_changed(app: IdeApp)
+{
+    let dbg: IdeDebug = app.dbg
+    if (!dbg.showing) { return }
+    let view: IdeListView = ide_list_active(app)
+    let frame: int = dbg.frame
+    let fresh: bool = view != null && view.seen_stop != dbg.stops
+    if (fresh && frame == dbg.first_frame) { frame = 0 }
+    if (view == null && dbg.first_frame < dbg.frames->len())
+    {
+        let sourceless: bool = frame >= dbg.frames->len()
+        if (!sourceless) { sourceless = dbg.frames->get(frame).line <= 0 }
+        if (sourceless) { frame = dbg.first_frame }
+    }
+    if (frame < dbg.frames->len()) { ide_dbg_set_frame(app, frame) }
+    dbg.status = ide_dbg_stop_status(app)
+    if (fresh) { ide_list_follow(app, view) }
+    elif (view == null && dbg.reveal_due && frame < dbg.frames->len())
+    {
+        let f: DbgFrame = dbg.frames->get(frame)
+        if (f.line > 0 && ide_paths_match(f.file, app.docs->get(app.active_doc).path)) { ide_dbg_reveal(app, f.file, f.line) }
+    }
+    ide_refresh_exec_marker(app)
+}
+
+// Makes frame `idx` the one Locals and the editor show.
+func ide_dbg_select_frame(app: IdeApp, idx: int)
+{
+    let dbg: IdeDebug = app.dbg
+    if (idx < 0 || idx >= dbg.frames->len())
+    {
+        ide_dbg_fill_locals(app, "", List<DbgValue>->new())
+        ide_refresh_exec_marker(app)
+        ide_set_status(app, IdeStatusKind.INFO, "")
+        return
+    }
+    ide_dbg_set_frame(app, idx)
+    let f: DbgFrame = dbg.frames->get(idx)
+    let view: IdeListView = ide_list_active(app)
+    if (view != null) { ide_list_follow(app, view) }
+    elif (f.line > 0) { ide_dbg_reveal(app, f.file, f.line) }
+    ide_refresh_exec_marker(app)
+    ide_set_status(app, IdeStatusKind.INFO, "")
+}
+
+// Opens `file` and puts the caret on what is line `line` (1-based) of the text the program was
+// built from, in the middle of the view if it was not in it. The focus stays where it is.
+func ide_dbg_reveal(app: IdeApp, file: string, line: int)
+{
+    app.dbg.reveal_due = false
+    if (app.active_doc < 0 || !ide_paths_match(app.docs->get(app.active_doc).path, file))
+    {
+        if (!ide_open_file(app, file))
+        {
+            return
+        }
+    }
+    let doc: IdeDoc = app.docs->get(app.active_doc)
+    let at: int = app.dbg.points->file(doc.path)->shown_line(line - 1)
+    if (at < 0)
+    {
+        return
+    }
+    let text: string = doc.editor.buf->line(at)
+    let col: int = 0
+    while (col < text.length() && (text.charCode(col) == 32 || text.charCode(col) == 9)) { col = col + 1 }
+    ide_code_show_line(app, at, col, false)
+}
+
+// ── Locals ───────────────────────────────────────────────────────────────────
+
+func ide_dbg_fill_locals(app: IdeApp, scope: string, values: List<DbgValue>)
+{
+    let globals: List<DbgGlobal> = app.dbg.session.info.globals
+    let has_globals: bool = false
+    let i: int = 0
+    while (i < globals->len())
+    {
+        if (globals->get(i).file != 0) { has_globals = true }
+        i = i + 1
+    }
+    let tree: GuiWidget = app.locals_tree
+    let key: string = ""
+    if (tree.selected_index >= 0 && tree.selected_index < app.dbg.vars.rows->len())
+    {
+        key = app.dbg.vars.rows->get(tree.selected_index).key
+    }
+    app.dbg.vars->show(scope, values, has_globals)
+    ide_dbg_add_ir(app)
+    ide_dbg_load_locals(app)
+    tree.selected_index = ide_var_row_of(app.dbg.vars.rows, key)
+}
+
+// While the IR tab is active and the innermost frame selected: its virtual registers, in a node that
+// is open at first.
+func ide_dbg_add_ir(app: IdeApp)
+{
+    let dbg: IdeDebug = app.dbg
+    if (ide_list_active_kind(app) != DbgListingKind.IR || dbg.frame != 0 || dbg.session->pc_rva() < 0) { return }
+    let idx: int = dbg.session.info->func_at(dbg.session->pc_rva())
+    if (dbg.session.info->ir_of(idx) == null) { return }
+    dbg.vars->show_ir(dbg.session.info.funcs->get(idx).name, dbg.session->ir_values())
+    if (!dbg.ir_shown)
+    {
+        dbg.ir_shown = true
+        dbg.vars->set_open(dbg.vars.roots->get(0), true)
+    }
+}
+
+// Reads what Locals needs for the nodes that are expanded, and shows it.
+func ide_dbg_load_locals(app: IdeApp)
+{
+    let vars: IdeVarModel = app.dbg.vars
+    let s: DbgSession = app.dbg.session
+    if (s->is_stopped())
+    {
+        let req: IdeVarRequest = vars->next_request()
+        while (req != null)
+        {
+            if (req.node.kind == IdeVarKind.GLOBALS) { vars->supply(req, s->globals()) }
+            else { vars->supply(req, s->children(req.node.value, req.start, req.max)) }
+            req = vars->next_request()
+        }
+    }
+    vars->to_tree(app.locals_tree.tree_nodes)
+    app.form->invalidate()
+}
+
+// The user has expanded or collapsed node `idx` of Locals.
+func ide_dbg_toggle_local(app: IdeApp, idx: int)
+{
+    if (idx < 0 || idx >= app.dbg.vars.rows->len())
+    {
+        return
+    }
+    app.dbg.vars->set_open(app.dbg.vars.rows->get(idx), app.locals_tree.tree_nodes->get(idx).expanded)
+    ide_dbg_load_locals(app)
+}
+
+// The user has clicked node `idx` of Locals, or pressed Enter on it. Only "more" does something:
+// the next page takes its place.
+func ide_dbg_activate_local(app: IdeApp, idx: int)
+{
+    if (idx < 0 || idx >= app.dbg.vars.rows->len())
+    {
+        return
+    }
+    let node: IdeVarNode = app.dbg.vars.rows->get(idx)
+    if (node.kind != IdeVarKind.MORE)
+    {
+        return
+    }
+    app.dbg.vars->load_more(node)
+    ide_dbg_load_locals(app)
+    app.locals_tree.selected_index = idx
+    // A second click now is one on another row, not the second half of a double click
+    app.form.last_click_ms = 0
+}
+
+// ── Hover ────────────────────────────────────────────────────────────────────
+
+// The variable named at `(line, col)` of the editor: one of the selected frame's when that is in
+// the frame's function, or a global. Null when there is none, or the program is not stopped.
+func ide_dbg_value_at(app: IdeApp, line: int, col: int) : DbgValue
+{
+    let dbg: IdeDebug = app.dbg
+    if (!dbg.showing || !dbg.session->is_stopped() || app.active_doc < 0)
+    {
+        return null
+    }
+    let doc: IdeDoc = app.docs->get(app.active_doc)
+    if (!ide_doc_can_break(doc))
+    {
+        return null
+    }
+    let toks: List<EditTok> = List<EditTok>->new()
+    doc.syntax->tokenize_line(doc.editor.buf, line, toks)
+    let name: string = ide_dbg_ident_at(doc.editor.buf->line(line), col, toks)
+    if (name.length() == 0)
+    {
+        return null
+    }
+
+    let info: DbgInfo = dbg.session.info
+    if (dbg.frame < dbg.frames->len())
+    {
+        let f: DbgFrame = dbg.frames->get(dbg.frame)
+        let range: mut [int] = slice_alloc<int>(2)
+        let built: int = dbg.points->file(doc.path)->built_line(line) + 1
+        if (ide_paths_match(f.file, doc.path) && ide_dbg_func_lines(info, f.func_idx, range) && built >= range[0] && built <= range[1])
+        {
+            let v: DbgValue = ide_dbg_find_value(dbg.session->locals(f), name)
+            if (v != null) { return v }
+        }
+    }
+
+    // Something else may have the name of a global: ask where this one is declared
+    let i: int = 0
+    while (i < info.globals->len())
+    {
+        let g: DbgGlobal = info.globals->get(i)
+        if (g.file != 0 && g.name == name)
+        {
+            let file: string = info->file_name(g.file)
+            let at: int = g.line - 1
+            let points: IdeBpFile = dbg.points->find(file)
+            if (points != null) { at = points->shown_line(at) }
+            let loc: LspLocation = lsp_definition(app.ws, doc.path, line, col)
+            if (loc.file.length() > 0 && (!ide_paths_match(loc.file, file) || loc.line != at)) { return null }
+            return ide_dbg_find_value(dbg.session->globals(), name)
+        }
+        i = i + 1
+    }
+    return null
+}
+
+// The hover card's lines for the variable at `(line, col)`; empty when there is none.
+func ide_dbg_hover(app: IdeApp, line: int, col: int) : List<GuiCardLine>
+{
+    let v: DbgValue = ide_dbg_value_at(app, line, col)
+    if (v == null)
+    {
+        return List<GuiCardLine>->new()
+    }
+    return ide_dbg_hover_lines(v, app.dbg.session->children(v, 0, ide_dbg_hover_children()))
+}
+
+// ── Breakpoints and edits ────────────────────────────────────────────────────
+
+// Sets a breakpoint at line `line` (0-based) of the active document, or removes the one there.
+func ide_toggle_breakpoint(app: IdeApp, line: int)
+{
+    if (app.active_doc < 0 || app.active_doc >= app.docs->len())
+    {
+        return
+    }
+    let doc: IdeDoc = app.docs->get(app.active_doc)
+    if (doc.listing != null)
+    {
+        ide_list_toggle_breakpoint(app, doc.listing, line)
+        return
+    }
+    if (!ide_doc_can_break(doc) || line < 0 || line >= doc.editor.buf->line_count())
+    {
+        return
+    }
+    // Edits of this very moment count, or the line would be looked up in the text before them
+    ide_dbg_watch_edits(app)
+    let points: IdeBpFile = app.dbg.points->file(doc.path)
+    points->toggle(line)
+    if (app.dbg.session != null) { points->sync(app.dbg.session) }
+    app.form->invalidate()
+}
+
+func ide_clear_breakpoints(app: IdeApp)
+{
+    app.dbg.points->clear()
+    let s: DbgSession = app.dbg.session
+    if (s != null)
+    {
+        app.dbg.points->sync(s)
+        while (s.addr_breakpoints->len() > 0) { s->clear_addr_breakpoint(s.addr_breakpoints->get(0).rva) }
+    }
+    ide_refresh_exec_marker(app)
+}
+
+// Notices edits made while a program is debugged: breakpoints that went or came back, lines that
+// moved, and that the program no longer matches its source.
+func ide_dbg_watch_edits(app: IdeApp)
+{
+    let dbg: IdeDebug = app.dbg
+    if (dbg.session == null)
+    {
+        return
+    }
+    let changed: bool = false
+    let i: int = 0
+    while (i < app.docs->len())
+    {
+        let doc: IdeDoc = app.docs->get(i)
+        if (doc.editor.revision != doc.seen_revision)
+        {
+            doc.seen_revision = doc.editor.revision
+            if (ide_doc_can_break(doc))
+            {
+                dbg.points->file(doc.path)->set_shown(doc.editor.buf->to_text())
+                changed = true
+            }
+        }
+        i = i + 1
+    }
+    if (!changed)
+    {
+        return
+    }
+    dbg.stale = true
+    dbg.points->sync(dbg.session)
+    if (dbg.showing)
+    {
+        if (dbg.session->is_stopped()) { dbg.status = ide_dbg_stop_status(app) }
+        ide_dbg_fill_stack(app)
+        ide_refresh_exec_marker(app)
+    }
+    ide_set_status(app, IdeStatusKind.INFO, "")
+}

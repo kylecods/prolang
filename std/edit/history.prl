@@ -1,0 +1,151 @@
+/*
+ * Undo/redo history with typing coalescing and saved-state tracking (`edit/history`)
+ *
+ * Pure ProLang. Records each edit together with the caret and selection anchor before
+ * and after the edit. Consecutive single-character typing coalesces into one undo step
+ * until `break_coalesce()`, a newline, a caret jump, or a different edit kind.
+ */
+
+import "collections/list"
+import "edit/buffer"
+import "edit/marks"
+
+enum EditOpKind
+{
+    INSERT = 1,
+    DELETE = 2,
+    REPLACE = 3
+}
+
+class EditUndoEntry
+{
+    op_kind: int;
+    start: EditPos;
+    end_before: EditPos;
+    end_after: EditPos;
+    deleted_text: string;
+    inserted_text: string;
+    caret_before: EditPos;
+    anchor_before: EditPos;
+    caret_after: EditPos;
+    anchor_after: EditPos;
+    can_coalesce: bool;
+    mark_places: List<EditMarkPlace>;   // where line marks were before the last run of this edit, or of its undo
+}
+
+class EditHistory
+{
+    undo_stack: List<EditUndoEntry>;
+    redo_stack: List<EditUndoEntry>;
+    saved_depth: int;
+    coalesce_open: bool;
+}
+
+imp EditHistory
+{
+    func new() : EditHistory
+    {
+        return EditHistory {
+            undo_stack: List<EditUndoEntry>->new(),
+            redo_stack: List<EditUndoEntry>->new(),
+            saved_depth: 0,
+            coalesce_open: false
+        }
+    }
+
+    func clear(self: EditHistory)
+    {
+        self.undo_stack->clear()
+        self.redo_stack->clear()
+        self.saved_depth = 0
+        self.coalesce_open = false
+    }
+
+    func break_coalesce(self: EditHistory)
+    {
+        self.coalesce_open = false
+    }
+
+    func mark_saved(self: EditHistory)
+    {
+        self.saved_depth = self.undo_stack->len()
+        self.coalesce_open = false
+    }
+
+    func is_modified(self: EditHistory) : bool
+    {
+        return self.undo_stack->len() != self.saved_depth
+    }
+
+    func can_undo(self: EditHistory) : bool
+    {
+        return self.undo_stack->len() > 0
+    }
+
+    func can_redo(self: EditHistory) : bool
+    {
+        return self.redo_stack->len() > 0
+    }
+
+    func undo_count(self: EditHistory) : int
+    {
+        return self.undo_stack->len()
+    }
+
+    func record(self: EditHistory, entry: EditUndoEntry)
+    {
+        self.redo_stack->clear()
+        if (self.saved_depth > self.undo_stack->len())
+        {
+            self.saved_depth = 0 - 1
+        }
+
+        if (self.coalesce_open && self.undo_stack->len() > 0 && entry.can_coalesce && entry.op_kind == EditOpKind.INSERT)
+        {
+            let top: EditUndoEntry = self.undo_stack->peek()
+            if (top.can_coalesce
+                && top.op_kind == EditOpKind.INSERT
+                && top.deleted_text == ""
+                && entry.deleted_text == ""
+                && edit_pos_eq(top.end_after, entry.start)
+                && edit_pos_eq(top.caret_after, entry.caret_before)
+                && edit_pos_eq(top.anchor_after, entry.anchor_before))
+            {
+                top.inserted_text = top.inserted_text + entry.inserted_text
+                top.end_after = entry.end_after
+                top.caret_after = entry.caret_after
+                top.anchor_after = entry.anchor_after
+                return
+            }
+        }
+
+        self.undo_stack->push(entry)
+        self.coalesce_open = entry.can_coalesce
+    }
+
+    func update_last_after(self: EditHistory, caret: EditPos, anchor: EditPos)
+    {
+        if (self.undo_stack->len() > 0)
+        {
+            let top: EditUndoEntry = self.undo_stack->peek()
+            top.caret_after = caret
+            top.anchor_after = anchor
+        }
+    }
+
+    func pop_undo(self: EditHistory) : EditUndoEntry
+    {
+        self.coalesce_open = false
+        let entry: EditUndoEntry = self.undo_stack->pop()
+        self.redo_stack->push(entry)
+        return entry
+    }
+
+    func pop_redo(self: EditHistory) : EditUndoEntry
+    {
+        self.coalesce_open = false
+        let entry: EditUndoEntry = self.redo_stack->pop()
+        self.undo_stack->push(entry)
+        return entry
+    }
+}

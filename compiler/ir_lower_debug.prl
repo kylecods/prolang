@@ -1,0 +1,287 @@
+/*
+ * Debug Information in Lowering (`compiler/ir_lower_debug.prl`).
+ *
+ * The part of `ScIrLower` behind `prolangc build --debug`. Every parameter and named local of a
+ * function with debug information lives in a frame object of its own, exactly as a variable whose
+ * address is taken does, and `IR_DBG` markers tell the backend where statements start and where
+ * variables come into and go out of scope. Without `--debug` nothing here emits an instruction
+ * or changes where a variable lives.
+ *
+ * Every instruction also remembers the source position it came from (`ScIrFunc.set_position`), in
+ * all builds: that is a side table, which never reaches code generation. `--listing` writes it out
+ * together with the names of the functions, for builds with and without `--debug`.
+ *
+ * Functions of the native runtime (`runtime/` modules) carry no debug information: a program
+ * calls them where its source shows an operator, not a call.
+ */
+
+import "collections/list"
+import "ast.prl"
+import "ir.prl"
+import "ir_lower.prl"
+
+imp ScIrLower
+{
+    // True when the local `name` must live in memory rather than in a virtual register.
+    func in_memory(self: ScIrLower, name: string) : bool
+    {
+        return self.dbg_on || self.addr_taken->contains(name)
+    }
+
+    func dbg_mark(self: ScIrLower, kind: int, imm: int, aux2: int)
+    {
+        if (self.dbg_on)
+        {
+            self->dbg_flush_traps()
+            self.fn->emit(ScIrOp.IR_DBG, 0 - 1, 0 - 1, 0 - 1, imm, kind, aux2)
+        }
+    }
+
+    // A failed check calls the runtime from a block all checks of the function share, which would
+    // hide the line it was on. Here every statement gets such blocks of its own, in front of the
+    // marker that ends it, so the address of the call has the statement's line and variables.
+    func dbg_flush_traps(self: ScIrLower)
+    {
+        if (self.bounds_fail_label < 0 && self.slice_fail_label < 0 && self.str_index_fail_label < 0
+            && self.div_zero_label < 0 && self.div_ovf_label < 0)
+        {
+            return
+        }
+        let over: int = self.fn->new_label()
+        self->e_jmp(over)
+        self->emit_traps()
+        self->e_label(over)
+        self.bounds_fail_label = 0 - 1
+        self.slice_fail_label = 0 - 1
+        self.str_index_fail_label = 0 - 1
+        self.div_zero_label = 0 - 1
+        self.div_ovf_label = 0 - 1
+    }
+
+    // Code of line `line` of file `file` starts here (`DBG_LINE`), or goes on (`DBG_CONT`).
+    func dbg_position(self: ScIrLower, kind: int, file: int, line: int)
+    {
+        self->dbg_mark(kind, line, file)
+        self.fn->set_position(file, line)
+    }
+
+    // Statement `stmt_idx` starts here.
+    func dbg_line(self: ScIrLower, stmt_idx: int)
+    {
+        self->dbg_position(ScIrDbg.DBG_LINE, self.fn_file, self.prog.stmt_lines->get(stmt_idx))
+    }
+
+    // The source name of a function or of one generic instance: `area`, `List<int>->push`.
+    func dbg_func_name(self: ScIrLower, fn: ScFuncDecl) : string
+    {
+        let targs: string = ""
+        if (fn.type_param != "")
+        {
+            targs = "<" + self->dbg_type_arg_name(self.cur_c1)
+            if (fn.type_param2 != "") { targs = targs + ", " + self->dbg_type_arg_name(self.cur_c2) }
+            targs = targs + ">"
+        }
+        if (fn.owner_type == "") { return fn.name + targs }
+        return fn.owner_type + targs + "->" + fn.name.substring(fn.owner_type.length() + 2, fn.name.length())
+    }
+
+    func dbg_type_arg_name(self: ScIrLower, tid: int) : string
+    {
+        if (tid < 0) { return "int" }
+        return self->type_display_name(tid)
+    }
+
+    // True when the build writes a description of its code: `--debug` or `--listing`.
+    func dbg_described(self: ScIrLower) : bool
+    {
+        return self.prog.debug || self.prog.listing
+    }
+
+    // Opens the debug record of the function being lowered, if it is to have one.
+    func dbg_begin(self: ScIrLower, fn: ScFuncDecl, emit_name: string)
+    {
+        let idx: int = self.prog->find_func(fn.name)
+        if (idx < 0)
+        {
+            return
+        }
+        self.fn_file = self.prog.func_files->get(idx)
+        if (self.fn_file == 0 || !self->dbg_described())
+        {
+            return
+        }
+        self.dbg_on = self.prog.debug
+        self.dbg_fn = ScDbgFunc->new(emit_name, self->dbg_func_name(fn), self.fn_file, self.prog.func_lines->get(idx))
+        self.mod.dbg->add_func(self.dbg_fn)
+    }
+
+    // The initialisers of all globals are one function, whose lines come from every file.
+    func dbg_begin_init_globals(self: ScIrLower)
+    {
+        if (!self->dbg_described())
+        {
+            return
+        }
+        self.dbg_on = self.prog.debug
+        self.dbg_fn = ScDbgFunc->new("__prl_init_globals", "__prl_init_globals", 0, 0)
+        self.mod.dbg->add_func(self.dbg_fn)
+    }
+
+    // The debugger's idea of a variable's type: an index into `prog.types`, or `-2 - e` for enum
+    // `e`. Enum members are plain integers to the type system and an enum cannot be named as a
+    // type, so the one place an enum type can be seen is a variable declared without a type and
+    // initialised with a member.
+    func dbg_declared_type(self: ScIrLower, type_idx: int, init_expr: int, tid: int) : int
+    {
+        if (!self.prog.debug || type_idx >= 0 || init_expr < 0) { return tid }
+        let e: ScExprNode = self.prog.exprs->get(init_expr)
+        if (e.kind != ScExprKind.EX_FIELD) { return tid }
+        let base: ScExprNode = self.prog.exprs->get(e.lhs)
+        if (base.kind != ScExprKind.EX_IDENT || self->find_local(base.text) >= 0) { return tid }
+        if (!self.prog->has_enum_item(base.text, e.text)) { return tid }
+        return 0 - 2 - self.prog->find_enum(base.text)
+    }
+
+    func push_local(self: ScIrLower, local: ScIrLocal, dbg_tid: int, is_param: bool)
+    {
+        self.locals->push(local)
+        if (!self.dbg_on)
+        {
+            return
+        }
+        let var_id: int = self.dbg_fn.vars->len()
+        self.dbg_fn.vars->push(ScDbgVar {
+            name: local.name, type_id: self->dbg_type(dbg_tid), is_param: is_param, disp: 0, from_off: 0, to_off: 0 - 1
+        })
+        self.dbg_open->push(var_id)
+        self->dbg_mark(ScIrDbg.DBG_VAR_ON, local.slot, var_id)
+    }
+
+    // Leaves a scope: drops the locals after the first `saved`.
+    func pop_locals(self: ScIrLower, saved: int)
+    {
+        while (self.locals->len() > saved)
+        {
+            self.locals->pop()
+            if (self.dbg_on) { self->dbg_mark(ScIrDbg.DBG_VAR_OFF, 0, self.dbg_open->pop()) }
+        }
+    }
+
+    func dbg_globals(self: ScIrLower)
+    {
+        if (!self->dbg_described())
+        {
+            return
+        }
+        let dbg: ScDebugInfo = self.mod.dbg
+        dbg.enabled = true
+        dbg.debug = self.prog.debug
+        let gi: int = 0
+        while (gi < self.globals->len())
+        {
+            let gv: ScIrGlobal = self.globals->get(gi)
+            let gd: ScGlobalDecl = self.prog.globals->get(gi)
+            let tid: int = self->dbg_declared_type(gd.type_idx, gd.init_expr, gv.type_idx)
+            dbg.globals->push(ScDbgGlobal {
+                name: gv.name, type_id: self->dbg_type(tid), data_off: gv.data_off,
+                file: self.prog.global_files->get(gi), line: self.prog.global_lines->get(gi)
+            })
+            gi = gi + 1
+        }
+        // Every enum is described, used as a type or not, so a debugger can name a plain integer
+        let ei: int = 0
+        while (ei < self.prog.enums->len())
+        {
+            self->dbg_enum_type(ei)
+            ei = ei + 1
+        }
+    }
+
+    // ── Types ─────────────────────────────────────────────────────────────────
+
+    func dbg_new_type(self: ScIrLower, kind: string, size: int, name: string) : int
+    {
+        let dbg: ScDebugInfo = self.mod.dbg
+        let id: int = dbg.types->len()
+        dbg.types->push(ScDbgType { kind: kind, size: size, elem: 0 - 1, count: 0, name: name, members: List<ScDbgMember>->new() })
+        dbg.type_ids->set(name, id)
+        return id
+    }
+
+    func dbg_enum_type(self: ScIrLower, eidx: int) : int
+    {
+        let dbg: ScDebugInfo = self.mod.dbg
+        let en: ScEnumDecl = self.prog.enums->get(eidx)
+        if (dbg.type_ids->contains(en.name)) { return dbg.type_ids->get_or(en.name, 0) }
+        let id: int = self->dbg_new_type("enum", 4, en.name)
+        let members: List<ScDbgMember> = dbg.types->get(id).members
+        let i: int = 0
+        while (i < en.items->len())
+        {
+            let item: ScEnumItem = en.items->get(i)
+            members->push(ScDbgMember { name: item.name, type_id: 0 - 1, offset: item.value })
+            i = i + 1
+        }
+        return id
+    }
+
+    // The debug type of `tid` (see `dbg_declared_type`), described on first use together with
+    // everything it refers to. Types are told apart by the name they are shown under.
+    func dbg_type(self: ScIrLower, tid: int) : int
+    {
+        if (tid < 0 - 1) { return self->dbg_enum_type(0 - 2 - tid) }
+        let dbg: ScDebugInfo = self.mod.dbg
+        let rid: int = self->resolve_type(tid)
+        let name: string = sc_type_display_name(self.prog, rid)
+        if (dbg.type_ids->contains(name)) { return dbg.type_ids->get_or(name, 0) }
+
+        let tn: ScTypeNode = self.prog.types->get(rid)
+        let size: int = self->type_byte_size(rid)
+        if (tn.kind == ScTypeKind.TY_BOOL) { return self->dbg_new_type("bool", size, name) }
+        if (tn.kind == ScTypeKind.TY_CHAR) { return self->dbg_new_type("char", size, name) }
+        if (tn.kind == ScTypeKind.TY_STRING) { return self->dbg_new_type("string", size, name) }
+        if (tn.kind == ScTypeKind.TY_FLOAT32 || tn.kind == ScTypeKind.TY_FLOAT64) { return self->dbg_new_type("float", size, name) }
+        if (tn.kind == ScTypeKind.TY_FUNC) { return self->dbg_new_type("func", size, name) }
+        if (tn.kind == ScTypeKind.TY_SLICE || tn.kind == ScTypeKind.TY_FIXED_ARRAY || tn.kind == ScTypeKind.TY_POINTER)
+        {
+            let kind: string = "slice"
+            if (tn.kind == ScTypeKind.TY_FIXED_ARRAY) { kind = "array" }
+            else if (tn.kind == ScTypeKind.TY_POINTER) { kind = "pointer" }
+            let id: int = self->dbg_new_type(kind, size, name)
+            let elem: int = self->dbg_type(tn.elem_type)
+            let ty: ScDbgType = dbg.types->get(id)
+            ty.elem = elem
+            if (tn.kind == ScTypeKind.TY_FIXED_ARRAY) { ty.count = tn.fixed_len }
+            dbg.types->set(id, ty)
+            return id
+        }
+        if (tn.kind == ScTypeKind.TY_NAMED)
+        {
+            let sidx: int = self.prog->find_struct(tn.name)
+            if (sidx >= 0) { return self->dbg_struct_type(sidx, tn, name) }
+        }
+        if (sc_is_unsigned_kind(tn.kind)) { return self->dbg_new_type("uint", size, name) }
+        return self->dbg_new_type("int", size, name)
+    }
+
+    func dbg_struct_type(self: ScIrLower, sidx: int, tn: ScTypeNode, name: string) : int
+    {
+        let dbg: ScDebugInfo = self.mod.dbg
+        let st: ScStructDecl = self.prog.structs->get(sidx)
+        let kind: string = "struct"
+        if (st.is_class) { kind = "class" }
+        let id: int = self->dbg_new_type(kind, self->struct_layout_size(sidx, tn.type_arg, tn.type_arg2), name)
+        let members: List<ScDbgMember> = dbg.types->get(id).members
+        let i: int = 0
+        while (i < st.fields->len())
+        {
+            let fname: string = st.fields->get(i).name
+            let ftid: int = self->struct_field_type(sidx, fname, tn.type_arg, tn.type_arg2)
+            members->push(ScDbgMember {
+                name: fname, type_id: self->dbg_type(ftid), offset: self->struct_field_offset(sidx, fname, tn.type_arg, tn.type_arg2)
+            })
+            i = i + 1
+        }
+        return id
+    }
+}

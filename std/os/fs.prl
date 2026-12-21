@@ -1,0 +1,355 @@
+/*
+ * Windows x86-64 filesystem helpers (`os/fs`)
+ *
+ * Native x86-64 only. Provides wide-string Win32 directory listing, path existence,
+ * directory creation, current working directory, executable path queries, and
+ * `os_fs_write_file`, a file writer that reports failure instead of ending the process.
+ * `os_fs_create_new_file` and `os_fs_create_new_dir` create something that must not exist yet and
+ * return the Win32 error code (0 on success); `os_fs_error_text` words such a code.
+ */
+
+import "collections/list"
+import "path"
+import "os/win32"
+
+struct OsDirEntry
+{
+    name: string;
+    path: string;
+    is_dir: bool;
+}
+
+func os_fs_exists(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = win32_to_wstr(path)
+    let attr: uint32 = win32_get_file_attributes(&w[0])
+    return attr != win32_INVALID_FILE_ATTRIBUTES
+}
+
+func os_fs_is_dir(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = win32_to_wstr(path)
+    let attr: uint32 = win32_get_file_attributes(&w[0])
+    if (attr == win32_INVALID_FILE_ATTRIBUTES)
+    {
+        return false
+    }
+    return (attr & win32_FILE_ATTRIBUTE_DIRECTORY) != 0
+}
+
+func os_fs_cmp_strings(a: string, b: string) : int
+{
+    let na: int = a.length()
+    let nb: int = b.length()
+    let n: int = na
+    if (nb < n) { n = nb }
+    let i: int = 0
+    while (i < n)
+    {
+        let ca: int = a.charCode(i)
+        let cb: int = b.charCode(i)
+        if (ca < cb) { return 0 - 1 }
+        if (ca > cb) { return 1 }
+        i = i + 1
+    }
+    if (na < nb) { return 0 - 1 }
+    if (na > nb) { return 1 }
+    return 0
+}
+
+func os_fs_cmp_entries(a: OsDirEntry, b: OsDirEntry) : int
+{
+    if (a.is_dir != b.is_dir)
+    {
+        if (a.is_dir) { return 0 - 1 }
+        return 1
+    }
+    let c: int = os_fs_cmp_strings(path_ascii_lower(a.name), path_ascii_lower(b.name))
+    if (c != 0)
+    {
+        return c
+    }
+    return os_fs_cmp_strings(a.name, b.name)
+}
+
+func os_fs_list_dir(dir: string) : List<OsDirEntry>
+{
+    let out: List<OsDirEntry> = List<OsDirEntry>->new()
+    if (dir.length() == 0)
+    {
+        return out
+    }
+
+    let pat: string = path_join(dir, "*")
+    let wpat: mut [uint16] = win32_to_wstr(pat)
+    let fdata: mut [uint8] = slice_alloc<uint8>(592)
+    let h: uint64 = win32_find_first_file(&wpat[0], &mut fdata[0])
+    if (h == win32_invalid_handle_value())
+    {
+        return out
+    }
+
+    while (true)
+    {
+        let attrs: uint32 = win32_read_u32(fdata, 0)
+        let name_ptr: *uint16 = ((&fdata[44]) as uint64) as *uint16
+        let name: string = win32_from_wstr(name_ptr)
+        if (name != "." && name != "..")
+        {
+            out->push(OsDirEntry {
+                name: name,
+                path: path_join(dir, name),
+                is_dir: (attrs & win32_FILE_ATTRIBUTE_DIRECTORY) != 0
+            })
+        }
+        if (win32_find_next_file(h, &mut fdata[0]) == 0)
+        {
+            break
+        }
+    }
+    win32_find_close(h)
+
+    // Insertion sort: directories first, then case-insensitive ASCII/ordinal name order.
+    let i: int = 1
+    while (i < out->len())
+    {
+        let key: OsDirEntry = out->get(i)
+        let j: int = i - 1
+        while (j >= 0 && os_fs_cmp_entries(out->get(j), key) > 0)
+        {
+            out->set(j + 1, out->get(j))
+            j = j - 1
+        }
+        out->set(j + 1, key)
+        i = i + 1
+    }
+    return out
+}
+
+func os_fs_current_dir() : string
+{
+    let need: uint32 = win32_get_current_directory(0, 0 as *mut uint16)
+    if (need == 0)
+    {
+        return ""
+    }
+    let buf: mut [uint16] = slice_alloc<uint16>((need as int) + 1)
+    let got: uint32 = win32_get_current_directory(need, &mut buf[0])
+    if (got == 0 || got >= need)
+    {
+        return ""
+    }
+    buf[got as int] = 0
+    return path_normalize(win32_from_wstr(&buf[0]))
+}
+
+func os_fs_exe_path() : string
+{
+    let cap: int = 1024
+    while (cap <= 32768)
+    {
+        let buf: mut [uint16] = slice_alloc<uint16>(cap)
+        let got: uint32 = win32_get_module_file_name(0, &mut buf[0], cap as uint32)
+        if (got == 0)
+        {
+            return ""
+        }
+        if ((got as int) < cap - 1)
+        {
+            buf[got as int] = 0
+            return path_normalize(win32_from_wstr(&buf[0]))
+        }
+        cap = cap * 2
+    }
+    return ""
+}
+
+func os_fs_create_dir(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    if (os_fs_is_dir(path))
+    {
+        return true
+    }
+    let w: mut [uint16] = win32_to_wstr(path)
+    if (win32_create_directory(&w[0], 0 as *uint8) != 0)
+    {
+        return true
+    }
+    return os_fs_is_dir(path)
+}
+
+// Creates the empty file `path`, which must not exist: an existing file is left as it is.
+// Returns 0, or the Win32 error code (`win32_ERROR_FILE_EXISTS`, ...).
+func os_fs_create_new_file(path: string) : int
+{
+    if (path.length() == 0)
+    {
+        return win32_ERROR_INVALID_NAME as int
+    }
+    let w: mut [uint16] = win32_to_wstr(path)
+    let h: uint64 = win32_create_file(
+        &w[0],
+        win32_GENERIC_WRITE,
+        0,
+        0 as *uint8,
+        win32_CREATE_NEW,
+        win32_FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (h == win32_invalid_handle_value() || h == 0)
+    {
+        return win32_get_last_error() as int
+    }
+    win32_close_handle(h)
+    return 0
+}
+
+// Creates the directory `path`, which must not exist; its parent must. Returns 0, or the Win32
+// error code (`win32_ERROR_ALREADY_EXISTS`, ...).
+func os_fs_create_new_dir(path: string) : int
+{
+    if (path.length() == 0)
+    {
+        return win32_ERROR_INVALID_NAME as int
+    }
+    let w: mut [uint16] = win32_to_wstr(path)
+    if (win32_create_directory(&w[0], 0 as *uint8) != 0)
+    {
+        return 0
+    }
+    return win32_get_last_error() as int
+}
+
+// A short lower-case phrase for a Win32 file error code, such as "access is denied".
+func os_fs_error_text(code: int) : string
+{
+    let c: uint32 = code as uint32
+    if (c == win32_ERROR_FILE_NOT_FOUND || c == win32_ERROR_PATH_NOT_FOUND)
+    {
+        return "the folder does not exist"
+    }
+    if (c == win32_ERROR_ACCESS_DENIED)
+    {
+        return "access is denied"
+    }
+    if (c == win32_ERROR_WRITE_PROTECT)
+    {
+        return "the disk is write-protected"
+    }
+    if (c == win32_ERROR_SHARING_VIOLATION)
+    {
+        return "it is in use by another program"
+    }
+    if (c == win32_ERROR_FILE_EXISTS || c == win32_ERROR_ALREADY_EXISTS)
+    {
+        return "it already exists"
+    }
+    if (c == win32_ERROR_DISK_FULL)
+    {
+        return "the disk is full"
+    }
+    if (c == win32_ERROR_INVALID_NAME || c == win32_ERROR_DIRECTORY)
+    {
+        return "the name is not valid"
+    }
+    if (c == win32_ERROR_FILENAME_EXCED_RANGE)
+    {
+        return "the path is too long"
+    }
+    return "Windows error " + string(code)
+}
+
+// Creates or replaces `path` with exactly `bytes` (an empty slice gives an empty file).
+// Returns false when the file cannot be opened for writing (read-only, locked, missing
+// directory, ...) or a write fails; it never terminates the process.
+func os_fs_write_file(path: string, bytes: [uint8]) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = win32_to_wstr(path)
+    let h: uint64 = win32_create_file(
+        &w[0],
+        win32_GENERIC_WRITE,
+        0,
+        0 as *uint8,
+        win32_CREATE_ALWAYS,
+        win32_FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (h == win32_invalid_handle_value() || h == 0)
+    {
+        return false
+    }
+    let total: int = bytes.len
+    let off: int = 0
+    let written: mut [uint32] = slice_alloc<uint32>(1)
+    let ok: bool = true
+    while (off < total)
+    {
+        let want: int = total - off
+        if (want > 1048576)
+        {
+            want = 1048576
+        }
+        written[0] = 0
+        if (win32_write_file(h, &bytes[off], want as uint32, &mut written[0], 0 as *uint8) == 0 || written[0] == 0)
+        {
+            ok = false
+            break
+        }
+        off = off + (written[0] as int)
+    }
+    if (win32_close_handle(h) == 0)
+    {
+        ok = false
+    }
+    return ok
+}
+
+// Sets (`read_only == true`) or clears the read-only attribute of `path`. Returns false on failure.
+func os_fs_set_read_only(path: string, read_only: bool) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = win32_to_wstr(path)
+    let attrs: uint32 = win32_FILE_ATTRIBUTE_NORMAL
+    if (read_only)
+    {
+        attrs = win32_FILE_ATTRIBUTE_READONLY
+    }
+    return win32_set_file_attributes(&w[0], attrs) != 0
+}
+
+func os_fs_remove_file(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = win32_to_wstr(path)
+    return win32_delete_file(&w[0]) != 0
+}
+
+func os_fs_remove_dir(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = win32_to_wstr(path)
+    return win32_remove_directory(&w[0]) != 0
+}

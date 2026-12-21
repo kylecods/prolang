@@ -1956,7 +1956,7 @@ namespace ProLang.Tests.Compiler
             Assert.Equal(2, mipsLines.Length);
             Assert.Matches(new Regex(@"^vm result: \$v0=4294967098 \(\d+ steps\)$"), mipsLines[1]);
 
-            string[] unsupportedTypes = ["float", "float32", "float64", "any", "array", "map"];
+            string[] unsupportedTypes = ["any", "array", "map"];
             foreach (string ty in unsupportedTypes)
             {
                 string src = $$"""

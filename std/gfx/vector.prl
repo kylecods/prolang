@@ -1,0 +1,580 @@
+/*
+ * Anti-aliased vector rasteriser (`gfx/vector`)
+ *
+ * Pure ProLang, no GPU or OS calls, so every result is deterministic and testable headlessly.
+ * Input is compact absolute path data: `M x y` (move), `L x y` (line),
+ * `C x1 y1 x2 y2 x y` (cubic Bezier) and `Z` (close), coordinates as integers in hundredths
+ * of a unit of a square design box (`gui/lucide` uses the 24-unit Lucide box). Curves are
+ * flattened into line segments of at most about one device pixel, then rendered into an 8-bit
+ * coverage bitmap:
+ *
+ *   - `gfx_vec_stroke_mask` strokes with round caps and round joins. Coverage is the distance
+ *     from the pixel centre to the nearest segment: `clamp(half_width + 0.5 - distance, 0, 1)`,
+ *     which is exact for the union of capsules a round-capped, round-joined stroke is.
+ *   - `gfx_vec_fill_mask` fills with the nonzero rule, 4 sample rows per pixel and exact
+ *     horizontal span coverage.
+ *   - `gfx_vec_corner_mask` / `gfx_vec_shadow_corner_mask` / `gfx_vec_shadow_edge_mask` build
+ *     the quarter-circle masks `GfxCanvas` uses for rounded rectangles and soft shadows.
+ *
+ * Bitmaps are row-major `w x h` bytes, 0 = no ink, 255 = full ink, with pixel `(x, y)`
+ * covering `[x, x + 1) x [y, y + 1)` and sampled at its centre.
+ */
+
+class GfxVecSegs
+{
+    xy: mut [f32];
+    count: int;
+}
+
+imp GfxVecSegs
+{
+    func new() : GfxVecSegs
+    {
+        return GfxVecSegs {
+            xy: slice_alloc<f32>(256),
+            count: 0
+        }
+    }
+
+    // Appends segment `(x0, y0) -> (x1, y1)` (device pixels).
+    func add(self: GfxVecSegs, x0: f32, y0: f32, x1: f32, y1: f32)
+    {
+        let need: int = (self.count + 1) * 4
+        if (need > self.xy.len)
+        {
+            let next: mut [f32] = slice_alloc<f32>(self.xy.len * 2)
+            let old: mut [f32] = self.xy
+            let i: int = 0
+            while (i < self.count * 4)
+            {
+                next[i] = old[i]
+                i = i + 1
+            }
+            self.xy = next
+        }
+        let at: int = self.count * 4
+        let xy: mut [f32] = self.xy
+        xy[at] = x0
+        xy[at + 1] = y0
+        xy[at + 2] = x1
+        xy[at + 3] = y1
+        self.count = self.count + 1
+    }
+}
+
+// Square root by Newton iteration from the classic bit-pattern estimate. `v <= 0` gives 0.
+func gfx_vec_sqrt(v: f32) : f32
+{
+    if (v <= 0.0f)
+    {
+        return 0.0f
+    }
+    let bits: uint32 = f32_bits(v)
+    let g: f32 = f32_from_bits((bits >> 1) + 0x1FBD1DF5)
+    g = 0.5f * (g + v / g)
+    g = 0.5f * (g + v / g)
+    g = 0.5f * (g + v / g)
+    return g
+}
+
+// Largest integer not above `v`.
+func gfx_vec_floor(v: f32) : int
+{
+    let i: int = v as int
+    if ((i as f32) > v)
+    {
+        return i - 1
+    }
+    return i
+}
+
+func gfx_vec_clamp01(v: f32) : f32
+{
+    if (v < 0.0f)
+    {
+        return 0.0f
+    }
+    if (v > 1.0f)
+    {
+        return 1.0f
+    }
+    return v
+}
+
+// Coverage `0..1` to a byte, rounded to nearest.
+func gfx_vec_to_byte(c: f32) : uint8
+{
+    let v: int = (gfx_vec_clamp01(c) * 255.0f + 0.5f) as int
+    if (v > 255) { v = 255 }
+    return v as uint8
+}
+
+func gfx_vec_is_digit(ch: int) : bool
+{
+    return ch >= 48 && ch <= 57
+}
+
+// Reads the signed integer starting at or after `at` (skipping spaces); writes the index after
+// it into `out_next[0]`.
+func gfx_vec_read_int(data: string, at: int, out_next: mut [int]) : int
+{
+    let n: int = data.length()
+    let i: int = at
+    while (i < n && data.charCode(i) == 32)
+    {
+        i = i + 1
+    }
+    let neg: bool = false
+    if (i < n && data.charCode(i) == '-')
+    {
+        neg = true
+        i = i + 1
+    }
+    let v: int = 0
+    while (i < n && gfx_vec_is_digit(data.charCode(i)))
+    {
+        v = v * 10 + (data.charCode(i) - 48)
+        i = i + 1
+    }
+    out_next[0] = i
+    if (neg)
+    {
+        return 0 - v
+    }
+    return v
+}
+
+func gfx_vec_abs(v: f32) : f32
+{
+    if (v < 0.0f)
+    {
+        return 0.0f - v
+    }
+    return v
+}
+
+func gfx_vec_len(dx: f32, dy: f32) : f32
+{
+    return gfx_vec_sqrt(dx * dx + dy * dy)
+}
+
+// Flattens path `data` into `out` with device coordinate `x * scale / 100 + off_x` (same for y).
+// With `close_open`, every open subpath also gets its closing segment (needed for fills).
+func gfx_vec_flatten(data: string, scale: f32, off_x: f32, off_y: f32, close_open: bool, out: GfxVecSegs)
+{
+    let k: f32 = scale / 100.0f
+    let n: int = data.length()
+    let nx: mut [int] = slice_alloc<int>(1)
+    let cx: f32 = 0.0f
+    let cy: f32 = 0.0f
+    let sx: f32 = 0.0f
+    let sy: f32 = 0.0f
+    let open: bool = false
+    let i: int = 0
+    while (i < n)
+    {
+        let ch: int = data.charCode(i)
+        if (ch == 'M')
+        {
+            if (close_open && open && (cx != sx || cy != sy))
+            {
+                out->add(cx, cy, sx, sy)
+            }
+            let x: int = gfx_vec_read_int(data, i + 1, nx)
+            let y: int = gfx_vec_read_int(data, nx[0], nx)
+            i = nx[0]
+            cx = (x as f32) * k + off_x
+            cy = (y as f32) * k + off_y
+            sx = cx
+            sy = cy
+            open = true
+        }
+        elif (ch == 'L')
+        {
+            let x: int = gfx_vec_read_int(data, i + 1, nx)
+            let y: int = gfx_vec_read_int(data, nx[0], nx)
+            i = nx[0]
+            let px: f32 = (x as f32) * k + off_x
+            let py: f32 = (y as f32) * k + off_y
+            out->add(cx, cy, px, py)
+            cx = px
+            cy = py
+        }
+        elif (ch == 'C')
+        {
+            let x1: int = gfx_vec_read_int(data, i + 1, nx)
+            let y1: int = gfx_vec_read_int(data, nx[0], nx)
+            let x2: int = gfx_vec_read_int(data, nx[0], nx)
+            let y2: int = gfx_vec_read_int(data, nx[0], nx)
+            let x3: int = gfx_vec_read_int(data, nx[0], nx)
+            let y3: int = gfx_vec_read_int(data, nx[0], nx)
+            i = nx[0]
+            let p1x: f32 = (x1 as f32) * k + off_x
+            let p1y: f32 = (y1 as f32) * k + off_y
+            let p2x: f32 = (x2 as f32) * k + off_x
+            let p2y: f32 = (y2 as f32) * k + off_y
+            let p3x: f32 = (x3 as f32) * k + off_x
+            let p3y: f32 = (y3 as f32) * k + off_y
+            let ctrl_len: f32 = gfx_vec_len(p1x - cx, p1y - cy) + gfx_vec_len(p2x - p1x, p2y - p1y) + gfx_vec_len(p3x - p2x, p3y - p2y)
+            let steps: int = (ctrl_len as int) + 1
+            if (steps > 128) { steps = 128 }
+            let px: f32 = cx
+            let py: f32 = cy
+            let s: int = 1
+            while (s <= steps)
+            {
+                let t: f32 = (s as f32) / (steps as f32)
+                let u: f32 = 1.0f - t
+                let b0: f32 = u * u * u
+                let b1: f32 = 3.0f * u * u * t
+                let b2: f32 = 3.0f * u * t * t
+                let b3: f32 = t * t * t
+                let qx: f32 = b0 * cx + b1 * p1x + b2 * p2x + b3 * p3x
+                let qy: f32 = b0 * cy + b1 * p1y + b2 * p2y + b3 * p3y
+                if (s == steps)
+                {
+                    qx = p3x
+                    qy = p3y
+                }
+                out->add(px, py, qx, qy)
+                px = qx
+                py = qy
+                s = s + 1
+            }
+            cx = p3x
+            cy = p3y
+        }
+        elif (ch == 'Z')
+        {
+            if (cx != sx || cy != sy)
+            {
+                out->add(cx, cy, sx, sy)
+            }
+            cx = sx
+            cy = sy
+            open = false
+            i = i + 1
+        }
+        else
+        {
+            i = i + 1
+        }
+    }
+    if (close_open && open && (cx != sx || cy != sy))
+    {
+        out->add(cx, cy, sx, sy)
+    }
+}
+
+// Strokes `segs` with round caps and joins of width `2 * half_width` into a `w x h` mask.
+func gfx_vec_stroke_mask(segs: GfxVecSegs, w: int, h: int, half_width: f32) : mut [uint8]
+{
+    let mask: mut [uint8] = slice_alloc<uint8>(w * h)
+    if (w <= 0 || h <= 0)
+    {
+        return mask
+    }
+    let far: f32 = 1000000.0f
+    let d2: mut [f32] = slice_alloc<f32>(w * h)
+    let i: int = 0
+    while (i < w * h)
+    {
+        d2[i] = far
+        i = i + 1
+    }
+    let reach: f32 = half_width + 1.0f
+    let xy: mut [f32] = segs.xy
+    let si: int = 0
+    while (si < segs.count)
+    {
+        let x0: f32 = xy[si * 4]
+        let y0: f32 = xy[si * 4 + 1]
+        let x1: f32 = xy[si * 4 + 2]
+        let y1: f32 = xy[si * 4 + 3]
+        let dx: f32 = x1 - x0
+        let dy: f32 = y1 - y0
+        let len2: f32 = dx * dx + dy * dy
+        let min_x: f32 = x0
+        let max_x: f32 = x1
+        if (x1 < x0)
+        {
+            min_x = x1
+            max_x = x0
+        }
+        let min_y: f32 = y0
+        let max_y: f32 = y1
+        if (y1 < y0)
+        {
+            min_y = y1
+            max_y = y0
+        }
+        let px0: int = gfx_vec_floor(min_x - reach)
+        let px1: int = gfx_vec_floor(max_x + reach)
+        let py0: int = gfx_vec_floor(min_y - reach)
+        let py1: int = gfx_vec_floor(max_y + reach)
+        if (px0 < 0) { px0 = 0 }
+        if (py0 < 0) { py0 = 0 }
+        if (px1 > w - 1) { px1 = w - 1 }
+        if (py1 > h - 1) { py1 = h - 1 }
+        let py: int = py0
+        while (py <= py1)
+        {
+            let cy: f32 = (py as f32) + 0.5f
+            let px: int = px0
+            while (px <= px1)
+            {
+                let cx: f32 = (px as f32) + 0.5f
+                let t: f32 = 0.0f
+                if (len2 > 0.0f)
+                {
+                    t = ((cx - x0) * dx + (cy - y0) * dy) / len2
+                    if (t < 0.0f) { t = 0.0f }
+                    if (t > 1.0f) { t = 1.0f }
+                }
+                let ex: f32 = cx - (x0 + t * dx)
+                let ey: f32 = cy - (y0 + t * dy)
+                let dd: f32 = ex * ex + ey * ey
+                let at: int = py * w + px
+                if (dd < d2[at])
+                {
+                    d2[at] = dd
+                }
+                px = px + 1
+            }
+            py = py + 1
+        }
+        si = si + 1
+    }
+    let edge: f32 = half_width + 0.5f
+    let edge2: f32 = edge * edge
+    i = 0
+    while (i < w * h)
+    {
+        let dd: f32 = d2[i]
+        if (dd < edge2)
+        {
+            mask[i] = gfx_vec_to_byte(edge - gfx_vec_sqrt(dd))
+        }
+        i = i + 1
+    }
+    return mask
+}
+
+// Fills the closed contours in `segs` with the nonzero rule into a `w x h` mask.
+func gfx_vec_fill_mask(segs: GfxVecSegs, w: int, h: int) : mut [uint8]
+{
+    let mask: mut [uint8] = slice_alloc<uint8>(w * h)
+    if (w <= 0 || h <= 0 || segs.count == 0)
+    {
+        return mask
+    }
+    let acc: mut [f32] = slice_alloc<f32>(w)
+    let xs: mut [f32] = slice_alloc<f32>(segs.count + 1)
+    let ds: mut [int] = slice_alloc<int>(segs.count + 1)
+    let xy: mut [f32] = segs.xy
+    let row: int = 0
+    while (row < h)
+    {
+        let c: int = 0
+        while (c < w)
+        {
+            acc[c] = 0.0f
+            c = c + 1
+        }
+        let sub: int = 0
+        while (sub < 4)
+        {
+            let sy: f32 = (row as f32) + ((sub as f32) + 0.5f) * 0.25f
+            let nx: int = 0
+            let si: int = 0
+            while (si < segs.count)
+            {
+                let y0: f32 = xy[si * 4 + 1]
+                let y1: f32 = xy[si * 4 + 3]
+                let crosses: bool = false
+                let dir: int = 0
+                if (y0 <= sy && sy < y1)
+                {
+                    crosses = true
+                    dir = 1
+                }
+                elif (y1 <= sy && sy < y0)
+                {
+                    crosses = true
+                    dir = 0 - 1
+                }
+                if (crosses)
+                {
+                    let x0: f32 = xy[si * 4]
+                    let x1: f32 = xy[si * 4 + 2]
+                    let x: f32 = x0 + (sy - y0) * (x1 - x0) / (y1 - y0)
+                    // Insertion keeps the crossings sorted by x.
+                    let j: int = nx
+                    while (j > 0 && xs[j - 1] > x)
+                    {
+                        xs[j] = xs[j - 1]
+                        ds[j] = ds[j - 1]
+                        j = j - 1
+                    }
+                    xs[j] = x
+                    ds[j] = dir
+                    nx = nx + 1
+                }
+                si = si + 1
+            }
+            let wind: int = 0
+            let k: int = 0
+            while (k + 1 < nx)
+            {
+                wind = wind + ds[k]
+                if (wind != 0)
+                {
+                    let xa: f32 = xs[k]
+                    let xb: f32 = xs[k + 1]
+                    if (xa < 0.0f) { xa = 0.0f }
+                    if (xb > (w as f32)) { xb = w as f32 }
+                    if (xb > xa)
+                    {
+                        let p0: int = gfx_vec_floor(xa)
+                        let p1: int = gfx_vec_floor(xb)
+                        if (p1 > w - 1) { p1 = w - 1 }
+                        let p: int = p0
+                        while (p <= p1)
+                        {
+                            let lo: f32 = p as f32
+                            let hi: f32 = lo + 1.0f
+                            if (xa > lo) { lo = xa }
+                            if (xb < hi) { hi = xb }
+                            if (hi > lo)
+                            {
+                                acc[p] = acc[p] + (hi - lo) * 0.25f
+                            }
+                            p = p + 1
+                        }
+                    }
+                }
+                k = k + 1
+            }
+            sub = sub + 1
+        }
+        c = 0
+        while (c < w)
+        {
+            mask[row * w + c] = gfx_vec_to_byte(acc[c])
+            c = c + 1
+        }
+        row = row + 1
+    }
+    return mask
+}
+
+// Renders path `data` stroked into a `size` pixel square. `box` (the design box) and the stroke
+// `width` are in hundredths of a unit like the path data; the stroke never drops below `min_px`.
+func gfx_vec_render_stroke(data: string, box: int, size: int, width: f32, min_px: f32) : mut [uint8]
+{
+    // `box` and `width` are in hundredths, like the path data; `scale` is pixels per unit.
+    let per_hundredth: f32 = (size as f32) / (box as f32)
+    let segs: GfxVecSegs = GfxVecSegs->new()
+    gfx_vec_flatten(data, per_hundredth * 100.0f, 0.0f, 0.0f, false, segs)
+    let px_w: f32 = width * per_hundredth
+    if (px_w < min_px)
+    {
+        px_w = min_px
+    }
+    return gfx_vec_stroke_mask(segs, size, size, px_w * 0.5f)
+}
+
+// Renders path `data` (design box `box` units, in hundredths) filled at `size` pixels square.
+func gfx_vec_render_fill(data: string, box: int, size: int) : mut [uint8]
+{
+    let per_hundredth: f32 = (size as f32) / (box as f32)
+    let segs: GfxVecSegs = GfxVecSegs->new()
+    gfx_vec_flatten(data, per_hundredth * 100.0f, 0.0f, 0.0f, true, segs)
+    return gfx_vec_fill_mask(segs, size, size)
+}
+
+// Top-left quarter of a disc (or ring when `thickness > 0`) of radius `r` as an `r x r` mask.
+// The circle centre is the mask's bottom-right corner `(r, r)`. `thickness <= 0` fills.
+func gfx_vec_corner_mask(r: int, thickness: int) : mut [uint8]
+{
+    let mask: mut [uint8] = slice_alloc<uint8>(r * r)
+    let rf: f32 = r as f32
+    let inner: f32 = rf - (thickness as f32)
+    let y: int = 0
+    while (y < r)
+    {
+        let x: int = 0
+        while (x < r)
+        {
+            let dx: f32 = rf - ((x as f32) + 0.5f)
+            let dy: f32 = rf - ((y as f32) + 0.5f)
+            let d: f32 = gfx_vec_len(dx, dy)
+            let c: f32 = gfx_vec_clamp01(rf - d + 0.5f)
+            if (thickness > 0)
+            {
+                c = c - gfx_vec_clamp01(inner - d + 0.5f)
+            }
+            mask[y * r + x] = gfx_vec_to_byte(c)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return mask
+}
+
+// Shadow falloff at signed distance `sd` outside a shape: 1 inside, easing to 0 at `blur`.
+func gfx_vec_shadow_falloff(sd: f32, blur: f32) : f32
+{
+    if (sd <= 0.0f)
+    {
+        return 1.0f
+    }
+    let t: f32 = 1.0f - sd / blur
+    if (t <= 0.0f)
+    {
+        return 0.0f
+    }
+    return t * t
+}
+
+// Top-left corner of a soft shadow around a rounded rectangle of radius `r`, fading over
+// `blur` pixels: an `(r + blur)` square mask whose circle centre is its bottom-right corner.
+func gfx_vec_shadow_corner_mask(r: int, blur: int) : mut [uint8]
+{
+    let s: int = r + blur
+    let mask: mut [uint8] = slice_alloc<uint8>(s * s)
+    let sf: f32 = s as f32
+    let rf: f32 = r as f32
+    let bf: f32 = blur as f32
+    let y: int = 0
+    while (y < s)
+    {
+        let x: int = 0
+        while (x < s)
+        {
+            let dx: f32 = sf - ((x as f32) + 0.5f)
+            let dy: f32 = sf - ((y as f32) + 0.5f)
+            let sd: f32 = gfx_vec_len(dx, dy) - rf
+            mask[y * s + x] = gfx_vec_to_byte(gfx_vec_shadow_falloff(sd, bf))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return mask
+}
+
+// The straight-edge shadow profile: `blur` values fading towards index 0 (far from the shape),
+// usable as a `1 x blur` column or a `blur x 1` row.
+func gfx_vec_shadow_edge_mask(blur: int) : mut [uint8]
+{
+    let mask: mut [uint8] = slice_alloc<uint8>(blur)
+    let bf: f32 = blur as f32
+    let i: int = 0
+    while (i < blur)
+    {
+        let sd: f32 = bf - ((i as f32) + 0.5f)
+        mask[i] = gfx_vec_to_byte(gfx_vec_shadow_falloff(sd, bf))
+        i = i + 1
+    }
+    return mask
+}

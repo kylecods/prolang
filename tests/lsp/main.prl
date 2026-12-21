@@ -1,0 +1,516 @@
+/*
+ * Headless tests for `std/lsp` (protocol, index, nav, complete, format).
+ *
+ * Pure ProLang tests over `std/lsp` + real `std/` files (no window, no OpenGL).
+ */
+
+import "io"
+import "fs"
+import "path"
+import "testing"
+import "collections/list"
+import "text/utf8"
+import "edit/history"
+import "edit/editor"
+import "lsp/protocol"
+import "lsp/index"
+import "lsp/service"
+
+func test_lsp_has_item(items: List<LspCompletionItem>, label: string) : bool
+{
+    let i: int = 0
+    while (i < items->len())
+    {
+        if (items->get(i).label == label)
+        {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func test_lsp_protocol()
+{
+    // Windows drive URI round-trip with spaces and special chars
+    let win_p: string = "D:/my project/src/hello #1.prl"
+    let win_u: string = lsp_uri_from_path(win_p)
+    t_eq_str("uri windows encode", win_u, "file:///D:/my%20project/src/hello%20%231.prl")
+    t_eq_str("uri windows decode", lsp_path_from_uri(win_u), win_p)
+
+    // POSIX root URI round-trip
+    let pos_p: string = "/usr/local/a b.prl"
+    let pos_u: string = lsp_uri_from_path(pos_p)
+    t_eq_str("uri posix encode", pos_u, "file:///usr/local/a%20b.prl")
+    t_eq_str("uri posix decode", lsp_path_from_uri(pos_u), pos_p)
+
+    // UTF-8 Content-Length encode & decode (em-dash is 3 bytes)
+    let em: string = utf8_encode(0x2014)
+    let body1: string = "{\"msg\":\"" + em + "\"}"
+    let frame1: string = lsp_rpc_encode(body1)
+    let out_body: mut [string] = slice_alloc<string>(1)
+    let out_cons: mut [int] = slice_alloc<int>(1)
+
+    // Partial frame returns false
+    t_false("rpc partial header", lsp_rpc_try_decode("Content-Length: 10\r\n", out_body, out_cons))
+    t_false("rpc partial body", lsp_rpc_try_decode(frame1.substring(0, frame1.length() - 2), out_body, out_cons))
+
+    // Exact single frame decode
+    t_true("rpc single decode ok", lsp_rpc_try_decode(frame1, out_body, out_cons))
+    t_eq_str("rpc single body", out_body[0], body1)
+    t_eq_int("rpc single consumed", out_cons[0], frame1.length())
+
+    // Multi-frame stream decode with lowercase header
+    let body2: string = "{\"id\":2}"
+    let stream: string = frame1 + "content-length: " + string(body2.length()) + "\r\n\r\n" + body2
+    t_true("rpc stream frame 1", lsp_rpc_try_decode(stream, out_body, out_cons))
+    t_eq_str("rpc stream body 1", out_body[0], body1)
+    let rest: string = stream.substring(out_cons[0], stream.length())
+    t_true("rpc stream frame 2", lsp_rpc_try_decode(rest, out_body, out_cons))
+    t_eq_str("rpc stream body 2", out_body[0], body2)
+    t_eq_int("rpc stream consumed 2", out_cons[0], rest.length())
+}
+
+func test_lsp_index(std_dir: string)
+{
+    let ws: LspWorkspace = LspWorkspace->create("D:/virtual", std_dir, "")
+    let src: string = """
+import "path"
+import "collections/list"
+
+// A 2D point
+struct Pt
+{
+    x: int;
+    y: int;
+}
+
+enum Color
+{
+    RED = 1,
+    BLUE = 2
+}
+
+global g_count: int = 0
+
+// Adds two integers
+func add_nums(a: int, b: int) : int
+{
+    let sum: int = a + b
+    let items: List<string> = List<string>->new()
+    items->push("ok")
+    return sum
+}
+
+imp Pt
+{
+    // Manhattan norm
+    func norm(self: Pt) : int
+    {
+        return self.x + self.y
+    }
+}
+"""
+    ws->set_open_text("D:/virtual/app.prl", src)
+    let doc: LspDocIndex = ws->get_doc("D:/virtual/app.prl")
+    t_true("doc indexed", doc != null)
+    t_eq_int("imports count", doc.imports->len(), 2)
+    t_eq_int("clean doc 0 diags", doc.diags->len(), 0)
+
+    let syms: List<LspSymbol> = lsp_document_symbols(ws, "D:/virtual/app.prl")
+    t_true("document symbols >= 8", syms->len() >= 8)
+
+    // Verify doc comment extraction on add_nums and Pt->norm
+    let h_add: LspHover = lsp_hover(ws, "D:/virtual/app.prl", 19, 6)
+    t_true("hover add_nums found", h_add.found)
+    t_eq_str("hover add_nums sig", h_add.title, "func add_nums(a: int, b: int) : int")
+    t_eq_str("hover add_nums doc", h_add.doc, "Adds two integers")
+
+    // Live diagnostics: unclosed string, unmatched brace, bad import
+    let bad_src: string = "import \"no_such_mod_xyz\"\nfunc bad() {\n    let s: string = \"oops\n"
+    ws->set_open_text("D:/virtual/bad.prl", bad_src)
+    let bad_doc: LspDocIndex = ws->get_doc("D:/virtual/bad.prl")
+    t_true("bad doc has >= 3 diags", bad_doc.diags->len() >= 3)
+
+    // `mut [T]` and `*mut T` parameter types parsed intact
+    let mut_src: string = "func fill(buf: mut [uint8], p: *mut uint16) : bool\n{\n    return true\n}\n"
+    ws->set_open_text("D:/virtual/mut_types.prl", mut_src)
+    let h_fill: LspHover = lsp_hover(ws, "D:/virtual/mut_types.prl", 0, 6)
+    t_true("hover fill found", h_fill.found)
+    t_eq_str("hover fill mut types sig", h_fill.title, "func fill(buf: mut [uint8], p: *mut uint16) : bool")
+    let mut_doc: LspDocIndex = ws->get_doc("D:/virtual/mut_types.prl")
+    let buf_type: string = ""
+    let si: int = 0
+    while (si < mut_doc.symbols->len())
+    {
+        let s: LspSymbol = mut_doc.symbols->get(si)
+        if (s.name == "buf" && s.kind == LspSymbolKind.PARAM)
+        {
+            buf_type = s.type_name
+            break
+        }
+        si = si + 1
+    }
+    t_eq_str("buf param type_name mut [uint8]", buf_type, "mut [uint8]")
+}
+
+func test_lsp_nav(std_dir: string)
+{
+    let ws: LspWorkspace = LspWorkspace->create("D:/nav", std_dir, "")
+    let lib_src: string = """
+// Helper widget
+class Box
+{
+    width: int;
+}
+
+imp Box
+{
+    // Computes area
+    func area(self: Box, height: int) : int
+    {
+        return self.width * height
+    }
+}
+
+enum Mode
+{
+    FAST = 0,
+    SAFE = 1
+}
+"""
+    let main_src: string = """
+import "path"
+import "lib.prl"
+
+func run(b: Box) : int
+{
+    let w: int = b.width
+    let a: int = b->area(w)
+    let m: int = Mode.SAFE
+    let p: string = path_join("a", "b")
+    return a + m
+}
+"""
+    ws->set_open_text("D:/nav/lib.prl", lib_src)
+    ws->set_open_text("D:/nav/main.prl", main_src)
+
+    // Go to Definition on import "path" -> resolves to std/path.prl
+    let loc_imp: LspLocation = lsp_definition(ws, "D:/nav/main.prl", 0, 9)
+    t_true("def import path resolves", loc_imp.file.length() > 0)
+    t_eq_str("def import path filename", path_file_name(loc_imp.file), "path.prl")
+
+    // Go to Definition on cross-file std function `path_join`
+    let loc_pj: LspLocation = lsp_definition(ws, "D:/nav/main.prl", 8, 22)
+    t_eq_str("def path_join file", path_file_name(loc_pj.file), "path.prl")
+    t_true("def path_join line > 0", loc_pj.line > 0)
+
+    // Go to Definition on `.width` field
+    let loc_f: LspLocation = lsp_definition(ws, "D:/nav/main.prl", 5, 20)
+    t_eq_str("def b.width file", loc_f.file, "D:/nav/lib.prl")
+    t_eq_int("def b.width line", loc_f.line, 3)
+
+    // Go to Definition on `->area` method
+    let loc_m: LspLocation = lsp_definition(ws, "D:/nav/main.prl", 6, 21)
+    t_eq_str("def b->area file", loc_m.file, "D:/nav/lib.prl")
+    t_eq_int("def b->area line", loc_m.line, 9)
+
+    // Hover on `->area` includes signature and doc comment
+    let h_area: LspHover = lsp_hover(ws, "D:/nav/main.prl", 6, 21)
+    t_true("hover b->area found", h_area.found)
+    t_eq_str("hover b->area sig", h_area.title, "func Box->area(self: Box, height: int) : int")
+    t_eq_str("hover b->area doc", h_area.doc, "Computes area")
+
+    // Go to Definition on `Mode.SAFE`
+    let loc_e: LspLocation = lsp_definition(ws, "D:/nav/main.prl", 7, 23)
+    t_eq_str("def Mode.SAFE file", loc_e.file, "D:/nav/lib.prl")
+    t_eq_int("def Mode.SAFE line", loc_e.line, 18)
+
+    // Go to Definition on local `w`
+    let loc_w: LspLocation = lsp_definition(ws, "D:/nav/main.prl", 6, 26)
+    t_eq_str("def local w file", loc_w.file, "D:/nav/main.prl")
+    t_eq_int("def local w line", loc_w.line, 5)
+
+    // Find References on `Box` across lib.prl and main.prl
+    let refs_box: List<LspLocation> = lsp_references(ws, "D:/nav/main.prl", 3, 13)
+    t_true("refs Box >= 4 across files", refs_box->len() >= 4)
+
+    // Find References on `b.width` finds both def in lib.prl, self.width in lib.prl, and b.width in main.prl
+    let refs_w: List<LspLocation> = lsp_references(ws, "D:/nav/main.prl", 5, 20)
+    t_eq_int("refs Box.width count", refs_w->len(), 3)
+}
+
+func test_lsp_complete(std_dir: string)
+{
+    let ws: LspWorkspace = LspWorkspace->create("D:/cmp", std_dir, "")
+    let src: string = """
+import "collections/list"
+import "ed"
+
+struct Vec2
+{
+    vx: int;
+    vy: int;
+}
+
+func calc(a: int, b: int, c: int) : int
+{
+    return a + b + c
+}
+
+func demo(v: Vec2, xs: List<string>)
+{
+    let local_val: int = 1
+    let r1: int = v.v
+    xs->pu
+    let r2: int = loc
+    let r3: int = calc(1, calc(2, 3, 4), 
+}
+"""
+    ws->set_open_text("D:/cmp/demo.prl", src)
+
+    // Import module completion after `import "ed`
+    let c_imp: List<LspCompletionItem> = lsp_complete(ws, "D:/cmp/demo.prl", 1, 10)
+    t_true("complete import edit/buffer", test_lsp_has_item(c_imp, "edit/buffer"))
+    t_true("complete import edit/editor", test_lsp_has_item(c_imp, "edit/editor"))
+
+    // Field completion after `v.v`
+    let c_fld: List<LspCompletionItem> = lsp_complete(ws, "D:/cmp/demo.prl", 17, 21)
+    t_true("complete Vec2.vx", test_lsp_has_item(c_fld, "vx"))
+    t_true("complete Vec2.vy", test_lsp_has_item(c_fld, "vy"))
+
+    // Method completion on generic `List<string>` after `xs->pu`
+    let c_mth: List<LspCompletionItem> = lsp_complete(ws, "D:/cmp/demo.prl", 18, 10)
+    t_true("complete List->push", test_lsp_has_item(c_mth, "push"))
+
+    // Identifier prefix completion `loc` -> `local_val`
+    let c_id: List<LspCompletionItem> = lsp_complete(ws, "D:/cmp/demo.prl", 19, 21)
+    t_true("complete local_val", test_lsp_has_item(c_id, "local_val"))
+
+    // Signature help with nested call `calc(1, calc(2, 3, 4), ` -> active_param == 2, param_count == 3
+    let sh: LspSignatureHelp = lsp_signature_help(ws, "D:/cmp/demo.prl", 20, 41)
+    t_true("sig help found", sh.found)
+    t_eq_str("sig help label", sh.label, "func calc(a: int, b: int, c: int) : int")
+    t_eq_int("sig help active_param 2", sh.active_param, 2)
+    t_eq_int("sig help param_count 3", sh.param_count, 3)
+}
+
+func test_lsp_format()
+{
+    // Allman indentation + trailing space trim + CRLF preserved + block comment & raw string untouched
+    let raw_in: string = "func f()  \r\n{\r\nif (true)\r\n{\r\n/*\r\n  keep  comment\r\n*/\r\nlet s = \"\"\"\r\n  keep  raw\r\n\"\"\"\r\nreturn\r\n}\r\n}\r\n"
+    let expected: string = "func f()\r\n{\r\n    if (true)\r\n    {\r\n        /*\r\n  keep  comment\r\n*/\r\n        let s = \"\"\"\r\n  keep  raw\r\n\"\"\"\r\n        return\r\n    }\r\n}\r\n"
+    t_eq_str("format Allman CRLF + verbatim blocks", lsp_format_document(raw_in), expected)
+
+    // LF without trailing newline preserved
+    let lf_in: string = "func g()\n{\nlet x = 1\n}"
+    let lf_exp: string = "func g()\n{\n    let x = 1\n}"
+    t_eq_str("format LF no trailing nl", lsp_format_document(lf_in), lf_exp)
+
+    // Applying formatted output with trailing CRLF stripped does not duplicate trailing newline and undoes cleanly
+    let ed: EditEditor = EditEditor->create(raw_in, false)
+    let fmt: string = lsp_format_document(ed.buf->to_text())
+    let payload: string = fmt
+    if (ed.buf->has_trailing_newline() && payload.length() >= 2 && payload.charCode(payload.length() - 2) == 13 && payload.charCode(payload.length() - 1) == 10)
+    {
+        payload = payload.substring(0, payload.length() - 2)
+    }
+    let last_ln: int = ed.buf->line_count() - 1
+    ed->apply_edit(EditOpKind.REPLACE, edit_pos(0, 0), edit_pos(last_ln, ed.buf->line(last_ln).length()), payload, false)
+    t_eq_str("format apply_edit exact no extra eof nl", ed.buf->to_text(), expected)
+    ed->undo()
+    t_eq_str("format undo restores exact original", ed.buf->to_text(), raw_in)
+}
+
+func test_lsp_join(lines: List<string>) : string
+{
+    let s: string = ""
+    let i: int = 0
+    while (i < lines->len())
+    {
+        if (i > 0)
+        {
+            s = s + "|"
+        }
+        s = s + lines->get(i)
+        i = i + 1
+    }
+    return s
+}
+
+func test_lsp_hover_card(std_dir: string)
+{
+    let ws: LspWorkspace = LspWorkspace->create("D:/hov", std_dir, "")
+    let src: string = """
+// Adds two numbers
+// and returns the sum
+func add(a: int, b: int) : int
+{
+    let s: int = a + b
+    return s
+}
+
+// A 2D point
+struct Point
+{
+    x: int;
+    y: int;
+}
+
+class Shape
+{
+    name: string;
+    sides: int;
+}
+
+enum Color
+{
+    RED = 0,
+    GREEN = 1,
+    BLUE = 2
+}
+
+func long_one() : int
+{
+    let a: int = 1
+    let b: int = 2
+    let c: int = 3
+    let d: int = 4
+    let e: int = 5
+    let f: int = 6
+    let g: int = 7
+    let h: int = 8
+    return a
+}
+
+func use_all(p: Point) : int
+{
+    let total: int = add(p.x, p.y)
+    print("x")
+    return total + long_one()
+}
+"""
+    ws->set_open_text("D:/hov/main.prl", src)
+    let f: string = "D:/hov/main.prl"
+
+    // Function call: signature, doc, range, body preview
+    let hf: LspHoverInfo = lsp_hover_info(ws, f, 43, 22, 8)
+    t_true("hover func found", hf.found)
+    t_eq_int("hover func kind", hf.kind, LspSymbolKind.FUNC)
+    t_eq_str("hover func name", hf.name, "add")
+    t_eq_int("hover func start col", hf.start_col, 21)
+    t_eq_int("hover func end col", hf.end_col, 24)
+    t_eq_str("hover func signature", hf.signature, "func add(a: int, b: int) : int")
+    t_eq_str("hover func doc", hf.doc, "Adds two numbers\nand returns the sum")
+    t_eq_str("hover func file", hf.file, "D:/hov/main.prl")
+    t_eq_int("hover func line", hf.line, 2)
+    t_eq_str("hover func preview", test_lsp_join(hf.preview), "{|    let s: int = a + b|    return s|}")
+    t_false("hover func preview complete", hf.preview_more)
+
+    // Struct used as a parameter type: members preview
+    let hs: LspHoverInfo = lsp_hover_info(ws, f, 41, 18, 8)
+    t_true("hover struct found", hs.found)
+    t_eq_int("hover struct kind", hs.kind, LspSymbolKind.STRUCT)
+    t_eq_int("hover struct start col", hs.start_col, 16)
+    t_eq_int("hover struct end col", hs.end_col, 21)
+    t_eq_str("hover struct signature", hs.signature, "struct Point")
+    t_eq_str("hover struct doc", hs.doc, "A 2D point")
+    t_eq_int("hover struct line", hs.line, 9)
+    t_eq_str("hover struct preview", test_lsp_join(hs.preview), "{|    x: int;|    y: int;|}")
+
+    // Class on its own declaration
+    let hc: LspHoverInfo = lsp_hover_info(ws, f, 15, 8, 8)
+    t_true("hover class found", hc.found)
+    t_eq_int("hover class kind", hc.kind, LspSymbolKind.CLASS)
+    t_eq_str("hover class signature", hc.signature, "class Shape")
+    t_eq_str("hover class doc", hc.doc, "")
+    t_eq_str("hover class preview", test_lsp_join(hc.preview), "{|    name: string;|    sides: int;|}")
+
+    // Enum members
+    let he: LspHoverInfo = lsp_hover_info(ws, f, 21, 5, 8)
+    t_true("hover enum found", he.found)
+    t_eq_int("hover enum kind", he.kind, LspSymbolKind.ENUM)
+    t_eq_str("hover enum signature", he.signature, "enum Color")
+    t_eq_str("hover enum preview", test_lsp_join(he.preview), "{|    RED = 0,|    GREEN = 1,|    BLUE = 2|}")
+    t_false("hover enum preview complete", he.preview_more)
+
+    // Long function: preview cut at 8 lines
+    let hl: LspHoverInfo = lsp_hover_info(ws, f, 45, 20, 8)
+    t_true("hover long found", hl.found)
+    t_eq_int("hover long start col", hl.start_col, 19)
+    t_eq_int("hover long end col", hl.end_col, 27)
+    t_eq_int("hover long preview lines", hl.preview->len(), 8)
+    t_eq_str("hover long preview last", hl.preview->get(7), "    let g: int = 7")
+    t_true("hover long preview cut", hl.preview_more)
+
+    // Local: signature only, no preview
+    let hv: LspHoverInfo = lsp_hover_info(ws, f, 45, 12, 8)
+    t_true("hover local found", hv.found)
+    t_eq_int("hover local kind", hv.kind, LspSymbolKind.LOCAL)
+    t_eq_str("hover local name", hv.name, "total")
+    t_eq_int("hover local start col", hv.start_col, 11)
+    t_eq_int("hover local end col", hv.end_col, 16)
+    t_eq_str("hover local signature", hv.signature, "let total: int")
+    t_eq_int("hover local preview lines", hv.preview->len(), 0)
+
+    // Builtin
+    let hb: LspHoverInfo = lsp_hover_info(ws, f, 44, 6, 8)
+    t_true("hover builtin found", hb.found)
+    t_eq_int("hover builtin kind", hb.kind, 0)
+    t_eq_str("hover builtin signature", hb.signature, "builtin func print(value: string) : void")
+    t_eq_str("hover builtin doc", hb.doc, "Writes text followed by a newline to stdout.")
+    t_eq_str("hover builtin file", hb.file, "")
+    t_eq_int("hover builtin start col", hb.start_col, 4)
+    t_eq_int("hover builtin end col", hb.end_col, 9)
+
+    // No symbol: keyword, whitespace, past the end of the line
+    let hk: LspHoverInfo = lsp_hover_info(ws, f, 45, 6, 8)
+    t_false("hover keyword not found", hk.found)
+    t_eq_str("hover keyword name", hk.name, "return")
+    t_eq_int("hover keyword start col", hk.start_col, 4)
+    t_eq_int("hover keyword end col", hk.end_col, 10)
+    let hw: LspHoverInfo = lsp_hover_info(ws, f, 45, 0, 8)
+    t_false("hover whitespace not found", hw.found)
+    t_eq_str("hover whitespace name", hw.name, "")
+    let hx: LspHoverInfo = lsp_hover_info(ws, f, 46, 5, 8)
+    t_false("hover past line end not found", hx.found)
+    let hn: LspHoverInfo = lsp_hover_info(ws, f, 99, 0, 8)
+    t_false("hover past last line not found", hn.found)
+}
+
+func main(args: [string])
+{
+    let std_dir: string = "std"
+    if (args.len > 0 && args[0].length() > 0)
+    {
+        std_dir = path_join(path_normalize(args[0]), "std")
+    }
+
+    t_reset()
+
+    t_begin_module()
+    test_lsp_protocol()
+    t_end_module("lsp/protocol")
+
+    t_begin_module()
+    test_lsp_index(std_dir)
+    t_end_module("lsp/index")
+
+    t_begin_module()
+    test_lsp_nav(std_dir)
+    t_end_module("lsp/nav")
+
+    t_begin_module()
+    test_lsp_complete(std_dir)
+    t_end_module("lsp/complete")
+
+    t_begin_module()
+    test_lsp_format()
+    t_end_module("lsp/format")
+
+    t_begin_module()
+    test_lsp_hover_card(std_dir)
+    t_end_module("lsp/hover")
+
+    t_report()
+}
