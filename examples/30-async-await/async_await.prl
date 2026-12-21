@@ -1,0 +1,102 @@
+/*
+ * Example 30: Stackless Async / Await & Cooperative Tasks (`Task<T>`, `std/async`)
+ *
+ * Demonstrates:
+ *   - `async func` returning `Task<T>` and `Task<void>`
+ *   - `async func main()` automatic synchronous wrapper
+ *   - Cooperative interleaving with `spawn(...)` and `yield_now()`
+ *   - `task_ready<T>(...)` and `task_is_ready(...)`
+ *   - Value structs, slices, and GC-traced heap objects surviving `gc_collect()` across `await`
+ *   - `std/async` combinators (`async_join_sum`, `async_all_int`, `sleep_async`)
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/30-async-await/async_await.prl --target x86_64 -o async_await.exe
+ *   .\async_await.exe
+ */
+
+import "io"
+import "test"
+import "async"
+import "collections/list"
+
+struct Pair
+{
+    left: int;
+    right: int;
+}
+
+class BoxedTag
+{
+    label: string;
+}
+
+global g_trace: string = ""
+
+async func worker(tag: string, steps: int, base: int) : Task<int>
+{
+    let acc: int = base
+    for (let i = 1 to steps)
+    {
+        g_trace = g_trace + tag + string(i) + " "
+        acc += i
+        await yield_now()
+    }
+    return acc
+}
+
+async func make_pair_async(a: int, b: int) : Task<Pair>
+{
+    let holder: BoxedTag = BoxedTag { label: "gc-safe" }
+    await yield_now()
+    // Trigger full GC while suspended frame holds a heap class reference
+    gc_collect()
+    assert(holder.label == "gc-safe", "class ref inside suspended async frame must survive GC")
+    return Pair { left: a * 10, right: b * 10 }
+}
+
+async func compute_one(n: int) : Task<int>
+{
+    await yield_now()
+    return n * n
+}
+
+async func main()
+{
+    print("=== Example 30: Stackless Async / Await ===")
+
+    // 1. Pre-completed tasks (`task_ready` & `task_is_ready`)
+    let instant: Task<int> = task_ready<int>(77)
+    assert(task_is_ready(instant), "task_ready must already be ready")
+    let v_instant: int = await instant
+    assert(v_instant == 77, "awaited task_ready mismatch")
+    print("task_ready value = " + string(v_instant))
+
+    // 2. Cooperative interleaving via `spawn` + `yield_now`
+    let ta: Task<int> = spawn(worker("A", 3, 10))
+    let tb: Task<int> = spawn(worker("B", 3, 20))
+    let ra: int = await ta
+    let rb: int = await tb
+    assert(ra == 16 && rb == 26, "worker sums mismatch")
+    print("interleaved trace: " + g_trace)
+    print("worker results   : A=" + string(ra) + " B=" + string(rb))
+
+    // 3. Value struct return + GC survival across suspension point
+    let p: Pair = await make_pair_async(3, 4)
+    assert(p.left == 30 && p.right == 40, "async struct return mismatch")
+    print("async Pair       : (" + string(p.left) + ", " + string(p.right) + ")")
+
+    // 4. `std/async` combinators (`async_join_sum`, `async_all_int`, `sleep_async`)
+    let joined: int = await async_join_sum(compute_one(3), compute_one(4))
+    assert(joined == 25, "3^2 + 4^2 must be 25")
+
+    let batch: mut [Task<int>] = slice_alloc<Task<int>>(3)
+    batch[0] = compute_one(2)
+    batch[1] = compute_one(5)
+    batch[2] = compute_one(6)
+    let results: mut [int] = await async_all_int(batch)
+    assert(results[0] == 4 && results[1] == 25 && results[2] == 36, "async_all_int mismatch")
+    print("async_join_sum=" + string(joined) + " async_all=[" + string(results[0]) + "," + string(results[1]) + "," + string(results[2]) + "]")
+
+    await sleep_async(10)
+    print("sleep_async(10ms) completed")
+}

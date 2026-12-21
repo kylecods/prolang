@@ -1,0 +1,100 @@
+/*
+ * Example 29: Deterministic IEEE-754 Floats, Bitcasts & First-Class Callbacks (Win32 `EnumWindows`)
+ *
+ * Demonstrates:
+ *   - `f32` and `f64` literals, arithmetic, comparisons, and `as` casts
+ *   - IEEE-754 bit reinterpretation (`f32_bits`, `f32_from_bits`, `f64_bits`, `f64_from_bits`)
+ *   - Non-capturing `func(...) : R` values, higher-order functions, and struct-field dispatch tables
+ *   - Passing a native ProLang function directly as a Win64 C callback (`user32.dll!EnumWindows`)
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/29-floats-and-callbacks/floats_and_callbacks.prl --target x86_64 -o floats_cb.exe
+ *   .\floats_cb.exe
+ */
+
+import "io"
+import "test"
+
+@[extern(lib = "user32.dll", symbol = "EnumWindows")]
+extern func os_enum_windows(cb: func(uint64, int64) : int, lparam: int64) : int
+
+global g_seen_windows: int = 0
+
+// Real Win64 callback invoked directly by Windows (`BOOL CALLBACK EnumWindowsProc(HWND, LPARAM)`)
+func on_window(hwnd: uint64, lparam: int64) : int
+{
+    if (hwnd != 0)
+    {
+        g_seen_windows += 1
+    }
+    // Stop after counting up to `lparam` windows (return 0 to stop enumeration)
+    if ((g_seen_windows as int64) >= lparam)
+    {
+        return 0
+    }
+    return 1
+}
+
+struct Reducer
+{
+    combine: func(f64, f64) : f64;
+    label: string;
+}
+
+func add_f64(a: f64, b: f64) : f64 { return a + b }
+func mul_f64(a: f64, b: f64) : f64 { return a * b }
+func square_f64(x: f64) : f64 { return x * x }
+
+func map_slice_f64(src: [f64], f: func(f64) : f64) : mut [f64]
+{
+    let out: mut [f64] = slice_alloc<f64>(src.len)
+    for (let i = 0 to src.len - 1)
+    {
+        out[i] = f(src[i])
+    }
+    return out
+}
+
+func fold_f64(src: [f64], init: f64, red: Reducer) : f64
+{
+    let acc: f64 = init
+    for (let i = 0 to src.len - 1)
+    {
+        acc = red.combine(acc, src[i])
+    }
+    return acc
+}
+
+func main()
+{
+    print("=== Example 29: Floats & Native Callbacks ===")
+
+    // 1. IEEE-754 f32 & f64 arithmetic and exact bitcasts
+    let a32: f32 = 1.5f
+    let bits32: uint32 = f32_bits(a32)
+    assert(bits32 == 0x3FC00000, "1.5f must encode to IEEE-754 0x3FC00000")
+    let back32: f32 = f32_from_bits(bits32)
+    assert(back32 == 1.5f, "f32_from_bits round-trip failed")
+
+    let a64: f64 = 2.25
+    let bits64: uint64 = f64_bits(a64)
+    let back64: f64 = f64_from_bits(bits64)
+    assert(back64 == 2.25, "f64_from_bits round-trip failed")
+    print("f32(1.5) bits = 0x3FC00000 (" + string(bits32) + "), f64(2.25) = " + string(back64))
+
+    // 2. Higher-order function pointers & struct-field callback dispatch
+    let vals: [f64; 4] = [1.0, 2.0, 3.0, 4.0]
+    let squared: mut [f64] = map_slice_f64(vals, square_f64)
+    let sum_red: Reducer = Reducer { combine: add_f64, label: "sum" }
+    let prod_red: Reducer = Reducer { combine: mul_f64, label: "prod" }
+    let sum_sq: f64 = fold_f64(squared, 0.0, sum_red)
+    let prod_v: f64 = fold_f64(vals, 1.0, prod_red)
+    assert(sum_sq == 30.0, "1^2 + 2^2 + 3^2 + 4^2 must be 30.0")
+    assert(prod_v == 24.0, "1 * 2 * 3 * 4 must be 24.0")
+    print(sum_red.label + "(squares) = " + string(sum_sq) + ", " + prod_red.label + "(vals) = " + string(prod_v))
+
+    // 3. Real Win32 C callback (`EnumWindows` invoking ProLang `on_window`)
+    os_enum_windows(on_window, 5)
+    assert(g_seen_windows > 0 && g_seen_windows <= 5, "Win32 EnumWindows callback should observe 1..5 windows")
+    print("Win32 EnumWindows callback observed " + string(g_seen_windows) + " window handle(s)")
+}

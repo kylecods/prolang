@@ -1,0 +1,48 @@
+# Native ProLang Examples (`prolangc`)
+
+Every example below is compiled and verified directly with the **self-hosted native compiler (`prolangc`)** — zero `.NET`, zero CRT, zero Stage-0 dependency.
+
+```powershell
+# Build a single-file example
+artifacts\prolangc\prolangc-native.exe build examples\01-syntax-types\01_syntax_types.prl --target x86_64 -o out.exe
+.\out.exe
+
+# Build a package example (with prolang.json)
+artifacts\prolangc\prolangc-native.exe build examples\32-packages\app -o pkg_demo.exe
+.\pkg_demo.exe
+
+# Run the entire native verification suite (including all examples below)
+pwsh -NoProfile -File compiler/verify.ps1
+```
+
+## Example Catalog by Language Feature
+
+| # | Example | Features Demonstrated |
+| --- | --- | --- |
+| 01 | [01-syntax-types/01_syntax_types.prl](01-syntax-types/01_syntax_types.prl) | `let`, type inference, sized integers (`int8`..`uint64`), `f32`/`f64`, `bool`, `char`, `string`, `enum`, `global`, raw `"""` strings |
+| 02 | [02-operators/02_operators.prl](02-operators/02_operators.prl) | Arithmetic, `%`, `+=`/`-=`, bitwise `&`/`\|`/`^`/`<<`/`>>`, comparisons, short-circuit `&&`/`\|\|`/`!`, `as` casts, float division |
+| 03 | [03-control-flow/03_control_flow.prl](03-control-flow/03_control_flow.prl) | `if` / `elif` / `else`, `while`, inclusive `for (let i = a to b)`, `break`, `continue`, early `return` |
+| 04 | [04-functions/04_functions.prl](04-functions/04_functions.prl) | Free functions, recursion, value `struct` returns (`sret`), mutable slice returns, first-class `func(...) : R` |
+| 06 | [06-structs/structs.prl](06-structs/structs.prl) | Value `struct` (`imp` methods, copy semantics, `@[packed]`) vs. heap reference `class` (linked lists, shared mutation, `null`) |
+| 07 | [07-strings/strings.prl](07-strings/strings.prl) | Managed UTF-8 strings (`.length()`, `.charAt()`, `.charCode()`, `.substring()`, `.indexOf()`), `string_from_chars`, `StringBuilder`, raw strings |
+| 08 | [08-ring-buffer/ring-buffer.prl](08-ring-buffer/ring-buffer.prl) | Circular ring buffer with `class`, `mut [int]`, `slice_alloc<int>`, and `imp` methods |
+| 09 | [09-json-parser/json-parser.prl](09-json-parser/json-parser.prl) | Strict RFC 8259 JSON parsing (`std/json`), arena tree traversal, file loading (`json-file-utils.prl`), assertions (`json-parser-tests.prl`) |
+| 10 | [10-lox/lox.prl](10-lox/lox.prl) | Mini Lox-style lexer, parser, and interpreter using `List<T>` and `HashMap<string, int>` |
+| 11 | [11-std/dynarray_demo.prl](11-std/dynarray_demo.prl) | Native standard library tour: `collections/list`, `text/builder`, `path`, `semver` |
+| 12 | [12-snake/snake.prl](12-snake/snake.prl) | Interactive terminal Snake game (`console`, `class`, `mut [int]`, `enum`, `global`) |
+| 14 | [14-chip-8/chip-8.prl](14-chip-8/chip-8.prl) | Complete CHIP-8 emulator (`--self-test` headless verification + interactive console mode + ROM loader) |
+| 19 | [19-args/args-demo.prl](19-args/args-demo.prl) | Native CLI argument parsing via `main(args: [string])` (flags, options, subcommands) |
+| 22 | [22-attributes/attributes.prl](22-attributes/attributes.prl) | Built-in attributes (`@[packed]`, `@[attribute_usage]`) + custom `attribute` schemas + compile-time folded & dynamic `has_attr` / `attr_count` / `attr_get*` queries (plus [generic_attributes.prl](22-attributes/generic_attributes.prl)) |
+| 23 | [23-arrays-and-slices/arrays_and_slices.prl](23-arrays-and-slices/arrays_and_slices.prl) | Fixed arrays `[T; N]` (including constant-expression lengths `[int; 2 * 2]`), repeat `[0; 4]`, read-only `[T]` & mutable `mut [T]` slices, sub-slicing `[1..3]`, `[..]` |
+| 24 | [24-generics-and-hashing/generics_and_hashing.prl](24-generics-and-hashing/generics_and_hashing.prl) | 1- and 2-parameter generics (`StackNode<T>`, `KeySlot<K, V>`, `imp<K, V>`, `first<T>`), structural `prolang_hash` / `prolang_equals`, custom `HashMap` keys |
+| 25 | [25-ffi-pointers-allegrex/ffi_pointers_allegrex.prl](25-ffi-pointers-allegrex/ffi_pointers_allegrex.prl) | `@[extern]` Win32 FFI (`GetCurrentProcessId`), `@[psp_import]`, raw pointers (`*T`, `*mut T`, `&mut`, `p.*`, `*p`, arithmetic, casts), all 14 Allegrex intrinsics |
+| 26 | [26-collections/collections_demo.prl](26-collections/collections_demo.prl) | `List<T>`, `Stack<T>`, `Deque<T>`, `HashMap<K, V>`, `HashSet<T>`, `ByteBuffer`, `slice_reverse` |
+| 27 | [27-mips-disasm/mips_disasm_demo.prl](27-mips-disasm/mips_disasm_demo.prl) | Pure-ProLang MIPS32r1 + PSP Allegrex + COP1 FPU encoder, disassembler, and validator (`std/mips`) |
+| 28 | [28-self-hosted-mips-compiler/self_hosted_mips_demo.prl](28-self-hosted-mips-compiler/self_hosted_mips_demo.prl) | Embedding `compiler/main.prl` to compile ProLang → MIPS/Allegrex ELF32 and run it in the built-in MIPS VM |
+| 29 | [29-floats-and-callbacks/floats_and_callbacks.prl](29-floats-and-callbacks/floats_and_callbacks.prl) | Deterministic `f32`/`f64`, `f32_bits`/`f32_from_bits`/`f64_bits`/`f64_from_bits`, function values in structs, and live Win32 `EnumWindows` callback |
+| 30 | [30-async-await/async_await.prl](30-async-await/async_await.prl) | `async func`, `await`, `Task<T>`, `async func main()`, `spawn`, `yield_now`, `task_ready`, `task_is_ready`, GC survival across `await`, and `std/async` |
+| 31 | [31-memory-gc-and-regions/memory_gc_regions.prl](31-memory-gc-and-regions/memory_gc_regions.prl) | Conservative mark-and-sweep `gc_collect()`, atomic vs. traced slices, and opt-in `region_begin()` / `region_end()` arenas |
+| 32 | [32-packages/app/main.prl](32-packages/app/main.prl) | Multi-package workspace (`prolang.json`), SemVer dependency `mathkit ^1.0.0`, native DLL binding, `prolangc deps` & `prolangc build` |
+| 33 | [33-native-gui/main.prl](33-native-gui/main.prl) | Zero-.NET Win32 + OpenGL 1.1 desktop GUI (`std/gui` `GuiForm`, docking layout, buttons, labels, `--self-test` headless verification) |
+
+> **Legacy Stage-0 Examples:** Historical `.NET`, WinForms, `GLHelper`, and Stage-0 `--emit-psp` examples have been moved to [legacy-stage0/](legacy-stage0/README.md).

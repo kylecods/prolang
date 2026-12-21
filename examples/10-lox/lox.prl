@@ -1,1 +1,317 @@
+/*
+ * Example 10: Mini Lox-Style Interpreter in Pure Native ProLang
+ *
+ * Demonstrates building a real lexer, recursive-descent parser, and statement/expression
+ * evaluator with `List<T>`, `HashMap<string, int>`, enums, structs, and classes.
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/10-lox/lox.prl --target x86_64 -o lox.exe
+ *   .\lox.exe
+ */
 
+import "io"
+import "collections/list"
+import "collections/hashmap"
+
+enum LoxTokKind
+{
+    EOF = 0,
+    INT = 1,
+    IDENT = 2,
+    LET = 3,
+    PRINT = 4,
+    WHILE = 5,
+    IF = 6,
+    PLUS = 10,
+    MINUS = 11,
+    STAR = 12,
+    SLASH = 13,
+    EQ = 14,
+    LT = 15,
+    LPAREN = 16,
+    RPAREN = 17,
+    LBRACE = 18,
+    RBRACE = 19,
+    SEMI = 20
+}
+
+struct LoxTok
+{
+    kind: int;
+    text: string;
+    num: int;
+}
+
+func lox_is_digit(c: int) : bool { return c >= '0' && c <= '9' }
+func lox_is_alpha(c: int) : bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+func lox_lex(src: string) : List<LoxTok>
+{
+    let out: List<LoxTok> = List<LoxTok>->new()
+    let n: int = src.length()
+    let i: int = 0
+    while (i < n)
+    {
+        let ch: int = src.charCode(i)
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
+        {
+            i += 1
+            continue
+        }
+        if (lox_is_digit(ch))
+        {
+            let val: int = 0
+            while (i < n && lox_is_digit(src.charCode(i)))
+            {
+                val = val * 10 + (src.charCode(i) - '0')
+                i += 1
+            }
+            out->push(LoxTok { kind: LoxTokKind.INT, text: "", num: val })
+            continue
+        }
+        if (lox_is_alpha(ch))
+        {
+            let start: int = i
+            while (i < n && (lox_is_alpha(src.charCode(i)) || lox_is_digit(src.charCode(i))))
+            {
+                i += 1
+            }
+            let word: string = src.substring(start, i)
+            let k: int = LoxTokKind.IDENT
+            if (word == "let") { k = LoxTokKind.LET }
+            elif (word == "print") { k = LoxTokKind.PRINT }
+            elif (word == "while") { k = LoxTokKind.WHILE }
+            elif (word == "if") { k = LoxTokKind.IF }
+            out->push(LoxTok { kind: k, text: word, num: 0 })
+            continue
+        }
+        let sk: int = LoxTokKind.EOF
+        if (ch == '+') { sk = LoxTokKind.PLUS }
+        elif (ch == '-') { sk = LoxTokKind.MINUS }
+        elif (ch == '*') { sk = LoxTokKind.STAR }
+        elif (ch == '/') { sk = LoxTokKind.SLASH }
+        elif (ch == '=') { sk = LoxTokKind.EQ }
+        elif (ch == '<') { sk = LoxTokKind.LT }
+        elif (ch == '(') { sk = LoxTokKind.LPAREN }
+        elif (ch == ')') { sk = LoxTokKind.RPAREN }
+        elif (ch == '{') { sk = LoxTokKind.LBRACE }
+        elif (ch == '}') { sk = LoxTokKind.RBRACE }
+        elif (ch == ';') { sk = LoxTokKind.SEMI }
+        out->push(LoxTok { kind: sk, text: "", num: 0 })
+        i += 1
+    }
+    out->push(LoxTok { kind: LoxTokKind.EOF, text: "", num: 0 })
+    return out
+}
+
+class LoxVm
+{
+    toks: List<LoxTok>;
+    pos: int;
+    env: HashMap<string, int>;
+}
+
+imp LoxVm
+{
+    func new(src: string) : LoxVm
+    {
+        return LoxVm {
+            toks: lox_lex(src),
+            pos: 0,
+            env: HashMap<string, int>->new()
+        }
+    }
+
+    func cur(self: LoxVm) : LoxTok
+    {
+        return self.toks->get(self.pos)
+    }
+
+    func eat(self: LoxVm, kind: int) : bool
+    {
+        if (self->cur().kind == kind)
+        {
+            self.pos += 1
+            return true
+        }
+        return false
+    }
+
+    func eval_primary(self: LoxVm) : int
+    {
+        let t: LoxTok = self->cur()
+        if (t.kind == LoxTokKind.INT)
+        {
+            self.pos += 1
+            return t.num
+        }
+        if (t.kind == LoxTokKind.IDENT)
+        {
+            self.pos += 1
+            return self.env->get_or(t.text, 0)
+        }
+        if (self->eat(LoxTokKind.LPAREN))
+        {
+            let v: int = self->eval_expr()
+            self->eat(LoxTokKind.RPAREN)
+            return v
+        }
+        return 0
+    }
+
+    func eval_mul(self: LoxVm) : int
+    {
+        let left: int = self->eval_primary()
+        while (self->cur().kind == LoxTokKind.STAR || self->cur().kind == LoxTokKind.SLASH)
+        {
+            let op: int = self->cur().kind
+            self.pos += 1
+            let right: int = self->eval_primary()
+            if (op == LoxTokKind.STAR) { left = left * right }
+            else { left = left / right }
+        }
+        return left
+    }
+
+    func eval_add(self: LoxVm) : int
+    {
+        let left: int = self->eval_mul()
+        while (self->cur().kind == LoxTokKind.PLUS || self->cur().kind == LoxTokKind.MINUS)
+        {
+            let op: int = self->cur().kind
+            self.pos += 1
+            let right: int = self->eval_mul()
+            if (op == LoxTokKind.PLUS) { left = left + right }
+            else { left = left - right }
+        }
+        return left
+    }
+
+    func eval_expr(self: LoxVm) : int
+    {
+        let left: int = self->eval_add()
+        if (self->eat(LoxTokKind.LT))
+        {
+            let right: int = self->eval_add()
+            if (left < right) { return 1 }
+            return 0
+        }
+        return left
+    }
+
+    func skip_block(self: LoxVm)
+    {
+        if (!self->eat(LoxTokKind.LBRACE)) { return }
+        let depth: int = 1
+        while (depth > 0 && self->cur().kind != LoxTokKind.EOF)
+        {
+            if (self->cur().kind == LoxTokKind.LBRACE) { depth += 1 }
+            elif (self->cur().kind == LoxTokKind.RBRACE) { depth -= 1 }
+            self.pos += 1
+        }
+    }
+
+    func exec_block(self: LoxVm)
+    {
+        self->eat(LoxTokKind.LBRACE)
+        while (self->cur().kind != LoxTokKind.RBRACE && self->cur().kind != LoxTokKind.EOF)
+        {
+            self->exec_stmt()
+        }
+        self->eat(LoxTokKind.RBRACE)
+    }
+
+    func exec_stmt(self: LoxVm)
+    {
+        let t: LoxTok = self->cur()
+        if (t.kind == LoxTokKind.LET)
+        {
+            self.pos += 1
+            let name: string = self->cur().text
+            self.pos += 1
+            self->eat(LoxTokKind.EQ)
+            let val: int = self->eval_expr()
+            self->eat(LoxTokKind.SEMI)
+            self.env->set(name, val)
+            return
+        }
+        if (t.kind == LoxTokKind.PRINT)
+        {
+            self.pos += 1
+            let val: int = self->eval_expr()
+            self->eat(LoxTokKind.SEMI)
+            print("lox> " + string(val))
+            return
+        }
+        if (t.kind == LoxTokKind.IF)
+        {
+            self.pos += 1
+            self->eat(LoxTokKind.LPAREN)
+            let cond: int = self->eval_expr()
+            self->eat(LoxTokKind.RPAREN)
+            if (cond != 0) { self->exec_block() }
+            else { self->skip_block() }
+            return
+        }
+        if (t.kind == LoxTokKind.WHILE)
+        {
+            self.pos += 1
+            let cond_pos: int = self.pos
+            while (true)
+            {
+                self.pos = cond_pos
+                self->eat(LoxTokKind.LPAREN)
+                let cond: int = self->eval_expr()
+                self->eat(LoxTokKind.RPAREN)
+                if (cond == 0)
+                {
+                    self->skip_block()
+                    break
+                }
+                self->exec_block()
+            }
+            return
+        }
+        if (t.kind == LoxTokKind.IDENT)
+        {
+            let name: string = t.text
+            self.pos += 1
+            self->eat(LoxTokKind.EQ)
+            let val: int = self->eval_expr()
+            self->eat(LoxTokKind.SEMI)
+            self.env->set(name, val)
+            return
+        }
+        self.pos += 1
+    }
+
+    func run(self: LoxVm)
+    {
+        while (self->cur().kind != LoxTokKind.EOF)
+        {
+            self->exec_stmt()
+        }
+    }
+}
+
+func main()
+{
+    print("=== Example 10: Mini Lox Interpreter ===")
+    let script: string = """
+        let a = 0;
+        let b = 1;
+        let i = 0;
+        while (i < 8) {
+            print a;
+            let next = a + b;
+            a = b;
+            b = next;
+            i = i + 1;
+        }
+        if (b < 100) {
+            print b * 10;
+        }
+        """
+    let vm: LoxVm = LoxVm->new(script)
+    vm->run()
+}

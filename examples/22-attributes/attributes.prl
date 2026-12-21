@@ -1,124 +1,112 @@
-// Demonstrates Milestone 1 `@[...]` attributes across structs, classes, enums,
-// globals, imp blocks, functions, fields, and parameters.
-// Compiles cleanly on .NET MSIL, C99 (--emit-c), and ZeroPsp (--emit-psp).
-import "io"
+/*
+ * Example 22: Built-in Attributes, Declarative Custom `attribute` Schemas & Metadata Queries
+ *
+ * Demonstrates:
+ *   - Built-in compiler attributes (`@[packed]`, `@[attribute_usage]`, `@[extern]`, `@[psp_import]`)
+ *   - Declarative custom attributes (`attribute Name(param: type = default, ...)`)
+ *   - Target constraints & repeatability (`targets = "func|struct"`, `repeatable = true|false`)
+ *   - Reflection-free metadata queries (`has_attr`, `attr_count`, `attr_get`, `attr_get_string`,
+ *     `attr_get_int`, `attr_get_bool`) — both compile-time folded and dynamic runtime lookups
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/22-attributes/attributes.prl --target x86_64 -o attributes.exe
+ *   .\attributes.exe
+ */
 
-// Packed binary header (no padding between fields on .NET / C99 / ZeroPsp).
+import "io"
+import "test"
+
+enum HttpMethod
+{
+    Get = 1,
+    Post = 2
+}
+
+// Custom attribute with target restriction and default parameter values
+@[attribute_usage(targets = "func", repeatable = false)]
+attribute Route(path: string, method: int = HttpMethod.Get, auth: bool = false)
+
+// Repeatable custom attribute allowed on functions, structs, and fields
+@[attribute_usage(targets = "func|struct|field", repeatable = true)]
+attribute Tag(name: string)
+
 @[packed]
-@[tag("wire_format", version = 1)]
+@[Tag("wire_format")]
 struct PacketHeader
 {
-    @[offset(0)]
+    @[Tag("header_byte")]
     version: uint8;
-    @[offset(1)]
     kind: uint8;
-    @[offset(2)]
     length: int;
-    @[unused]
-    reserved: int;
 }
 
-// 16-byte aligned vector using a constant expression inside @[align(...)].
-@[align(4 * 4)]
-struct Vec4
-{
-    x: int;
-    y: int;
-    z: int;
-    w: int;
-}
-
-// Reference type with deprecation metadata.
-@[deprecated("use SessionV2 instead")]
-class LegacySession
-{
-    id: int;
-}
-
-// Enum and enum-member attributes.
-@[tag("status_codes")]
-enum Status
-{
-    @[deprecated("use Ready")]
-    Init = 0,
-    Ready = 1,
-    Running = 2
-}
-
-// Stacked attributes on a global variable.
-@[align(16)]
-@[section(".bss")]
-@[export("g_packet_counter")]
-global packet_counter: int = 0
-
-// Attributes on an imp block and its methods.
-@[tag("packet_ops")]
 imp PacketHeader
 {
-    @[inline("always")]
-    func checksum(self: PacketHeader, @[unused] salt: int) : int
+    func checksum(self: PacketHeader) : int
     {
         return self.version + self.kind + self.length
     }
 }
 
-// Comma-separated multi-attribute list + custom repeatable metadata attributes.
-@[inline, export("fast_add")]
-@[tag("math")]
-@[tag("hot", priority = 2)]
-func fast_add(a: int, b: int) : int
+@[Route("/api/health")]
+@[Tag("ops")]
+@[Tag("public")]
+func health_handler() : int
 {
-    return a + b
+    return 200
 }
 
-// Prevent inlining on a cold helper.
-@[noinline]
-func format_status(code: int) : string
+@[Route("/api/orders", method = HttpMethod.Post, auth = true)]
+@[Tag("commerce")]
+func create_order() : int
 {
-    if (code == Status.Ready)
+    return 201
+}
+
+// Dynamic runtime metadata query (lowers to reflection-free static IR dispatchers)
+func describe_endpoint(fn_name: string) : string
+{
+    if (!has_attr(fn_name, "Route"))
     {
-        return "Ready"
+        return fn_name + ": not a route"
     }
-    if (code == Status.Running)
+    let path: string = attr_get_string(fn_name, "Route", "path")
+    let method: int = attr_get_int(fn_name, "Route", "method")
+    let auth: bool = attr_get_bool(fn_name, "Route", "auth")
+    let ntags: int = attr_count(fn_name, "Tag")
+    let tags: string = ""
+    for (let i = 0 to ntags - 1)
     {
-        return "Running"
+        if (i > 0) { tags = tags + "," }
+        tags = tags + attr_get(fn_name, "Tag", "name", i)
     }
-    return "Init"
-}
-
-// Explicit @[inline("never")] mode.
-@[inline("never")]
-func dot4(a: Vec4, b: Vec4) : int
-{
-    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
-}
-
-// FFI and PSP NID attribute syntax validated ahead of Milestone 4 extern lowering.
-@[extern(lib = "c", symbol = "puts", abi = "c")]
-func native_puts_stub(@[unused] msg: string) : int
-{
-    return 0
-}
-
-@[psp_import(module = "sceDisplay", nid = 0x984C27E7)]
-func psp_wait_vblank_stub() : int
-{
-    return 0
+    return fn_name + " -> " + path + " (method=" + string(method) + ", auth=" + string(auth) + ", tags=[" + tags + "])"
 }
 
 func main()
 {
-    let hdr: PacketHeader = PacketHeader { version: 1, kind: 4, length: 64, reserved: 0 }
-    packet_counter = fast_add(packet_counter, 1)
+    print("=== Example 22: Built-in & Custom Attributes ===")
 
-    let a: Vec4 = Vec4 { x: 1, y: 2, z: 3, w: 4 }
-    let b: Vec4 = Vec4 { x: 5, y: 6, z: 7, w: 8 }
+    // 1. Packed struct layout + method
+    let hdr: PacketHeader = PacketHeader { version: 1, kind: 4, length: 64 }
+    print("checksum = " + string(hdr->checksum()))
 
-    let session: LegacySession = LegacySession { id: 7 }
+    // 2. Compile-time constant-folded metadata queries (zero runtime lookup overhead)
+    let has_route: bool = has_attr("health_handler", "Route")
+    let health_path: string = attr_get_string("health_handler", "Route", "path")
+    let health_method: int = attr_get_int("health_handler", "Route", "method")
+    let field_tagged: bool = has_attr("PacketHeader.version", "Tag")
+    assert(has_route, "health_handler must have Route")
+    assert(health_path == "/api/health", "folded path mismatch")
+    assert(health_method == HttpMethod.Get, "default method must be Get")
+    assert(field_tagged, "PacketHeader.version must have Tag")
+    print("folded: path=" + health_path + " method=" + string(health_method) + " field_tag=" + attr_get("PacketHeader.version", "Tag", "name"))
 
-    print("checksum = " + hdr->checksum(0))
-    print("dot4 = " + dot4(a, b))
-    print("session.id = " + session.id)
-    print("status = " + format_status(Status.Ready))
-    print("packet_counter = " + packet_counter)
+    // 3. Dynamic runtime queries over function names
+    let d1: string = describe_endpoint("health_handler")
+    let d2: string = describe_endpoint("create_order")
+    print(d1)
+    print(d2)
+    assert(d1 == "health_handler -> /api/health (method=1, auth=False, tags=[ops,public])", "d1 mismatch")
+    assert(d2 == "create_order -> /api/orders (method=2, auth=True, tags=[commerce])", "d2 mismatch")
 }

@@ -6,49 +6,48 @@
 
 ## 1.1 Prerequisites
 
-To bootstrap the native ProLang compiler from a fresh checkout of the repository on Windows x86-64:
+Building and verifying the native ProLang compiler on Windows x86-64 requires **zero `.NET` SDK, zero C/C++ compiler, and zero external linker**:
 
-- **.NET 11 SDK** (`dotnet` on `PATH`) — required **only** to build the Stage-0 compiler (`src/ProLang/ProLang.csproj`) and compile Stage-1 (`prolangc.exe`).
-- **PowerShell (`pwsh`)** — runs `compiler/build.ps1`.
-- **Zero external C/C++ toolchain or linker:** Once Stage-2 (`prolangc-native.exe`) is built, it is a standalone native Windows PE32+ executable with **no .NET runtime, no CRT (`vcruntime`/`ucrtbase`), and no external linker**. Its sole runtime dependency is `kernel32.dll`.
+- **PowerShell (`pwsh`)** — runs `compiler/build.ps1` and `compiler/verify.ps1`.
+- **A native `prolangc` seed binary** (`artifacts/prolangc/prolangc-native.exe`, or `compiler/prolangc.exe`) — a standalone Windows PE32+ executable whose sole runtime dependency is `kernel32.dll`.
+- *(Cold-start recovery only — deprecated)* The legacy Stage-0 C#/.NET compiler (`src/ProLang/`) is **deprecated and frozen** and is only needed if you pass `-FromStage0` on a fresh machine with no native seed binary.
 
 ---
 
-## 1.2 The Four-Stage Self-Hosting Bootstrap
+## 1.2 Self-Hosting Fixpoint Build (`compiler/build.ps1`)
 
-Running `compiler/build.ps1` executes a deterministic four-stage bootstrap and verifies a **bit-for-bit SHA-256 fixpoint** between Stage-2 and Stage-3:
+Running `compiler/build.ps1` executes a **100% native self-hosting build** and verifies a **bit-for-bit SHA-256 fixpoint** between Stage-A and Stage-B:
 
 ```powershell
 pwsh -NoProfile -File compiler/build.ps1
 ```
 
 Optional parameters:
-- `-Configuration Release|Debug` (default: `Release`)
 - `-OutputDir <path>` (default: `artifacts\prolangc`)
+- `-SeedCompiler <path>` (default: `artifacts\prolangc\prolangc-native.exe`, falling back to `compiler\prolangc.exe`)
+- `-FromStage0` *(deprecated cold-start recovery only; uses `.NET 11` Stage-0 to produce a fresh native seed)*
 
 ```mermaid
 flowchart TD
-    S0["Stage-0: C# .NET 11 compiler (src/ProLang/ProLang.csproj)"] -->|"dotnet ProLang.dll compiler/cli.prl --apphost"| S1["Stage-1: prolangc.exe (.NET apphost)"]
-    S0 -->|"dotnet ProLang.dll tools/mips-disasm/main.prl --apphost"| MD["mips-disasm.exe (.NET apphost)"]
-    S1 -->|"prolangc.exe build compiler -o prolangc-native.exe"| S2["Stage-2: prolangc-native.exe (100% native Win64 PE32+)"]
-    S2 -->|"prolangc-native.exe build compiler -o prolangc-stage3-verify.exe"| S3["Stage-3: prolangc-stage3-verify.exe"]
-    S2 --> CMP{"SHA-256(Stage-2) == SHA-256(Stage-3)?"}
-    S3 --> CMP
-    CMP -->|"Match"| OK["Bootstrap Fixpoint Verified"]
+    Seed["Native Seed: prolangc-native.exe"] -->|"build compiler/prolang.json"| SA["Stage-A: prolangc-stageA.exe (100% native Win64 PE32+)"]
+    SA -->|"build compiler/prolang.json"| SB["Stage-B: prolangc-stageB.exe"]
+    SA --> CMP{"SHA-256(Stage-A) == SHA-256(Stage-B)?"}
+    SB --> CMP
+    CMP -->|"Match"| OK["Promote Stage-A -> prolangc-native.exe"]
+    OK -->|"build tools/mips-disasm/main.prl"| MD["Native mips-disasm.exe"]
     CMP -->|"Mismatch"| FAIL["Build Aborts"]
 ```
 
 What each step in `compiler/build.ps1` does:
 
-1. **Step `[1/4]`** compiles Stage-0 via `dotnet build -c Release src\ProLang\ProLang.csproj`.
-2. **Step `[2/4]`** invokes Stage-0 to compile `compiler/cli.prl` with `--apphost` into `artifacts/prolangc/prolangc.exe` (Stage-1, still hosted on .NET).
-3. **Step `[3/4]`** compiles `tools/mips-disasm/main.prl` into `artifacts/prolangc/mips-disasm.exe`.
-4. **Step `[4/4]`** uses Stage-1 (`prolangc.exe build compiler -o artifacts\prolangc\prolangc-native.exe`) to compile the compiler package (`compiler/prolang.json`) into a standalone native PE32+ executable (**Stage-2**). It then invokes Stage-2 to compile `compiler/prolang.json` again into a temporary **Stage-3** binary, checks `Get-FileHash -Algorithm SHA256`, deletes the Stage-3 temporary file, and aborts if the hashes differ.
+1. **Step `[1/3]`** invokes the native seed compiler to compile `compiler/prolang.json` into a temporary **Stage-A** PE32+ executable.
+2. **Step `[2/3]`** invokes **Stage-A** to compile `compiler/prolang.json` into **Stage-B**, compares `Get-FileHash -Algorithm SHA256`, deletes Stage-B, aborts on mismatch, and promotes Stage-A to `artifacts/prolangc/prolangc-native.exe`.
+3. **Step `[3/3]`** invokes the newly verified `prolangc-native.exe` to compile `tools/mips-disasm/main.prl` natively into `artifacts/prolangc/mips-disasm.exe`.
 
-Why Stage-2 and Stage-3 are bit-for-bit identical:
+Why Stage-A and Stage-B are bit-for-bit identical:
 - `compiler/pe_writer.prl` sets `TimeDateStamp = 0` and deterministic section/import layouts.
-- `compiler/token.prl` implements pure-integer base-$2^{30}$ IEEE-754 decimal float parsing so Stage-1 (.NET UTF-16 host) and Stage-2 (native UTF-8 host) produce identical 32-bit and 64-bit float bit patterns.
-- `compiler/ir.prl` encodes string literals to UTF-8 identically on UTF-16 and UTF-8 hosts via `sc_host_strings_are_utf16()` (probing `"é".length() == 1`).
+- `compiler/token.prl` implements pure-integer base-$2^{30}$ IEEE-754 decimal float parsing so float bit patterns are deterministic across hosts and stages.
+- `compiler/ir.prl` encodes string literals deterministically to UTF-8 bytes (`sc_push_literal_bytes`).
 
 ---
 
