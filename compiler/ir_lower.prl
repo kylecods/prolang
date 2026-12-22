@@ -7,10 +7,12 @@
  * target-independent `ScIrModule` (`compiler/ir.prl`); backends only allocate registers and
  * encode instructions. See `docs/architecture/native-ir.md`.
  *
- * Split across four files that all extend `ScIrLower`:
+ * Split across several files that all extend `ScIrLower`:
  *   - `ir_lower.prl`       types, layout, inference, IR emit helpers, program/function/statements
  *   - `ir_lower_expr.prl`  expressions, places, assignments, binary operators, conditions
  *   - `ir_lower_call.prl`  calls, monomorphization requests, builtins and intrinsics
+ *   - `ir_lower_types.prl` inferred type arguments, questions about types, loops over fields
+ *   - `ir_lower_async.prl` async functions as state machines, `await` and the task builtins
  *   - `ir_lower_debug.prl` source positions, variable scopes and types for `--debug`
  */
 
@@ -22,6 +24,7 @@ import "attr_check.prl"
 import "ir.prl"
 import "ir_lower_expr.prl"
 import "ir_lower_call.prl"
+import "ir_lower_types.prl"
 import "ir_lower_debug.prl"
 import "ir_lower_async.prl"
 
@@ -61,6 +64,9 @@ struct ScIrMonoReq
     c1: int;
     tp2: string;
     c2: int;
+    shown_name: string;     // as errors call the instance: `save<User>`
+    asked_by: string;       // the function whose call asked for it first
+    asked_by_inst: int;     // the index of that function's own request, or -1 if it is not generic
 }
 
 // A memory place: `[vreg base + off]` (kind 0) or `frame object base + off` (kind 1).
@@ -98,6 +104,9 @@ class ScIrLower
     cur_c1: int;
     cur_tp2: string;
     cur_c2: int;
+    cur_shown: string;          // the function being lowered, as errors call it
+    cur_inst: int;              // its index in `mono_queue`, or -1
+    static_asked: bool;         // see `static_eval`
     cur_ret_type: int;
     sret_vreg: int;
     break_label: int;
@@ -238,6 +247,9 @@ imp ScIrLower
             cur_c1: 0 - 1,
             cur_tp2: "",
             cur_c2: 0 - 1,
+            cur_shown: "",
+            cur_inst: 0 - 1,
+            static_asked: false,
             cur_ret_type: tv,
             sret_vreg: 0 - 1,
             break_label: 0 - 1,
@@ -510,7 +522,23 @@ imp ScIrLower
         if (tn.kind == ScTypeKind.TY_STRING) { return "str" }
         if (tn.kind == ScTypeKind.TY_FLOAT32) { return "f32" }
         if (tn.kind == ScTypeKind.TY_FLOAT64) { return "f64" }
-        if (tn.kind == ScTypeKind.TY_FUNC) { return "fn" }
+        if (tn.kind == ScTypeKind.TY_FUNC)
+        {
+            let sig: string = "fn"
+            if (tn.fixed_len >= 0)
+            {
+                let ptypes: List<int> = self.prog->get_expr_list(tn.fixed_len)
+                let pi: int = 0
+                while (pi < ptypes->len())
+                {
+                    sig = sig + "_" + self->type_mangle(ptypes->get(pi))
+                    pi = pi + 1
+                }
+            }
+            return sig + "_to_" + self->type_mangle(tn.elem_type)
+        }
+        if (tn.kind == ScTypeKind.TY_VOID) { return "void" }
+        if (tn.kind == ScTypeKind.TY_FIXED_ARRAY) { return "arr" + string(tn.fixed_len) + "_" + self->type_mangle(tn.elem_type) }
         if (tn.kind == ScTypeKind.TY_POINTER) { return "ptr_" + self->type_mangle(tn.elem_type) }
         if (tn.kind == ScTypeKind.TY_SLICE) { return "slice_" + self->type_mangle(tn.elem_type) }
         if (tn.kind == ScTypeKind.TY_NAMED)
@@ -724,7 +752,11 @@ imp ScIrLower
             let gi: int = self->find_global_slot(e.text)
             if (gi >= 0) { return self->resolve_type(self.globals->get(gi).type_idx) }
             let fi: int = self.prog->find_func(e.text)
-            if (fi >= 0) { return self->func_type_for_decl(fi) }
+            if (fi >= 0)
+            {
+                if (e.type_idx >= 0) { return self->generic_func_type(fi, e) }
+                return self->func_type_for_decl(fi)
+            }
             return self.ty_int
         }
 
@@ -888,13 +920,14 @@ imp ScIrLower
         if (e.kind == ScExprKind.EX_METHOD_CALL)
         {
             let lhs_node: ScExprNode = self.prog.exprs->get(e.lhs)
-            if (lhs_node.kind == ScExprKind.EX_IDENT && self->find_local(lhs_node.text) < 0 && self.prog->find_struct(lhs_node.text) >= 0)
+            let rtid: int = 0 - 1
+            let recv: int = 0 - 1
+            if (self->is_type_receiver(lhs_node)) { rtid = self->receiver_type(lhs_node) }
+            else
             {
-                let sfidx: int = self.prog->find_func(lhs_node.text + "__" + e.text)
-                if (sfidx >= 0) { return self->resolve_type(self.prog.funcs->get(sfidx).ret_type) }
-                return self.ty_int
+                rtid = self->infer_expr_type(e.lhs)
+                recv = e.lhs
             }
-            let rtid: int = self->infer_expr_type(e.lhs)
             let rtn: ScTypeNode = self.prog.types->get(rtid)
             if (rtn.kind == ScTypeKind.TY_NAMED)
             {
@@ -902,7 +935,8 @@ imp ScIrLower
                 if (fidx >= 0)
                 {
                     let fn: ScFuncDecl = self.prog.funcs->get(fidx)
-                    return self->subst_type(fn.ret_type, fn.type_param, rtn.type_arg, fn.type_param2, rtn.type_arg2)
+                    let targs: ScIrPair = self->call_type_args(fidx, e, recv, rtn.type_arg, rtn.type_arg2)
+                    return self->resolve_type(self->subst_type(fn.ret_type, fn.type_param, targs.a, fn.type_param2, targs.b))
                 }
             }
             return self.ty_int
@@ -911,7 +945,11 @@ imp ScIrLower
         if (e.kind == ScExprKind.EX_CALL)
         {
             let nm: string = e.text
-            let bi: int = sc_lookup_builtin(nm)
+            let bi: int = self->builtin_called(nm)
+            if (bi == ScBuiltinKind.BI_TYPE_NAME || bi == ScBuiltinKind.BI_TYPE_KIND || bi == ScBuiltinKind.BI_TYPE_BASE) { return self.ty_str }
+            if (bi == ScBuiltinKind.BI_HAS_METHOD) { return self.ty_bool }
+            if (bi == ScBuiltinKind.BI_COMPILE_ERROR) { return self.ty_void }
+            if (bi == ScBuiltinKind.BI_MUL_HIGH) { return self.ty_u64 }
             if (bi == ScBuiltinKind.BI_STRING || bi == ScBuiltinKind.BI_READ_FILE || bi == ScBuiltinKind.BI_STRING_FROM_CHARS
                 || bi == ScBuiltinKind.BI_ATTR_GET || bi == ScBuiltinKind.BI_ATTR_GET_STRING) { return self.ty_str }
             if (bi == ScBuiltinKind.BI_FILE_EXISTS || bi == ScBuiltinKind.BI_PROLANG_EQUALS || bi == ScBuiltinKind.BI_CONSOLE_KEY_AVAILABLE
@@ -994,9 +1032,10 @@ imp ScIrLower
                 let fn: ScFuncDecl = self.prog.funcs->get(fidx)
                 if (fn.type_param != "")
                 {
-                    let c1: int = self->resolve_type(e.type_idx)
-                    if (c1 < 0) { c1 = self.ty_int }
-                    return self->subst_type(fn.ret_type, fn.type_param, c1, "", 0 - 1)
+                    let targs: ScIrPair = self->call_type_args(fidx, e, 0 - 1, 0 - 1, 0 - 1)
+                    if (targs.a < 0) { targs.a = self.ty_int }
+                    if (targs.b < 0) { targs.b = self.ty_int }
+                    return self->subst_type(fn.ret_type, fn.type_param, targs.a, fn.type_param2, targs.b)
                 }
                 return self->resolve_type(fn.ret_type)
             }
@@ -1600,6 +1639,7 @@ imp ScIrLower
             let fn: ScFuncDecl = self.prog.funcs->get(fi)
             if (!fn.is_extern && fn.type_param == "")
             {
+                self.cur_shown = self->source_func_name(fn)
                 self->lower_function(fn, fn.name, "", 0 - 1, "", 0 - 1)
             }
             fi = fi + 1
@@ -1611,6 +1651,8 @@ imp ScIrLower
         {
             let req: ScIrMonoReq = self.mono_queue->get(qi)
             let gfn: ScFuncDecl = self.prog.funcs->get(req.func_idx)
+            self.cur_inst = qi
+            self.cur_shown = req.shown_name
             self->lower_function(gfn, req.mangled_name, req.tp1, req.c1, req.tp2, req.c2)
             qi = qi + 1
         }
@@ -1680,8 +1722,7 @@ imp ScIrLower
             }
             else if (self->is_aggregate_type(gv.type_idx))
             {
-                let src: int = self->lower_expr(gd.init_expr)
-                self->copy_bytes(self->global_addr(gv), src, self->type_byte_size(gv.type_idx))
+                self->lower_aggregate_into(gd.init_expr, self->global_addr(gv), gv.type_idx, true)
             }
             else
             {
@@ -1701,12 +1742,35 @@ imp ScIrLower
         return self->addr_vreg(t, 0)
     }
 
-    // Records every local whose address is taken (`&x`, `&x.f`, `&x[i]`): those live in memory.
-    func analyze_addr_taken(self: ScIrLower, body_stmt: int)
+    // True when `.f` (or, with `index`, `[i]`) behind a variable of this type leads out of the
+    // variable, into what it refers to.
+    func step_leaves_variable(self: ScIrLower, tid_in: int, index: bool) : bool
     {
+        if (tid_in < 0) { return false }
+        let tid: int = self->resolve_type(tid_in)
+        let kind: int = self->type_kind(tid)
+        return kind == ScTypeKind.TY_POINTER || (index && kind == ScTypeKind.TY_SLICE) || (!index && self->is_class_type(tid))
+    }
+
+    // Records every local whose address is taken (`&x`, `&x.f`, `&x[i]`): those live in memory.
+    // Not so for `&x.f` when `x` is an object of a class or a pointer, and `&x[i]` when it is a
+    // slice or a pointer: that is an address in what `x` refers to.
+    func analyze_addr_taken(self: ScIrLower, fn: ScFuncDecl)
+    {
+        let body_stmt: int = fn.body_stmt
         if (body_stmt < 0)
         {
             return
+        }
+        // The declared types of every name; -1 stands for one that is not written down
+        let decl_names: List<string> = List<string>->new()
+        let decl_types: List<int> = List<int>->new()
+        let pi: int = 0
+        while (pi < fn.params->len())
+        {
+            decl_names->push(fn.params->get(pi).name)
+            decl_types->push(fn.params->get(pi).type_idx)
+            pi = pi + 1
         }
         let sw: List<int> = List<int>->new()
         let ew: List<int> = List<int>->new()
@@ -1717,6 +1781,11 @@ imp ScIrLower
             if (cur_s < 0) { continue }
             let st: ScStmtNode = self.prog.stmts->get(cur_s)
             if (st.kind == ScStmtKind.ST_ASM) { continue }
+            if (st.kind == ScStmtKind.ST_LET || st.kind == ScStmtKind.ST_FOR)
+            {
+                decl_names->push(st.text)
+                decl_types->push(st.type_idx)
+            }
             if (st.expr1 >= 0) { ew->push(st.expr1) }
             if (st.expr2 >= 0) { ew->push(st.expr2) }
             if (st.body1 >= 0) { sw->push(st.body1) }
@@ -1740,16 +1809,26 @@ imp ScIrLower
             if (en.kind == ScExprKind.EX_ADDR_OF)
             {
                 let base_e: int = en.lhs
+                let step: int = 0 - 1       // the kind of what follows directly behind the name
                 while (base_e >= 0)
                 {
                     let bn: ScExprNode = self.prog.exprs->get(base_e)
                     if (bn.kind == ScExprKind.EX_IDENT)
                     {
-                        self.addr_taken->set(bn.text, 1)
+                        // The same name may stand for several variables
+                        let leaves: bool = step >= 0
+                        let di: int = 0
+                        while (di < decl_names->len() && leaves)
+                        {
+                            if (decl_names->get(di) == bn.text) { leaves = self->step_leaves_variable(decl_types->get(di), step == ScExprKind.EX_INDEX) }
+                            di = di + 1
+                        }
+                        if (!leaves) { self.addr_taken->set(bn.text, 1) }
                         break
                     }
                     if (bn.kind == ScExprKind.EX_FIELD || bn.kind == ScExprKind.EX_INDEX)
                     {
+                        step = bn.kind
                         base_e = bn.lhs
                     }
                     else
@@ -1798,7 +1877,7 @@ imp ScIrLower
         self.func_seen->set(emit_name, 1)
         self->begin_function(emit_name, true)
         self->dbg_begin(fn, emit_name)
-        self->analyze_addr_taken(fn.body_stmt)
+        self->analyze_addr_taken(fn)
 
         // 1. Read every incoming argument slot before anything can clobber an argument register
         if (!self->is_value_struct_type(self.cur_ret_type) && !self->is_slice_type(self.cur_ret_type))
@@ -1927,6 +2006,7 @@ imp ScIrLower
             while (i < items->len())
             {
                 self->lower_stmt(items->get(i))
+                if (self->static_if_leaves(items->get(i))) { break }
                 i = i + 1
             }
             self->pop_locals(saved)
@@ -1964,6 +2044,17 @@ imp ScIrLower
                     self->lower_stmt(cur_idx)
                     break
                 }
+                let known: int = self->static_cond(cur_st.expr1)
+                if (known == 1)
+                {
+                    self->lower_stmt(cur_st.body1)
+                    break
+                }
+                if (known == 0)
+                {
+                    cur_idx = cur_st.body2
+                    continue
+                }
                 self->dbg_line(cur_idx)
                 let next_lbl: int = end_lbl
                 if (cur_st.body2 >= 0)
@@ -1999,6 +2090,12 @@ imp ScIrLower
             self->e_label(exit_lbl)
             self.break_label = prev_b
             self.continue_label = prev_c
+            return
+        }
+
+        if (st.kind == ScStmtKind.ST_FOR && st.expr2 < 0)
+        {
+            self->lower_field_loop(st)
             return
         }
 

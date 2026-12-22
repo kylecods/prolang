@@ -40,7 +40,7 @@ flowchart LR
 | **2** | [Lexical Structure, Grammar & Arena AST](02-lexical-and-syntax-structure.md) | Comments, integers, pure-integer deterministic IEEE-754 floats, strings & raw `"""` strings, ASCII `char`, all 27 keywords, operator precedence, nested generic `>>` splitting, parser limits, and `ScProgram` arenas. |
 | **3** | [Types & Memory Layout](03-types-and-memory-layout.md) | All 19 `ScTypeKind`s + `Task<T>`, numeric promotion ranks, `enum`, natural vs. `@[packed]` `struct`, GC-allocated `class`, fixed arrays, slices, pointers, function values, managed strings, and real IR dumps. |
 | **4** | [Expressions, Places & Control Flow](04-expressions-and-control-flow.md) | Places & `analyze_addr_taken`, `hold()` aliasing safety, short-circuit `&&`/`||`, `if`/`elif`/`else`, `while`, inclusive `for`, `break`/`continue`, cold trap blocks, and managed vs. object-mode string IR. |
-| **5** | [Functions, Methods, Generics & FFI](05-functions-methods-generics-and-ffi.md) | `imp` methods, demand-driven monomorphization (`name$T`, `name$K$V`), `sret` & slice dual-return calling conventions, function pointers, `@[extern]`, `@[psp_import]`, inline `asm`, and all 51 builtins (x86-64 vs. MIPS). |
+| **5** | [Functions, Methods, Generics & FFI](05-functions-methods-generics-and-ffi.md) | `imp` methods, demand-driven monomorphization (`name$T`, `name$K$V`), `sret` & slice dual-return calling conventions, function pointers, `@[extern]`, `@[psp_import]`, inline `asm`, type arguments worked out from calls, questions about types, loops over fields, and all 57 builtins (x86-64 vs. MIPS). |
 | **6** | [Attributes & Reflection-Free Metadata](06-attributes-and-metadata.md) | Built-in compiler attributes, declarative `attribute` definitions, `@[attribute_usage]`, compile-time constant evaluation, target/repeatability validation, and constant-folded vs. static-dispatch query IR. |
 | **7** | [Async Functions & Stackless State Machines](07-async-and-state-machines.md) | `async func`, `await`, the uniform 24-byte `Task<T>` header, AST await-hoisting, heap frame layout & GC roots, forward-only `$poll` dispatchers, `async main()`, `block_on`/`spawn`/`yield_now`, the wake-driven scheduler, and `std/async`. |
 | **8** | [Target-Independent Native IR Reference](08-native-ir-reference.md) | Exhaustive reference of all 53 `ScIrOp` opcodes (`0..52`), condition codes, extensions, traps, inline asm ops, debug markers, `vnorm` bitmask propagation, single-assignment retargeting, and textual `.prlir` formatting. |
@@ -59,13 +59,13 @@ flowchart LR
 | `compiler/loader.prl` | Recursive `import` resolver, package boundary enforcement, native dependency binding, deferred `runtime/` loading. |
 | `compiler/target.prl` | Target architecture parsing and `.text` extractors for PE32+, AMD64 COFF, ELF64 x86-64, and ELF32 MIPS. |
 | `compiler/token.prl` | Lexer (`sc_lex`) and pure-integer base-$2^{30}$ IEEE-754 decimal float parser. |
-| `compiler/ast.prl` | Flat arena AST (`ScProgram`), 19 `ScTypeKind`s, 51 `ScBuiltinKind`s, type validation, and `Task<T>` synthesis. |
+| `compiler/ast.prl` | Flat arena AST (`ScProgram`), 19 `ScTypeKind`s, 57 `ScBuiltinKind`s, type validation, and `Task<T>` synthesis. |
 | `compiler/parser.prl` | Recursive-descent and precedence-climbing parser with nesting depth (256) and `elif` (4096) guards. |
 | `compiler/attr_check.prl` | Custom `attribute` validation, constant expression evaluator, and metadata collection (`ScAttrMeta`). |
 | `compiler/ir.prl` | Target-independent IR (`ScIrOp` 0..52, `ScIrModule`, `ScIrFunc`), textual dumper (`sc_ir_dump_module`), UTF-8 literal byte encoder. |
 | `compiler/ir_lower.prl` | Core AST → IR lowering: types, layout, type inference, `vnorm` elision, globals, functions, statements. |
 | `compiler/ir_lower_expr.prl` | Expression lowering, place addressing, `analyze_addr_taken`, `hold()`, binary/comparison/short-circuit/string ops. |
-| `compiler/ir_lower_call.prl` | Direct/indirect/method/static calls, monomorphization queue, all 51 builtins, attribute query folding & dispatchers. |
+| `compiler/ir_lower_call.prl` | Direct/indirect/method/static calls, monomorphization queue, all 57 builtins, attribute query folding & dispatchers. |
 | `compiler/ir_lower_async.prl` | AST await-hoisting, stackless `Task<T>` state-machine synthesis, `async main()` wrapper, calls into the scheduler `std/runtime/async.prl`. |
 | `compiler/ir_lower_debug.prl` | `--debug` frame-housed locals, per-statement trap flushing, `IR_DBG` markers, and debug type/symbol registration. |
 | `compiler/ir_regalloc.prl` | Target-independent linear-scan register allocator (`ScIrRegAlloc`). |

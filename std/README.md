@@ -24,6 +24,12 @@ so an application's own modules and the library's never collide.
 | `text/reader` | sequential `TextReader` class over a string or a file: `peek`, `read`, `read_line` (`\n`, `\r\n` or `\r`), `read_chars`, `read_to_end`, `skip_whitespace`, `line_number` |
 | `text/utf8` | code points in and out of a string's UTF-8 bytes: `utf8_decode`, `utf8_step`, `utf8_count`, `utf8_offset`, `utf8_is_valid`, `utf8_encode`, `utf8_append`, `utf8_sanitize` — strict (no overlong forms, no surrogates), byte offsets throughout |
 | `json` | strict RFC 8259 parser: `json_parse` returns a `JsonDoc`, a node tree walked with `kind`, `text`, `member`, `at`, `first`/`next`, with the line and column of every node and of the first error; `json_quote` writes a string literal |
+| `json/convert` | **native x86-64 only.** Whole classes to JSON and back, with code the compiler writes from their fields: `json_text`, `json_write`, `json_read<T>`, `json_read_bytes<T>`, `json_read_into`, `JsonResult<T>`, `JsonRaw`; `@[JsonName]`, `@[JsonRequired]`, `@[JsonIgnore]`; a type's own `to_json` and `from_json`; see [docs/architecture/json.md](../docs/architecture/json.md) |
+| `json/reader` | **native x86-64 only.** JSON piece by piece without a tree: `JsonReader` (`begin_object`, `next_member`, `name_is`, `begin_list`, `next_item`, `read_text`, `read_int`, `read_float`, `skip_value`, …), strict, errors with path, line and column |
+| `json/writer` | **native x86-64 only.** `JsonWriter` into a `ByteBuffer`: `begin_object`, `name`, `write_text`, `write_int`, `write_float`, … |
+| `text/float` | **native x86-64 only.** The shortest text that gives the same `f64` or `f32` again (`float_text`, `float_put`), and the nearest number for a text (`float_parse`, `float_value`) |
+| `text/digits` | **native x86-64 only.** Decimal digits written straight into a buffer: `digits_count`, `digits_put` |
+| `text/base64` | **native x86-64 only.** Bytes as base64 text and back (RFC 4648, strict): `base64_text`, `base64_append`, `base64_read` |
 | `path` | file paths as text: `path_normalize`, `path_join`, `path_dir_of`, `path_file_name`, `path_extension`, `path_is_absolute`, `path_is_within` — both separators in, `/` out |
 | `semver` | semantic versions: `semver_parse`, `semver_compare`, and constraints (`^1.2.0`, `~1.2.0`, `>=1.0.0 <2.0.0`, `*`) with `semver_satisfies` and `semver_constraint_error` |
 | `pkg/manifest` | reads and validates a package's `prolang.json`: `pkg_manifest_load`, `pkg_manifest_parse`, `PkgManifest`, `PkgDep` |

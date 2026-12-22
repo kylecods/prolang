@@ -107,6 +107,7 @@ When the optional `index` argument is omitted, it defaults to `0` (first occurre
 ### Two Lowering Strategies: Constant Folding vs. Generated Static Dispatchers
 
 1. **Compile-time constant folding:** When **all** arguments to a query builtin are string/integer literals, `lower_attr_query` looks up `prog.attr_meta` directly at compile time and emits a single **`const`** or **`lea_str`** instruction — zero runtime cost, zero table emitted!
+   This includes `f.key` in a loop over fields ([Chapter 5](05-functions-methods-generics-and-ffi.md)), so `if (has_attr(f.key, "JsonIgnore")) { continue }` leaves nothing behind in the program, and a value that is joined to other literal text becomes one literal with it.
 2. **On-demand static IR dispatchers:** When any argument is a runtime expression (such as `fn_name` or `idx`), `lower_attr_query` sets one of five flags (`need_attr_has`, `need_attr_count`, `need_attr_get_str`, `need_attr_get_int`, `need_attr_get_bool`) and calls the corresponding synthetic helper (`__prl_attr_has`, `__prl_attr_count`, `__prl_attr_get_str`, `__prl_attr_get_int`, `__prl_attr_get_bool`). At the end of `lower_program`, `emit_attr_helpers()` emits **only the helpers actually needed**, lowering the collected `prog.attr_meta` records into pure linear branch chains using `__prl_str_eq` — 100% reflection-free and AOT-clean.
 
 ---

@@ -1,0 +1,135 @@
+/*
+ * `text/float`, `text/digits` and `text/base64`.
+ */
+
+import "testing"
+import "text/float"
+import "text/digits"
+import "text/base64"
+
+func tj_float(value: f64, text: string)
+{
+    t_eq_str("float " + text, float_text(value), text)
+    let read: FloatParsed = float_parse(text)
+    t_true("read " + text, read.ok && f64_bits(read.value) == f64_bits(value))
+}
+
+func tj_float32(value: f32, text: string)
+{
+    t_eq_str("float32 " + text, float32_text(value), text)
+    let bytes: *uint8 = text as uint64 as *uint8
+    t_true("read float32 " + text, f32_bits(float32_value(bytes[0..text.length()], 0, text.length())) == f32_bits(value))
+}
+
+func tj_bits(high: uint32, low: uint32) : f64 { return f64_from_bits((high as uint64 << 32) | low as uint64) }
+
+func tj_numbers()
+{
+    tj_float(0.0, "0")
+    tj_float(-0.0, "-0")
+    tj_float(1.0, "1")
+    tj_float(0.1, "0.1")
+    tj_float(-2.5, "-2.5")
+    tj_float(9.59, "9.59")
+    tj_float(0.1 + 0.2, "0.30000000000000004")
+    tj_float(1.0 / 3.0, "0.3333333333333333")
+    tj_float(123456.789, "123456.789")
+    tj_float(1234567.891234, "1234567.891234")
+    tj_float(0.000001, "0.000001")
+    tj_float(0.0000001, "1e-7")
+    tj_float(100000000000000000000.0, "100000000000000000000")
+    tj_float(1e21, "1e+21")
+    tj_float(1.5e300, "1.5e+300")
+    // The limits: smallest, smallest with all its digits, largest
+    tj_float(tj_bits(0, 1), "5e-324")
+    tj_float(tj_bits(0x00100000, 0), "2.2250738585072014e-308")
+    tj_float(tj_bits(0x000FFFFF, 0xFFFFFFFF), "2.225073858507201e-308")
+    tj_float(tj_bits(0x7FEFFFFF, 0xFFFFFFFF), "1.7976931348623157e+308")
+    // Around 2^53, where whole numbers begin to have gaps
+    tj_float(9007199254740991.0, "9007199254740991")
+    tj_float(9007199254740992.0, "9007199254740992")
+    tj_float(9007199254740994.0, "9007199254740994")
+    // Neighbours need all their digits
+    tj_float(tj_bits(0x3FF00000, 1), "1.0000000000000002")
+    tj_float(tj_bits(0x3FEFFFFF, 0xFFFFFFFF), "0.9999999999999999")
+    t_eq_str("no number", float_text(0.0 / tj_bits(0, 0)), "NaN")
+    t_eq_str("infinite", float_text(tj_bits(0xFFF00000, 0)), "-Infinity")
+
+    // Exactly half way between two numbers the even one is meant, and a digit far behind decides
+    t_true("half way", float_parse("9007199254740993").value == 9007199254740992.0)
+    t_true("above half way", float_parse("9007199254740993.00000000000000000000000000000001").value == 9007199254740994.0)
+    t_true("many zeros", float_parse("0.000000000000000000000000000000000000000001e42").value == 1.0)
+    t_true("too small is 0", float_parse("1e-400").value == 0.0)
+    t_true("no text for a number", !float_parse("1.5x").ok && !float_parse("").ok && !float_parse("-").ok && !float_parse("1e").ok)
+
+    tj_float32(0.1 as f32, "0.1")
+    tj_float32(16777216.0 as f32, "16777216")
+    tj_float32(f32_from_bits(1 as uint32), "1e-45")
+    tj_float32(f32_from_bits(0x7F7FFFFF as uint32), "3.4028235e+38")
+    tj_float32(3.1415927 as f32, "3.1415927")
+
+    // Every number of digits, at both ends
+    let wrong: int = 0
+    let power: uint64 = 1
+    for (let n = 1 to 20)
+    {
+        if (digits_count(power) != n) { wrong = wrong + 1 }
+        if (n > 1 && digits_count(power - 1) != n - 1) { wrong = wrong + 1 }
+        let buf: mut [uint8] = slice_alloc<uint8>(24)
+        digits_put((&buf[0]) as uint64 + n as uint64, power)
+        for (let k = 0 to 23)
+        {
+            let c: int = 0
+            if (k == 0) { c = '1' }
+            else if (k < n) { c = '0' }
+            if (buf[k] as int != c) { wrong = wrong + 1 }
+        }
+        power = power * 10
+    }
+    t_eq_int("digits", wrong, 0)
+    t_eq_int("digits of 0", digits_count(0), 1)
+    t_end_module("numbers")
+}
+
+func tj_base64(plain: string, text: string)
+{
+    let bytes: *uint8 = plain as uint64 as *uint8
+    t_eq_str("base64 of '" + plain + "'", base64_text(bytes[0..plain.length()]), text)
+    let chars: *uint8 = text as uint64 as *uint8
+    let read: Base64Bytes = base64_read(chars[0..text.length()], 0, text.length())
+    let same: bool = read.ok && read.bytes.len == plain.length()
+    let i: int = 0
+    while (i < plain.length() && same)
+    {
+        same = read.bytes[i] as int == plain.charCode(i)
+        i = i + 1
+    }
+    t_true("read base64 '" + text + "'", same)
+}
+
+func tj_bytes()
+{
+    // The examples of RFC 4648
+    tj_base64("", "")
+    tj_base64("f", "Zg==")
+    tj_base64("fo", "Zm8=")
+    tj_base64("foo", "Zm9v")
+    tj_base64("foob", "Zm9vYg==")
+    tj_base64("fooba", "Zm9vYmE=")
+    tj_base64("foobar", "Zm9vYmFy")
+    let all: mut [uint8] = slice_alloc<uint8>(256)
+    for (let i = 0 to 255) { all[i] = i as uint8 }
+    let text: string = base64_text(all)
+    let chars: *uint8 = text as uint64 as *uint8
+    let back: Base64Bytes = base64_read(chars[0..text.length()], 0, text.length())
+    let same: bool = back.ok && back.bytes.len == 256
+    for (let i = 0 to 255) { if (same) { same = back.bytes[i] as int == i } }
+    t_true("all bytes", same)
+    let bad: [string; 9] = ["Zg", "Zg=", "Z===", "====", "Zg==Zg==", "Zh==", "Zm9=", "Zm9 ", "Zm-_"]
+    for (let i = 0 to 8)
+    {
+        let b: *uint8 = bad[i] as uint64 as *uint8
+        t_true("not base64: " + bad[i], !base64_read(b[0..bad[i].length()], 0, bad[i].length()).ok)
+    }
+    t_end_module("bytes")
+}

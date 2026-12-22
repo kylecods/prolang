@@ -90,8 +90,11 @@ The native x86-64 runtime ([std/runtime/gc.prl](../../std/runtime/gc.prl), [comp
    allocated since the last cycle reach the adaptive threshold (`max(8 MB, 2 * live_bytes)`), the
    collector spills callee-saved registers onto the stack, conservatively scans the stack, user
    globals, and any active region slab, drains an 8,192-entry mark stack (with full-heap overflow
-   rescan fallback), coalesces dead blocks onto 16 segregated free lists, and returns completely
-   empty normal chunks and dead large chunks to the OS via `VirtualFree`.
+   rescan fallback), and coalesces dead blocks onto 16 segregated free lists. New objects then go
+   into these runs the same way as into a new chunk: a piece of up to 32 KB is zeroed and becomes
+   the open area, from which objects are taken by moving its start. Dead large chunks go back to the
+   OS via `VirtualFree`, and so do empty normal ones beyond what is allocated until the next cycle;
+   the others are kept, as getting them anew costs a page fault for every 4 KB.
 3. **Opt-in scoped bump regions (`import "memory"`).** Per-frame hot paths that want zero GC
    pressure can wrap temporary work in `let m: int = region_begin()` ... `region_end(m)`. While a
    region is open, small allocations bump directly out of a lazily allocated 4 MB linear scratch

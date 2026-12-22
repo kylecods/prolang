@@ -1,0 +1,782 @@
+/*
+ * Self-hosted ProLang Compiler — AST to IR Lowering: Types at Compile Time (`compiler/ir_lower_types.prl`).
+ *
+ * What a generic function can find out about the types it is instantiated for, all of it settled
+ * while its instance is lowered, so nothing of it is left in the program:
+ *   - the type arguments a call leaves out are worked out from the arguments it passes;
+ *   - `type_name`, `type_kind`, `type_base` and `has_method` answer questions about a type;
+ *   - an `if` whose condition rests on such a question keeps only the branch that is taken: the
+ *     other one is not compiled, so it may hold code that is wrong for this type;
+ *   - `for (let f in fields<T>())` repeats its body once for each field of `T`, where `value[f]` is
+ *     that field of `value`;
+ *   - `compile_error` reports an error if its call is ever lowered.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "token.prl"
+import "ast.prl"
+import "attr_check.prl"
+import "ir.prl"
+
+// The type arguments of one call while they are being worked out.
+class ScIrTypeArgs
+{
+    tp1: string;
+    c1: int;            // type bound to `tp1`, or -1
+    exact1: bool;       // `c1` comes from inside another type (`List<T>`), so it cannot be widened
+    tp2: string;
+    c2: int;
+    exact2: bool;
+}
+
+// What a loop over fields replaces in its body: the loop variable, and the field it stands for.
+class ScIrFieldVar
+{
+    name: string;
+    owner: string;      // declared name of the type
+    field: string;
+    index: int;
+}
+
+func sc_ir_no_const() : ScAttrConst
+{
+    return ScAttrConst { ok: false, kind: ScAttrValKind.AV_NONE, int_val: 0, u32_val: 0, str_val: "" }
+}
+
+func sc_ir_bool_const(value: bool) : ScAttrConst
+{
+    if (value) { return ScAttrConst { ok: true, kind: ScAttrValKind.AV_BOOL, int_val: 1, u32_val: 1, str_val: "" } }
+    return ScAttrConst { ok: true, kind: ScAttrValKind.AV_BOOL, int_val: 0, u32_val: 0, str_val: "" }
+}
+
+func sc_ir_int_const(value: int) : ScAttrConst
+{
+    return ScAttrConst { ok: true, kind: ScAttrValKind.AV_INT, int_val: value, u32_val: value, str_val: "" }
+}
+
+func sc_ir_str_const(value: string) : ScAttrConst
+{
+    return ScAttrConst { ok: true, kind: ScAttrValKind.AV_STR, int_val: 0, u32_val: 0, str_val: value }
+}
+
+imp ScIrLower
+{
+    // ── Type arguments of a call ──────────────────────────────────────────────
+
+    // True when the type parameters of `fd` are those of the type it belongs to (`List<T>->push`),
+    // false when it declares its own (`JsonWriter->value<T>`) or has none.
+    func has_owner_type_params(self: ScIrLower, fd: ScFuncDecl) : bool
+    {
+        if (fd.owner_type == "" || fd.type_param == "") { return false }
+        let sidx: int = self.prog->find_struct(fd.owner_type)
+        if (sidx < 0) { return false }
+        return self.prog.structs->get(sidx).type_param == fd.type_param
+    }
+
+    // The type that `name` stands for when it is a type parameter of the function being lowered
+    // (`T->new()`), or -1.
+    func type_param_named(self: ScIrLower, name: string) : int
+    {
+        if (self->find_local(name) >= 0) { return 0 - 1 }
+        if (self.cur_tp1 != "" && name == self.cur_tp1) { return self.cur_c1 }
+        if (self.cur_tp2 != "" && name == self.cur_tp2) { return self.cur_c2 }
+        return 0 - 1
+    }
+
+    // True when the receiver `e` of a method call names a type instead of a value.
+    func is_type_receiver(self: ScIrLower, e: ScExprNode) : bool
+    {
+        if (e.kind != ScExprKind.EX_IDENT || self->find_local(e.text) >= 0) { return false }
+        return self.prog->find_struct(e.text) >= 0 || self->type_param_named(e.text) >= 0
+    }
+
+    // The type a receiver that `is_type_receiver` accepted names.
+    func receiver_type(self: ScIrLower, e: ScExprNode) : int
+    {
+        let bound: int = self->type_param_named(e.text)
+        if (bound >= 0) { return bound }
+        return self.prog->add_type(ScTypeNode {
+            kind: ScTypeKind.TY_NAMED, name: e.text, elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
+        })
+    }
+
+    func bind_type_arg(self: ScIrLower, bound: int, exact: bool, actual: int, nested: bool) : int
+    {
+        if (bound < 0) { return actual }
+        if (exact || nested) { return bound }
+        // `larger(an_int, an_int64)`: the type that holds both
+        let bk: int = self->type_kind(bound)
+        let ak: int = self->type_kind(actual)
+        if (bk == ak || bk == ScTypeKind.TY_BOOL || ak == ScTypeKind.TY_BOOL || bk == ScTypeKind.TY_CHAR || ak == ScTypeKind.TY_CHAR) { return bound }
+        if (!self->is_primitive_scalar_type(bound) || !self->is_primitive_scalar_type(actual)) { return bound }
+        return self->wider_numeric_type(bound, actual)
+    }
+
+    // Binds the type parameters in `pattern`, a type from the callee's declaration, so that it
+    // becomes `actual`, the type of what the call passes.
+    func unify_types(self: ScIrLower, pattern: int, actual: int, nested: bool, out: ScIrTypeArgs)
+    {
+        if (pattern < 0 || actual < 0)
+        {
+            return
+        }
+        let pn: ScTypeNode = self.prog.types->get(pattern)
+        let an: ScTypeNode = self.prog.types->get(actual)
+        if (pn.kind == ScTypeKind.TY_NAMED)
+        {
+            if (pn.name == out.tp1)
+            {
+                out.c1 = self->bind_type_arg(out.c1, out.exact1, actual, nested)
+                if (nested) { out.exact1 = true }
+                return
+            }
+            if (out.tp2 != "" && pn.name == out.tp2)
+            {
+                out.c2 = self->bind_type_arg(out.c2, out.exact2, actual, nested)
+                if (nested) { out.exact2 = true }
+                return
+            }
+            if (an.kind == ScTypeKind.TY_NAMED && an.name == pn.name)
+            {
+                self->unify_types(pn.type_arg, an.type_arg, true, out)
+                self->unify_types(pn.type_arg2, an.type_arg2, true, out)
+            }
+            return
+        }
+        let same_shape: bool = (pn.kind == an.kind) || (pn.kind == ScTypeKind.TY_SLICE && an.kind == ScTypeKind.TY_FIXED_ARRAY)
+        if (!same_shape)
+        {
+            return
+        }
+        if (pn.kind == ScTypeKind.TY_SLICE || pn.kind == ScTypeKind.TY_FIXED_ARRAY || pn.kind == ScTypeKind.TY_POINTER)
+        {
+            self->unify_types(pn.elem_type, an.elem_type, true, out)
+            return
+        }
+        if (pn.kind == ScTypeKind.TY_FUNC)
+        {
+            if (pn.fixed_len >= 0 && an.fixed_len >= 0)
+            {
+                let pp: List<int> = self.prog->get_expr_list(pn.fixed_len)
+                let ap: List<int> = self.prog->get_expr_list(an.fixed_len)
+                let i: int = 0
+                while (i < pp->len() && i < ap->len())
+                {
+                    self->unify_types(pp->get(i), ap->get(i), true, out)
+                    i = i + 1
+                }
+            }
+            self->unify_types(pn.elem_type, an.elem_type, true, out)
+        }
+    }
+
+    // How much an argument says about its type: 0 nothing (`null`), 1 a number that takes the type
+    // it is needed as, 2 a value with a type of its own.
+    func arg_type_weight(self: ScIrLower, expr_idx: int) : int
+    {
+        let e: ScExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind == ScExprKind.EX_NULL || e.kind == ScExprKind.EX_ARRAY_LIT || e.kind == ScExprKind.EX_ARRAY_REPEAT) { return 0 }
+        if (e.kind == ScExprKind.EX_INT || e.kind == ScExprKind.EX_FLOAT) { return 1 }
+        if (e.kind == ScExprKind.EX_UNARY && e.op != TokKind.BANG) { return self->arg_type_weight(e.lhs) }
+        return 2
+    }
+
+    // The type arguments the call `e` passes to `fidx`. `owner1` and `owner2` are those of the type
+    // the method was called on, and `recv_expr` the receiver of a method call, or -1. Either half
+    // of the result is -1 when the call does not say.
+    func call_type_args(self: ScIrLower, fidx: int, e: ScExprNode, recv_expr: int, owner1: int, owner2: int) : ScIrPair
+    {
+        let fd: ScFuncDecl = self.prog.funcs->get(fidx)
+        if (fd.type_param == "") { return ScIrPair { a: 0 - 1, b: 0 - 1 } }
+        if (self->has_owner_type_params(fd)) { return ScIrPair { a: owner1, b: owner2 } }
+
+        let out: ScIrTypeArgs = ScIrTypeArgs { tp1: fd.type_param, c1: 0 - 1, exact1: false, tp2: fd.type_param2, c2: 0 - 1, exact2: false }
+        if (e.kind != ScExprKind.EX_STATIC_CALL && e.type_idx >= 0)
+        {
+            out.c1 = self->resolve_type(e.type_idx)
+            out.exact1 = true
+            if (fd.type_param2 != "" && e.extra >= 0)
+            {
+                out.c2 = self->resolve_type(e.extra)
+                out.exact2 = true
+            }
+        }
+        if (out.exact1 && (out.exact2 || fd.type_param2 == "")) { return ScIrPair { a: out.c1, b: out.c2 } }
+
+        let args: List<int> = self.prog->get_expr_list(e.list_idx)
+        let first: int = 0
+        if (recv_expr >= 0) { first = 1 }
+        // Types inside other types come first, then values with a type of their own, then numbers
+        let round: int = 0
+        while (round < 3)
+        {
+            let i: int = 0
+            while (i < args->len() && first + i < fd.params->len())
+            {
+                let pattern: int = fd.params->get(first + i).type_idx
+                // Looked at as declared: the caller may have a type parameter of the same name
+                let ptn: ScTypeNode = self.prog.types->get(pattern)
+                let bare: bool = ptn.kind == ScTypeKind.TY_NAMED && (ptn.name == fd.type_param || ptn.name == fd.type_param2)
+                let weight: int = self->arg_type_weight(args->get(i))
+                let now: bool = (round == 0 && !bare && weight == 2) || (round == 1 && bare && weight == 2)
+                if (round == 2 && bare && weight == 1)
+                {
+                    let is_first: bool = ptn.name == fd.type_param
+                    now = (is_first && out.c1 < 0) || (!is_first && out.c2 < 0)
+                }
+                if (now)
+                {
+                    self->unify_types(pattern, self->resolve_type(self->infer_expr_type(args->get(i))), false, out)
+                }
+                i = i + 1
+            }
+            round = round + 1
+        }
+        return ScIrPair { a: out.c1, b: out.c2 }
+    }
+
+    // `call_type_args` for a call that is being lowered: reports a type the call does not say, and
+    // then answers -2, so that the caller leaves the call out.
+    func checked_type_args(self: ScIrLower, fidx: int, e: ScExprNode, recv_expr: int, owner1: int, owner2: int) : ScIrPair
+    {
+        let found: ScIrPair = self->call_type_args(fidx, e, recv_expr, owner1, owner2)
+        let fd: ScFuncDecl = self.prog.funcs->get(fidx)
+        if (fd.type_param == "" || self->has_owner_type_params(fd)) { return found }
+        let missing: string = ""
+        if (found.a < 0) { missing = fd.type_param }
+        else if (fd.type_param2 != "" && found.b < 0) { missing = fd.type_param2 }
+        if (missing != "")
+        {
+            self->report("the call to '" + self->source_func_name(fd) + "' does not say what '" + missing + "' is: write " + e.text + "<...>(...)")
+            return ScIrPair { a: 0 - 2, b: 0 - 2 }
+        }
+        return found
+    }
+
+    // A function's name as the program writes it: `JsonWriter->value` for `JsonWriter__value`.
+    func source_func_name(self: ScIrLower, fd: ScFuncDecl) : string
+    {
+        if (fd.owner_type == "") { return fd.name }
+        return fd.owner_type + "->" + fd.name.substring(fd.owner_type.length() + 2, fd.name.length())
+    }
+
+    // The type of the generic function `fidx` used as a value with its type arguments (`show<int>`).
+    func generic_func_type(self: ScIrLower, fidx: int, e: ScExprNode) : int
+    {
+        let fd: ScFuncDecl = self.prog.funcs->get(fidx)
+        let c1: int = self->resolve_type(e.type_idx)
+        let c2: int = self->resolve_type(e.extra)
+        let ptypes: List<int> = List<int>->new()
+        let i: int = 0
+        while (i < fd.params->len())
+        {
+            ptypes->push(self->subst_type(fd.params->get(i).type_idx, fd.type_param, c1, fd.type_param2, c2))
+            i = i + 1
+        }
+        return self.prog->add_type(ScTypeNode {
+            kind: ScTypeKind.TY_FUNC, name: "func", elem_type: self->subst_type(fd.ret_type, fd.type_param, c1, fd.type_param2, c2),
+            fixed_len: self.prog->add_expr_list(ptypes), is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1
+        })
+    }
+
+    // ── Questions about types ─────────────────────────────────────────────────
+
+    // The builtin `name` calls, or BI_NONE. A program's own function wins over the questions about
+    // types, which came to the language after programs had functions with such names.
+    func builtin_called(self: ScIrLower, name: string) : int
+    {
+        let bi: int = sc_lookup_builtin(name)
+        if (bi >= ScBuiltinKind.BI_TYPE_NAME && bi <= ScBuiltinKind.BI_MUL_HIGH && self.prog->find_func(name) >= 0)
+        {
+            return ScBuiltinKind.BI_NONE
+        }
+        return bi
+    }
+
+    func type_kind_name(self: ScIrLower, tid: int) : string
+    {
+        let k: int = self->type_kind(tid)
+        if (k == ScTypeKind.TY_SLICE) { return "slice" }
+        if (k == ScTypeKind.TY_FIXED_ARRAY) { return "array" }
+        if (k == ScTypeKind.TY_POINTER) { return "pointer" }
+        if (k == ScTypeKind.TY_FUNC) { return "func" }
+        if (k == ScTypeKind.TY_NAMED)
+        {
+            if (self->is_class_type(tid)) { return "class" }
+            return "struct"
+        }
+        return self->type_display_name(tid)
+    }
+
+    // The type a question is about: its type argument, or else the type of its first argument,
+    // which is looked at but not evaluated.
+    func queried_type(self: ScIrLower, e: ScExprNode) : int
+    {
+        if (e.type_idx >= 0) { return self->resolve_type(e.type_idx) }
+        let args: List<int> = self.prog->get_expr_list(e.list_idx)
+        if (args->len() == 0) { return 0 - 1 }
+        return self->resolve_type(self->infer_expr_type(args->get(0)))
+    }
+
+    // Answers `type_name`, `type_kind`, `type_base` or `has_method`; not ok when the call is malformed.
+    func answer_type_query(self: ScIrLower, bi: int, e: ScExprNode) : ScAttrConst
+    {
+        let args: List<int> = self.prog->get_expr_list(e.list_idx)
+        let about: int = self->queried_type(e)
+        let extra: int = args->len()
+        if (e.type_idx < 0) { extra = extra - 1 }
+        if (about < 0) { return sc_ir_no_const() }
+        if (bi == ScBuiltinKind.BI_HAS_METHOD)
+        {
+            if (extra != 1) { return sc_ir_no_const() }
+            let method: ScAttrConst = self->static_eval(args->get(args->len() - 1), 0)
+            if (!method.ok || method.kind != ScAttrValKind.AV_STR) { return sc_ir_no_const() }
+            if (self->type_kind(about) != ScTypeKind.TY_NAMED) { return sc_ir_bool_const(false) }
+            return sc_ir_bool_const(self.prog->find_func(self.prog.types->get(about).name + "__" + method.str_val) >= 0)
+        }
+        if (extra != 0) { return sc_ir_no_const() }
+        if (bi == ScBuiltinKind.BI_TYPE_KIND) { return sc_ir_str_const(self->type_kind_name(about)) }
+        if (bi == ScBuiltinKind.BI_TYPE_BASE && self->type_kind(about) == ScTypeKind.TY_NAMED)
+        {
+            return sc_ir_str_const(self.prog.types->get(about).name)
+        }
+        return sc_ir_str_const(self->type_display_name(about))
+    }
+
+    func lower_type_query(self: ScIrLower, bi: int, e: ScExprNode) : int
+    {
+        let args: List<int> = self.prog->get_expr_list(e.list_idx)
+        if (bi == ScBuiltinKind.BI_COMPILE_ERROR)
+        {
+            let text: ScAttrConst = sc_ir_no_const()
+            if (args->len() == 1) { text = self->static_eval(args->get(0), 0) }
+            if (!text.ok || text.kind != ScAttrValKind.AV_STR)
+            {
+                self->report("'compile_error' expects one text that is known while compiling")
+                return self->e_const(0)
+            }
+            self->report(text.str_val + self->instance_trail())
+            return self->e_const(0)
+        }
+        let answer: ScAttrConst = self->answer_type_query(bi, e)
+        if (!answer.ok)
+        {
+            if (bi == ScBuiltinKind.BI_HAS_METHOD) { self->report("'has_method' expects a type and the name of a method: has_method<T>(\"name\")") }
+            else { self->report("'" + e.text + "' expects a type or one value: " + e.text + "<T>() or " + e.text + "(value)") }
+            return self->e_const(0)
+        }
+        if (answer.kind == ScAttrValKind.AV_STR) { return self->str_literal(answer.str_val) }
+        return self->e_const(answer.int_val)
+    }
+
+    // Says which instance of which generic function is being lowered, and what asked for it:
+    // " (in save<*int>, called by main)".
+    func instance_trail(self: ScIrLower) : string
+    {
+        let at: int = self.cur_inst
+        if (at < 0) { return "" }
+        let trail: string = " (in " + self.mono_queue->get(at).shown_name
+        let steps: int = 0
+        while (at >= 0 && steps < 6)
+        {
+            trail = trail + ", called by " + self.mono_queue->get(at).asked_by
+            at = self.mono_queue->get(at).asked_by_inst
+            steps = steps + 1
+        }
+        return trail + ")"
+    }
+
+    // ── Conditions known while compiling ──────────────────────────────────────
+
+    // The value of `expr_idx` if it can be worked out now. Sets `static_asked` when the value rests
+    // on a question about a type, an attribute or a field, which plain constants do not.
+    func static_eval(self: ScIrLower, expr_idx: int, depth: int) : ScAttrConst
+    {
+        if (expr_idx < 0 || depth > 200) { return sc_ir_no_const() }
+        let e: ScExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind == ScExprKind.EX_INT || e.kind == ScExprKind.EX_BOOL || e.kind == ScExprKind.EX_STR || e.kind == ScExprKind.EX_CHAR)
+        {
+            if (e.op == 1) { self.static_asked = true }
+            return sc_eval_attr_const(self.prog, expr_idx)
+        }
+        if (e.kind == ScExprKind.EX_FIELD) { return sc_eval_attr_const(self.prog, expr_idx) }
+        if (e.kind == ScExprKind.EX_CALL) { return self->static_call(e) }
+        if (e.kind == ScExprKind.EX_UNARY)
+        {
+            let v: ScAttrConst = self->static_eval(e.lhs, depth + 1)
+            if (!v.ok) { return v }
+            if (e.op == TokKind.BANG && v.kind == ScAttrValKind.AV_BOOL) { return sc_ir_bool_const(v.int_val == 0) }
+            if (e.op == TokKind.MINUS && v.kind == ScAttrValKind.AV_INT) { return sc_ir_int_const(0 - v.int_val) }
+            return sc_ir_no_const()
+        }
+        if (e.kind != ScExprKind.EX_BINARY) { return sc_ir_no_const() }
+
+        let l: ScAttrConst = self->static_eval(e.lhs, depth + 1)
+        if (!l.ok) { return l }
+        if (e.op == TokKind.ANDAND || e.op == TokKind.OROR)
+        {
+            if (l.kind != ScAttrValKind.AV_BOOL) { return sc_ir_no_const() }
+            if (e.op == TokKind.ANDAND && l.int_val == 0) { return l }
+            if (e.op == TokKind.OROR && l.int_val != 0) { return l }
+        }
+        let r: ScAttrConst = self->static_eval(e.rhs, depth + 1)
+        if (!r.ok || r.kind != l.kind) { return sc_ir_no_const() }
+        if (e.op == TokKind.ANDAND || e.op == TokKind.OROR) { return r }
+        if (l.kind == ScAttrValKind.AV_STR)
+        {
+            if (e.op == TokKind.EQEQ) { return sc_ir_bool_const(l.str_val == r.str_val) }
+            if (e.op == TokKind.NEQ) { return sc_ir_bool_const(l.str_val != r.str_val) }
+            if (e.op == TokKind.PLUS) { return sc_ir_str_const(l.str_val + r.str_val) }
+            return sc_ir_no_const()
+        }
+        if (e.op == TokKind.EQEQ) { return sc_ir_bool_const(l.int_val == r.int_val) }
+        if (e.op == TokKind.NEQ) { return sc_ir_bool_const(l.int_val != r.int_val) }
+        if (l.kind != ScAttrValKind.AV_INT) { return sc_ir_no_const() }
+        if (e.op == TokKind.LT) { return sc_ir_bool_const(l.int_val < r.int_val) }
+        if (e.op == TokKind.LE) { return sc_ir_bool_const(l.int_val <= r.int_val) }
+        if (e.op == TokKind.GT) { return sc_ir_bool_const(l.int_val > r.int_val) }
+        if (e.op == TokKind.GE) { return sc_ir_bool_const(l.int_val >= r.int_val) }
+        if (e.op == TokKind.PLUS) { return sc_ir_int_const(l.int_val + r.int_val) }
+        if (e.op == TokKind.MINUS) { return sc_ir_int_const(l.int_val - r.int_val) }
+        if (e.op == TokKind.STAR) { return sc_ir_int_const(l.int_val * r.int_val) }
+        if (e.op == TokKind.SLASH && r.int_val > 0) { return sc_ir_int_const(l.int_val / r.int_val) }
+        if (e.op == TokKind.PERCENT && r.int_val > 0) { return sc_ir_int_const(l.int_val % r.int_val) }
+        return sc_ir_no_const()
+    }
+
+    // The value of a call to one of the questions, or of an attribute query about fixed names.
+    func static_call(self: ScIrLower, e: ScExprNode) : ScAttrConst
+    {
+        let bi: int = self->builtin_called(e.text)
+        if (bi >= ScBuiltinKind.BI_TYPE_NAME && bi <= ScBuiltinKind.BI_HAS_METHOD)
+        {
+            self.static_asked = true
+            return self->answer_type_query(bi, e)
+        }
+        if (bi < ScBuiltinKind.BI_HAS_ATTR || bi > ScBuiltinKind.BI_ATTR_GET_BOOL) { return sc_ir_no_const() }
+
+        let args: List<int> = self.prog->get_expr_list(e.list_idx)
+        let texts: List<string> = List<string>->new()
+        let occurrence: int = 0
+        let i: int = 0
+        while (i < args->len())
+        {
+            let a: ScAttrConst = self->static_eval(args->get(i), 0)
+            if (!a.ok) { return a }
+            if (i == 3 && a.kind == ScAttrValKind.AV_INT) { occurrence = a.int_val }
+            else if (a.kind == ScAttrValKind.AV_STR) { texts->push(a.str_val) }
+            else { return sc_ir_no_const() }
+            i = i + 1
+        }
+        self.static_asked = true
+        if (bi == ScBuiltinKind.BI_HAS_ATTR || bi == ScBuiltinKind.BI_ATTR_COUNT)
+        {
+            if (texts->len() != 2 || args->len() != 2) { return sc_ir_no_const() }
+            if (bi == ScBuiltinKind.BI_HAS_ATTR) { return sc_ir_bool_const(sc_attr_meta_has(self.prog, texts->get(0), texts->get(1))) }
+            return sc_ir_int_const(sc_attr_meta_count(self.prog, texts->get(0), texts->get(1)))
+        }
+        if (texts->len() != 3 || args->len() > 4) { return sc_ir_no_const() }
+        let at: int = sc_attr_meta_find(self.prog, texts->get(0), texts->get(1), texts->get(2), occurrence)
+        if (bi == ScBuiltinKind.BI_ATTR_GET_INT)
+        {
+            if (at < 0) { return sc_ir_int_const(0) }
+            return sc_ir_int_const(self.prog.attr_meta->get(at).int_val)
+        }
+        if (bi == ScBuiltinKind.BI_ATTR_GET_BOOL)
+        {
+            if (at < 0) { return sc_ir_bool_const(false) }
+            return sc_ir_bool_const(self.prog.attr_meta->get(at).bool_val)
+        }
+        if (at < 0) { return sc_ir_str_const("") }
+        return sc_ir_str_const(self.prog.attr_meta->get(at).str_val)
+    }
+
+    // 1 or 0 when a question about a type, an attribute or a field settles the condition
+    // `expr_idx`, else -1. Conditions of plain constants stay as they are: both of their branches
+    // are compiled and checked.
+    func static_cond(self: ScIrLower, expr_idx: int) : int
+    {
+        self.static_asked = false
+        let v: ScAttrConst = self->static_eval(expr_idx, 0)
+        if (!v.ok || !self.static_asked || v.kind != ScAttrValKind.AV_BOOL) { return 0 - 1 }
+        return v.int_val
+    }
+
+    // True when `stmt_idx` is an `if` settled while compiling whose taken branch always leaves the
+    // block it stands in. What follows is then not compiled either:
+    //     if (type_kind<T>() == "string") { return quoted(value) }
+    //     return string(value)
+    func static_if_leaves(self: ScIrLower, stmt_idx: int) : bool
+    {
+        let at: int = stmt_idx
+        while (at >= 0 && self.prog.stmts->get(at).kind == ScStmtKind.ST_IF)
+        {
+            let st: ScStmtNode = self.prog.stmts->get(at)
+            let known: int = self->static_cond(st.expr1)
+            if (known < 0) { return false }
+            if (known == 1) { return self->always_leaves(st.body1) }
+            at = st.body2
+        }
+        return at >= 0 && at != stmt_idx && self->always_leaves(at)
+    }
+
+    func always_leaves(self: ScIrLower, stmt_idx: int) : bool
+    {
+        if (stmt_idx < 0) { return false }
+        let st: ScStmtNode = self.prog.stmts->get(stmt_idx)
+        if (st.kind == ScStmtKind.ST_RETURN || st.kind == ScStmtKind.ST_BREAK || st.kind == ScStmtKind.ST_CONTINUE) { return true }
+        if (st.kind == ScStmtKind.ST_IF) { return self->static_if_leaves(stmt_idx) }
+        if (st.kind != ScStmtKind.ST_BLOCK) { return false }
+        let items: List<int> = self.prog->get_stmt_list(st.list_idx)
+        return items->len() > 0 && self->always_leaves(items->get(items->len() - 1))
+    }
+
+    // ── Loops over fields ─────────────────────────────────────────────────────
+
+    func field_literal(self: ScIrLower, kind: int, text: string, value: int) : int
+    {
+        // `op` 1 marks a literal that stands for something asked about a field (see `static_eval`)
+        return self.prog->add_expr(ScExprNode {
+            kind: kind, op: 1, u32_val: value, text: text,
+            lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+        })
+    }
+
+    func is_field_var(self: ScIrLower, expr_idx: int, v: ScIrFieldVar) : bool
+    {
+        if (expr_idx < 0) { return false }
+        let e: ScExprNode = self.prog.exprs->get(expr_idx)
+        return e.kind == ScExprKind.EX_IDENT && e.text == v.name
+    }
+
+    func clone_expr_list(self: ScIrLower, list_idx: int, v: ScIrFieldVar) : int
+    {
+        let items: List<int> = self.prog->get_expr_list(list_idx)
+        let copies: List<int> = List<int>->new()
+        let i: int = 0
+        while (i < items->len())
+        {
+            copies->push(self->clone_expr(items->get(i), v))
+            i = i + 1
+        }
+        return self.prog->add_expr_list(copies)
+    }
+
+    // Copies one node whose left operand is already copied as `lhs`.
+    func clone_node(self: ScIrLower, e: ScExprNode, lhs: int, v: ScIrFieldVar) : int
+    {
+        // `value[f]` and `value[f] = x`
+        if (e.kind == ScExprKind.EX_INDEX && self->is_field_var(e.rhs, v))
+        {
+            let kind: int = ScExprKind.EX_FIELD
+            if (v.field == "len") { kind = ScExprKind.EX_LEN }
+            return self.prog->add_expr(ScExprNode {
+                kind: kind, op: 0, u32_val: 0, text: v.field,
+                lhs: lhs, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
+        if (e.kind == ScExprKind.EX_INDEX_ASSIGN && self->is_field_var(e.rhs, v))
+        {
+            return self.prog->add_expr(ScExprNode {
+                kind: ScExprKind.EX_FIELD_ASSIGN, op: e.op, u32_val: 0, text: v.field,
+                lhs: lhs, rhs: self->clone_expr(e.extra, v), extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            })
+        }
+        let rhs: int = self->clone_expr(e.rhs, v)
+        if (e.kind == ScExprKind.EX_BINARY && e.op == TokKind.PLUS)
+        {
+            // `"\"" + f.name + "\":"` becomes one literal
+            let ln: ScExprNode = self.prog.exprs->get(lhs)
+            let rn: ScExprNode = self.prog.exprs->get(rhs)
+            if (ln.kind == ScExprKind.EX_STR && rn.kind == ScExprKind.EX_STR && (ln.op == 1 || rn.op == 1))
+            {
+                return self->field_literal(ScExprKind.EX_STR, ln.text + rn.text, 0)
+            }
+        }
+        let extra: int = e.extra
+        if (e.kind == ScExprKind.EX_INDEX_ASSIGN || e.kind == ScExprKind.EX_SLICE) { extra = self->clone_expr(e.extra, v) }
+        let list: int = e.list_idx
+        if (list >= 0) { list = self->clone_expr_list(list, v) }
+        let copy: int = self.prog->add_expr(ScExprNode {
+            kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
+            lhs: lhs, rhs: rhs, extra: extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: list
+        })
+        if (e.kind == ScExprKind.EX_CALL && (e.text == "attr_get_string" || e.text == "attr_get"))
+        {
+            // Also a literal, so that text built from it is one
+            let known: ScAttrConst = self->static_eval(copy, 0)
+            if (known.ok && known.kind == ScAttrValKind.AV_STR) { return self->field_literal(ScExprKind.EX_STR, known.str_val, 0) }
+        }
+        return copy
+    }
+
+    func clone_expr(self: ScIrLower, expr_idx: int, v: ScIrFieldVar) : int
+    {
+        if (expr_idx < 0) { return expr_idx }
+        // Down the left operands without recursion: chains of operators can be very long
+        let spine: List<int> = List<int>->new()
+        let at: int = expr_idx
+        let copy: int = 0 - 1
+        while (at >= 0)
+        {
+            let e: ScExprNode = self.prog.exprs->get(at)
+            if ((e.kind == ScExprKind.EX_FIELD || e.kind == ScExprKind.EX_LEN) && self->is_field_var(e.lhs, v))
+            {
+                copy = self->field_property(e, v)
+                break
+            }
+            if (e.kind == ScExprKind.EX_IDENT && e.text == v.name)
+            {
+                self->report("'" + v.name + "' stands for a field, not a value: use value[" + v.name + "], " + v.name + ".name, " + v.name + ".key or " + v.name + ".index")
+                copy = self->field_literal(ScExprKind.EX_INT, "0", 0)
+                break
+            }
+            spine->push(at)
+            at = e.lhs
+        }
+        let i: int = spine->len() - 1
+        while (i >= 0)
+        {
+            copy = self->clone_node(self.prog.exprs->get(spine->get(i)), copy, v)
+            i = i - 1
+        }
+        return copy
+    }
+
+    func field_property(self: ScIrLower, e: ScExprNode, v: ScIrFieldVar) : int
+    {
+        if (e.text == "name") { return self->field_literal(ScExprKind.EX_STR, v.field, 0) }
+        if (e.text == "key") { return self->field_literal(ScExprKind.EX_STR, v.owner + "." + v.field, 0) }
+        if (e.text == "index") { return self->field_literal(ScExprKind.EX_INT, string(v.index), v.index) }
+        self->report("a field has no '" + e.text + "': it has '" + v.name + ".name', '" + v.name + ".key' and '" + v.name + ".index'")
+        return self->field_literal(ScExprKind.EX_INT, "0", 0)
+    }
+
+    func clone_stmt(self: ScIrLower, stmt_idx: int, v: ScIrFieldVar) : int
+    {
+        if (stmt_idx < 0) { return stmt_idx }
+        let st: ScStmtNode = self.prog.stmts->get(stmt_idx)
+        if ((st.kind == ScStmtKind.ST_LET || st.kind == ScStmtKind.ST_FOR) && st.text == v.name)
+        {
+            self->report("'" + v.name + "' already stands for a field here: give this variable another name")
+        }
+        let list: int = st.list_idx
+        if (st.kind == ScStmtKind.ST_BLOCK && list >= 0)
+        {
+            let items: List<int> = self.prog->get_stmt_list(list)
+            let copies: List<int> = List<int>->new()
+            let i: int = 0
+            while (i < items->len())
+            {
+                copies->push(self->clone_stmt(items->get(i), v))
+                i = i + 1
+            }
+            list = self.prog->add_stmt_list(copies)
+        }
+        // An `else if` chain is as deep as it is long, and its parts are copied from the last on
+        let body2: int = st.body2
+        if (st.kind == ScStmtKind.ST_IF)
+        {
+            let chain: List<int> = List<int>->new()
+            while (body2 >= 0 && self.prog.stmts->get(body2).kind == ScStmtKind.ST_IF)
+            {
+                chain->push(body2)
+                body2 = self.prog.stmts->get(body2).body2
+            }
+            body2 = self->clone_stmt(body2, v)
+            let c: int = chain->len() - 1
+            while (c >= 0)
+            {
+                body2 = self->clone_simple_stmt(chain->get(c), body2, 0 - 1, v)
+                c = c - 1
+            }
+        }
+        else { body2 = self->clone_stmt(body2, v) }
+        return self->clone_simple_stmt(stmt_idx, body2, list, v)
+    }
+
+    // Copies a statement whose `body2` and list are already copied.
+    func clone_simple_stmt(self: ScIrLower, stmt_idx: int, body2: int, list: int, v: ScIrFieldVar) : int
+    {
+        let st: ScStmtNode = self.prog.stmts->get(stmt_idx)
+        let e1: int = self->clone_expr(st.expr1, v)
+        let e2: int = self->clone_expr(st.expr2, v)
+        let b1: int = self->clone_stmt(st.body1, v)
+        let copy: int = self.prog->add_stmt(ScStmtNode {
+            kind: st.kind, text: st.text, type_idx: st.type_idx, expr1: e1, expr2: e2, body1: b1, body2: body2, list_idx: list
+        })
+        self.prog.stmt_lines->set(copy, self.prog.stmt_lines->get(stmt_idx))
+        return copy
+    }
+
+    // The bodies of `for (let f in fields<T>())`, one for each field of `T`, as a statement list.
+    func expand_field_loop(self: ScIrLower, st: ScStmtNode) : List<int>
+    {
+        let bodies: List<int> = List<int>->new()
+        let call: ScExprNode = self.prog.exprs->get(st.expr1)
+        let tid: int = self->resolve_type(call.type_idx)
+        if (tid < 0 || self->type_kind(tid) != ScTypeKind.TY_NAMED || self.prog->find_struct(self.prog.types->get(tid).name) < 0)
+        {
+            self->report("'fields' expects a struct or a class, got '" + self->type_display_name(tid) + "'")
+            return bodies
+        }
+        if (self->find_local(st.text) >= 0)
+        {
+            self->report("'" + st.text + "' is already a variable here: give the field of the loop another name")
+        }
+        let decl: ScStructDecl = self.prog.structs->get(self.prog->find_struct(self.prog.types->get(tid).name))
+        let i: int = 0
+        while (i < decl.fields->len())
+        {
+            let v: ScIrFieldVar = ScIrFieldVar { name: st.text, owner: decl.name, field: decl.fields->get(i).name, index: i }
+            bodies->push(self->clone_stmt(st.body1, v))
+            i = i + 1
+        }
+        return bodies
+    }
+
+    // `break` leaves the loop and `continue` goes on with the next field; both jump forward.
+    func lower_field_loop(self: ScIrLower, st: ScStmtNode)
+    {
+        let bodies: List<int> = List<int>->new()
+        if (st.list_idx >= 0) { bodies = self.prog->get_stmt_list(st.list_idx) }
+        else { bodies = self->expand_field_loop(st) }
+        let exit_lbl: int = self.fn->new_label()
+        let prev_b: int = self.break_label
+        let prev_c: int = self.continue_label
+        self.break_label = exit_lbl
+        let i: int = 0
+        while (i < bodies->len())
+        {
+            let next_lbl: int = self.fn->new_label()
+            self.continue_label = next_lbl
+            self->lower_stmt(bodies->get(i))
+            self->e_label(next_lbl)
+            i = i + 1
+        }
+        self->e_label(exit_lbl)
+        self.break_label = prev_b
+        self.continue_label = prev_c
+    }
+
+    // `T {}` where `T` stands for a type without fields: its zero, `""`, or an empty slice.
+    func lower_zero_value(self: ScIrLower, e: ScExprNode, tid: int) : int
+    {
+        if (self.prog->get_expr_list(e.list_idx)->len() > 0)
+        {
+            self->report("'" + e.text + "' is '" + self->type_display_name(tid) + "' here, which has no fields")
+        }
+        let k: int = self->type_kind(tid)
+        if (k == ScTypeKind.TY_STRING) { return self->str_literal("") }
+        if (k == ScTypeKind.TY_FIXED_ARRAY)
+        {
+            let size: int = self->type_byte_size(tid)
+            let dest: ScIrAddr = self->addr_frame(self.fn->new_frame_object(size), 0)
+            self->zero_bytes(dest, size)
+            return self->addr_value(dest)
+        }
+        if (k == ScTypeKind.TY_SLICE) { self.pair_b = self->e_const(0) }
+        return self->e_const(0)
+    }
+}

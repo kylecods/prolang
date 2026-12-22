@@ -1275,6 +1275,11 @@ imp ScX64Backend
         let op: int = ins.op
         let wide: bool = (ins.aux == 8)
         let is_signed: bool = (op == ScIrOp.IR_DIVS || op == ScIrOp.IR_REMS)
+        if (ins.b < 0 && ins.imm > 1)
+        {
+            self->emit_divide_const(ins)
+            return
+        }
 
         // Dividend in RDX:RAX; the divisor is never in RAX or RDX
         self->load_into(X64Reg.RAX, ins.a)
@@ -1308,6 +1313,141 @@ imp ScX64Backend
         if (is_signed && !wide) { x64_movsxd_rr(code, rd, res) }
         else if (rd != res) { x64_mov_rr(code, rd, res) }
         self->def_done(ins.dst, rd)
+    }
+
+    // Divides by a constant above 1 without a division, which takes the processor many times as long
+    // as a multiplication: `a / d` is the upper part of `a * m` for an `m` just above 2^p / d.
+    // (Granlund and Montgomery, "Division by Invariant Integers using Multiplication".)
+    func emit_divide_const(self: ScX64Backend, ins: ScIrInst)
+    {
+        let code: ByteBuffer = self.out.code
+        let op: int = ins.op
+        let d: int = ins.imm
+        let wide: bool = (ins.aux == 8)
+        let is_signed: bool = (op == ScIrOp.IR_DIVS || op == ScIrOp.IR_REMS)
+        let is_rem: bool = (op == ScIrOp.IR_REMS || op == ScIrOp.IR_REMU)
+        let k: int = 31 - allegrex_clz(d)       // 2^k <= d < 2^(k+1)
+        let power_of_two: bool = ((d & (d - 1)) == 0)
+        let ra: int = self->use_reg(ins.a, X64Reg.R8)
+
+        if (power_of_two && !is_signed)
+        {
+            x64_mov_rr(code, X64Reg.RAX, ra)
+            if (is_rem) { x64_alu_ri(code, 4, X64Reg.RAX, d - 1) }
+            else { x64_shr_imm(code, X64Reg.RAX, k) }
+        }
+        else if (power_of_two)
+        {
+            // Rounded towards zero: a negative dividend is raised by d - 1 before it is shifted
+            x64_mov_rr(code, X64Reg.RDX, ra)
+            x64_sar_imm(code, X64Reg.RDX, 63)
+            x64_shr_imm(code, X64Reg.RDX, 64 - k)
+            x64_mov_rr(code, X64Reg.RAX, ra)
+            x64_add_rr(code, X64Reg.RAX, X64Reg.RDX)
+            if (is_rem)
+            {
+                x64_alu_ri(code, 4, X64Reg.RAX, d - 1)
+                x64_sub_rr(code, X64Reg.RAX, X64Reg.RDX)
+            }
+            else { x64_sar_imm(code, X64Reg.RAX, k) }
+        }
+        else if (!wide)
+        {
+            // The dividend fits into 33 bits with its sign, so that everything fits into 64
+            if (is_signed)
+            {
+                x64_mov_ri64(code, X64Reg.RDX, sc_x64_reciprocal(32 + k, d as uint64).quotient + 1)
+                x64_imul_rr(code, X64Reg.RDX, ra)
+                x64_sar_imm(code, X64Reg.RDX, 32 + k)
+                x64_mov_rr(code, X64Reg.RAX, ra)
+                x64_sar_imm(code, X64Reg.RAX, 63)
+                x64_sub_rr(code, X64Reg.RDX, X64Reg.RAX)
+            }
+            else
+            {
+                x64_mov_ri64(code, X64Reg.RAX, sc_x64_reciprocal(64, d as uint64).quotient + 1)
+                x64_mul64(code, ra)
+            }
+            self->emit_const_quotient(ra, d, is_rem)
+        }
+        else if (is_signed)
+        {
+            // The quotient and the remainder of the absolute value, with the sign put back
+            x64_mov_rr(code, X64Reg.R9, ra)
+            x64_sar_imm(code, X64Reg.R9, 63)
+            if (ra != X64Reg.R8) { x64_mov_rr(code, X64Reg.R8, ra) }
+            x64_xor_rr(code, X64Reg.R8, X64Reg.R9)
+            x64_sub_rr(code, X64Reg.R8, X64Reg.R9)
+            self->emit_wide_quotient(X64Reg.R8, d, k)
+            self->emit_const_quotient(X64Reg.R8, d, is_rem)
+            x64_xor_rr(code, X64Reg.RAX, X64Reg.R9)
+            x64_sub_rr(code, X64Reg.RAX, X64Reg.R9)
+        }
+        else
+        {
+            self->emit_wide_quotient(ra, d, k)
+            self->emit_const_quotient(ra, d, is_rem)
+        }
+        self->store_from(ins.dst, X64Reg.RAX)
+    }
+
+    // With the quotient in RDX, puts it or the remainder of `ra / d` into RAX.
+    func emit_const_quotient(self: ScX64Backend, ra: int, d: int, is_rem: bool)
+    {
+        let code: ByteBuffer = self.out.code
+        if (!is_rem)
+        {
+            x64_mov_rr(code, X64Reg.RAX, X64Reg.RDX)
+            return
+        }
+        x64_mov_ri32z(code, X64Reg.RAX, d)
+        x64_imul_rr(code, X64Reg.RDX, X64Reg.RAX)
+        x64_mov_rr(code, X64Reg.RAX, ra)
+        x64_sub_rr(code, X64Reg.RAX, X64Reg.RDX)
+    }
+
+    // RDX = ra / d for any 64-bit dividend without a sign. `ra` is none of RAX, RCX and RDX.
+    func emit_wide_quotient(self: ScX64Backend, ra: int, d_in: int, k_in: int)
+    {
+        let code: ByteBuffer = self.out.code
+        let d: uint64 = d_in as uint64
+        let k: int = k_in
+        let one: uint64 = 1
+        let r: ScX64Reciprocal = sc_x64_reciprocal(64 + k, d)
+        if (d - r.remainder <= (one << k))
+        {
+            // 64 bits are precise enough
+            x64_mov_ri64(code, X64Reg.RAX, r.quotient + 1)
+            x64_mul64(code, ra)
+            x64_shr_imm(code, X64Reg.RDX, k)
+            return
+        }
+        if (d_in % 2 == 0)
+        {
+            // They are for the odd part of `d`, as the dividend gets shorter by the rest
+            let twos: int = 0
+            while ((d & 1) == 0)
+            {
+                d = d >> 1
+                twos = twos + 1
+            }
+            k = k - twos
+            x64_mov_ri64(code, X64Reg.RCX, sc_x64_reciprocal(64 + k, d).quotient + 1)
+            x64_mov_rr(code, X64Reg.RAX, ra)
+            x64_shr_imm(code, X64Reg.RAX, twos)
+            x64_mul64(code, X64Reg.RCX)
+            if (k > 0) { x64_shr_imm(code, X64Reg.RDX, k) }
+            return
+        }
+        // The number to multiply with has 65 bits; its highest one is an addition, which is halved
+        // on the way, for it could go beyond 64 bits
+        x64_mov_ri64(code, X64Reg.RAX, sc_x64_reciprocal(65 + k, d).quotient + 1)
+        x64_mul64(code, ra)
+        x64_mov_rr(code, X64Reg.RAX, ra)
+        x64_sub_rr(code, X64Reg.RAX, X64Reg.RDX)
+        x64_shr_imm(code, X64Reg.RAX, 1)
+        x64_add_rr(code, X64Reg.RDX, X64Reg.RAX)
+        x64_shr_imm(code, X64Reg.RDX, k)
     }
 
     func emit_extend(self: ScX64Backend, ins: ScIrInst)
@@ -1813,6 +1953,14 @@ imp ScX64Backend
     func emit_intrinsic(self: ScX64Backend, ins: ScIrInst)
     {
         let code: ByteBuffer = self.out.code
+        if (ins.aux == ScBuiltinKind.BI_MUL_HIGH && ins.imm == 2)
+        {
+            let rb: int = self->use_reg(self.fn.args->get(ins.aux2 + 1), X64Reg.RCX)
+            self->load_into(X64Reg.RAX, self.fn.args->get(ins.aux2))
+            x64_mul64(code, rb)
+            self->store_from(ins.dst, X64Reg.RDX)
+            return
+        }
         if (ins.aux != ScBuiltinKind.BI_ALLEGREX_CLZ || ins.imm != 1)
         {
             self.out.errors->push("internal error: unsupported x86_64 intrinsic " + string(ins.aux) + " in '" + self.fn.name + "'")
@@ -1833,6 +1981,32 @@ imp ScX64Backend
         self->bind_label(lbl_done)
         self->store_from(ins.dst, X64Reg.RAX)
     }
+}
+
+struct ScX64Reciprocal
+{
+    quotient: uint64;       // the lowest 64 bits of 2^power / d
+    remainder: uint64;
+}
+
+// Divides 2^power by `d` bit by bit.
+func sc_x64_reciprocal(power: int, d: uint64) : ScX64Reciprocal
+{
+    let q: uint64 = 0
+    let r: uint64 = 1
+    let i: int = 0
+    while (i < power)
+    {
+        q = q << 1
+        r = r << 1
+        if (r >= d)
+        {
+            r = r - d
+            q = q | 1
+        }
+        i = i + 1
+    }
+    return ScX64Reciprocal { quotient: q, remainder: r }
 }
 
 // Compiles `prog` to x86-64 machine code through the IR.

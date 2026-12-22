@@ -915,6 +915,7 @@ imp ScParser
             self->expect(TokKind.LPAREN, "'('")
             self->expect(TokKind.KW_LET, "'let'")
             let var_name: string = self->expect(TokKind.IDENT, "loop variable").text
+            if (self->cur().kind == TokKind.IDENT && self->cur().text == "in") { return self->parse_field_loop(var_name) }
             self->expect(TokKind.EQ, "'='")
             let start_e: int = self->parse_expr()
             self->expect(TokKind.KW_TO, "'to'")
@@ -992,6 +993,24 @@ imp ScParser
         self->match_tok(TokKind.SEMI)
         return self.prog->add_stmt(ScStmtNode {
             kind: ScStmtKind.ST_EXPR, text: "", type_idx: 0 - 1, expr1: expr, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+        })
+    }
+
+    // The rest of `for (let f in fields<T>()) { ... }`, from `in` on. `in` is a word like any other
+    // elsewhere.
+    func parse_field_loop(self: ScParser, var_name: string) : int
+    {
+        let line: int = self->advance().line
+        let walked: int = self->parse_expr()
+        let we: ScExprNode = self.prog.exprs->get(walked)
+        if (we.kind != ScExprKind.EX_CALL || we.text != "fields" || we.type_idx < 0 || self.prog->get_expr_list(we.list_idx)->len() > 0)
+        {
+            self->report_error("line " + string(line) + ": 'for (let " + var_name + " in ...)' goes through the fields of a type: write fields<T>() after 'in'")
+        }
+        self->expect(TokKind.RPAREN, "')'")
+        let body: int = self->parse_block_body()
+        return self.prog->add_stmt(ScStmtNode {
+            kind: ScStmtKind.ST_FOR, text: var_name, type_idx: 0 - 1, expr1: walked, expr2: 0 - 1, body1: body, body2: 0 - 1, list_idx: 0 - 1
         })
     }
 
@@ -1217,6 +1236,14 @@ imp ScParser
             if (self->match_tok(TokKind.ARROW))
             {
                 let mname: string = self->expect(TokKind.IDENT, "method name").text
+                let mtarg: int = 0 - 1
+                let mtarg2: int = 0 - 1
+                if (self->match_tok(TokKind.LT))
+                {
+                    mtarg = self->parse_type()
+                    if (self->match_tok(TokKind.COMMA)) { mtarg2 = self->parse_type() }
+                    self->expect_gt()
+                }
                 self->expect(TokKind.LPAREN, "'('")
                 let margs: List<int> = List<int>->new()
                 while (self->cur().kind != TokKind.RPAREN && self->cur().kind != TokKind.EOF)
@@ -1228,7 +1255,7 @@ imp ScParser
                 let mlid: int = self.prog->add_expr_list(margs)
                 expr = self.prog->add_expr(ScExprNode {
                     kind: ScExprKind.EX_METHOD_CALL, op: 0, u32_val: 0, text: mname,
-                    lhs: expr, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: mlid
+                    lhs: expr, rhs: 0 - 1, extra: mtarg2, type_idx: mtarg, is_mut: false, list_idx: mlid
                 })
                 continue
             }
@@ -1310,47 +1337,57 @@ imp ScParser
         })
     }
 
+    // True when the identifier at the cursor is followed by type arguments, `name<T>`, and not by
+    // the operator `<`. Only what a type can be made of may stand between the brackets, and the
+    // token after them must be one that no operand of the operator `>` can start with, or the `(`,
+    // `{` or `->` of a call or literal.
     func lookahead_is_generic_call_or_struct(self: ScParser) : bool
     {
         if (self->peek(1).kind != TokKind.LT)
         {
             return false
         }
-        let depth: int = 0
+        let depth: int = 0      // of `<`
+        let nested: int = 0     // of `(` and `[`
         let i: int = 1
         while (self.pos + i < self.tokens->len())
         {
             let k: int = self->peek(i).kind
-            if (k == TokKind.LT) { depth = depth + 1 }
-            else if (k == TokKind.GT)
+            if (k == TokKind.LPAREN || k == TokKind.LBRACKET) { nested = nested + 1 }
+            else if (k == TokKind.RPAREN || k == TokKind.RBRACKET)
+            {
+                nested = nested - 1
+                if (nested < 0) { return false }
+            }
+            else if (k == TokKind.LT) { depth = depth + 1 }
+            else if (k == TokKind.GT || k == TokKind.SHR)
             {
                 depth = depth - 1
-                if (depth == 0)
-                {
-                    let after: int = self->peek(i + 1).kind
-                    return after == TokKind.LPAREN || after == TokKind.LBRACE || after == TokKind.ARROW
-                }
+                if (k == TokKind.SHR) { depth = depth - 1 }
+                if (depth < 0) { return false }
+                if (depth == 0) { return nested == 0 && self->can_follow_type_args(self->peek(i + 1).kind) }
             }
-            else if (k == TokKind.SHR)
+            else if (nested == 0)
             {
-                depth = depth - 2
-                if (depth == 0)
-                {
-                    let after: int = self->peek(i + 1).kind
-                    return after == TokKind.LPAREN || after == TokKind.LBRACE || after == TokKind.ARROW
-                }
-                if (depth < 0)
+                if (k != TokKind.IDENT && k != TokKind.COMMA && k != TokKind.STAR && k != TokKind.KW_MUT && k != TokKind.KW_FUNC && k != TokKind.COLON)
                 {
                     return false
                 }
             }
-            else if (k == TokKind.SEMI || k == TokKind.RBRACE || k == TokKind.EOF)
+            else if (k == TokKind.LBRACE || k == TokKind.RBRACE || k == TokKind.EOF)
             {
                 return false
             }
             i = i + 1
         }
         return false
+    }
+
+    func can_follow_type_args(self: ScParser, kind: int) : bool
+    {
+        return kind == TokKind.LPAREN || kind == TokKind.LBRACE || kind == TokKind.ARROW
+            || kind == TokKind.RPAREN || kind == TokKind.COMMA || kind == TokKind.SEMI
+            || kind == TokKind.RBRACE || kind == TokKind.RBRACKET
     }
 
     func parse_primary(self: ScParser) : int
@@ -1499,7 +1536,7 @@ imp ScParser
                 let lid: int = self.prog->add_expr_list(args)
                 return self.prog->add_expr(ScExprNode {
                     kind: ScExprKind.EX_CALL, op: 0, u32_val: 0, text: name,
-                    lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: targ, is_mut: false, list_idx: lid
+                    lhs: 0 - 1, rhs: 0 - 1, extra: targ2, type_idx: targ, is_mut: false, list_idx: lid
                 })
             }
 
@@ -1533,9 +1570,10 @@ imp ScParser
                 })
             }
 
+            // A plain name, or a generic function as a value: `name<T>`
             return self.prog->add_expr(ScExprNode {
                 kind: ScExprKind.EX_IDENT, op: 0, u32_val: 0, text: name,
-                lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                lhs: 0 - 1, rhs: 0 - 1, extra: targ2, type_idx: targ, is_mut: false, list_idx: 0 - 1
             })
         }
 

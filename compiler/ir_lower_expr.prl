@@ -260,7 +260,15 @@ imp ScIrLower
         if (e.kind == ScExprKind.EX_INDEX_ASSIGN) { return self->lower_index_assign(e) }
         if (e.kind == ScExprKind.EX_FIELD_ASSIGN) { return self->lower_field_assign(e) }
         if (e.kind == ScExprKind.EX_DEREF_ASSIGN) { return self->lower_deref_assign(e) }
-        if (e.kind == ScExprKind.EX_BINARY) { return self->lower_binary(expr_idx) }
+        if (e.kind == ScExprKind.EX_BINARY)
+        {
+            if (self->is_compare_op(e.op) || e.op == TokKind.ANDAND || e.op == TokKind.OROR)
+            {
+                let known: int = self->static_cond(expr_idx)
+                if (known >= 0) { return self->e_const(known) }
+            }
+            return self->lower_binary(expr_idx)
+        }
         if (e.kind == ScExprKind.EX_DOT_CALL) { return self->lower_dot_call(e) }
         if (e.kind == ScExprKind.EX_STATIC_CALL) { return self->lower_static_call(e) }
         if (e.kind == ScExprKind.EX_METHOD_CALL) { return self->lower_method_call(e) }
@@ -278,6 +286,22 @@ imp ScIrLower
 
     func lower_ident(self: ScIrLower, e: ScExprNode) : int
     {
+        if (e.type_idx >= 0)
+        {
+            // A generic function as a value: `show<User>`
+            let gfi: int = self.prog->find_func(e.text)
+            if (gfi < 0 || self.prog.funcs->get(gfi).type_param == "")
+            {
+                self->report("'" + e.text + "<...>' needs a generic function named '" + e.text + "'")
+                return self->e_const(0)
+            }
+            if (self.prog.funcs->get(gfi).type_param2 != "" && e.extra < 0)
+            {
+                self->report("'" + e.text + "' needs two types: " + e.text + "<..., ...>")
+                return self->e_const(0)
+            }
+            return self->e_lea_func(self->enqueue_mono_and_mangle(gfi, e.type_idx, e.extra))
+        }
         let li: int = self->find_local(e.text)
         if (li >= 0)
         {
@@ -319,6 +343,11 @@ imp ScIrLower
             {
                 return self->e_lea_func(fd.name)
             }
+            if (fd.type_param != "")
+            {
+                self->report("generic function '" + e.text + "' is used as a value without its type: write " + e.text + "<...>")
+                return self->e_const(0)
+            }
         }
         self->report("undefined identifier '" + e.text + "'")
         return self->e_const(0)
@@ -328,6 +357,7 @@ imp ScIrLower
     {
         let rtid: int = self->resolve_type(e.type_idx)
         let rtn: ScTypeNode = self.prog.types->get(rtid)
+        if (rtn.kind != ScTypeKind.TY_NAMED) { return self->lower_zero_value(e, rtid) }
         let sidx: int = self.prog->find_struct(rtn.name)
         if (sidx < 0)
         {
@@ -414,7 +444,7 @@ imp ScIrLower
         let e: ScExprNode = self.prog.exprs->get(expr_idx)
         if (e.kind == ScExprKind.EX_CALL)
         {
-            if (sc_lookup_builtin(e.text) != ScBuiltinKind.BI_NONE) { return false }
+            if (self->builtin_called(e.text) != ScBuiltinKind.BI_NONE) { return false }
             if (self.extern_idx->contains(e.text)) { return false }
             if (self.prog->find_func(e.text) < 0) { return false }
         }
@@ -752,6 +782,19 @@ imp ScIrLower
             return self->addr_value(self->addr_add(self->object_base(e.lhs, lt), foff))
         }
         return self->lower_expr(expr_idx)
+    }
+
+    // The length of a managed string: it sits in the word before the payload; null is empty.
+    func managed_length(self: ScIrLower, sv: int) : int
+    {
+        let len_res: int = self->new_raw_var()
+        let lbl_len_done: int = self.fn->new_label()
+        self.fn->emit(ScIrOp.IR_CONST, len_res, 0 - 1, 0 - 1, 0, 0, 0)
+        self->e_bri(ScIrCc.CC_EQ, sv, 0, lbl_len_done)
+        self.fn->emit(ScIrOp.IR_LOAD, len_res, sv, 0 - 1, 0 - 8, 8, 0)
+        self->e_label(lbl_len_done)
+        self.vnorm->set(len_res, 36)
+        return len_res
     }
 
     // ── Slices (pointer, length) ──────────────────────────────────────────────
@@ -1137,15 +1180,7 @@ imp ScIrLower
                 return self->e_const(0)
             }
             if (!self.tgt.managed_strings) { return self->rt_call1("__prl_strlen", sv) }
-            // Managed string: the byte length sits in the word before the payload; null is empty
-            let len_res: int = self->new_raw_var()
-            let lbl_len_done: int = self.fn->new_label()
-            self.fn->emit(ScIrOp.IR_CONST, len_res, 0 - 1, 0 - 1, 0, 0, 0)
-            self->e_bri(ScIrCc.CC_EQ, sv, 0, lbl_len_done)
-            self.fn->emit(ScIrOp.IR_LOAD, len_res, sv, 0 - 1, 0 - 8, 8, 0)
-            self->e_label(lbl_len_done)
-            self.vnorm->set(len_res, 36)
-            return len_res
+            return self->managed_length(sv)
         }
         if (e.text == "charCode" || e.text == "charAt")
         {
@@ -1199,13 +1234,43 @@ imp ScIrLower
 
     // ── Binary operators ──────────────────────────────────────────────────────
 
+    // The text of an expression that is known while compiling: a literal, or an attribute's value.
+    func literal_text(self: ScIrLower, expr_idx: int) : ScAttrConst
+    {
+        let known: ScAttrConst = ScAttrConst { ok: false, kind: ScAttrValKind.AV_STR, int_val: 0, u32_val: 0, str_val: "" }
+        let e: ScExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind == ScExprKind.EX_STR) { known.str_val = e.text }
+        else if (e.kind == ScExprKind.EX_CALL && e.list_idx >= 0)
+        {
+            let args: List<int> = self.prog->get_expr_list(e.list_idx)
+            let bi: int = self->builtin_called(e.text)
+            if ((bi != ScBuiltinKind.BI_ATTR_GET && bi != ScBuiltinKind.BI_ATTR_GET_STRING) || args->len() != 3) { return known }
+            let target: ScExprNode = self.prog.exprs->get(args->get(0))
+            let attr: ScExprNode = self.prog.exprs->get(args->get(1))
+            let field: ScExprNode = self.prog.exprs->get(args->get(2))
+            if (target.kind != ScExprKind.EX_STR || attr.kind != ScExprKind.EX_STR || field.kind != ScExprKind.EX_STR) { return known }
+            let found: int = sc_attr_meta_find(self.prog, target.text, attr.text, field.text, 0)
+            if (found < 0) { return known }
+            known.str_val = self.prog.attr_meta->get(found).str_val
+        }
+        else { return known }
+        known.ok = true
+        return known
+    }
+
     func lower_binary(self: ScIrLower, expr_idx: int) : int
     {
         let root: ScExprNode = self.prog.exprs->get(expr_idx)
         // A binary expression nested in an operand must not disturb the enclosing chain's type
         let outer_ty: int = self.bin_ty
-        if (self.prog.exprs->get(root.lhs).kind != ScExprKind.EX_BINARY)
+        let left: ScExprNode = self.prog.exprs->get(root.lhs)
+        if (left.kind != ScExprKind.EX_BINARY)
         {
+            if (left.kind == ScExprKind.EX_STR && root.op == TokKind.PLUS)
+            {
+                let added: ScAttrConst = self->literal_text(root.rhs)
+                if (added.ok) { return self->str_literal(left.text + added.str_val) }
+            }
             let lt: int = self->infer_expr_type(root.lhs)
             let lv: int = self->lower_expr(root.lhs)
             let single: int = self->binary_step(root, lt, lv)
@@ -1225,8 +1290,25 @@ imp ScIrLower
         }
 
         let cur_ty: int = self->infer_expr_type(cur)
-        let acc: int = self->lower_expr(cur)
+        let acc: int = 0
         let si: int = spine->len() - 1
+        let first: ScExprNode = self.prog.exprs->get(cur)
+        if (first.kind == ScExprKind.EX_STR)
+        {
+            // Literals that begin a chain are joined now; not without end, as each step copies them
+            let text: string = first.text
+            while (si >= 0 && text.length() < 4096)
+            {
+                let next: ScExprNode = self.prog.exprs->get(spine->get(si))
+                if (next.op != TokKind.PLUS) { break }
+                let added: ScAttrConst = self->literal_text(next.rhs)
+                if (!added.ok) { break }
+                text = text + added.str_val
+                si = si - 1
+            }
+            acc = self->str_literal(text)
+        }
+        else { acc = self->lower_expr(cur) }
         while (si >= 0)
         {
             let node: ScExprNode = self.prog.exprs->get(spine->get(si))
@@ -1343,6 +1425,17 @@ imp ScIrLower
             }
             if (e.op == TokKind.EQEQ || e.op == TokKind.NEQ)
             {
+                if (self.tgt.managed_strings)
+                {
+                    // Comparing with "" only takes the length
+                    let rn: ScExprNode = self.prog.exprs->get(e.rhs)
+                    if (rn.kind == ScExprKind.EX_STR && rn.text == "")
+                    {
+                        let empty_cc: int = ScIrCc.CC_EQ
+                        if (e.op == TokKind.NEQ) { empty_cc = ScIrCc.CC_NE }
+                        return self->e_setcc(empty_cc, self->managed_length(lv), 0 - 1, 0)
+                    }
+                }
                 let le: int = self->hold(lv, e.rhs)
                 let re: int = self->lower_expr(e.rhs)
                 let eq: int = self->rt_call2("__prl_str_eq", le, re)
@@ -1461,6 +1554,20 @@ imp ScIrLower
         if (e.op == TokKind.SLASH || e.op == TokKind.PERCENT)
         {
             self.bin_ty = op_tid
+            if (rhs_lit && rhs_imm > 0)
+            {
+                // The backend sees the constant and need not divide
+                let div_op: int = ScIrOp.IR_DIVS
+                if (is_unsigned_op) { div_op = ScIrOp.IR_DIVU }
+                if (e.op == TokKind.PERCENT)
+                {
+                    div_op = ScIrOp.IR_REMS
+                    if (is_unsigned_op) { div_op = ScIrOp.IR_REMU }
+                }
+                let div_width: int = 4
+                if (is_64 || op_kind == ScTypeKind.TY_UINT64) { div_width = 8 }
+                return self->e_wide(div_op, self->ext_to(lv, ext_kind), 0 - 1, rhs_imm, div_width)
+            }
             let dl: int = self->hold(lv, e.rhs)
             let dr: int = self->lower_expr(e.rhs)
             dl = self->ext_to(dl, ext_kind)
@@ -1543,6 +1650,21 @@ imp ScIrLower
     func lower_cond_false(self: ScIrLower, expr_idx: int, false_lbl: int)
     {
         let e: ScExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind != ScExprKind.EX_BINARY || e.op != TokKind.ANDAND)
+        {
+            // The part of a condition a question about a type settles leaves nothing to test, and
+            // what follows a part that is false is not compiled
+            let known: int = self->static_cond(expr_idx)
+            if (known == 1)
+            {
+                return
+            }
+            if (known == 0)
+            {
+                self->e_jmp(false_lbl)
+                return
+            }
+        }
         if (e.kind == ScExprKind.EX_UNARY && e.op == TokKind.BANG)
         {
             let nvv: int = self->lower_expr(e.lhs)
@@ -1553,6 +1675,11 @@ imp ScIrLower
         {
             if (e.op == TokKind.ANDAND)
             {
+                if (self->static_cond(expr_idx) == 0)
+                {
+                    self->e_jmp(false_lbl)
+                    return
+                }
                 self->lower_cond_false(e.lhs, false_lbl)
                 self->lower_cond_false(e.rhs, false_lbl)
                 return

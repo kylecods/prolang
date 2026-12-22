@@ -10,7 +10,7 @@ This repository implements **ProLang**, a statically typed programming language 
 Key references:
 - Native compiler book (language + IR + backends): `docs/book/README.md`
 - Native build & verification scripts: `compiler/build.ps1`, `compiler/verify.ps1`, `compiler/prolang.json`
-- Architecture: `docs/architecture/native-ir.md`, `docs/architecture/build-system.md`, `docs/architecture/debugger.md`, `docs/architecture/networking.md`
+- Architecture: `docs/architecture/native-ir.md`, `docs/architecture/build-system.md`, `docs/architecture/debugger.md`, `docs/architecture/networking.md`, `docs/architecture/json.md`
 - Standard library: `std/prolang.json`, `std/README.md`, `std/runtime/gc.prl`, `std/runtime/string.prl`
 - Examples: `examples/README.md`
 
@@ -24,7 +24,7 @@ Key references:
   - Always rebuild `artifacts/prolangc/prolangc-native.exe` strictly with `pwsh -NoProfile -File compiler/build.ps1` (native seed compiles Stage-A; Stage-A compiles Stage-B; `SHA256(Stage-A) === SHA256(Stage-B)`). On a fresh clone with no native binary on disk (or via `-FromBootstrapC`), `compiler/build.ps1` bootstraps automatically from the checked-in portable C99 artifact `compiler/bootstrap/prolangc_bootstrap.c` using any C99 compiler (`zig cc`, `clang`, `gcc`, `cc`, or MSVC `cl`). Refresh the checked-in C bootstrap after compiler changes with `pwsh -NoProfile -File compiler/build.ps1 -UpdateBootstrapC`. Never invoke `-FromStage0`.
   - Always verify compiler, stdlib, IDE, LSP, debugger, and example changes using `pwsh -NoProfile -File compiler/verify.ps1` (100% native, zero `.NET`).
 - **No Measurements Out of Thin Air:** Never invent, extrapolate, or claim performance numbers, binary sizes, instruction counts, SHA-256 hashes, or test pass counts without running the actual reproducible command on this machine and recording the observed output.
-- **Real Execution & Zero Fake Passes:** Compile and actually execute native PE32+ binaries, MIPS VM programs, and pure-ProLang test suites (`tests/edit`, `tests/lsp`, `tests/ide`, `tests/debug`, `tests/gfx`, `tests/gui`, `tests/async`, `tests/net`, `tests/http`, `tests/xml`, `tests/soap`, `tests/os`, native `tests/std`). Never count skipped or build-only checks as executed passes.
+- **Real Execution & Zero Fake Passes:** Compile and actually execute native PE32+ binaries, MIPS VM programs, and pure-ProLang test suites (`tests/edit`, `tests/lsp`, `tests/ide`, `tests/debug`, `tests/gfx`, `tests/gui`, `tests/async`, `tests/net`, `tests/http`, `tests/xml`, `tests/soap`, `tests/os`, `tests/types`, `tests/json`, `tests/runtime`, native `tests/std`). Never count skipped or build-only checks as executed passes.
 - **No Reflection / Zero-CRT Purity:** Native executables emitted by `prolangc` depend solely on `kernel32.dll` (plus explicitly declared `@[extern]` native DLLs in `prolang.json`), with zero `.NET`, zero CRT, and zero reflection.
 - **Clean-Room PSP / MIPS Purity:** Never depend on `pspsdk`, `psp-gcc`, or GPL-encumbered headers/libraries.
 - **Priority Order:** Compiler/runtime correctness and binary/ABI safety -> self-hosting fixpoint determinism -> language/IR/backend cleanliness -> predictable GC/region/buffer lifetimes -> measured performance.
@@ -71,7 +71,7 @@ Pipeline: `Source (.prl)` + `prolang.json` -> `loader.prl` -> `token.prl` -> `pa
 - `compiler/` — Self-hosted compiler (`cli.prl`, `loader.prl`, `token.prl`, `parser.prl`, `ast.prl`, `attr_check.prl`, `ir.prl`, `ir_lower*.prl`, `ir_regalloc.prl`, `ir_liveness.prl`, `x64_*.prl`, `mips_*.prl`, `pe_writer.prl`, `coff_writer.prl`, `elf64_writer.prl`, `elf_writer.prl`, `debug_*.prl`, `prolang.json`)
 - `std/` — Native standard library package (`std/prolang.json`): `runtime/` (`gc`, `string`, `async`), `collections/` (`list`, `hashmap`, `hashset`, `stack`, `deque`, `bytebuf`), `text/`, `pkg/`, `json`, `path`, `semver`, `format`, `async`, `os/`, `net/`, `http/`, `xml/`, `soap/`, `gfx/`, `gui/`, `edit/`, `lsp/`, `debug/`, `mips/`, `x64/`
 - `ide/` — Native Win32/OpenGL ProLang IDE built directly with `prolangc build ide` (`ide/ide.exe`)
-- `tests/` — Native pure-ProLang test packages (`tests/edit`, `tests/lsp`, `tests/ide`, `tests/debug`, `tests/gfx`, `tests/gui`, `tests/async`, `tests/net`, `tests/http`, `tests/xml`, `tests/soap`, `tests/os`)
+- `tests/` — Native pure-ProLang test packages (`tests/edit`, `tests/lsp`, `tests/ide`, `tests/debug`, `tests/gfx`, `tests/gui`, `tests/async`, `tests/net`, `tests/http`, `tests/xml`, `tests/soap`, `tests/os`, `tests/types`, `tests/json`, `tests/runtime`)
 - `examples/` — Native language & application examples (see `examples/README.md`); deprecated Stage-0 `.NET`/WinForms/PSP-transpiler examples live in `examples/legacy-stage0/`
 - `docs/book/` — Comprehensive 11-chapter native compiler book covering every feature and IR opcode
 - `src/ProLang/` *(DEPRECATED / FROZEN)* — Historical Stage-0 C#/.NET bootstrap compiler

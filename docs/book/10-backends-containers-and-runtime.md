@@ -37,6 +37,7 @@ In PE executables, whenever `frame_size >= 4096` bytes, the prologue loads `RAX 
 ### Instruction Selection Highlights
 
 - **Strength reduction:** `IR_ADD` with non-zero immediate into a different destination register emits `lea rd, [ra + imm]`; `IR_MUL` by $2^k$ emits `shl rd, k`; `IR_BR` against `#0` emits `test ra, ra`.
+- **Division by constants:** `IR_DIVS`/`IR_DIVU`/`IR_REMS`/`IR_REMU` with an immediate above 1 never divide (`emit_divide_const`). Powers of two become shifts and masks; for every other `d` the quotient is the upper part of a product with a number just above $2^p / d$ (Granlund and Montgomery), computed bit by bit in the compiler by `sc_x64_reciprocal`. `tests/runtime` compares the results with the processor's own division.
 - **SSE2 floating-point:** Because vregs are general-purpose words, each float op moves operands into `XMM0`/`XMM1` via `movd`/`movq`, runs scalar SSE2 (`addss`/`addsd`, `subss`/`subsd`, `mulss`/`mulsd`, `divss`/`divsd`, `ucomiss`/`ucomisd`, `cvtsi2ss`/`cvtsi2sd`, `cvttss2si`/`cvttsd2si`, `cvtss2sd`/`cvtsd2ss`), and moves the result bit pattern back via `movd`/`movq`.
 - **Two-pass relocation patching:** Internal label jumps (`PATCH_LABEL`), internal calls (`PATCH_CALL`), and function pointers (`PATCH_FUNC_RIP`) are patched immediately at the end of `emit_module`. External IAT calls (`PATCH_IAT`), `.rdata` string references (`PATCH_RDATA`), and `.data` global references (`PATCH_DATA`) are patched by `pe_writer.prl` (or emitted as COFF/ELF64 relocations by `coff_writer.prl`/`elf64_writer.prl`).
 
@@ -75,9 +76,10 @@ user_data_end..  Other runtime globals (`std/runtime/*.prl`) — NOT scanned as 
 Almost the entire memory manager is written in ordinary ProLang inside `std/runtime/gc.prl` and compiled through the same IR pipeline:
 - **4 MB normal chunks (`CHUNK_SIZE = 4194304`):** `VirtualAlloc` header (64 bytes) + 32 KB granule start-bit bitmap (1 bit per 16-byte granule, enabling $O(1)$ interior-pointer resolution!) + objects starting at `+32832`.
 - **16-byte object header (`[payload - 16]`):** `[hdr+0] = total_block_size | flags` (`MARK=1`, `FREE=2`, `LARGE=4`, `ATOMIC=8`); `[hdr+8] = next_free`.
+- **The open area:** small objects are taken from one stretch of zeroed memory by moving its start (`__prl_rt_bump_cur`), without searching or counting. It is a new chunk, or a piece of up to 32 KB of a run of dead objects, zeroed when it is opened. What is left of it is closed with a free block before the heap is walked.
 - **16 segregated free lists** (`.data[128..255]`): buckets for `32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 4096, 8192, 16384, 32768, >32768` bytes; allocations `>= 512 KB` (`LARGE_THRESHOLD`) get dedicated `VirtualAlloc` chunks freed back via `VirtualFree` on sweep.
 - **Assembly trampoline (`compiler/x64_gc.prl`):** Only `__prl_gc_collect` stays in assembly (~20 instructions) because it must push Win64 callee-saved registers (`RBX, RSI, RDI, R12..R15, RBP`) onto the stack and pass `RCX = RSP` (`stack_low`) and `RDX = &.data[0]` to `__prl_gc_collect_impl`.
-- **Conservative mark-and-sweep:** Scans `[stack_low, RT_GC_STACK_TOP)`, `[RT_GC_GLOBALS_START, RT_GC_GLOBALS_END)`, and any active scoped region slab; skips payload scanning on `OBJ_FLAG_ATOMIC` objects (strings, primitive slices); sweeps unmarked blocks onto coalesced free lists.
+- **Conservative mark-and-sweep:** Scans `[stack_low, RT_GC_STACK_TOP)`, `[RT_GC_GLOBALS_START, RT_GC_GLOBALS_END)`, and any active scoped region slab; skips payload scanning on `OBJ_FLAG_ATOMIC` objects (strings, primitive slices); sweeps unmarked blocks onto coalesced free lists. Chunks without a living object stay as far as the memory allocated until the next collection needs them (`max(8 MB, 2 * live bytes)`); the others go back to Windows.
 - **Scoped regions (`region_begin()` / `region_end()`):** Fast arena bump allocation released in bulk on `region_end()`.
 
 ---

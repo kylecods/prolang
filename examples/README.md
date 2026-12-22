@@ -51,5 +51,6 @@ pwsh -NoProfile -File compiler/verify.ps1
 | 38 | [38-soap-server/soap_server.prl](38-soap-server/soap_server.prl) | SOAP 1.1 and 1.2 server (`std/soap` `SoapService`): operations, header blocks, faults with a code and a detail, one-way requests, a WSDL at `?wsdl` (`--self-test` serves itself a few requests) |
 | 39 | [39-http-streaming/http_streaming.prl](39-http-streaming/http_streaming.prl) | HTTP bodies in pieces (`route_stream`, `HttpRequest.read`, `HttpResponse.send`): uploads and replies of any size, server-sent events, refusing a request by its header (`--self-test` serves itself a few requests) |
 | 40 | [40-http-files/http_files.prl](40-http-files/http_files.prl) | A store of files over HTTP (`std/os/file` `FileStream`, `file_move`): uploads and downloads of any size straight to and from the disk, replacing a file while others download it (`--self-test` serves itself a few requests) |
+| 41 | [41-json/json.prl](41-json/json.prl) | Classes as JSON (`std/json/convert`): `json_text`, `json_read<T>`, errors with the way to the member, `@[JsonName]`, `@[JsonRequired]`, `@[JsonIgnore]`, `json_read_into`, types with their own JSON, `JsonReader` and `JsonWriter` |
 
 > **Legacy Stage-0 Examples:** Historical `.NET`, WinForms, `GLHelper`, and Stage-0 `--emit-psp` examples have been moved to [legacy-stage0/](legacy-stage0/README.md).
