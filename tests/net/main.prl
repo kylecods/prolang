@@ -290,6 +290,66 @@ async func tn_run_failures()
     t_eq_int("no timer is left behind", aio_timer_count, 0)
 }
 
+async func tn_write_parts(conn: TcpStream, a: [uint8], b: [uint8], c: [uint8]) : Task<bool>
+{
+    let ok: bool = await conn->write_parts(a, b, c)
+    conn->finish_writing()
+    return ok
+}
+
+// Data in three parts arrives as one, wherever the pieces it is written in end.
+async func tn_run_parts()
+{
+    let listener: TcpListener = tcp_listen("127.0.0.1", 0)
+    let sizes: [int; 21] = [0, 0, 0, 1, 0, 2, 0, 5, 0, 3, 262144, 4, 262144, 1, 1, 262143, 2, 262145, 300000, 600000, 700000]
+    let i: int = 0
+    while (i < 21)
+    {
+        let all: mut [uint8] = tn_pattern(sizes[i] + sizes[i + 1] + sizes[i + 2], i)
+        let b: int = sizes[i]
+        let c: int = b + sizes[i + 1]
+        let accepting: Task<TcpStream> = spawn(tn_accept_one(listener))
+        let conn: TcpStream = await tcp_connect("127.0.0.1", listener.addr.port, 5000)
+        let other: TcpStream = await accepting
+        let writing: Task<bool> = spawn(tn_write_parts(conn, all[0..b], all[b..c], all[c..all.len]))
+        let buf: mut [uint8] = slice_alloc<uint8>(65536)
+        let got: int = 0
+        let wrong: int = 0
+        let n: int = await other->read(buf)
+        while (n > 0)
+        {
+            let k: int = 0
+            while (k < n)
+            {
+                if (got + k >= all.len) { wrong = wrong + 1 }
+                else if (buf[k] != all[got + k]) { wrong = wrong + 1 }
+                k = k + 1
+            }
+            got = got + n
+            n = await other->read(buf)
+        }
+        t_true("parts are written", await writing)
+        t_eq_int("parts of " + string(b) + ", " + string(c - b) + " and " + string(all.len - c), got, all.len)
+        t_eq_int("in order", wrong + n, 0)
+        conn->close()
+        other->close()
+        i = i + 3
+    }
+
+    // Ending a connection and giving it up look different from the other side
+    let accepting: Task<TcpStream> = spawn(tn_accept_one(listener))
+    let conn: TcpStream = await tcp_connect("127.0.0.1", listener.addr.port, 5000)
+    let other: TcpStream = await accepting
+    other.read_timeout_ms = 5000
+    conn->abort()
+    t_eq_int("abort is a failure to the other side", await other->read(slice_alloc<uint8>(10)), 0 - 1)
+    t_eq_int("and which", other.code, ws2_ECONNRESET)
+    t_false("it closes", conn.open)
+    conn->abort()
+    other->close()
+    listener->close()
+}
+
 async func tn_run_v6()
 {
     let listener: TcpListener = tcp_listen("::1", 0)
@@ -322,6 +382,7 @@ func main()
     t_begin_module()
     block_on(tn_run_echo())
     block_on(tn_run_failures())
+    block_on(tn_run_parts())
     block_on(tn_run_v6())
     t_end_module("net/tcp")
     t_report()

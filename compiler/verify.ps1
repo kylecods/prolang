@@ -222,7 +222,8 @@ try {
             @{ Path = "examples\35-http-server\http_server.prl"; Args = @("--self-test"); Interactive = $false },
             @{ Path = "examples\36-xml-reader\xml_reader.prl"; Args = @(); Interactive = $false },
             @{ Path = "examples\37-xml-writer\xml_writer.prl"; Args = @(); Interactive = $false },
-            @{ Path = "examples\38-soap-server\soap_server.prl"; Args = @("--self-test"); Interactive = $false }
+            @{ Path = "examples\38-soap-server\soap_server.prl"; Args = @("--self-test"); Interactive = $false },
+            @{ Path = "examples\39-http-streaming\http_streaming.prl"; Args = @("--self-test"); Interactive = $false }
         )
 
         $idx = 0

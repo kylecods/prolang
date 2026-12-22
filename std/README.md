@@ -35,10 +35,11 @@ so an application's own modules and the library's never collide.
 | `os/aio` | **native x86-64 only.** Timers (`AioTimer`), overlapped operations on an I/O completion port (`AioOp`) and a monotonic clock (`aio_now_us`): what `async` and `net/tcp` wait with |
 | `net/winsock` | **native x86-64 only.** Winsock 2 externs, constants and error codes (`ws2_*`) |
 | `net/addr` | **native x86-64 only.** IPv4 and IPv6 addresses (`NetAddr`, `net_addr_parse`), blocking name lookup (`net_resolve`), error texts (`net_error_text`) |
-| `net/tcp` | **native x86-64 only.** Awaitable TCP: `tcp_listen`, `TcpListener.accept`, `tcp_connect`, `TcpStream` (`read`, `write`, `write_both`, `finish_writing`, `close`, `close_gently`), timeouts, errors as results; see `docs/architecture/networking.md` |
-| `http/message` | **native x86-64 only.** `HttpRequest`, `HttpResponse`, `HttpHeaders`, percent-decoding, values with parameters (`http_parameter`), status texts |
-| `http/parse` | **native x86-64 only.** Strict RFC 9112 request parsing without I/O: `http_find_head_end`, `http_parse_head`, `HttpChunks` |
-| `http/server` | **native x86-64 only.** HTTP/1.1 server with async handlers: `HttpServer` (`route`, `listen`, `run`, `stop`), keep-alive, pipelining, chunked bodies, `100-continue`, size and time limits |
+| `net/tcp` | **native x86-64 only.** Awaitable TCP: `tcp_listen`, `TcpListener.accept`, `tcp_connect`, `TcpStream` (`read`, `write`, `write_both`, `write_parts`, `finish_writing`, `close`, `close_gently`), timeouts, errors as results; see `docs/architecture/networking.md` |
+| `http/transfer` | **native x86-64 only.** Bodies on a connection, for `http/server`: `HttpBody`, `HttpChunks` (the chunked coding), `HttpOutput`, `HttpBudget` |
+| `http/message` | **native x86-64 only.** `HttpRequest` (`read`, `read_all`, `limit_body`), `HttpResponse` (`send`, `flush`), `HttpHeaders`, percent-decoding, values with parameters (`http_parameter`), status texts |
+| `http/parse` | **native x86-64 only.** Strict RFC 9112 request parsing without I/O: `http_find_head_end`, `http_parse_head` |
+| `http/server` | **native x86-64 only.** HTTP/1.1 server with async handlers: `HttpServer` (`route`, `route_stream`, `listen`, `run`, `stop`), keep-alive, pipelining, chunked bodies, requests and replies in pieces, `100-continue`, size and time limits |
 | `xml/chars` | **native x86-64 only.** What the two below share: character classes, names (`xml_is_name`), the namespace of `xml:` (`xml_XML_URI`), strings as bytes without a copy (`xml_bytes`) and back (`xml_string`), text of unknown origin made writable (`xml_clean`) |
 | `xml/reader` | **native x86-64 only.** Namespace-aware XML pull parser over bytes without a tree: `XmlReader` (`next`, `next_child`, `read_text`, `skip`, `is`, `attr`, `namespace_of`), errors with line and column, no document type declarations, limits on nesting and attributes |
 | `xml/writer` | **native x86-64 only.** Namespace-aware XML writer into a `ByteBuffer`: `XmlWriter` (`declaration`, `declare`, `start`, `attr`, `text`, `end`, `element`, `qualified`, `finish`), escaping, prefixes declared as needed, one error check at the end |

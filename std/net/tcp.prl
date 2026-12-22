@@ -42,7 +42,7 @@ class TcpStream
     skips: bool;            // operations that finish at once are not also queued to the port
     reading: AioOp;
     writing: AioOp;
-    buffers: mut [uint64];  // WSABUFs: words 0-1 for reading, 2-5 for writing
+    buffers: mut [uint64];  // WSABUFs: words 0-1 for reading, 2-7 for writing
 }
 
 // What starting an operation came to, besides a byte count.
@@ -70,7 +70,7 @@ func tcp_stream_over(sock: uint64, skips: bool) : TcpStream
     return TcpStream {
         ok: true, open: true, code: 0, read_timeout_ms: 0, write_timeout_ms: 0,
         sock: sock, skips: skips, reading: AioOp->new(), writing: AioOp->new(),
-        buffers: slice_alloc<uint64>(6)
+        buffers: slice_alloc<uint64>(8)
     }
 }
 
@@ -191,8 +191,25 @@ imp TcpStream
         return self->finished(self.reading)
     }
 
-    // Starts writing what `head` and `body`, taken as one piece of data, have from `from` on.
-    func start_write(self: TcpStream, head: [uint8], body: [uint8], from: int) : int
+    // Makes what `part` has from `from` on, at most `room` bytes, the write's buffer number `index`.
+    // Returns how many bytes that is; for 0 there is no such buffer.
+    func gather(self: TcpStream, index: int, part: [uint8], from: int, room: int) : int
+    {
+        let at: int = from
+        if (at < 0) { at = 0 }
+        let n: int = part.len - at
+        if (n > room) { n = room }
+        if (n <= 0)
+        {
+            return 0
+        }
+        self.buffers[2 + index * 2] = n as uint64
+        self.buffers[3 + index * 2] = (&part[at]) as uint64
+        return n
+    }
+
+    // Starts writing what the three, taken as one piece of data, have from `from` on.
+    func start_write(self: TcpStream, a: [uint8], b: [uint8], c: [uint8], from: int) : int
     {
         if (!self.open)
         {
@@ -201,43 +218,29 @@ imp TcpStream
         }
         let room: int = tcp_WRITE_PIECE
         let count: int = 0
-        if (from < head.len)
-        {
-            let n: int = head.len - from
-            if (n > room) { n = room }
-            self.buffers[2] = n as uint64
-            self.buffers[3] = (&head[from]) as uint64
-            room = room - n
-            count = 1
-        }
-        let at: int = 0
-        if (from > head.len)
-        {
-            at = from - head.len
-        }
-        if (at < body.len && room > 0)
-        {
-            let n: int = body.len - at
-            if (n > room) { n = room }
-            self.buffers[2 + count * 2] = n as uint64
-            self.buffers[3 + count * 2] = (&body[at]) as uint64
-            count = count + 1
-        }
+        let n: int = self->gather(count, a, from, room)
+        if (n > 0) { count = count + 1 }
+        room = room - n
+        n = self->gather(count, b, from - a.len, room)
+        if (n > 0) { count = count + 1 }
+        room = room - n
+        n = self->gather(count, c, from - a.len - b.len, room)
+        if (n > 0) { count = count + 1 }
         let op: AioOp = self.writing
         op->begin(self.sock)
         return self->started(op, ws2_send(self.sock, &self.buffers[2], count as uint32, 0, 0, op->address(), 0))
     }
 
-    // Sends `head` followed by `body` without joining them in memory first. Returns false when
-    // the connection failed, was closed, or accepted nothing for `write_timeout_ms`. Neither may
-    // be changed until it returns.
-    async func write_both(self: TcpStream, head: [uint8], body: [uint8]) : Task<bool>
+    // Sends `a`, `b` and `c`, one after the other, without joining them in memory first. Returns
+    // false when the connection failed, was closed, or accepted nothing for `write_timeout_ms`. None
+    // of them may be changed until it returns.
+    async func write_parts(self: TcpStream, a: [uint8], b: [uint8], c: [uint8]) : Task<bool>
     {
-        let total: int = head.len + body.len
+        let total: int = a.len + b.len + c.len
         let sent: int = 0
         while (sent < total)
         {
-            let n: int = self->start_write(head, body, sent)
+            let n: int = self->start_write(a, b, c, sent)
             if (n == tcp_PENDING)
             {
                 await self.writing->wait(self.write_timeout_ms)
@@ -252,10 +255,16 @@ imp TcpStream
         return true
     }
 
-    // Sends all of `data`; see `write_both`.
-    async func write(self: TcpStream, data: [uint8]) : Task<bool>
+    // Sends `head` followed by `body`; see `write_parts`.
+    func write_both(self: TcpStream, head: [uint8], body: [uint8]) : Task<bool>
     {
-        return await self->write_both(data, data[0..0])
+        return self->write_parts(head, body, body[0..0])
+    }
+
+    // Sends all of `data`; see `write_parts`.
+    func write(self: TcpStream, data: [uint8]) : Task<bool>
+    {
+        return self->write_parts(data, data[0..0], data[0..0])
     }
 
     // Tells the other side that no more data will come. It can still be read from.
@@ -275,6 +284,18 @@ imp TcpStream
             self.open = false
             ws2_close_socket(self.sock)
         }
+    }
+
+    // Closes the connection so that the other side sees it fail, not end: what it has received is
+    // not all there was to send.
+    func abort(self: TcpStream)
+    {
+        if (self.open)
+        {
+            // A struct linger that is on and 0 seconds long
+            tcp_set_flag(self.sock, ws2_SOL_SOCKET, ws2_SO_LINGER, 1)
+        }
+        self->close()
     }
 
     // Finishes writing, reads and drops what the other side still sends until it is done too, but

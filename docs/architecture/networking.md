@@ -10,6 +10,7 @@ How a native ProLang program waits for many things at once, and what `std/net`, 
 | [`async`](../../std/async.prl) | `sleep_async`, `AsyncEvent`, joining tasks |
 | [`net/winsock`](../../std/net/winsock.prl), [`net/addr`](../../std/net/addr.prl) | Winsock externs and constants; addresses, name lookup, error texts |
 | [`net/tcp`](../../std/net/tcp.prl) | `TcpStream`, `TcpListener`, `tcp_connect` |
+| [`http/transfer`](../../std/http/transfer.prl) | bodies on a connection: reading one in pieces, the chunked coding, how far a reply has got |
 | [`http/message`](../../std/http/message.prl), [`http/parse`](../../std/http/parse.prl) | requests and responses; the parser, which has no I/O in it |
 | [`http/server`](../../std/http/server.prl) | `HttpServer` |
 | [`xml/reader`](../../std/xml/reader.prl), [`xml/writer`](../../std/xml/writer.prl) | `XmlReader` and `XmlWriter`, for the bodies of SOAP requests and replies; have no I/O in them and need none of the above |
@@ -20,8 +21,9 @@ How a native ProLang program waits for many things at once, and what `std/net`, 
 Runnable: [examples/34-tcp-sockets](../../examples/34-tcp-sockets/tcp_sockets.prl),
 [examples/35-http-server](../../examples/35-http-server/http_server.prl),
 [examples/36-xml-reader](../../examples/36-xml-reader/xml_reader.prl),
-[examples/37-xml-writer](../../examples/37-xml-writer/xml_writer.prl) and
-[examples/38-soap-server](../../examples/38-soap-server/soap_server.prl).
+[examples/37-xml-writer](../../examples/37-xml-writer/xml_writer.prl),
+[examples/38-soap-server](../../examples/38-soap-server/soap_server.prl) and
+[examples/39-http-streaming](../../examples/39-http-streaming/http_streaming.prl).
 
 ## One thread, many tasks
 
@@ -78,12 +80,60 @@ The server takes care of persistent and pipelined connections, fixed-length and 
 | --- | --- | --- |
 | `max_head_bytes` | 16 KB | 431, or 414 when it is the target that is too long |
 | `max_fields` | 100 | 431 |
-| `max_body_bytes` | 8 MB | 413, before the body is asked for or stored |
+| `max_body_bytes` | 8 MB for one request | 413, before the body is asked for or stored |
+| `max_buffered_bytes` | 256 MB for all bodies held in memory at a time | 503 |
 | `max_connections` | 10000 | further connections wait to be accepted |
 | `idle_timeout_ms` | 60 s | closed without a reply |
 | `head_timeout_ms` | 10 s for the whole header | 408 |
 | `body_timeout_ms` | 30 s without a byte | 408 |
 | `write_timeout_ms` | 30 s without progress | closed |
+
+### Bodies in pieces
+
+There are two kinds of route. The handler of a `route` starts when the request's body is there, in
+`HttpRequest.body`, which is what most of them want. That of a `route_stream` starts right after the
+header, before the server has asked for the body, and has these to choose from:
+
+| Call | What it does |
+| --- | --- |
+| `limit_body` | sets how large this body may be, in place of `max_body_bytes`; `http_NO_LIMIT` for any size |
+| `read` | the next piece, into the handler's own buffer; 0 at the end, -1 when the rest cannot be had |
+| `read_all` | the rest at once, into `body`; false when that cannot be had |
+| none of them | the server drops the body, or closes the connection when there is much of it |
+
+They work on an ordinary route too, and on a request made from memory, so code that is given a request
+need not know how it was routed. A layer above, one with its own routing for example, can take
+everything with one `route_stream("", "/*", ...)`, look at the header, and only then decide whether to
+read the body, how much of it, and in which way. `SoapService.answer` can be called from either.
+
+On any route a reply can be sent as it is made: `HttpResponse.send` sends a piece, and `flush` what has
+been written to `body` since the last one. The header goes out with the first. Without a `length` set
+before, the reply is chunked, or ends with the connection for an HTTP/1.0 client.
+
+**Memory.** Both wait for the other side. A handler that is slow to read makes the client wait, and
+one that sends to a slow client waits itself. So a connection costs the pieces and not the body: the
+server moved bodies of 6 GB in either direction, and 30 of 100 MB at once, without its memory ever
+going over 17 MB. Only bodies that are held whole count for `max_buffered_bytes`.
+
+**When it breaks off.** A failed `read` is final, and the handler should return: what it has is not the
+body. The server then replies with the reason (400, 408, 413, 503), unless the handler has set an error
+status of its own. A reply that has begun cannot turn into an error any more. When its handler calls
+`fail`, sends more or less than the `length` it gave, or could not read its request to the end, the
+connection is cut without the mark that ends a reply, so that the client does not take it for a whole
+one.
+
+**What to look out for:**
+
+- A reply that begins while the request's body is still coming needs a client that reads while it sends.
+  Many do not, HTTP libraries among them. Once the system's buffers are full, after about 5 MB in our
+  test, both sides wait until a timeout ends it. Read first and reply then, unless you know the client.
+- One task at a time may read, and one send. Both are over once the handler has returned. A task it
+  left behind is told so, by the -1 and the false they return, and cannot get into the next request on
+  the connection. If it was in the middle of one of them, the connection is closed.
+- A handler that goes on for ever, sending events say, keeps `HttpServer.run` from returning after
+  `stop`. It should look at `stopping`.
+- An `XmlWriter` looks back at what it has written, so nothing may be flushed before its document is
+  finished. The same goes for SOAP replies.
 
 ## XML
 
@@ -208,7 +258,11 @@ rest of a document written by hand is sent byte for byte.
 
 - One thread, as above. Name lookup (`net_resolve`, so `tcp_connect` by name) blocks it.
 - No TLS. Put a proxy that has it in front to face the internet. No UDP, no HTTP client.
-- Request and response bodies are held in memory whole; there is no streaming of either.
+- SOAP requests and replies are held in memory whole. An operation starts when all of its request
+  has been checked, and a fault can take the place of a reply that is half written; bodies in pieces
+  would give up both.
+- `std/os/fs` reads and writes whole files only, so there is nothing yet to move a body to or from a
+  file in pieces with, and file access blocks the one thread.
 - A failed `assert`, or an index out of range, in a handler ends the process, not just the request.
 - The listen queue is what `SOMAXCONN` gives. A burst of more connections than that, faster than
   they are accepted, sees some refused. Winsock's `SOMAXCONN_HINT` allows a longer queue.

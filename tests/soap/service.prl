@@ -151,7 +151,7 @@ func tss_new_service() : SoapService
 async func tss_send(method: string, lines: string, document: string) : Task<HttpResponse>
 {
     let raw: [uint8] = tse_bytes(method + " /s HTTP/1.1\r\nHost: here\r\n" + lines + "\r\n")
-    let head: HttpHead = http_parse_head(raw, 20, 1000)
+    let head: HttpHead = http_parse_head(raw, 20)
     let res: HttpResponse = HttpResponse->new()
     t_eq_int("test request", head.status, 0)
     head.request.body = tse_bytes(document)
@@ -404,6 +404,7 @@ async func tss_over_connection()
 {
     let server: HttpServer = HttpServer->new()
     server->route("POST", "/s", tss_route)
+    server->route_stream("POST", "/streams", tss_route)
     t_true("listens", server->listen("127.0.0.1", 0))
     let running: Task<void> = spawn(server->run())
     let conn: TcpStream = await tcp_connect("127.0.0.1", server->port(), 5000)
@@ -430,6 +431,28 @@ async func tss_over_connection()
     t_true("three replies in order", ok == 0 && accepted > ok && failed > accepted)
     t_true("the echo", got.indexOf("<text>hi</text>") > ok && got.indexOf("<text>hi</text>") < accepted)
     t_true("the fault", got.indexOf("VersionMismatch") > failed)
+
+    // A route that streams leaves reading the envelope to the service
+    conn = await tcp_connect("127.0.0.1", server->port(), 5000)
+    conn.read_timeout_ms = 5000
+    let whole: string = tss_post(SoapVersion.SOAP_11, echo, "keep-alive")
+    server.max_body_bytes = echo.length() as int64
+    let posts: string = whole + tss_post(SoapVersion.SOAP_11, echo + " ", "close")
+    let split: int = whole.length() - 20
+    await conn->write(tse_bytes("POST /streams" + posts.substring(7, split)))
+    await sleep_async(20)
+    await conn->write(tse_bytes(posts.substring(split, whole.length()) + "POST /streams" + posts.substring(whole.length() + 7, posts.length())))
+    all->clear()
+    n = await conn->read(buf)
+    while (n > 0)
+    {
+        http_append_bytes(all, buf[0..n])
+        n = await conn->read(buf)
+    }
+    conn->close()
+    got = http_text(all->as_slice(), 0, all->len())
+    t_true("on a route that streams", got.indexOf("HTTP/1.1 200 OK\r\n") == 0 && got.indexOf("<text>hi</text>") > 0)
+    t_true("which has its limit too", got.indexOf("HTTP/1.1 413 ") > 0 && got.indexOf("soap:Fault") < 0)
 
     server->stop()
     await running

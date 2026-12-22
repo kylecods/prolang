@@ -27,7 +27,7 @@ func thp_head(text: string) : HttpHead
     {
         return http_refused(0 - 1)
     }
-    return http_parse_head(raw, 20, 1000)
+    return http_parse_head(raw, 20)
 }
 
 func thp_status(name: string, text: string, status: int)
@@ -51,7 +51,7 @@ func test_parse_requests()
     t_eq_str("path", r.path, "/a/b%20c")
     t_eq_str("query", r.query, "x=1&y=two+words&z")
     t_eq_int("minor version", r.minor, 1)
-    t_eq_int("content length", h.length, 12)
+    t_true("content length", h.length == 12 as int64 && h.request.length == h.length)
     t_true("persistent by default", h.keep_alive)
     t_eq_str("field in any case", r->header("HOST"), "example.com:80")
     t_eq_str("repeated field is one list", r->header("X-List"), "a, b , c")
@@ -75,7 +75,7 @@ func test_parse_requests()
     t_true("HTTP/1.0 keep-alive", thp_head("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n").keep_alive)
     t_false("Connection: close", thp_head(thp_with("Connection: foo, Close\r\n")).keep_alive)
     t_false("close beats keep-alive", thp_head(thp_with("Connection: close\r\nConnection: keep-alive\r\n")).keep_alive)
-    t_true("chunked", thp_head(thp_with("Transfer-Encoding: Chunked\r\n")).chunked)
+    t_true("chunked", thp_head(thp_with("Transfer-Encoding: Chunked\r\n")).length < 0)
     t_true("expects 100", thp_head(thp_with("Expect: 100-Continue\r\n")).expects_continue)
 }
 
@@ -113,7 +113,9 @@ func test_parse_refusals()
     thp_status("empty length", thp_with("Content-Length:\r\n"), 400)
     thp_status("hexadecimal length", thp_with("Content-Length: 0x5\r\n"), 400)
     thp_status("length at the limit", thp_with("Content-Length: 1000\r\n"), 0)
-    thp_status("length over the limit", thp_with("Content-Length: 1001\r\n"), 413)
+    t_eq_str("a length of more than 32 bits", string(thp_head(thp_with("Content-Length: 5000000000\r\n")).length), "5000000000")
+    t_eq_str("the largest length", string(thp_head(thp_with("Content-Length: 9223372036854775807\r\n")).length), "9223372036854775807")
+    thp_status("one more", thp_with("Content-Length: 9223372036854775808\r\n"), 413)
     thp_status("length that overflows", thp_with("Content-Length: 18446744073709551621\r\n"), 413)
     thp_status("length that overflows and is none", thp_with("Content-Length: 99999999999999999999x\r\n"), 400)
     thp_status("unknown coding", thp_with("Transfer-Encoding: gzip, chunked\r\n"), 501)
@@ -130,7 +132,6 @@ func test_parse_refusals()
     }
     thp_status("as many fields as allowed", thp_with(many), 0)
     thp_status("one field too many", thp_with(many + "X: y\r\n"), 431)
-    t_eq_int("a limit of no body", http_parse_head(thp_bytes(thp_with("Content-Length: 5\r\n")), 20, 0).status, 413)
 }
 
 // Every prefix of a request must be "not all there yet", from whatever point it is resumed.
@@ -156,17 +157,25 @@ func test_parse_incremental()
     t_eq_int("the end is found however it arrives", wrong, 0)
 }
 
-// Decodes `text` in pieces of `step` bytes: "<body>|<bytes used>", or the status of a refusal.
-func thp_chunked(text: string, step: int, max_body: int) : string
+// Decodes `text` in pieces of `step` bytes into a buffer of `room`: "<body>|<bytes used>", or the
+// status of a refusal.
+func thp_chunked(text: string, step: int, room: int, most: int) : string
 {
     let src: [uint8] = thp_bytes(text)
-    let c: HttpChunks = HttpChunks->new(max_body)
+    let c: HttpChunks = HttpChunks->new(most as int64)
+    let out: mut [uint8] = slice_alloc<uint8>(room)
+    let body: string = ""
     let i: int = 0
     while (i < src.len && !c.done && c.status == 0)
     {
         let stop: int = i + step
         if (stop > src.len) { stop = src.len }
-        i = i + c->feed(src[i..stop])
+        i = i + c->feed(src[i..stop], out)
+        body = body + http_text(out, 0, c.put)
+    }
+    if (c.status == 0 && c.size != body.length() as int64)
+    {
+        return "a size of " + string(c.size)
     }
     if (c.status != 0)
     {
@@ -176,7 +185,7 @@ func thp_chunked(text: string, step: int, max_body: int) : string
     {
         return "incomplete"
     }
-    return http_text(c.out->as_slice(), 0, c.out->len()) + "|" + string(i)
+    return body + "|" + string(i)
 }
 
 func thp_chunked_all(name: string, text: string, want: string)
@@ -184,11 +193,16 @@ func thp_chunked_all(name: string, text: string, want: string)
     let step: int = 1
     while (step <= text.length())
     {
-        let got: string = thp_chunked(text, step, 1000)
-        if (got != want)
+        let room: int = 1
+        while (room < 20)
         {
-            t_fail(name, "in pieces of " + string(step) + ": expected " + want + " but got " + got)
-            return
+            let got: string = thp_chunked(text, step, room, 1000)
+            if (got != want)
+            {
+                t_fail(name, "in pieces of " + string(step) + " to " + string(room) + ": expected " + want + " but got " + got)
+                return
+            }
+            room = room + 6
         }
         step = step + 1
     }
@@ -215,10 +229,10 @@ func test_parse_chunks()
     thp_chunked_all("bare LF in the trailer", "0\r\nA: b\n\r\n", "400")
     thp_chunked_all("size that overflows", "FFFFFFFFFFFFFFFF1\r\n", "413")
     thp_chunked_all("cut short", "5\r\nab", "incomplete")
-    t_eq_str("body at the limit", thp_chunked("5\r\nabcde\r\n0\r\n\r\n", 100, 5), "abcde|15")
-    t_eq_str("body over the limit", thp_chunked("3\r\nabc\r\n3\r\nabc\r\n0\r\n\r\n", 100, 5), "413")
-    t_eq_str("size over a tiny limit", thp_chunked("5\r\nabcde\r\n0\r\n\r\n", 100, 2), "413")
-    t_eq_str("endless zeros", thp_chunked("000000000000000000001\r\n", 100, 5), "400")
+    t_eq_str("body at the limit", thp_chunked("5\r\nabcde\r\n0\r\n\r\n", 100, 100, 5), "abcde|15")
+    t_eq_str("body over the limit", thp_chunked("3\r\nabc\r\n3\r\nabc\r\n0\r\n\r\n", 100, 100, 5), "413")
+    t_eq_str("size over a tiny limit", thp_chunked("5\r\nabcde\r\n0\r\n\r\n", 100, 100, 2), "413")
+    t_eq_str("endless zeros", thp_chunked("000000000000000000001\r\n", 100, 100, 5), "400")
 }
 
 func test_http_parse()

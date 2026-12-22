@@ -49,5 +49,6 @@ pwsh -NoProfile -File compiler/verify.ps1
 | 36 | [36-xml-reader/xml_reader.prl](36-xml-reader/xml_reader.prl) | Reading XML without a tree (`std/xml` `XmlReader`): children, attributes, text, namespaces, errors with positions |
 | 37 | [37-xml-writer/xml_writer.prl](37-xml-writer/xml_writer.prl) | Writing XML into a `ByteBuffer` (`std/xml` `XmlWriter`): escaping, namespaces and their prefixes, names in values, one check for errors at the end |
 | 38 | [38-soap-server/soap_server.prl](38-soap-server/soap_server.prl) | SOAP 1.1 and 1.2 server (`std/soap` `SoapService`): operations, header blocks, faults with a code and a detail, one-way requests, a WSDL at `?wsdl` (`--self-test` serves itself a few requests) |
+| 39 | [39-http-streaming/http_streaming.prl](39-http-streaming/http_streaming.prl) | HTTP bodies in pieces (`route_stream`, `HttpRequest.read`, `HttpResponse.send`): uploads and replies of any size, server-sent events, refusing a request by its header (`--self-test` serves itself a few requests) |
 
 > **Legacy Stage-0 Examples:** Historical `.NET`, WinForms, `GLHelper`, and Stage-0 `--emit-psp` examples have been moved to [legacy-stage0/](legacy-stage0/README.md).

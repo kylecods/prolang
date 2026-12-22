@@ -2,8 +2,8 @@
  * Reading HTTP/1.1 requests (`http/parse`)
  *
  * Native x86-64 only. Turns bytes into an `HttpRequest`, without knowing where they come from:
- * `http_find_head_end` finds the end of a request's header section, `http_parse_head` reads it, and
- * `HttpChunks` decodes a chunked body piece by piece.
+ * `http_find_head_end` finds the end of a request's header section and `http_parse_head` reads it.
+ * What follows it, the body, is the business of `http/transfer`.
  *
  * This is where a server meets input nobody vouches for, so it follows RFC 9112 to the letter and
  * refuses what other programs in the chain might read differently: lines that end in a bare CR or
@@ -49,15 +49,14 @@ class HttpHead
 {
     status: int;            // 0, or the error status to refuse it with
     request: HttpRequest;   // null when refused; its body is still to be read
-    length: int;            // Content-Length, 0 when there is none
-    chunked: bool;
+    length: int64;          // of the body as announced, 0 when there is none, -1 for a chunked one
     keep_alive: bool;       // the client is prepared to send more on this connection
     expects_continue: bool; // it waits for "100 Continue" before it sends the body
 }
 
 func http_refused(status: int) : HttpHead
 {
-    return HttpHead { status: status, request: null, length: 0, chunked: false, keep_alive: false, expects_continue: false }
+    return HttpHead { status: status, request: null, length: 0, keep_alive: false, expects_continue: false }
 }
 
 // The usual methods without a new string each time.
@@ -97,9 +96,9 @@ func http_list_item(raw: [uint8], at: int, to_end: int) : HttpListItem
 }
 
 // Reads a header section: `raw` starts with the request line and ends with the empty line, as
-// `http_find_head_end` determined. `raw` becomes part of the request. `max_fields` and `max_body`
-// are the most header fields and body bytes to accept.
-func http_parse_head(raw: [uint8], max_fields: int, max_body: int) : HttpHead
+// `http_find_head_end` determined. `raw` becomes part of the request. `max_fields` is
+// the most header fields to accept. How large a body may be is not decided here.
+func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
 {
     // Request line: method SP target SP HTTP/1.N
     let i: int = 0
@@ -144,11 +143,12 @@ func http_parse_head(raw: [uint8], max_fields: int, max_body: int) : HttpHead
     }
     i = i + 11
 
-    let head: HttpHead = HttpHead { status: 0, request: null, length: 0, chunked: false, keep_alive: minor >= 1, expects_continue: false }
+    let head: HttpHead = HttpHead { status: 0, request: null, length: 0, keep_alive: minor >= 1, expects_continue: false }
     let headers: HttpHeaders = HttpHeaders->new(raw)
     let hosts: int = 0
     let has_length: bool = false
     let closes: bool = false
+    let is_chunked: bool = false
     let unknown_coding: bool = false
 
     // Field lines, up to the empty one
@@ -213,13 +213,13 @@ func http_parse_head(raw: [uint8], max_fields: int, max_body: int) : HttpHead
                 {
                     return http_refused(400)
                 }
-                if (d > max_body || head.length > (max_body - d) / 10)
+                if (head.length > (http_NO_LIMIT - d as int64) / 10)
                 {
                     too_large = true
                 }
                 if (!too_large)
                 {
-                    head.length = head.length * 10 + d
+                    head.length = head.length * 10 + d as int64
                 }
                 k = k + 1
             }
@@ -230,11 +230,11 @@ func http_parse_head(raw: [uint8], max_fields: int, max_body: int) : HttpHead
         }
         else if (name_len == 17 && http_same(raw, name_from, name_to, "Transfer-Encoding"))
         {
-            if (head.chunked || !http_same(raw, value_from, value_to, "chunked"))
+            if (is_chunked || !http_same(raw, value_from, value_to, "chunked"))
             {
                 unknown_coding = true
             }
-            head.chunked = true
+            is_chunked = true
         }
         else if (name_len == 10 && http_same(raw, name_from, name_to, "Connection"))
         {
@@ -273,7 +273,7 @@ func http_parse_head(raw: [uint8], max_fields: int, max_body: int) : HttpHead
     {
         return http_refused(400)
     }
-    if (head.chunked && (has_length || minor == 0))
+    if (is_chunked && (has_length || minor == 0))
     {
         return http_refused(400)
     }
@@ -288,6 +288,10 @@ func http_parse_head(raw: [uint8], max_fields: int, max_body: int) : HttpHead
     if (closes)
     {
         head.keep_alive = false
+    }
+    if (is_chunked)
+    {
+        head.length = 0 - 1
     }
 
     // Path and query. A proxy's form of the target, "http://host/path", names the host as well.
@@ -325,7 +329,7 @@ func http_parse_head(raw: [uint8], max_fields: int, max_body: int) : HttpHead
     head.request = HttpRequest {
         method: method, target: http_text(raw, target_from, target_to), path: path,
         query: http_text(raw, path_to + 1, target_to), minor: minor, headers: headers,
-        body: raw[0..0], stream: null
+        length: head.length, body: raw[0..0], stream: null, source: null, read_to: 0
     }
     return head
 }
@@ -342,206 +346,4 @@ func http_scheme_length(raw: [uint8], from: int, to_end: int) : int
         return 8
     }
     return 0
-}
-
-// ── Chunked bodies ────────────────────────────────────────────────────────────
-
-enum HttpChunkState
-{
-    SIZE = 0,               // in a chunk's size
-    EXTENSION = 1,          // after it, up to the CR: allowed, and ignored
-    SIZE_LF = 2,
-    DATA = 3,
-    DATA_CR = 4,
-    DATA_LF = 5,
-    TRAILER = 6,            // at the start of a line after the last chunk
-    TRAILER_LINE = 7,
-    TRAILER_LF = 8,
-    LAST_LF = 9,
-    DONE = 10,
-    SIZE_SPACE = 11         // in space after the size: only an extension may follow it
-}
-
-class HttpChunks
-{
-    out: ByteBuffer;        // the body decoded so far
-    max_body: int;
-    status: int;            // 0, or the error status to refuse the request with
-    done: bool;
-    state: int;
-    left: int;              // SIZE: the size so far; DATA: bytes of the chunk still to come
-    line: int;              // length of the current line or, after the last chunk, of all of them
-}
-
-imp HttpChunks
-{
-    func new(max_body: int) : HttpChunks
-    {
-        return HttpChunks {
-            out: ByteBuffer->with_capacity(1024), max_body: max_body, status: 0, done: false,
-            state: HttpChunkState.SIZE, left: 0, line: 0
-        }
-    }
-
-    // Decodes `src`, which continues where the last call left off, and returns how many of its
-    // bytes belong to this body. Stops early when it is `done`, or refused (`status`).
-    func feed(self: HttpChunks, src: [uint8]) : int
-    {
-        let i: int = 0
-        while (i < src.len && !self.done && self.status == 0)
-        {
-            if (self.state == HttpChunkState.DATA)
-            {
-                let n: int = src.len - i
-                if (n > self.left)
-                {
-                    n = self.left
-                }
-                http_append_bytes(self.out, src[i..i + n])
-                self.left = self.left - n
-                i = i + n
-                if (self.left == 0)
-                {
-                    self.state = HttpChunkState.DATA_CR
-                }
-                continue
-            }
-            self->step(src[i] as int)
-            i = i + 1
-        }
-        return i
-    }
-
-    // One byte of what surrounds the data.
-    func step(self: HttpChunks, c: int)
-    {
-        let s: int = self.state
-        self.line = self.line + 1
-        if (s == HttpChunkState.SIZE)
-        {
-            let d: int = net_hex_digit(c)
-            if (d >= 0)
-            {
-                let room: int = self.max_body - self.out.size
-                if (d > room || self.left > (room - d) / 16)
-                {
-                    self.status = 413
-                    return
-                }
-                self.left = self.left * 16 + d
-                if (self.line > 16)
-                {
-                    self.status = 400
-                }
-                return
-            }
-            if (self.line == 1)
-            {
-                self.status = 400
-                return
-            }
-            if (c == '\r')
-            {
-                self.state = HttpChunkState.SIZE_LF
-            }
-            else if (c == ';')
-            {
-                self.state = HttpChunkState.EXTENSION
-            }
-            else if (c == ' ' || c == '\t')
-            {
-                self.state = HttpChunkState.SIZE_SPACE
-            }
-            else
-            {
-                self.status = 400
-            }
-        }
-        else if (s == HttpChunkState.SIZE_SPACE)
-        {
-            if (c == '\r')
-            {
-                self.state = HttpChunkState.SIZE_LF
-            }
-            else if (c == ';')
-            {
-                self.state = HttpChunkState.EXTENSION
-            }
-            else if ((c != ' ' && c != '\t') || self.line > 256)
-            {
-                self.status = 400
-            }
-        }
-        else if (s == HttpChunkState.EXTENSION)
-        {
-            if (c == '\r')
-            {
-                self.state = HttpChunkState.SIZE_LF
-            }
-            else if (c == '\n' || self.line > 256)
-            {
-                self.status = 400
-            }
-        }
-        else if (s == HttpChunkState.SIZE_LF)
-        {
-            self->expect(c, '\n', HttpChunkState.DATA)
-            self.line = 0
-            if (self.left == 0)
-            {
-                self.state = HttpChunkState.TRAILER
-            }
-        }
-        else if (s == HttpChunkState.DATA_CR)
-        {
-            self->expect(c, '\r', HttpChunkState.DATA_LF)
-        }
-        else if (s == HttpChunkState.DATA_LF)
-        {
-            self->expect(c, '\n', HttpChunkState.SIZE)
-            self.line = 0
-        }
-        else if (s == HttpChunkState.TRAILER || s == HttpChunkState.TRAILER_LINE)
-        {
-            if (c == '\r')
-            {
-                self.state = HttpChunkState.TRAILER_LF
-                if (s == HttpChunkState.TRAILER)
-                {
-                    self.state = HttpChunkState.LAST_LF
-                }
-            }
-            else
-            {
-                self.state = HttpChunkState.TRAILER_LINE
-                if (c == '\n')
-                {
-                    self.status = 400
-                }
-                else if (self.line > 8192)
-                {
-                    self.status = 431
-                }
-            }
-        }
-        else if (s == HttpChunkState.TRAILER_LF)
-        {
-            self->expect(c, '\n', HttpChunkState.TRAILER)
-        }
-        else
-        {
-            self->expect(c, '\n', HttpChunkState.DONE)
-            self.done = self.status == 0
-        }
-    }
-
-    func expect(self: HttpChunks, c: int, wanted: int, next: int)
-    {
-        if (c != wanted)
-        {
-            self.status = 400
-            return
-        }
-        self.state = next
-    }
 }
