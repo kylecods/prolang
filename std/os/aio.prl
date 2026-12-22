@@ -17,6 +17,9 @@
  *   ... the overlapped call, given `op->address()` ...
  *   op->end()                    // only if the call failed, or finished with nothing queued
  *   await op->wait(timeout_ms)   // otherwise; then `op.bytes` and `op.status`
+ *
+ * Some system calls take their time and have no overlapped form. `op->run` makes them on a thread of
+ * the system's pool, and that they are done arrives at the port like everything else.
  */
 
 import "runtime/async"
@@ -32,6 +35,12 @@ extern func aio_os_create_port(file: uint64, port: uint64, key: uint64, threads:
 
 @[extern(lib = "kernel32.dll", symbol = "GetQueuedCompletionStatusEx")]
 extern func aio_os_dequeue(port: uint64, entries: *mut uint64, count: uint32, removed: *mut uint32, milliseconds: uint32, alertable: int) : int
+
+@[extern(lib = "kernel32.dll", symbol = "PostQueuedCompletionStatus")]
+extern func aio_os_post(port: uint64, bytes: uint32, key: uint64, overlapped: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "QueueUserWorkItem")]
+extern func aio_os_queue_work(work: uint64, context: uint64, flags: uint32) : int
 
 @[extern(lib = "kernel32.dll", symbol = "CancelIoEx")]
 extern func aio_os_cancel(file: uint64, overlapped: uint64) : int
@@ -237,6 +246,8 @@ class AioOp
     buf: [uint8];           // the memory it works on, kept alive until it finishes
     waiter: uint64;         // the task to wake
     timer: AioTimer;
+    work: func(uint64);     // for `run`: what to do, and the address of the object to do it with
+    context: uint64;
     prev: AioOp;
     next: AioOp;
 }
@@ -247,18 +258,38 @@ global aio_pending: AioOp = null
 global aio_pending_count: int = 0
 global aio_entries: mut [uint64] = slice_alloc<uint64>(aio_BATCH * 4)
 
-// Has the completion port report operations on `handle`. False when the system refuses.
-func aio_attach(handle: uint64) : bool
+// Creates the completion port if there is none yet. False when the system refuses.
+func aio_open_port() : bool
 {
     if (aio_port == 0)
     {
         aio_port = aio_os_create_port(aio_INVALID_HANDLE, 0, 0, 1)
-        if (aio_port == 0)
-        {
-            return false
-        }
     }
-    return aio_os_create_port(handle, aio_port, 0, 0) != 0
+    return aio_port != 0
+}
+
+// Has the completion port report operations on `handle`. False when the system refuses.
+func aio_attach(handle: uint64) : bool
+{
+    return aio_open_port() && aio_os_create_port(handle, aio_port, 0, 0) != 0
+}
+
+func aio_no_work(context: uint64)
+{
+}
+
+// Runs on a thread of the system's pool, for the operation at address `at`.
+func aio_worker(at: uint64) : uint32
+{
+    let op: AioOp = at as AioOp
+    let work: func(uint64) = op.work
+    work(op.context)
+    // From here on the operation is the program's again
+    while (aio_os_post(aio_port, 0, 0, at) == 0)
+    {
+        thread_sleep(1)
+    }
+    return 0
 }
 
 imp AioOp
@@ -268,7 +299,7 @@ imp AioOp
         return AioOp {
             internal: 0, internal_high: 0, offset: 0, event: 0,
             handle: 0, busy: false, cancelled: false, bytes: 0, status: 0,
-            buf: aio_no_buffer, waiter: 0, timer: AioTimer->new(), prev: null, next: null
+            buf: aio_no_buffer, waiter: 0, timer: AioTimer->new(), work: aio_no_work, context: 0, prev: null, next: null
         }
     }
 
@@ -314,6 +345,7 @@ imp AioOp
         }
         self.busy = false
         self.buf = aio_no_buffer
+        self.context = 0
         if (self.prev == null)
         {
             aio_pending = self.next
@@ -329,6 +361,23 @@ imp AioOp
         self.prev = null
         self.next = null
         aio_pending_count = aio_pending_count - 1
+    }
+
+    // Has `work(context)` done on another thread. The language knows of one thread only, and so do the
+    // collector and all of the runtime: `work` may make system calls, and read and write the fields of
+    // the object whose address `context` is, which stays alive meanwhile. It must not allocate, which
+    // joining strings does too, or use anything that other code changes.
+    func run(self: AioOp, context: uint64, work: func(uint64))
+    {
+        self->begin(0)
+        self.context = context
+        self.work = work
+        if (!aio_open_port() || aio_os_queue_work(aio_worker as uint64, self->address(), 0) == 0)
+        {
+            // No thread to be had: done here, while everything else waits
+            work(context)
+            self->end()
+        }
     }
 
     // Asks the system to abandon the operation. It still completes, normally with an error, and

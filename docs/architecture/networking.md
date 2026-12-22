@@ -1,4 +1,4 @@
-# Networking: tasks, sockets, HTTP, SOAP
+# Networking: tasks, sockets, files, HTTP, SOAP
 
 How a native ProLang program waits for many things at once, and what `std/net`, `std/http` and
 `std/soap` build on that. Windows x86-64 only. The modules, from the bottom up:
@@ -6,10 +6,11 @@ How a native ProLang program waits for many things at once, and what `std/net`, 
 | Module | Part |
 | --- | --- |
 | [`runtime/async`](../../std/runtime/async.prl) | the task scheduler behind `async` / `await`; loaded by the compiler, knows nothing of the system |
-| [`os/aio`](../../std/os/aio.prl) | the one place a program waits: timers and an I/O completion port |
+| [`os/aio`](../../std/os/aio.prl) | the one place a program waits: timers, an I/O completion port, and system calls made on another thread |
 | [`async`](../../std/async.prl) | `sleep_async`, `AsyncEvent`, joining tasks |
 | [`net/winsock`](../../std/net/winsock.prl), [`net/addr`](../../std/net/addr.prl) | Winsock externs and constants; addresses, name lookup, error texts |
 | [`net/tcp`](../../std/net/tcp.prl) | `TcpStream`, `TcpListener`, `tcp_connect` |
+| [`os/file`](../../std/os/file.prl) | `FileStream`, files read and written in pieces; moving and removing files |
 | [`http/transfer`](../../std/http/transfer.prl) | bodies on a connection: reading one in pieces, the chunked coding, how far a reply has got |
 | [`http/message`](../../std/http/message.prl), [`http/parse`](../../std/http/parse.prl) | requests and responses; the parser, which has no I/O in it |
 | [`http/server`](../../std/http/server.prl) | `HttpServer` |
@@ -22,8 +23,9 @@ Runnable: [examples/34-tcp-sockets](../../examples/34-tcp-sockets/tcp_sockets.pr
 [examples/35-http-server](../../examples/35-http-server/http_server.prl),
 [examples/36-xml-reader](../../examples/36-xml-reader/xml_reader.prl),
 [examples/37-xml-writer](../../examples/37-xml-writer/xml_writer.prl),
-[examples/38-soap-server](../../examples/38-soap-server/soap_server.prl) and
-[examples/39-http-streaming](../../examples/39-http-streaming/http_streaming.prl).
+[examples/38-soap-server](../../examples/38-soap-server/soap_server.prl),
+[examples/39-http-streaming](../../examples/39-http-streaming/http_streaming.prl) and
+[examples/40-http-files](../../examples/40-http-files/http_files.prl).
 
 ## One thread, many tasks
 
@@ -52,6 +54,13 @@ An overlapped operation is an address the operating system writes to later. Two 
   holds the operation and its buffer. That is so even when the task that started it is gone, or its
   timeout has run out: a cancelled operation is still the system's until its completion arrives.
 
+Some system calls block and have no overlapped form. `AioOp.run` has one made by a thread of the
+system's pool, which posts to the completion port when it is done, so the task that waits for it is woken
+like any other. That is the one place where a second thread runs compiled code, and it holds because
+of what the code there leaves alone: it makes system calls and touches the fields of one object, which
+the pending list keeps alive. It never allocates, so the collector and the rest of the runtime stay the
+business of one thread. This is not a way to compute on more than one core.
+
 A parked task is reachable only from what will wake it. Handles of tasks are integers, so they must
 be kept in a *class field*; the collector does not look inside slices and lists of integers.
 
@@ -64,6 +73,31 @@ be kept in a *class field*; the collector does not look inside slices and lists 
   pieces of at most 256 KB that each get the whole timeout, so it measures progress, not size.
 - `close_gently` ends a connection whose peer may still be sending. Closing with data unread makes
   the system reset the connection, which can destroy the reply just sent.
+
+## Files
+
+`FileStream` is to files what `TcpStream` is to connections: overlapped operations, one at a time, and
+failure as a result. `read` fills its buffer unless the file ends first, and both `read` and `write` go on
+from `position`, a plain field: to go elsewhere, set it.
+
+- **Opening, closing, moving and removing** are made on another thread (`AioOp.run`). They look
+  harmless, but security software looks through a new file while they last: closing and moving uploads
+  of 60 to 800 MB took up to half a second on one machine, in which a server with one thread would have
+  served nobody. Closing begins with the call even if it is not awaited. Await it before the file is
+  opened again or moved.
+- **Data that is in the system's cache** does not make a task wait, so a task that reads a lot of it
+  steps aside after each megabyte.
+- **Sharing** is strict, to keep contents of one piece. While a file is open through `file_open` nobody can
+  write to it, so its size is a safe `HttpResponse.length`; while it is open for writing nobody else can
+  open it. The exception is `file_append`: many can add to one file, and each `write` of up to 256 KB
+  stays together.
+- **To replace a file** that may be in use, write another one next to it, close it, and `file_move` it into
+  place. That is one step, with the old file or the new one there at any time, and downloads of the old one go on
+  to its end. It uses the rename with POSIX semantics that Windows 10 brought to NTFS. Where a file
+  system lacks it, moving a file onto one that is open fails.
+- **Names** from clients need care. `os/file` refuses names with a NUL in them and names of devices, such as
+  `CON`, but it opens whatever else the program asks for. Allow what a name may contain, as
+  example 40 does, instead of forbidding what it may not.
 
 ## HTTP
 
@@ -261,8 +295,9 @@ rest of a document written by hand is sent byte for byte.
 - SOAP requests and replies are held in memory whole. An operation starts when all of its request
   has been checked, and a fault can take the place of a reply that is half written; bodies in pieces
   would give up both.
-- `std/os/fs` reads and writes whole files only, so there is nothing yet to move a body to or from a
-  file in pieces with, and file access blocks the one thread.
+- `std/os/fs` blocks the one thread; that includes listing a folder, which has no counterpart in
+  `std/os/file`. So can a write that makes a file longer, while the system finds room for it.
+- `std/os/file` does not force data to the disk: after a power failure the last seconds may be missing.
 - A failed `assert`, or an index out of range, in a handler ends the process, not just the request.
 - The listen queue is what `SOMAXCONN` gives. A burst of more connections than that, faster than
   they are accepted, sees some refused. Winsock's `SOMAXCONN_HINT` allows a longer queue.
