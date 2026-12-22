@@ -1,0 +1,162 @@
+/*
+ * Middleware pipeline and built-in middleware (`web/middleware`)
+ *
+ * Native x86-64 only. Middleware runs around route dispatch, either synchronously before the
+ * handler (`use_before`: zero Task frame allocation, returns `false` to short-circuit) or as a
+ * full async wrapper (`use`: can act before and after `await next->run(ctx)`):
+ *
+ *   async func timing(ctx: WebContext, next: WebNext)
+ *   {
+ *       let t0: uint64 = aio_now_us()
+ *       await next->run(ctx)
+ *       let ms: int = ((aio_now_us() - t0) / 1000) as int
+ *       print(ctx->method() + " " + ctx->path() + " " + string(ctx.res.status) + " " + string(ms) + "ms")
+ *   }
+ */
+
+import "io"
+import "os/aio"
+import "web/context"
+
+// Continuation passed to async middleware; call `await next->run(ctx)` to continue the pipeline.
+class WebNext
+{
+    runner: func(uint64, int, WebContext) : Task<void>;
+    state: uint64;
+    index: int;
+}
+
+imp WebNext
+{
+    async func run(self: WebNext, ctx: WebContext)
+    {
+        if (self.runner != null)
+        {
+            let fn: func(uint64, int, WebContext) : Task<void> = self.runner
+            await fn(self.state, self.index, ctx)
+        }
+    }
+}
+
+class WebMiddleware
+{
+    before_fn: func(WebContext) : bool;
+    around_fn: func(WebContext, WebNext) : Task<void>;
+}
+
+// ── CORS configuration ────────────────────────────────────────────────────────
+
+class WebCors
+{
+    allow_origin: string;       // "*", or an exact allowed origin
+    allow_methods: string;      // e.g. "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    allow_headers: string;      // e.g. "Content-Type, Authorization"
+    expose_headers: string;     // optional Access-Control-Expose-Headers
+    allow_credentials: bool;
+    max_age: int;               // preflight cache seconds, 0 to omit
+}
+
+imp WebCors
+{
+    func permissive() : WebCors
+    {
+        return WebCors {
+            allow_origin: "*",
+            allow_methods: "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
+            allow_headers: "Content-Type, Authorization, X-Requested-With",
+            expose_headers: "",
+            allow_credentials: false,
+            max_age: 600
+        }
+    }
+
+    func for_origin(origin: string) : WebCors
+    {
+        return WebCors {
+            allow_origin: origin,
+            allow_methods: "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
+            allow_headers: "Content-Type, Authorization",
+            expose_headers: "",
+            allow_credentials: true,
+            max_age: 600
+        }
+    }
+}
+
+// Applies CORS headers. Returns false (short-circuiting with 204) for CORS preflight OPTIONS
+// requests, and true for normal requests to continue through the pipeline.
+func web_apply_cors(ctx: WebContext, cors: WebCors) : bool
+{
+    let origin: string = ctx->header("Origin")
+    if (origin == "")
+    {
+        return true
+    }
+    let allowed: string = ""
+    if (cors.allow_origin == "*")
+    {
+        if (cors.allow_credentials) { allowed = origin }
+        else { allowed = "*" }
+    }
+    else if (cors.allow_origin == origin)
+    {
+        allowed = origin
+    }
+    if (allowed == "")
+    {
+        return true
+    }
+    ctx->set_header("Access-Control-Allow-Origin", allowed)
+    if (allowed != "*")
+    {
+        ctx->set_header("Vary", "Origin")
+    }
+    if (cors.allow_credentials)
+    {
+        ctx->set_header("Access-Control-Allow-Credentials", "true")
+    }
+    if (cors.expose_headers != "")
+    {
+        ctx->set_header("Access-Control-Expose-Headers", cors.expose_headers)
+    }
+    if (ctx->method() == "OPTIONS" && ctx->header("Access-Control-Request-Method") != "")
+    {
+        if (cors.allow_methods != "")
+        {
+            ctx->set_header("Access-Control-Allow-Methods", cors.allow_methods)
+        }
+        if (cors.allow_headers != "")
+        {
+            ctx->set_header("Access-Control-Allow-Headers", cors.allow_headers)
+        }
+        if (cors.max_age > 0)
+        {
+            ctx->set_header("Access-Control-Max-Age", string(cors.max_age))
+        }
+        ctx->no_content()
+        return false
+    }
+    return true
+}
+
+// ── Built-in reusable middleware ──────────────────────────────────────────────
+
+// Sets standard defensive HTTP security headers (`use_before` middleware).
+func web_security_headers(ctx: WebContext) : bool
+{
+    ctx->set_header("X-Content-Type-Options", "nosniff")
+    ctx->set_header("X-Frame-Options", "DENY")
+    ctx->set_header("Referrer-Policy", "no-referrer")
+    return true
+}
+
+// Logs each request's method, path, status, and duration to stdout (`use` middleware).
+async func web_access_log(ctx: WebContext, next: WebNext)
+{
+    let start: uint64 = aio_now_us()
+    await next->run(ctx)
+    let elapsed_us: uint64 = aio_now_us() - start
+    let ms: uint64 = elapsed_us / 1000
+    let tenths: uint64 = (elapsed_us % 1000) / 100
+    print(ctx->method() + " " + ctx->path() + " -> " + string(ctx.res.status) + " (" + string(ms) + "." + string(tenths) + " ms)")
+}

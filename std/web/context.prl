@@ -1,0 +1,625 @@
+/*
+ * Request/response context, typed JSON binding, cookies and RFC 9457 errors (`web/context`)
+ *
+ * Native x86-64 only. Every `std/web` handler and middleware receives a `WebContext`, which wraps
+ * the underlying `HttpRequest` and `HttpResponse` together with matched route parameters, typed
+ * JSON helpers, cookies, query/form readers, HTML output, file streaming, and consistent
+ * `application/problem+json` error responses.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "collections/bytebuf"
+import "http/message"
+import "http/transfer"
+import "json/writer"
+import "json/reader"
+import "json/convert"
+import "web/router"
+import "web/html"
+import "web/static"
+
+// Options for `WebContext.set_cookie`.
+struct WebCookie
+{
+    name: string;
+    value: string;
+    path: string;           // e.g. "/" (omitted when "")
+    domain: string;         // omitted when ""
+    max_age: int;           // >= 0 emits Max-Age; < 0 omits (session cookie)
+    http_only: bool;
+    secure: bool;
+    same_site: string;      // "Lax", "Strict", "None", or ""
+}
+
+func web_cookie(name: string, value: string) : WebCookie
+{
+    return WebCookie {
+        name: name, value: value, path: "/", domain: "", max_age: 0 - 1,
+        http_only: true, secure: false, same_site: "Lax"
+    }
+}
+
+// True when `content_type` is a JSON media type (`application/json`, `text/json`, or `*/*+json`).
+func web_is_json_media_type(content_type: string) : bool
+{
+    let mt: string = http_without_parameters(content_type)
+    if (http_same_text(mt, "application/json") || http_same_text(mt, "text/json"))
+    {
+        return true
+    }
+    let n: int = mt.length()
+    if (n > 5 && http_same_text(mt.substring(n - 5, n), "+json"))
+    {
+        return mt.indexOf("/") > 0
+    }
+    return false
+}
+
+// Parses a signed 32-bit integer string strictly.
+func web_parse_int(text: string, out: *mut int) : bool
+{
+    if (text.length() == 0) { return false }
+    let raw: [uint8] = http_bytes(text)
+    return web_parse_int32_bytes(raw, 0, raw.len, out)
+}
+
+// Parses a signed 64-bit integer string strictly.
+func web_parse_int64(text: string, out: *mut int64) : bool
+{
+    if (text.length() == 0) { return false }
+    let raw: [uint8] = http_bytes(text)
+    return web_parse_int64_bytes(raw, 0, raw.len, out)
+}
+
+func web_empty_int_slice() : mut [int]
+{
+    return slice_alloc<int>(0)
+}
+
+class WebContext
+{
+    req: HttpRequest;
+    res: HttpResponse;
+    handled: bool;          // true once an error/response helper has settled the reply
+    error: string;          // last binding/validation error, or ""
+    route_pattern: string;  // matched route template, e.g. "/users/{id:int}"
+
+    param_names: [string];
+    inline_starts: [int; 8];
+    inline_ends: [int; 8];
+    extra_starts: mut [int];
+    extra_ends: mut [int];
+    param_count: int;
+    items: HashMap<string, string>;     // allocated lazily on first `set_item`
+}
+
+imp WebContext
+{
+    func new(req: HttpRequest, res: HttpResponse) : WebContext
+    {
+        return WebContext {
+            req: req, res: res, handled: false, error: "", route_pattern: "",
+            param_names: web_empty_str_slice(),
+            inline_starts: [0; 8],
+            inline_ends: [0; 8],
+            extra_starts: web_empty_int_slice(),
+            extra_ends: web_empty_int_slice(),
+            param_count: 0,
+            items: null
+        }
+    }
+
+    // Creates a context populated from a matched `WebMatch`. Routes with up to 8 parameters store
+    // their byte spans inline with zero heap slice allocations.
+    func from_match(req: HttpRequest, res: HttpResponse, m: WebMatch) : WebContext
+    {
+        let ctx: WebContext = WebContext {
+            req: req, res: res, handled: false, error: "", route_pattern: "",
+            param_names: web_empty_str_slice(),
+            inline_starts: [0; 8],
+            inline_ends: [0; 8],
+            extra_starts: web_empty_int_slice(),
+            extra_ends: web_empty_int_slice(),
+            param_count: 0,
+            items: null
+        }
+        if (m != null && m.status == 200)
+        {
+            ctx.route_pattern = m.pattern
+            let pcount: int = m.param_count
+            ctx.param_count = pcount
+            if (pcount > 0)
+            {
+                ctx.param_names = m.param_names
+                let inline_n: int = pcount
+                if (inline_n > 8) { inline_n = 8 }
+                let i: int = 0
+                while (i < inline_n)
+                {
+                    ctx.inline_starts[i] = m.param_starts[i]
+                    ctx.inline_ends[i] = m.param_ends[i]
+                    i = i + 1
+                }
+                if (pcount > 8)
+                {
+                    ctx.extra_starts = slice_alloc<int>(pcount - 8)
+                    ctx.extra_ends = slice_alloc<int>(pcount - 8)
+                    while (i < pcount)
+                    {
+                        ctx.extra_starts[i - 8] = m.param_starts[i]
+                        ctx.extra_ends[i - 8] = m.param_ends[i]
+                        i = i + 1
+                    }
+                }
+            }
+        }
+        return ctx
+    }
+
+    func param_start(self: WebContext, idx: int) : int
+    {
+        if (idx < 8) { return self.inline_starts[idx] }
+        return self.extra_starts[idx - 8]
+    }
+
+    func param_end(self: WebContext, idx: int) : int
+    {
+        if (idx < 8) { return self.inline_ends[idx] }
+        return self.extra_ends[idx - 8]
+    }
+
+    // ── Request inspection ────────────────────────────────────────────────────
+
+    func method(self: WebContext) : string { return self.req.method }
+    func path(self: WebContext) : string { return self.req.path }
+    func header(self: WebContext, name: string) : string { return self.req->header(name) }
+    func remote_host(self: WebContext) : string { return self.req->remote_host() }
+    func is_json(self: WebContext) : bool { return web_is_json_media_type(self.req->header("Content-Type")) }
+
+    // Extracts the token from `Authorization: Bearer <token>`, or "" if absent or another scheme.
+    func bearer_token(self: WebContext) : string
+    {
+        let auth: string = self.req->header("Authorization")
+        if (auth.length() > 7 && http_same_text(auth.substring(0, 7), "Bearer "))
+        {
+            return http_trimmed(auth, 7, auth.length())
+        }
+        return ""
+    }
+
+    // ── Route parameters ──────────────────────────────────────────────────────
+
+    func find_param_index(self: WebContext, name: string) : int
+    {
+        let i: int = 0
+        while (i < self.param_count && i < self.param_names.len)
+        {
+            if (self.param_names[i] == name) { return i }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    func has_param(self: WebContext, name: string) : bool
+    {
+        return self->find_param_index(name) >= 0
+    }
+
+    // Raw (still percent-encoded) route parameter value, "" when absent.
+    func param_raw(self: WebContext, name: string) : string
+    {
+        let idx: int = self->find_param_index(name)
+        if (idx < 0) { return "" }
+        return self.req.path.substring(self->param_start(idx), self->param_end(idx))
+    }
+
+    // Percent-decoded route parameter value, "" when absent.
+    func param(self: WebContext, name: string) : string
+    {
+        let idx: int = self->find_param_index(name)
+        if (idx < 0) { return "" }
+        let s: string = self.req.path.substring(self->param_start(idx), self->param_end(idx))
+        if (s.indexOf("%") < 0) { return s }
+        return http_percent_decode(s, false)
+    }
+
+    // Parses a route parameter directly from the path bytes into `out` without allocating a string.
+    func try_param_int(self: WebContext, name: string, out: *mut int) : bool
+    {
+        let idx: int = self->find_param_index(name)
+        if (idx < 0) { return false }
+        let raw: [uint8] = http_bytes(self.req.path)
+        return web_parse_int32_bytes(raw, self->param_start(idx), self->param_end(idx), out)
+    }
+
+    func param_int(self: WebContext, name: string) : int
+    {
+        let v: int = 0
+        self->try_param_int(name, &mut v)
+        return v
+    }
+
+    func try_param_int64(self: WebContext, name: string, out: *mut int64) : bool
+    {
+        let idx: int = self->find_param_index(name)
+        if (idx < 0) { return false }
+        let raw: [uint8] = http_bytes(self.req.path)
+        return web_parse_int64_bytes(raw, self->param_start(idx), self->param_end(idx), out)
+    }
+
+    func param_int64(self: WebContext, name: string) : int64
+    {
+        let v: int64 = 0
+        self->try_param_int64(name, &mut v)
+        return v
+    }
+
+    func param_bool(self: WebContext, name: string) : bool
+    {
+        let idx: int = self->find_param_index(name)
+        if (idx < 0) { return false }
+        let raw: [uint8] = http_bytes(self.req.path)
+        let s: int = self->param_start(idx)
+        let e: int = self->param_end(idx)
+        return e - s == 4 && raw[s] == 't' && raw[s + 1] == 'r' && raw[s + 2] == 'u' && raw[s + 3] == 'e'
+    }
+
+    // ── Query parameters & cookies ────────────────────────────────────────────
+
+    func query(self: WebContext, name: string) : string
+    {
+        return self.req->query_value(name)
+    }
+
+    func query_int(self: WebContext, name: string, fallback: int) : int
+    {
+        let s: string = self.req->query_value(name)
+        let v: int = fallback
+        if (web_parse_int(s, &mut v)) { return v }
+        return fallback
+    }
+
+    func query_int64(self: WebContext, name: string, fallback: int64) : int64
+    {
+        let s: string = self.req->query_value(name)
+        let v: int64 = fallback
+        if (web_parse_int64(s, &mut v)) { return v }
+        return fallback
+    }
+
+    func query_bool(self: WebContext, name: string, fallback: bool) : bool
+    {
+        let s: string = self.req->query_value(name)
+        if (s == "true" || s == "1") { return true }
+        if (s == "false" || s == "0") { return false }
+        return fallback
+    }
+
+    // Returns the value of request cookie `name`, or "" when not sent.
+    func cookie(self: WebContext, name: string) : string
+    {
+        let header_idx: int = self.req.headers->find("Cookie", 0)
+        while (header_idx >= 0)
+        {
+            let line: string = self.req.headers->value(header_idx)
+            let n: int = line.length()
+            let pos: int = 0
+            while (pos < n)
+            {
+                let semi: int = pos
+                while (semi < n && line.charCode(semi) != ';') { semi = semi + 1 }
+                let eq: int = pos
+                while (eq < semi && line.charCode(eq) != '=') { eq = eq + 1 }
+                if (eq < semi)
+                {
+                    let cname: string = http_trimmed(line, pos, eq)
+                    if (cname == name)
+                    {
+                        let cval: string = http_trimmed(line, eq + 1, semi)
+                        if (cval.length() >= 2 && cval.charCode(0) == '"' && cval.charCode(cval.length() - 1) == '"')
+                        {
+                            return cval.substring(1, cval.length() - 1)
+                        }
+                        return cval
+                    }
+                }
+                pos = semi + 1
+            }
+            header_idx = self.req.headers->find("Cookie", header_idx + 1)
+        }
+        return ""
+    }
+
+    // ── Per-request middleware/handler bag ────────────────────────────────────
+
+    func set_item(self: WebContext, key: string, value: string)
+    {
+        if (self.items == null) { self.items = HashMap<string, string>->new() }
+        self.items->set(key, value)
+    }
+
+    func item(self: WebContext, key: string) : string
+    {
+        if (self.items == null) { return "" }
+        return self.items->get_or(key, "")
+    }
+
+    func has_item(self: WebContext, key: string) : bool
+    {
+        if (self.items == null) { return false }
+        return self.items->contains(key)
+    }
+
+    // ── Body reading ──────────────────────────────────────────────────────────
+
+    async func read_bytes(self: WebContext) : Task<[uint8]>
+    {
+        if (!self.req->try_take_ready())
+        {
+            if (!(await self.req->read_all()))
+            {
+                return self.req.body[0..0]
+            }
+        }
+        return self.req.body
+    }
+
+    async func read_text(self: WebContext) : Task<string>
+    {
+        let raw: [uint8] = await self->read_bytes()
+        return http_text(raw, 0, raw.len)
+    }
+
+    // Parses an `application/x-www-form-urlencoded` body into a map of decoded key -> value pairs.
+    async func read_form(self: WebContext) : Task<HashMap<string, string>>
+    {
+        let out: HashMap<string, string> = HashMap<string, string>->new()
+        let body: string = await self->read_text()
+        let n: int = body.length()
+        if (n == 0) { return out }
+        let pos: int = 0
+        while (pos <= n)
+        {
+            let stop: int = pos
+            let eq: int = 0 - 1
+            while (stop < n && body.charCode(stop) != '&')
+            {
+                if (eq < 0 && body.charCode(stop) == '=') { eq = stop }
+                stop = stop + 1
+            }
+            if (stop > pos)
+            {
+                let name_to: int = stop
+                if (eq >= 0) { name_to = eq }
+                let k: string = http_percent_decode(body.substring(pos, name_to), true)
+                let v: string = ""
+                if (eq >= 0) { v = http_percent_decode(body.substring(eq + 1, stop), true) }
+                out->set(k, v)
+            }
+            pos = stop + 1
+        }
+        return out
+    }
+
+    // Reads and parses the request body as JSON into `T`. Does not write a response on failure.
+    async func read_json<T>(self: WebContext) : Task<JsonResult<T>>
+    {
+        let failed: JsonResult<T> = JsonResult<T> { ok: false, error: "" }
+        if (!self->is_json())
+        {
+            failed.error = "expected Content-Type application/json"
+            self.error = failed.error
+            return failed
+        }
+        if (!self.req->try_take_ready())
+        {
+            if (!(await self.req->read_all()))
+            {
+                failed.error = "could not read request body"
+                self.error = failed.error
+                return failed
+            }
+        }
+        let res: JsonResult<T> = json_read_bytes<T>(self.req.body)
+        if (!res.ok) { self.error = res.error }
+        return res
+    }
+
+    // Reads and parses the request body as JSON into `T`. On failure writes the appropriate
+    // RFC 9457 Problem Details response (415 or 400), sets `handled = true`, and returns the zero
+    // value of `T` (null for classes).
+    async func expect_json<T>(self: WebContext) : Task<T>
+    {
+        if (!self->is_json())
+        {
+            self.error = "expected Content-Type application/json"
+            self->problem(415, self.error)
+            return json_nothing<T>()
+        }
+        if (!self.req->try_take_ready())
+        {
+            if (!(await self.req->read_all()))
+            {
+                self.handled = true
+                return json_nothing<T>()
+            }
+        }
+        let res: JsonResult<T> = json_read_bytes<T>(self.req.body)
+        if (!res.ok)
+        {
+            self.error = res.error
+            self->bad_request(res.error)
+            return json_nothing<T>()
+        }
+        return res.value
+    }
+
+    // ── Response writing ──────────────────────────────────────────────────────
+
+    func status(self: WebContext, code: int)
+    {
+        self.res.status = code
+    }
+
+    func set_header(self: WebContext, name: string, value: string) : bool
+    {
+        return self.res->header(name, value)
+    }
+
+    func set_cookie(self: WebContext, c: WebCookie) : bool
+    {
+        if (c.name == "") { return false }
+        let val: string = c.name + "=" + c.value
+        if (c.path != "") { val = val + "; Path=" + c.path }
+        if (c.domain != "") { val = val + "; Domain=" + c.domain }
+        if (c.max_age >= 0) { val = val + "; Max-Age=" + string(c.max_age) }
+        if (c.http_only) { val = val + "; HttpOnly" }
+        if (c.secure) { val = val + "; Secure" }
+        if (c.same_site != "") { val = val + "; SameSite=" + c.same_site }
+        return self.res->header("Set-Cookie", val)
+    }
+
+    func set_cookie_simple(self: WebContext, name: string, value: string) : bool
+    {
+        return self->set_cookie(web_cookie(name, value))
+    }
+
+    func text(self: WebContext, body: string)
+    {
+        self.res->text(body)
+        self.handled = true
+    }
+
+    func html(self: WebContext, body: string)
+    {
+        self.res->html(body)
+        self.handled = true
+    }
+
+    // Returns a `WebHtml` writer that appends directly into `res.body` with `text/html; charset=utf-8`.
+    func html_writer(self: WebContext) : WebHtml
+    {
+        self.res.content_type = "text/html; charset=utf-8"
+        self.handled = true
+        return WebHtml->into(self.res.body)
+    }
+
+    func bytes(self: WebContext, content_type: string, data: [uint8])
+    {
+        self.res.content_type = content_type
+        self.res->write_bytes(data)
+        self.handled = true
+    }
+
+    // Serializes `value` as JSON directly into `res.body` without an intermediate string.
+    func json<T>(self: WebContext, value: T)
+    {
+        self.res.content_type = "application/json; charset=utf-8"
+        let err: string = json_write(self.res.body, value)
+        if (err != "")
+        {
+            self->internal_error(err)
+            return
+        }
+        self.handled = true
+    }
+
+    func json_status<T>(self: WebContext, code: int, value: T)
+    {
+        self.res.status = code
+        self->json(value)
+    }
+
+    func created<T>(self: WebContext, location: string, value: T)
+    {
+        self.res.status = 201
+        if (location != "") { self.res->header("Location", location) }
+        self->json(value)
+    }
+
+    func no_content(self: WebContext)
+    {
+        self.res.status = 204
+        self.res.content_type = ""
+        self.res.body->clear()
+        self.handled = true
+    }
+
+    func redirect(self: WebContext, location: string, code: int)
+    {
+        let st: int = code
+        if (st == 0) { st = 302 }
+        self.res.status = st
+        self.res->header("Location", location)
+        self.handled = true
+    }
+
+    // Writes an RFC 9457 Problem Details JSON response (`application/problem+json`).
+    func problem_full(self: WebContext, code: int, kind: string, title: string, detail: string)
+    {
+        if (self.res->has_begun())
+        {
+            self.res->fail(code)
+            self.handled = true
+            return
+        }
+        self.res.status = code
+        self.res.body->clear()
+        self.res.content_type = "application/problem+json; charset=utf-8"
+        let w: JsonWriter = JsonWriter->into(self.res.body)
+        w->begin_object()
+        if (kind != "")
+        {
+            w->put("\"type\":")
+            w->write_text(kind)
+        }
+        w->put("\"title\":")
+        if (title != "") { w->write_text(title) }
+        else { w->write_text(http_reason(code)) }
+        w->put("\"status\":")
+        w->write_int(code as int64)
+        if (detail != "")
+        {
+            w->put("\"detail\":")
+            w->write_text(detail)
+        }
+        w->end_object()
+        w->end()
+        self.handled = true
+    }
+
+    func problem(self: WebContext, code: int, detail: string)
+    {
+        self->problem_full(code, "", http_reason(code), detail)
+    }
+
+    func bad_request(self: WebContext, detail: string) { self->problem(400, detail) }
+    func unauthorized(self: WebContext, detail: string) { self->problem(401, detail) }
+    func forbidden(self: WebContext, detail: string) { self->problem(403, detail) }
+    func not_found(self: WebContext, detail: string) { self->problem(404, detail) }
+    func conflict(self: WebContext, detail: string) { self->problem(409, detail) }
+    func unprocessable(self: WebContext, detail: string) { self->problem(422, detail) }
+    func internal_error(self: WebContext, detail: string) { self->problem(500, detail) }
+
+    // ── Streaming & files ─────────────────────────────────────────────────────
+
+    async func send(self: WebContext, data: [uint8]) : Task<bool>
+    {
+        self.handled = true
+        return await self.res->send(data)
+    }
+
+    func flush(self: WebContext) : Task<bool>
+    {
+        self.handled = true
+        return self.res->flush()
+    }
+
+    async func file(self: WebContext, disk_path: string) : Task<bool>
+    {
+        let ok: bool = await web_send_file(self.req, self.res, disk_path, "")
+        if (ok) { self.handled = true }
+        return ok
+    }
+}

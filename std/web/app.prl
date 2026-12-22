@@ -1,0 +1,637 @@
+/*
+ * REST API and web application framework (`web/app`)
+ *
+ * Native x86-64 only. Builds on `http/server`, `json/convert`, `os/file`, `web/router`,
+ * `web/context`, `web/middleware` and `web/static` to make REST APIs and web apps concise and fast:
+ *
+ *   class Ping { status: string; }
+ *   class CreateUser { @[JsonRequired] name: string; }
+ *   class User { id: int; name: string; }
+ *
+ *   func ping(ctx: WebContext) : Ping { return Ping { status: "ok" } }
+ *   func get_user(ctx: WebContext) : User { ... }
+ *   func create_user(ctx: WebContext, body: CreateUser) : User { ... }
+ *
+ *   async func main()
+ *   {
+ *       let app: WebApp = WebApp->new()
+ *       app->get("/ping", ping)
+ *       app->get("/users/{id:int}", get_user)
+ *       app->post_json("/users", create_user)
+ *       app->static_files("/static", "./wwwroot")
+ *       await app->run("127.0.0.1", 8080)
+ *   }
+ *
+ * Route registration infers handler types at compile time with zero reflection:
+ *   - `get`/`post`/`put`/`patch`/`delete`/`head`/`options`/`any`/`map` accept sync or async
+ *     handlers of signature `func(WebContext)`, `func(WebContext) : T`, `async func(WebContext)`,
+ *     or `async func(WebContext) : Task<T>`.
+ *   - `post_json`/`put_json`/`patch_json`/`map_json` accept `func(WebContext, B)`,
+ *     `func(WebContext, B) : R`, `async func(WebContext, B)`, or `async func(WebContext, B) : Task<R>`,
+ *     validating `Content-Type` (415) and JSON decoding (400 Problem Details) automatically.
+ *   - `stream` registers a handler that starts before the request body is buffered.
+ *   - Synchronous handlers with no async middleware run on a zero-Task fast path.
+ */
+
+import "collections/list"
+import "http/message"
+import "http/server"
+import "json/convert"
+import "web/router"
+import "web/context"
+import "web/static"
+import "web/middleware"
+import "web/html"
+
+// ── Generic handler adapters (monomorphized per signature at compile time) ────
+
+func web_write_return<R>(ctx: WebContext, value: R)
+{
+    if (ctx.handled || ctx.res->has_begun()) { return }
+    if (type_kind<R>() == "string")
+    {
+        ctx->text(value)
+    }
+    else if (type_kind<R>() == "class" && value == null)
+    {
+        ctx->not_found("not found")
+    }
+    else
+    {
+        ctx->json(value)
+    }
+}
+
+async func web_await_return<T>(ctx: WebContext, t: Task<T>)
+{
+    if (type_name<T>() == "void")
+    {
+        await t
+    }
+    else
+    {
+        let value: T = await t
+        web_write_return(ctx, value)
+    }
+}
+
+func web_adapt_sync<R>(ctx: WebContext, raw: uint64)
+{
+    let fn: func(WebContext) : R = raw as func(WebContext) : R
+    if (type_name<R>() == "void")
+    {
+        fn(ctx)
+    }
+    else
+    {
+        web_write_return(ctx, fn(ctx))
+    }
+}
+
+async func web_adapt_async<T>(ctx: WebContext, raw: uint64)
+{
+    let fn: func(WebContext) : Task<T> = raw as func(WebContext) : Task<T>
+    await web_await_return(ctx, fn(ctx))
+}
+
+func web_adapt_json_sync<B, R>(ctx: WebContext, raw: uint64)
+{
+    if (!ctx->is_json())
+    {
+        ctx.error = "expected Content-Type application/json"
+        ctx->problem(415, ctx.error)
+        return
+    }
+    let parsed: JsonResult<B> = json_read_bytes<B>(ctx.req.body)
+    if (!parsed.ok)
+    {
+        ctx.error = parsed.error
+        ctx->bad_request(parsed.error)
+        return
+    }
+    let fn: func(WebContext, B) : R = raw as func(WebContext, B) : R
+    if (type_name<R>() == "void")
+    {
+        fn(ctx, parsed.value)
+    }
+    else
+    {
+        web_write_return(ctx, fn(ctx, parsed.value))
+    }
+}
+
+async func web_adapt_json_async<B, T>(ctx: WebContext, raw: uint64)
+{
+    if (!ctx->is_json())
+    {
+        ctx.error = "expected Content-Type application/json"
+        ctx->problem(415, ctx.error)
+        return
+    }
+    let parsed: JsonResult<B> = json_read_bytes<B>(ctx.req.body)
+    if (!parsed.ok)
+    {
+        ctx.error = parsed.error
+        ctx->bad_request(parsed.error)
+        return
+    }
+    let fn: func(WebContext, B) : Task<T> = raw as func(WebContext, B) : Task<T>
+    await web_await_return(ctx, fn(ctx, parsed.value))
+}
+
+// ── Route handler record ──────────────────────────────────────────────────────
+
+class WebHandler
+{
+    sync_fn: func(WebContext, uint64) : void;
+    async_fn: func(WebContext, uint64) : Task<void>;
+    raw_fn: uint64;
+    reads_body: bool;
+    group_mws: List<WebMiddleware>;     // null when registered outside a group with middleware
+    has_async_group_mw: bool;
+}
+
+func web_make_handler<R>(handler: func(WebContext) : R, reads_body: bool, group_mws: List<WebMiddleware>, has_async_gmw: bool) : WebHandler
+{
+    if (type_base<R>() == "Task")
+    {
+        return web_make_async_handler(handler, reads_body, group_mws, has_async_gmw)
+    }
+    else
+    {
+        return WebHandler {
+            sync_fn: web_adapt_sync<R>, async_fn: null, raw_fn: handler as uint64,
+            reads_body: reads_body, group_mws: group_mws, has_async_group_mw: has_async_gmw
+        }
+    }
+}
+
+func web_make_async_handler<T>(handler: func(WebContext) : Task<T>, reads_body: bool, group_mws: List<WebMiddleware>, has_async_gmw: bool) : WebHandler
+{
+    return WebHandler {
+        sync_fn: null, async_fn: web_adapt_async<T>, raw_fn: handler as uint64,
+        reads_body: reads_body, group_mws: group_mws, has_async_group_mw: has_async_gmw
+    }
+}
+
+func web_make_json_handler<B, R>(handler: func(WebContext, B) : R, group_mws: List<WebMiddleware>, has_async_gmw: bool) : WebHandler
+{
+    if (type_base<R>() == "Task")
+    {
+        return web_make_json_async_handler(handler, group_mws, has_async_gmw)
+    }
+    else
+    {
+        return WebHandler {
+            sync_fn: web_adapt_json_sync<B, R>, async_fn: null, raw_fn: handler as uint64,
+            reads_body: true, group_mws: group_mws, has_async_group_mw: has_async_gmw
+        }
+    }
+}
+
+func web_make_json_async_handler<B, T>(handler: func(WebContext, B) : Task<T>, group_mws: List<WebMiddleware>, has_async_gmw: bool) : WebHandler
+{
+    return WebHandler {
+        sync_fn: null, async_fn: web_adapt_json_async<B, T>, raw_fn: handler as uint64,
+        reads_body: true, group_mws: group_mws, has_async_group_mw: has_async_gmw
+    }
+}
+
+func web_method_reads_body(method: string) : bool
+{
+    return method == "POST" || method == "PUT" || method == "PATCH"
+}
+
+// ── WebApp & WebGroup ─────────────────────────────────────────────────────────
+
+class WebApp
+{
+    server: HttpServer;
+    router: WebRouter;
+    handlers: List<WebHandler>;
+    middlewares: List<WebMiddleware>;
+    has_async_mw: bool;
+    statics: List<WebStaticMount>;
+    cors: WebCors;
+    error: string;
+    sync_match: WebMatch;   // reusable scratch match for the single-threaded sync fast path
+}
+
+class WebGroup
+{
+    app: WebApp;
+    prefix: string;
+    middlewares: List<WebMiddleware>;
+    has_async_mw: bool;
+}
+
+// Active async pipeline state kept alive on the async call frame of `web_run_async`.
+class WebRunState
+{
+    app: WebApp;
+    matched: WebMatch;
+    handler: WebHandler;
+    static_path: string;
+    static_cache: string;
+}
+
+func web_clone_middlewares(src: List<WebMiddleware>) : List<WebMiddleware>
+{
+    if (src == null || src->len() == 0) { return null }
+    let copy: List<WebMiddleware> = List<WebMiddleware>->new()
+    let i: int = 0
+    while (i < src->len())
+    {
+        copy->push(src->get(i))
+        i = i + 1
+    }
+    return copy
+}
+
+// ── Request execution (sync fast path + full async pipeline) ──────────────────
+
+// Looks up a static file match for `url_path`, returning the mount index or -1.
+func web_find_static_mount(app: WebApp, url_path: string) : int
+{
+    let i: int = 0
+    while (i < app.statics->len())
+    {
+        if (app.statics->get(i)->resolve(url_path) != "")
+        {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+func web_reply_unmatched(ctx: WebContext, m: WebMatch)
+{
+    if (ctx.handled || ctx.res->has_begun()) { return }
+    if (m.status == 405)
+    {
+        ctx->set_header("Allow", m.allow)
+        ctx->problem(405, "method " + ctx->method() + " is not allowed for " + ctx->path())
+        return
+    }
+    ctx->not_found("route not found: " + ctx->path())
+}
+
+// Synchronous fast path invoked directly by `HttpServer`. Returns true if it completely handled
+// the request without needing any `await`, or false to fall through to `web_dispatch_async`.
+// Checks sync eligibility BEFORE running any middleware so nothing is ever executed twice.
+func web_dispatch_sync(raw_app: uint64, req: HttpRequest, res: HttpResponse) : bool
+{
+    let app: WebApp = raw_app as WebApp
+    if (app.has_async_mw) { return false }
+
+    let m: WebMatch = app.sync_match
+    app.router->match_into(req.method, req.path, m)
+
+    let h: WebHandler = null
+    if (m.status == 200)
+    {
+        h = app.handlers->get(m.route_id)
+        if (h.has_async_group_mw || h.sync_fn == null) { return false }
+        if (h.reads_body && req.source != null)
+        {
+            if (!req->try_take_ready()) { return false }
+        }
+    }
+    else if (app.statics->len() > 0 && (req.method == "GET" || req.method == "HEAD"))
+    {
+        if (web_find_static_mount(app, req.path) >= 0) { return false }
+    }
+
+    let ctx: WebContext = WebContext->from_match(req, res, m)
+    if (app.cors != null)
+    {
+        if (!web_apply_cors(ctx, app.cors)) { return true }
+    }
+    let i: int = 0
+    while (i < app.middlewares->len())
+    {
+        let bf: func(WebContext) : bool = app.middlewares->get(i).before_fn
+        if (!bf(ctx)) { return true }
+        i = i + 1
+    }
+    if (h != null)
+    {
+        if (h.group_mws != null)
+        {
+            i = 0
+            while (i < h.group_mws->len())
+            {
+                let gbf: func(WebContext) : bool = h.group_mws->get(i).before_fn
+                if (!gbf(ctx)) { return true }
+                i = i + 1
+            }
+        }
+        let sf: func(WebContext, uint64) : void = h.sync_fn
+        sf(ctx, h.raw_fn)
+        return true
+    }
+    web_reply_unmatched(ctx, m)
+    return true
+}
+
+async func web_run_terminal(st: WebRunState, ctx: WebContext)
+{
+    let h: WebHandler = st.handler
+    if (h != null)
+    {
+        if (h.reads_body && ctx.req.source != null)
+        {
+            if (!ctx.req->try_take_ready())
+            {
+                if (!(await ctx.req->read_all())) { return }
+            }
+        }
+        if (h.sync_fn != null)
+        {
+            let sf: func(WebContext, uint64) : void = h.sync_fn
+            sf(ctx, h.raw_fn)
+        }
+        else
+        {
+            let af: func(WebContext, uint64) : Task<void> = h.async_fn
+            await af(ctx, h.raw_fn)
+        }
+        return
+    }
+    if (st.static_path != "")
+    {
+        if (await web_send_file(ctx.req, ctx.res, st.static_path, st.static_cache))
+        {
+            ctx.handled = true
+            return
+        }
+    }
+    web_reply_unmatched(ctx, st.matched)
+}
+
+async func web_step_pipeline(raw_state: uint64, index: int, ctx: WebContext)
+{
+    let st: WebRunState = raw_state as WebRunState
+    let app_count: int = st.app.middlewares->len()
+    let grp_count: int = 0
+    if (st.handler != null && st.handler.group_mws != null)
+    {
+        grp_count = st.handler.group_mws->len()
+    }
+    let idx: int = index
+    let total: int = app_count + grp_count
+    while (idx < total)
+    {
+        let mw: WebMiddleware = null
+        if (idx < app_count) { mw = st.app.middlewares->get(idx) }
+        else { mw = st.handler.group_mws->get(idx - app_count) }
+        if (mw.before_fn != null)
+        {
+            let bf: func(WebContext) : bool = mw.before_fn
+            if (!bf(ctx)) { return }
+            idx = idx + 1
+            continue
+        }
+        let next: WebNext = WebNext { runner: web_step_pipeline, state: raw_state, index: idx + 1 }
+        let af: func(WebContext, WebNext) : Task<void> = mw.around_fn
+        await af(ctx, next)
+        return
+    }
+    await web_run_terminal(st, ctx)
+}
+
+async func web_dispatch_async(raw_app: uint64, req: HttpRequest, res: HttpResponse)
+{
+    let app: WebApp = raw_app as WebApp
+    await app->handle(req, res)
+}
+
+// ── WebApp methods ────────────────────────────────────────────────────────────
+
+imp WebApp
+{
+    func new() : WebApp
+    {
+        let app: WebApp = WebApp {
+            server: HttpServer->new(),
+            router: WebRouter->new(),
+            handlers: List<WebHandler>->new(),
+            middlewares: List<WebMiddleware>->new(),
+            has_async_mw: false,
+            statics: List<WebStaticMount>->new(),
+            cors: null,
+            error: "",
+            sync_match: WebMatch->new()
+        }
+        app.server.raw_handler = web_dispatch_async
+        app.server.raw_sync_handler = web_dispatch_sync
+        app.server.raw_ctx = app as uint64
+        return app
+    }
+
+    func register_handler(self: WebApp, method: string, pattern: string, h: WebHandler)
+    {
+        let id: int = self.handlers->len()
+        self.handlers->push(h)
+        let ok: bool = self.router->add(method, pattern, id)
+        assert(ok, "WebApp: " + self.router.error)
+    }
+
+    // Registers a handler for `method` and `pattern`. Infers sync vs async and return type `R`.
+    func map<R>(self: WebApp, method: string, pattern: string, handler: func(WebContext) : R)
+    {
+        self->register_handler(method, pattern, web_make_handler(handler, web_method_reads_body(method), null, false))
+    }
+
+    // Registers a streaming route whose handler starts before the request body is received.
+    func stream<R>(self: WebApp, method: string, pattern: string, handler: func(WebContext) : R)
+    {
+        self->register_handler(method, pattern, web_make_handler(handler, false, null, false))
+    }
+
+    // Registers a JSON-body route that decodes `B` automatically (415/400 on error) and serializes `R`.
+    func map_json<B, R>(self: WebApp, method: string, pattern: string, handler: func(WebContext, B) : R)
+    {
+        self->register_handler(method, pattern, web_make_json_handler(handler, null, false))
+    }
+
+    func get<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("GET", pattern, handler) }
+    func post<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("POST", pattern, handler) }
+    func put<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("PUT", pattern, handler) }
+    func patch<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("PATCH", pattern, handler) }
+    func delete<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("DELETE", pattern, handler) }
+    func head<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("HEAD", pattern, handler) }
+    func options<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("OPTIONS", pattern, handler) }
+    func any<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("", pattern, handler) }
+
+    func post_json<B, R>(self: WebApp, pattern: string, handler: func(WebContext, B) : R) { self->map_json("POST", pattern, handler) }
+    func put_json<B, R>(self: WebApp, pattern: string, handler: func(WebContext, B) : R) { self->map_json("PUT", pattern, handler) }
+    func patch_json<B, R>(self: WebApp, pattern: string, handler: func(WebContext, B) : R) { self->map_json("PATCH", pattern, handler) }
+
+    // Creates a route group with a shared URL prefix and optional group-scoped middleware.
+    func group(self: WebApp, prefix: string) : WebGroup
+    {
+        return WebGroup {
+            app: self, prefix: web_join_pattern("", prefix),
+            middlewares: List<WebMiddleware>->new(), has_async_mw: false
+        }
+    }
+
+    // Adds an async around-middleware to run around every request.
+    func use(self: WebApp, mw: func(WebContext, WebNext) : Task<void>)
+    {
+        self.middlewares->push(WebMiddleware { before_fn: null, around_fn: mw })
+        self.has_async_mw = true
+    }
+
+    // Adds a fast synchronous pre-middleware (returns false to short-circuit without allocating a Task).
+    func use_before(self: WebApp, mw: func(WebContext) : bool)
+    {
+        self.middlewares->push(WebMiddleware { before_fn: mw, around_fn: null })
+    }
+
+    func use_cors(self: WebApp, cors: WebCors)
+    {
+        self.cors = cors
+    }
+
+    func static_files(self: WebApp, prefix: string, root: string)
+    {
+        self.statics->push(WebStaticMount->new(prefix, root))
+    }
+
+    func static_mount(self: WebApp, mount: WebStaticMount)
+    {
+        self.statics->push(mount)
+    }
+
+    // Runs the full router + middleware + static + handler pipeline on `req` and `res`.
+    // Usable directly in tests without opening any sockets.
+    async func handle(self: WebApp, req: HttpRequest, res: HttpResponse)
+    {
+        let m: WebMatch = self.router->match_path(req.method, req.path)
+        let h: WebHandler = null
+        let spath: string = ""
+        let scache: string = ""
+        if (m.status == 200)
+        {
+            h = self.handlers->get(m.route_id)
+        }
+        else if (self.statics->len() > 0 && (req.method == "GET" || req.method == "HEAD"))
+        {
+            let i: int = 0
+            while (i < self.statics->len())
+            {
+                let mount: WebStaticMount = self.statics->get(i)
+                let resolved: string = mount->resolve(req.path)
+                if (resolved != "")
+                {
+                    spath = resolved
+                    scache = mount.cache_control
+                    break
+                }
+                i = i + 1
+            }
+        }
+        let ctx: WebContext = WebContext->from_match(req, res, m)
+        if (self.cors != null)
+        {
+            if (!web_apply_cors(ctx, self.cors)) { return }
+        }
+        let st: WebRunState = WebRunState {
+            app: self, matched: m, handler: h, static_path: spath, static_cache: scache
+        }
+        await web_step_pipeline(st as uint64, 0, ctx)
+    }
+
+    func listen(self: WebApp, host: string, port: int) : bool
+    {
+        let ok: bool = self.server->listen(host, port)
+        self.error = self.server.error
+        return ok
+    }
+
+    func port(self: WebApp) : int
+    {
+        return self.server->port()
+    }
+
+    async func serve(self: WebApp)
+    {
+        await self.server->run()
+    }
+
+    // Listens on `host:port` and serves requests until `stop` is called. Returns false if listen fails.
+    async func run(self: WebApp, host: string, port: int) : Task<bool>
+    {
+        if (!self->listen(host, port)) { return false }
+        await self.server->run()
+        return true
+    }
+
+    func stop(self: WebApp)
+    {
+        self.server->stop()
+    }
+}
+
+// ── WebGroup methods ──────────────────────────────────────────────────────────
+
+imp WebGroup
+{
+    func use(self: WebGroup, mw: func(WebContext, WebNext) : Task<void>)
+    {
+        self.middlewares->push(WebMiddleware { before_fn: null, around_fn: mw })
+        self.has_async_mw = true
+    }
+
+    func use_before(self: WebGroup, mw: func(WebContext) : bool)
+    {
+        self.middlewares->push(WebMiddleware { before_fn: mw, around_fn: null })
+    }
+
+    func group(self: WebGroup, sub_prefix: string) : WebGroup
+    {
+        let copy: List<WebMiddleware> = web_clone_middlewares(self.middlewares)
+        if (copy == null) { copy = List<WebMiddleware>->new() }
+        return WebGroup {
+            app: self.app, prefix: web_join_pattern(self.prefix, sub_prefix),
+            middlewares: copy, has_async_mw: self.has_async_mw
+        }
+    }
+
+    func map<R>(self: WebGroup, method: string, pattern: string, handler: func(WebContext) : R)
+    {
+        let full: string = web_join_pattern(self.prefix, pattern)
+        let gmws: List<WebMiddleware> = web_clone_middlewares(self.middlewares)
+        self.app->register_handler(method, full, web_make_handler(handler, web_method_reads_body(method), gmws, self.has_async_mw))
+    }
+
+    func stream<R>(self: WebGroup, method: string, pattern: string, handler: func(WebContext) : R)
+    {
+        let full: string = web_join_pattern(self.prefix, pattern)
+        let gmws: List<WebMiddleware> = web_clone_middlewares(self.middlewares)
+        self.app->register_handler(method, full, web_make_handler(handler, false, gmws, self.has_async_mw))
+    }
+
+    func map_json<B, R>(self: WebGroup, method: string, pattern: string, handler: func(WebContext, B) : R)
+    {
+        let full: string = web_join_pattern(self.prefix, pattern)
+        let gmws: List<WebMiddleware> = web_clone_middlewares(self.middlewares)
+        self.app->register_handler(method, full, web_make_json_handler(handler, gmws, self.has_async_mw))
+    }
+
+    func get<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("GET", pattern, handler) }
+    func post<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("POST", pattern, handler) }
+    func put<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("PUT", pattern, handler) }
+    func patch<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("PATCH", pattern, handler) }
+    func delete<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("DELETE", pattern, handler) }
+    func head<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("HEAD", pattern, handler) }
+    func options<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("OPTIONS", pattern, handler) }
+    func any<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("", pattern, handler) }
+
+    func post_json<B, R>(self: WebGroup, pattern: string, handler: func(WebContext, B) : R) { self->map_json("POST", pattern, handler) }
+    func put_json<B, R>(self: WebGroup, pattern: string, handler: func(WebContext, B) : R) { self->map_json("PUT", pattern, handler) }
+    func patch_json<B, R>(self: WebGroup, pattern: string, handler: func(WebContext, B) : R) { self->map_json("PATCH", pattern, handler) }
+}

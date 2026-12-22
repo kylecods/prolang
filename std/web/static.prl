@@ -1,0 +1,235 @@
+/*
+ * Static file serving and MIME types (`web/static`)
+ *
+ * Native x86-64 only. Serves files from a directory asynchronously via `std/os/file` (`FileStream`):
+ * small files go out in one write, large files stream in 64 KB chunks so memory stays bounded.
+ * Paths are sanitized strictly (rejecting `..`, backslashes, drive prefixes, control characters
+ * and Windows device names).
+ */
+
+import "path"
+import "collections/bytebuf"
+import "os/file"
+import "http/message"
+
+// Returns the Content-Type for a file path based on its extension (case-insensitive).
+func web_mime_type(file_path: string) : string
+{
+    let ext: string = path_ascii_lower(path_extension(file_path))
+    if (ext == ".html" || ext == ".htm") { return "text/html; charset=utf-8" }
+    if (ext == ".css") { return "text/css; charset=utf-8" }
+    if (ext == ".js" || ext == ".mjs") { return "text/javascript; charset=utf-8" }
+    if (ext == ".json") { return "application/json; charset=utf-8" }
+    if (ext == ".svg") { return "image/svg+xml" }
+    if (ext == ".png") { return "image/png" }
+    if (ext == ".jpg" || ext == ".jpeg") { return "image/jpeg" }
+    if (ext == ".webp") { return "image/webp" }
+    if (ext == ".gif") { return "image/gif" }
+    if (ext == ".ico") { return "image/x-icon" }
+    if (ext == ".txt" || ext == ".md") { return "text/plain; charset=utf-8" }
+    if (ext == ".xml") { return "application/xml; charset=utf-8" }
+    if (ext == ".wasm") { return "application/wasm" }
+    if (ext == ".pdf") { return "application/pdf" }
+    if (ext == ".woff2") { return "font/woff2" }
+    if (ext == ".woff") { return "font/woff" }
+    if (ext == ".ttf") { return "font/ttf" }
+    if (ext == ".csv") { return "text/csv; charset=utf-8" }
+    return "application/octet-stream"
+}
+
+func web_is_windows_device(seg: string) : bool
+{
+    let low: string = path_ascii_lower(seg)
+    let dot: int = low.indexOf(".")
+    if (dot >= 0) { low = low.substring(0, dot) }
+    if (low == "con" || low == "prn" || low == "aux" || low == "nul") { return true }
+    if (low.length() == 4)
+    {
+        let prefix: string = low.substring(0, 3)
+        let last: int = low.charCode(3)
+        if ((prefix == "com" || prefix == "lpt") && last >= '1' && last <= '9') { return true }
+    }
+    return false
+}
+
+// Sanitizes a URL relative path (after the mount prefix) into a safe slash-separated relative
+// file path, or "" if it is unsafe or escapes the directory.
+// Empty input returns "/" to signal the directory index.
+func web_safe_subpath(raw_rel: string) : string
+{
+    let decoded: string = http_percent_decode(raw_rel, false)
+    let n: int = decoded.length()
+    if (n == 0) { return "/" }
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = decoded.charCode(i)
+        if (c < 32 || c == 127 || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+        {
+            return ""
+        }
+        i = i + 1
+    }
+
+    let out: string = ""
+    let pos: int = 0
+    while (pos < n && decoded.charCode(pos) == '/') { pos = pos + 1 }
+    if (pos == n) { return "/" }
+    while (pos < n)
+    {
+        let end: int = pos
+        while (end < n && decoded.charCode(end) != '/') { end = end + 1 }
+        let seg: string = decoded.substring(pos, end)
+        if (seg == "" || seg == "." || seg == "..") { return "" }
+        if (seg.charCode(seg.length() - 1) == '.' || seg.charCode(seg.length() - 1) == ' ') { return "" }
+        if (web_is_windows_device(seg)) { return "" }
+        if (out == "") { out = seg }
+        else { out = out + "/" + seg }
+        pos = end + 1
+        // Allow a single trailing slash for directory index
+        if (pos == n && decoded.charCode(n - 1) == '/') { out = out + "/"; break }
+    }
+    return out
+}
+
+class WebStaticMount
+{
+    prefix: string;         // URL prefix without trailing slash, e.g. "/static" or ""
+    root: string;           // directory on disk
+    index_file: string;     // served for directory URLs, e.g. "index.html", "" to disable
+    cache_control: string;  // Cache-Control header value, "" to omit
+}
+
+imp WebStaticMount
+{
+    func new(prefix: string, root: string) : WebStaticMount
+    {
+        let p: string = prefix
+        if (p != "" && p.charCode(0) != '/') { p = "/" + p }
+        while (p.length() > 1 && p.charCode(p.length() - 1) == '/')
+        {
+            p = p.substring(0, p.length() - 1)
+        }
+        if (p == "/") { p = "" }
+        return WebStaticMount {
+            prefix: p,
+            root: path_normalize(root),
+            index_file: "index.html",
+            cache_control: "public, max-age=3600"
+        }
+    }
+
+    // Resolves `url_path` to a disk path inside `root`, or "" if it does not match this mount or
+    // is unsafe.
+    func resolve(self: WebStaticMount, url_path: string) : string
+    {
+        let rel: string = ""
+        if (self.prefix == "")
+        {
+            rel = url_path
+        }
+        else
+        {
+            let plen: int = self.prefix.length()
+            if (url_path.length() < plen || url_path.substring(0, plen) != self.prefix)
+            {
+                return ""
+            }
+            if (url_path.length() > plen && url_path.charCode(plen) != '/')
+            {
+                return ""
+            }
+            rel = url_path.substring(plen, url_path.length())
+        }
+        let safe: string = web_safe_subpath(rel)
+        if (safe == "") { return "" }
+        if (safe == "/")
+        {
+            if (self.index_file == "") { return "" }
+            safe = self.index_file
+        }
+        else if (safe.charCode(safe.length() - 1) == '/')
+        {
+            if (self.index_file == "") { return "" }
+            safe = safe + self.index_file
+        }
+        let full: string = path_join(self.root, safe)
+        if (!path_is_within(full, self.root))
+        {
+            return ""
+        }
+        return full
+    }
+}
+
+// Streams `disk_path` into `res`. Returns true if the file existed and was served, false if it
+// could not be opened. Small files (<= 64 KB) are buffered directly into `res.body`; larger files
+// stream in 64 KB chunks without holding the file in memory.
+async func web_send_file(req: HttpRequest, res: HttpResponse, disk_path: string, cache_control: string) : Task<bool>
+{
+    let f: FileStream = await file_open(disk_path)
+    if (!f.ok)
+    {
+        return false
+    }
+    let size: int64 = f->size()
+    if (size < 0)
+    {
+        await f->close()
+        return false
+    }
+    res.status = 200
+    res.content_type = web_mime_type(disk_path)
+    if (cache_control != "")
+    {
+        res->header("Cache-Control", cache_control)
+    }
+    res.length = size
+
+    if (req.method == "HEAD" || size == 0)
+    {
+        await f->close()
+        return true
+    }
+
+    if (size <= 65536)
+    {
+        let need: int = size as int
+        res.body->reserve(res.body.size + need)
+        let got: int = 0
+        while (got < need)
+        {
+            let n: int = await f->read(res.body.data[res.body.size + got..res.body.size + need])
+            if (n <= 0) { break }
+            got = got + n
+        }
+        res.body.size = res.body.size + got
+        await f->close()
+        if (got < need)
+        {
+            res->fail(500)
+        }
+        return true
+    }
+
+    let buf: mut [uint8] = slice_alloc<uint8>(65536)
+    let left: int64 = size
+    while (left > 0)
+    {
+        let want: int = buf.len
+        if (left < want as int64) { want = left as int }
+        let n: int = await f->read(buf[0..want])
+        if (n <= 0)
+        {
+            res->fail(500)
+            break
+        }
+        left = left - n as int64
+        if (!(await res->send(buf[0..n])))
+        {
+            break
+        }
+    }
+    await f->close()
+    return true
+}

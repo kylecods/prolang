@@ -29,6 +29,7 @@
 import "runtime/string"
 import "collections/bytebuf"
 import "text/builder"
+import "text/digits"
 import "async"
 import "os/aio"
 import "net/addr"
@@ -282,7 +283,7 @@ imp HttpHeaders
 {
     func new(raw: [uint8]) : HttpHeaders
     {
-        return HttpHeaders { raw: raw, spans: slice_alloc<int>(64), count: 0 }
+        return HttpHeaders { raw: raw, spans: slice_alloc<int>(32), count: 0 }
     }
 
     func add(self: HttpHeaders, name_from: int, name_to: int, value_from: int, value_to: int)
@@ -433,6 +434,29 @@ imp HttpRequest
         self.body = all->as_slice()
         self.source = null
         return true
+    }
+
+    // Synchronous fast path for `read_all`: returns true when the full body is already buffered
+    // without awaiting I/O, false when `read_all` is needed.
+    func try_take_ready(self: HttpRequest) : bool
+    {
+        if (self.source == null)
+        {
+            if (self.read_to > 0)
+            {
+                self.body = self.body[self.read_to..self.body.len]
+                self.read_to = 0
+            }
+            return true
+        }
+        let ready: mut [uint8] = self.source->try_take_ready()
+        if (self.source.done && self.source.status == 0)
+        {
+            self.body = ready
+            self.source = null
+            return true
+        }
+        return false
     }
 
     // True when nothing of the body is still to be received: it is in `body`.
@@ -611,8 +635,19 @@ imp HttpResponse
         }
     }
 
+    func with_buffers(fields: ByteBuffer, body: ByteBuffer) : HttpResponse
+    {
+        fields->clear()
+        body->clear()
+        return HttpResponse {
+            status: 200, content_type: "", fields: fields,
+            body: body, length: 0 - 1, close: false, output: null
+        }
+    }
+
     func reset(self: HttpResponse)
     {
+        if (self.output != null && self.output.ended) { return }
         self.status = 200
         self.content_type = ""
         self.fields->clear()
@@ -627,6 +662,7 @@ imp HttpResponse
     // from a request cannot add fields or end the header.
     func header(self: HttpResponse, name: string, value: string) : bool
     {
+        if (self.output != null && self.output.ended) { return false }
         let n: int = name.length()
         let i: int = 0
         while (i < n)
@@ -654,29 +690,34 @@ imp HttpResponse
     // Appends to the body.
     func write(self: HttpResponse, text: string)
     {
+        if (self.output != null && self.output.ended) { return }
         http_append(self.body, text)
     }
 
     func write_bytes(self: HttpResponse, bytes: [uint8])
     {
+        if (self.output != null && self.output.ended) { return }
         http_append_bytes(self.body, bytes)
     }
 
     // Appends to the body and says what kind of text it is.
     func text(self: HttpResponse, text: string)
     {
+        if (self.output != null && self.output.ended) { return }
         self.content_type = "text/plain; charset=utf-8"
         http_append(self.body, text)
     }
 
     func html(self: HttpResponse, text: string)
     {
+        if (self.output != null && self.output.ended) { return }
         self.content_type = "text/html; charset=utf-8"
         http_append(self.body, text)
     }
 
     func json(self: HttpResponse, text: string)
     {
+        if (self.output != null && self.output.ended) { return }
         self.content_type = "application/json"
         http_append(self.body, text)
     }
@@ -686,6 +727,7 @@ imp HttpResponse
     // finished, for the client to see that what it got is not all.
     func fail(self: HttpResponse, status: int)
     {
+        if (self.output != null && self.output.ended) { return }
         if (self->has_begun())
         {
             self.output.failed = true
@@ -715,6 +757,10 @@ imp HttpResponse
         {
             http_append_bytes(self.body, data)
             return true
+        }
+        if (self.output.ended || self.output.failed)
+        {
+            return false
         }
         let ok: bool = true
         if (self.body.size > 0 && data.len > 4096)
@@ -808,12 +854,11 @@ imp HttpResponse
         return !out.failed && out.has_body
     }
 
-    // Writes the header into the frame, and settles how the client is to find the end of the body.
+    // Writes the header into `target`, and settles how the client is to find the end of the body.
     // `size` is that of the first piece, or of all of it when it `is_last`.
-    func begin(self: HttpResponse, size: int, is_last: bool)
+    func begin_into(self: HttpResponse, target: ByteBuffer, size: int, is_last: bool)
     {
         let out: HttpOutput = self.output
-        let frame: ByteBuffer = out.frame
         out.begun = true
         let length: int64 = self.length
         if (length < 0 && is_last)
@@ -830,38 +875,78 @@ imp HttpResponse
             out.keep = false
         }
 
-        http_append(frame, "HTTP/1.1 ")
-        http_append(frame, string(self.status))
-        http_append(frame, " ")
-        http_append(frame, http_reason(self.status))
-        http_append(frame, "\r\nDate: ")
-        http_append(frame, http_date())
-        http_append(frame, "\r\n")
-        if (out.chunked)
+        if (self.status == 200)
         {
-            http_append(frame, "Transfer-Encoding: chunked\r\n")
+            http_append(target, "HTTP/1.1 200 OK\r\nDate: ")
         }
-        else if (!has_none && !out.to_end)
+        else if (self.status == 201)
         {
-            http_append(frame, "Content-Length: ")
-            http_append(frame, string(length))
-            http_append(frame, "\r\n")
+            http_append(target, "HTTP/1.1 201 Created\r\nDate: ")
         }
-        if (self.content_type != "")
+        else if (self.status == 204)
         {
-            http_append_field(frame, "Content-Type", self.content_type)
+            http_append(target, "HTTP/1.1 204 No Content\r\nDate: ")
         }
-        http_append_bytes(frame, self.fields->as_slice())
-        if (out.keep)
+        else if (self.status == 400)
         {
-            // What HTTP/1.1 means without saying, but an HTTP/1.0 client needs to be told
-            http_append(frame, "Connection: keep-alive\r\n\r\n")
+            http_append(target, "HTTP/1.1 400 Bad Request\r\nDate: ")
+        }
+        else if (self.status == 404)
+        {
+            http_append(target, "HTTP/1.1 404 Not Found\r\nDate: ")
         }
         else
         {
-            http_append(frame, "Connection: close\r\n\r\n")
+            http_append(target, "HTTP/1.1 ")
+            http_append_u64(target, self.status as uint64)
+            http_append(target, " ")
+            http_append(target, http_reason(self.status))
+            http_append(target, "\r\nDate: ")
+        }
+        http_append(target, http_date())
+        http_append(target, "\r\n")
+        if (out.chunked)
+        {
+            http_append(target, "Transfer-Encoding: chunked\r\n")
+        }
+        else if (!has_none && !out.to_end)
+        {
+            http_append(target, "Content-Length: ")
+            http_append_u64(target, length as uint64)
+            http_append(target, "\r\n")
+        }
+        if (self.content_type != "")
+        {
+            http_append_field(target, "Content-Type", self.content_type)
+        }
+        if (self.fields.size > 0)
+        {
+            http_append_bytes(target, self.fields->as_slice())
+        }
+        if (out.keep)
+        {
+            // What HTTP/1.1 means without saying, but an HTTP/1.0 client needs to be told
+            http_append(target, "Connection: keep-alive\r\n\r\n")
+        }
+        else
+        {
+            http_append(target, "Connection: close\r\n\r\n")
         }
     }
+
+    func begin(self: HttpResponse, size: int, is_last: bool)
+    {
+        self->begin_into(self.output.frame, size, is_last)
+    }
+}
+
+func http_append_u64(out: ByteBuffer, value: uint64)
+{
+    let len: int = digits_count(value)
+    out->reserve(out.size + len)
+    let end_addr: uint64 = (&out.data[0]) as uint64 + (out.size + len) as uint64
+    digits_put(end_addr, value)
+    out.size = out.size + len
 }
 
 func http_append_hex(out: ByteBuffer, n: int)
