@@ -44,5 +44,7 @@ pwsh -NoProfile -File compiler/verify.ps1
 | 31 | [31-memory-gc-and-regions/memory_gc_regions.prl](31-memory-gc-and-regions/memory_gc_regions.prl) | Conservative mark-and-sweep `gc_collect()`, atomic vs. traced slices, and opt-in `region_begin()` / `region_end()` arenas |
 | 32 | [32-packages/app/main.prl](32-packages/app/main.prl) | Multi-package workspace (`prolang.json`), SemVer dependency `mathkit ^1.0.0`, native DLL binding, `prolangc deps` & `prolangc build` |
 | 33 | [33-native-gui/main.prl](33-native-gui/main.prl) | Zero-.NET Win32 + OpenGL 1.1 desktop GUI (`std/gui` `GuiForm`, docking layout, buttons, labels, `--self-test` headless verification) |
+| 34 | [34-tcp-sockets/tcp_sockets.prl](34-tcp-sockets/tcp_sockets.prl) | `tcp_listen`, `accept`, `tcp_connect`, one task per connection, partial reads, read timeouts, errors as results (`std/net`) |
+| 35 | [35-http-server/http_server.prl](35-http-server/http_server.prl) | HTTP/1.1 server (`std/http` `HttpServer`): routes, async handlers, query values, JSON and text replies (`--self-test` serves itself a few requests) |
 
 > **Legacy Stage-0 Examples:** Historical `.NET`, WinForms, `GLHelper`, and Stage-0 `--emit-psp` examples have been moved to [legacy-stage0/](legacy-stage0/README.md).

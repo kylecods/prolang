@@ -58,8 +58,8 @@ Offset   Field                   Used By
 72..120  Reserved GC/region slots
 128..255 RT_GC_FREELISTS         16 segregated free-list heads (16 × 8 bytes)
 256..    User globals            Scanned as conservative GC roots
-         (includes 24-byte async queue if program uses async)
-user_data_end..  Runtime globals (`std/runtime/gc.prl`) — NOT scanned as GC roots!
+         (then runtime globals marked @[gc_root]: the async run queue)
+user_data_end..  Other runtime globals (`std/runtime/*.prl`) — NOT scanned as GC roots!
 ```
 
 ### Startup Sequence (`_start`)

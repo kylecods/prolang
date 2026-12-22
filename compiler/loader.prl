@@ -18,9 +18,10 @@
  *   - For an executable, every `@[extern(lib = ...)]` must name a native library its package
  *     declares, and is bound to the file name that declaration gives.
  *
- * The native runtime is part of the standard library (`runtime/gc`, `runtime/string`). For an
- * x86-64 executable the loader adds those modules itself, and always parses `runtime/` modules
- * after everything else so their globals follow the program's (see `ScProgram.runtime_globals_from`).
+ * The native runtime is part of the standard library (`runtime/gc`, `runtime/string`, and
+ * `runtime/async` for a program that uses async). For an x86-64 executable the loader adds those
+ * modules itself, and always parses `runtime/` modules after everything else so their globals
+ * follow the program's (see `ScProgram.runtime_globals_from`).
  */
 
 import "fs"
@@ -311,9 +312,10 @@ imp ScLoader
 
     // Loads the program rooted at `entry_path`, a file of package `pkg`. With `with_runtime`,
     // the native runtime (`runtime/gc`, `runtime/string`) is loaded as well, as every x86-64
-    // executable needs it. Runtime modules, whether asked for here or imported by the program,
-    // are parsed last.
-    func load(self: ScLoader, entry_path: string, pkg: int, with_runtime: bool)
+    // executable needs it. With `with_async`, so is the scheduler (`runtime/async`) when the
+    // program uses async: it depends on nothing but the allocator, so x86-64 objects carry it too.
+    // Runtime modules, whether asked for here or imported by the program, are parsed last.
+    func load(self: ScLoader, entry_path: string, pkg: int, with_runtime: bool, with_async: bool)
     {
         let prog: ScProgram = self.prog
         self->visit(entry_path, pkg, false)
@@ -330,6 +332,18 @@ imp ScLoader
             self.deferred->push(gc_path)
             self.deferred_pkg->push(self.std_pkg)
             self.deferred->push(str_path)
+            self.deferred_pkg->push(self.std_pkg)
+        }
+
+        if (with_async && sc_program_uses_async(prog))
+        {
+            let async_path: string = path_join(self.std_dir, "runtime/async.prl")
+            if (!fileExists(async_path))
+            {
+                prog.errors->push("standard library not found: the runtime module 'runtime/async', which async functions need, is not in '" + self.std_dir + "' (pass --std <dir>)")
+                return
+            }
+            self.deferred->push(async_path)
             self.deferred_pkg->push(self.std_pkg)
         }
 
@@ -419,13 +433,14 @@ imp ScLoader
 }
 
 // Loads the program rooted at the file `entry_path`. With `with_runtime`, the native runtime
-// is loaded as well (see `ScLoader.load`). No manifest is consulted: every extensionless import
+// is loaded as well, and with `with_async` the scheduler of a program that uses async (see
+// `ScLoader.load`). No manifest is consulted: every extensionless import
 // is the standard library's.
-func sc_load_program(entry_path: string, explicit_std: string, with_runtime: bool) : ScProgram
+func sc_load_program(entry_path: string, explicit_std: string, with_runtime: bool, with_async: bool) : ScProgram
 {
     let std_dir: string = sc_loader_find_std_dir(entry_path, explicit_std)
     let ld: ScLoader = ScLoader->new(PkgGraph->new(""), std_dir)
-    ld->load(entry_path, 0 - 1, with_runtime)
+    ld->load(entry_path, 0 - 1, with_runtime, with_async)
     return ld.prog
 }
 
@@ -452,11 +467,11 @@ func sc_loader_attach_std(graph: PkgGraph, explicit_std: string) : string
 // everything it imports, across packages. `std_dir` is what `sc_loader_attach_std` returned.
 // With `bind_natives`, as for an executable, extern functions are checked against and bound by
 // their packages' native dependencies.
-func sc_load_package(graph: PkgGraph, std_dir: string, with_runtime: bool, bind_natives: bool) : ScProgram
+func sc_load_package(graph: PkgGraph, std_dir: string, with_runtime: bool, with_async: bool, bind_natives: bool) : ScProgram
 {
     let ld: ScLoader = ScLoader->new(graph, std_dir)
     let root: PkgManifest = graph.packages->get(0)
-    ld->load(root->entry_file(), 0, with_runtime)
+    ld->load(root->entry_file(), 0, with_runtime, with_async)
     if (bind_natives && ld.prog.errors->len() == 0)
     {
         ld->bind_natives()

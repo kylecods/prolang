@@ -92,7 +92,7 @@ When `--format` is omitted on an x86-64 build:
 2. Else if `-o` ends with `.obj` → `coff` (`AMD64 COFF`, Win64 ABI, `MODE_OBJ`).
 3. Otherwise → `pe` (`PE32+ .exe`, Win64 ABI, `MODE_PE_EXE`).
 
-Notice an important interaction: **only `MODE_PE_EXE` loads `std/runtime/gc.prl` and `std/runtime/string.prl`**. Passing `--format obj` or `--format elf` omits the native runtime and switches `ScIrTarget.managed_strings` and `ScIrTarget.is_exe` to `false`. That is why `--emit-ir` with `--format obj` shows only your functions, while `--emit-ir` with `--format pe` includes the lowered runtime helpers too.
+Notice an important interaction: **only `MODE_PE_EXE` loads `std/runtime/gc.prl` and `std/runtime/string.prl`**. Passing `--format obj` or `--format elf` omits the native runtime and switches `ScIrTarget.managed_strings` and `ScIrTarget.is_exe` to `false`. That is why `--emit-ir` with `--format obj` shows only your functions (and the task scheduler, `std/runtime/async.prl`, which every x86-64 program that uses `async` carries, objects included), while `--emit-ir` with `--format pe` includes the lowered runtime helpers too.
 
 ### 1.3.2 `prolangc format` Options
 
@@ -172,12 +172,12 @@ artifacts\prolangc\prolangc-native.exe deps compiler
 
 ### Deferred `runtime/` Loading & `runtime_globals_from`
 
-For x86-64 executables (`with_runtime = true`), the loader appends `std/runtime/gc.prl` and `std/runtime/string.prl`. Any module whose import path starts with `"runtime/"` is **deferred** until every user and library file has been parsed:
+For x86-64 executables (`with_runtime = true`), the loader appends `std/runtime/gc.prl` and `std/runtime/string.prl`, and for any x86-64 output that uses `async` also `std/runtime/async.prl`. Any module whose import path starts with `"runtime/"` is **deferred** until every user and library file has been parsed:
 
 1. All user/library files are parsed with `prog.cur_file` numbered `1..N` in `prog.source_files`.
 2. Right before parsing deferred `runtime/` modules, the loader records `prog.runtime_globals_from = prog.globals->len()`.
 3. Deferred `runtime/` modules are parsed with `prog.cur_file = 0` (so runtime helpers carry no user source lines in `--debug` builds).
-4. During lowering (`layout_globals`), only globals with index `< prog.runtime_globals_from` fall before `mod.user_data_end`, ensuring the conservative garbage collector **never scans its own bookkeeping globals as roots**.
+4. During lowering (`layout_globals`), only globals with index `< prog.runtime_globals_from`, and runtime globals marked `@[gc_root]`, fall before `mod.user_data_end`, ensuring the conservative garbage collector **never scans its own bookkeeping globals as roots**.
 
 ---
 

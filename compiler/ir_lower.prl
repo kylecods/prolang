@@ -139,11 +139,6 @@ class ScIrLower
     async_frame_size: int;
     async_resume_labels: List<int>;
     async_tmp_counter: int;
-    has_async_queue: bool;
-    need_async_runtime: bool;
-    async_q_ptr_off: int;
-    async_q_len_off: int;
-    async_q_cap_off: int;
 }
 
 func sc_ir_prim_type(prog: ScProgram, kind: int, name: string) : int
@@ -283,12 +278,7 @@ imp ScIrLower
             async_frame_vreg: 0 - 1,
             async_frame_size: 0,
             async_resume_labels: List<int>->new(),
-            async_tmp_counter: 0,
-            has_async_queue: false,
-            need_async_runtime: false,
-            async_q_ptr_off: 0,
-            async_q_len_off: 0,
-            async_q_cap_off: 0
+            async_tmp_counter: 0
         }
     }
 
@@ -1438,54 +1428,75 @@ imp ScIrLower
 
     // ── Whole program ─────────────────────────────────────────────────────────
 
-    // Lays out global data: the first `user_global_count` globals are GC roots; anything after
-    // them is runtime bookkeeping that must not be scanned.
+    // Bytes a global occupies in the data section: its size, rounded up to a multiple of 8.
+    func global_slot_size(self: ScIrLower, gd: ScGlobalDecl) : int
+    {
+        let gtid: int = self->resolve_type(gd.type_idx)
+        if (gtid < 0) { gtid = self->infer_expr_type(gd.init_expr) }
+        let gsz: int = self->type_byte_size(gtid)
+        if (gsz < 8) { gsz = 8 }
+        let rem8: int = gsz & 7
+        if (rem8 != 0) { gsz = gsz + (8 - rem8) }
+        return gsz
+    }
+
+    // True for a global marked `@[gc_root]`: a runtime global the collector must scan even though
+    // the rest of the runtime's bookkeeping is kept out of its sight.
+    func global_is_gc_root(self: ScIrLower, gd: ScGlobalDecl) : bool
+    {
+        let ai: int = 0
+        while (ai < gd.attrs->len())
+        {
+            if (gd.attrs->get(ai).name == "gc_root") { return true }
+            ai = ai + 1
+        }
+        return false
+    }
+
+    // Lays out global data: the first `user_global_count` globals are GC roots, and so are the
+    // runtime globals marked `@[gc_root]`, which follow them. Everything after `user_data_end` is
+    // runtime bookkeeping that must not be scanned.
     func layout_globals(self: ScIrLower, user_global_count: int)
     {
         self.user_global_count = user_global_count
+        let total: int = self.prog.globals->len()
         let next_data_off: int = self.tgt.data_base
-        let uses_async: bool = self->program_uses_async()
-        let placed_async_q: bool = false
+        let offs: List<int> = List<int>->new()
         let gi: int = 0
-        while (gi < self.prog.globals->len())
+        while (gi < total)
         {
-            if (gi == user_global_count)
-            {
-                if (uses_async && !self.tgt.is_mips)
-                {
-                    self.async_q_ptr_off = next_data_off
-                    self.async_q_len_off = next_data_off + 8
-                    self.async_q_cap_off = next_data_off + 16
-                    next_data_off = next_data_off + 24
-                    self.has_async_queue = true
-                    placed_async_q = true
-                }
-                self.mod.user_data_end = next_data_off
-            }
+            offs->push(0 - 1)
+            gi = gi + 1
+        }
+
+        gi = 0
+        while (gi < total)
+        {
             let gd: ScGlobalDecl = self.prog.globals->get(gi)
+            if (gi < user_global_count || self->global_is_gc_root(gd))
+            {
+                offs->set(gi, next_data_off)
+                next_data_off = next_data_off + self->global_slot_size(gd)
+            }
+            gi = gi + 1
+        }
+        self.mod.user_data_end = next_data_off
+
+        gi = 0
+        while (gi < total)
+        {
+            let gd: ScGlobalDecl = self.prog.globals->get(gi)
+            if (offs->get(gi) < 0)
+            {
+                offs->set(gi, next_data_off)
+                next_data_off = next_data_off + self->global_slot_size(gd)
+            }
             let gtid: int = self->resolve_type(gd.type_idx)
             if (gtid < 0) { gtid = self->infer_expr_type(gd.init_expr) }
-            let gsz: int = self->type_byte_size(gtid)
-            if (gsz < 8) { gsz = 8 }
-            let rem8: int = gsz & 7
-            if (rem8 != 0) { gsz = gsz + (8 - rem8) }
-            self.globals->push(ScIrGlobal { name: gd.name, data_off: next_data_off, type_idx: gtid })
-            next_data_off = next_data_off + gsz
+            self.globals->push(ScIrGlobal { name: gd.name, data_off: offs->get(gi), type_idx: gtid })
             gi = gi + 1
         }
         self->dbg_globals()
-        if (user_global_count >= self.prog.globals->len())
-        {
-            if (!placed_async_q && uses_async && !self.tgt.is_mips)
-            {
-                self.async_q_ptr_off = next_data_off
-                self.async_q_len_off = next_data_off + 8
-                self.async_q_cap_off = next_data_off + 16
-                next_data_off = next_data_off + 24
-                self.has_async_queue = true
-            }
-            self.mod.user_data_end = next_data_off
-        }
         self.mod.data_size = next_data_off
         self.mod.has_init_globals = (user_global_count > 0)
 
@@ -1557,7 +1568,7 @@ imp ScIrLower
 
         self->register_externs()
         sc_validate_and_collect_attrs(self.prog, self.mod.errors)
-        if (self.tgt.is_mips && self->program_uses_async())
+        if (self.tgt.is_mips && sc_program_uses_async(self.prog))
         {
             self->report("async functions and Task<T> are supported on the x86_64 target")
         }
@@ -1606,9 +1617,6 @@ imp ScIrLower
 
         // Synthesize reflection-free static lookup helpers for any dynamic attribute queries used
         self->emit_attr_query_helpers()
-
-        // Synthesize cooperative async executor helpers when async/await is used
-        self->emit_async_runtime_helpers()
     }
 
     // ── Functions ─────────────────────────────────────────────────────────────

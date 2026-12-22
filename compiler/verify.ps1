@@ -7,7 +7,7 @@
       1. Self-hosting fixpoint build (`compiler/build.ps1`: Stage-A === Stage-B SHA-256)
       2. Native IDE package build (`ide/prolang.json` -> `ide/ide.exe`)
       3. Native pure-ProLang test packages (`tests/edit`, `tests/lsp`, `tests/ide`,
-         `tests/debug`, `tests/gfx`, `tests/gui`)
+         `tests/debug`, `tests/gfx`, `tests/gui`, `tests/async`, `tests/net`, `tests/http`)
       4. All native examples in `examples/` (compile + execute, with interactive-only
          examples reported separately as build-only)
       5. Compiler CLI checks (`--debug --listing`, `disasm --validate`, `format`, MIPS VM)
@@ -131,7 +131,10 @@ try {
             "tests\ide",
             "tests\debug",
             "tests\gfx",
-            "tests\gui"
+            "tests\gui",
+            "tests\async",
+            "tests\net",
+            "tests\http"
         )
         foreach ($pkg in $testPkgs) {
             $pkgPath = Join-Path $repoRoot $pkg
@@ -211,7 +214,9 @@ try {
             @{ Path = "examples\28-self-hosted-mips-compiler\self_hosted_mips_demo.prl"; Args = @(); Interactive = $false },
             @{ Path = "examples\29-floats-and-callbacks\floats_and_callbacks.prl"; Args = @(); Interactive = $false },
             @{ Path = "examples\30-async-await\async_await.prl"; Args = @(); Interactive = $false },
-            @{ Path = "examples\31-memory-gc-and-regions\memory_gc_regions.prl"; Args = @(); Interactive = $false }
+            @{ Path = "examples\31-memory-gc-and-regions\memory_gc_regions.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\34-tcp-sockets\tcp_sockets.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\35-http-server\http_server.prl"; Args = @("--self-test"); Interactive = $false }
         )
 
         $idx = 0

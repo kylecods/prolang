@@ -1,0 +1,328 @@
+/*
+ * Tests for `std/net`: addresses, and TCP over the loopback interface.
+ *
+ * Client and server run in one process, as tasks of one scheduler. Every port is picked by the
+ * system and bound to 127.0.0.1 or ::1, so nothing here is visible to, or depends on, a network.
+ */
+
+import "io"
+import "testing"
+import "collections/list"
+import "collections/bytebuf"
+import "async"
+import "os/aio"
+import "net/winsock"
+import "net/addr"
+import "net/tcp"
+
+// ── Addresses ─────────────────────────────────────────────────────────────────
+
+func tn_addr(text: string) : string
+{
+    let a: NetAddr = net_addr_parse(text, 80)
+    if (a == null)
+    {
+        return "none"
+    }
+    return a->host()
+}
+
+func tn_same(text: string)
+{
+    t_eq_str("address " + text, tn_addr(text), text)
+}
+
+func tn_bad(text: string)
+{
+    t_eq_str("not an address: '" + text + "'", tn_addr(text), "none")
+}
+
+func test_addresses()
+{
+    tn_same("127.0.0.1")
+    tn_same("0.0.0.0")
+    tn_same("255.255.255.255")
+    tn_bad("")
+    tn_bad("1.2.3")
+    tn_bad("1.2.3.4.5")
+    tn_bad("1.2.3.256")
+    tn_bad("1.2.3.04")
+    tn_bad("1.2.3.4 ")
+    tn_bad("1..2.3")
+    tn_bad("localhost")
+
+    tn_same("::")
+    tn_same("::1")
+    tn_same("1::")
+    tn_same("2001:db8::1")
+    tn_same("fe80::1%12")
+    tn_same("1:2:3:4:5:6:7:8")
+    tn_same("1:0:2::3")
+    t_eq_str("v6 case and zeros", tn_addr("2001:0DB8:0:0:0:0:00a0:1"), "2001:db8::a0:1")
+    t_eq_str("v6 first of two equal runs", tn_addr("1:0:0:2:0:0:3:4"), "1::2:0:0:3:4")
+    t_eq_str("v6 a single zero group stays", tn_addr("1:0:2:3:4:5:6:7"), "1:0:2:3:4:5:6:7")
+    t_eq_str("v6 with a v4 tail", tn_addr("::ffff:10.0.0.1"), "::ffff:a00:1")
+    tn_bad(":")
+    tn_bad(":::")
+    tn_bad("1:2")
+    tn_bad("1:2:3:4:5:6:7:8:9")
+    tn_bad("1::2::3")
+    tn_bad("12345::")
+    tn_bad("1:2:3:4:5:6:7:")
+    tn_bad(":1:2:3:4:5:6:7")
+    tn_bad("1:2:3:4:5:6:7::8")
+    tn_bad("g::1")
+    tn_bad("::1%")
+    tn_bad("::1%x")
+    tn_bad("::10.0.0.300")
+
+    t_eq_str("text v4", net_addr_parse("10.0.0.1", 8080)->text(), "10.0.0.1:8080")
+    t_eq_str("text v6", net_addr_parse("::1", 443)->text(), "[::1]:443")
+    t_true("port out of range", net_addr_parse("::1", 65536) == null)
+
+    let a: NetAddr = net_addr_from_sockaddr(net_addr_parse("192.168.1.20", 50000)->to_sockaddr())
+    t_eq_str("sockaddr_in round trip", a->text(), "192.168.1.20:50000")
+    let b: NetAddr = net_addr_from_sockaddr(net_addr_parse("fe80::12:34%7", 258)->to_sockaddr())
+    t_eq_str("sockaddr_in6 round trip", b->text(), "[fe80::12:34%7]:258")
+
+    let local: List<NetAddr> = net_resolve("localhost", 99)
+    t_true("localhost resolves", local->len() > 0)
+    t_eq_int("a resolved address has the port", local->get(0).port, 99)
+    t_eq_int("an empty name does not resolve", net_resolve("", 1)->len(), 0)
+    t_eq_str("and says why", net_error_text(net_resolve_error), "host not found")
+}
+
+// ── Echo ──────────────────────────────────────────────────────────────────────
+
+async func tn_echo_one(conn: TcpStream)
+{
+    let buf: mut [uint8] = slice_alloc<uint8>(3000)
+    while (true)
+    {
+        let n: int = await conn->read(buf)
+        if (n <= 0)
+        {
+            break
+        }
+        if (!(await conn->write(buf[0..n])))
+        {
+            break
+        }
+    }
+    conn->close()
+}
+
+async func tn_echo_server(listener: TcpListener) : Task<int>
+{
+    let served: int = 0
+    while (true)
+    {
+        let conn: TcpStream = await listener->accept()
+        if (!conn.ok)
+        {
+            break
+        }
+        served = served + 1
+        spawn(tn_echo_one(conn))
+    }
+    return served
+}
+
+func tn_pattern(size: int, seed: int) : mut [uint8]
+{
+    let data: mut [uint8] = slice_alloc<uint8>(size)
+    let x: uint32 = seed as uint32
+    let i: int = 0
+    while (i < size)
+    {
+        x = x * 1664525 + 1013904223
+        data[i] = (x >> 16) as uint8
+        i = i + 1
+    }
+    return data
+}
+
+async func tn_send_all(conn: TcpStream, data: [uint8]) : Task<bool>
+{
+    let ok: bool = await conn->write(data)
+    conn->finish_writing()
+    return ok
+}
+
+// Sends `size` bytes while reading them back, and returns how many came back right.
+async func tn_echo_client(port: int, size: int, seed: int) : Task<int>
+{
+    let conn: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
+    if (!conn.ok)
+    {
+        return 0 - conn.code
+    }
+    let data: mut [uint8] = tn_pattern(size, seed)
+    let sender: Task<bool> = spawn(tn_send_all(conn, data))
+    let buf: mut [uint8] = slice_alloc<uint8>(5000)
+    let good: int = 0
+    while (true)
+    {
+        let n: int = await conn->read(buf)
+        if (n <= 0)
+        {
+            break
+        }
+        let i: int = 0
+        while (i < n && good < size)
+        {
+            if (buf[i] == data[good])
+            {
+                good = good + 1
+            }
+            i = i + 1
+        }
+    }
+    if (!(await sender))
+    {
+        good = 0 - 1
+    }
+    conn->close()
+    return good
+}
+
+async func tn_run_echo()
+{
+    let listener: TcpListener = tcp_listen("127.0.0.1", 0)
+    t_true("listen on a free port", listener.ok && listener.addr.port > 0)
+    let server: Task<int> = spawn(tn_echo_server(listener))
+    let port: int = listener.addr.port
+
+    t_eq_int("echo one byte", await tn_echo_client(port, 1, 1), 1)
+    t_eq_int("echo 3 MB", await tn_echo_client(port, 3000000, 2), 3000000)
+
+    // Many at once, collecting while their operations are in flight
+    let clients: List<Task<int>> = List<Task<int>>->new()
+    let i: int = 0
+    while (i < 200)
+    {
+        clients->push(spawn(tn_echo_client(port, 2000 + i * 37, i)))
+        i = i + 1
+    }
+    let right: int = 0
+    i = 0
+    while (i < 200)
+    {
+        if (i % 20 == 0)
+        {
+            gc_collect()
+        }
+        if ((await clients->get(i)) == 2000 + i * 37)
+        {
+            right = right + 1
+        }
+        i = i + 1
+    }
+    t_eq_int("200 clients at once", right, 200)
+
+    listener->close()
+    t_eq_int("closing ends accept", await server, 202)
+    t_false("accept on a closed listener", (await listener->accept()).ok)
+}
+
+// ── Failures ──────────────────────────────────────────────────────────────────
+
+async func tn_close_after(conn: TcpStream, ms: int)
+{
+    await sleep_async(ms)
+    conn->close()
+}
+
+async func tn_accept_one(listener: TcpListener) : Task<TcpStream>
+{
+    return await listener->accept()
+}
+
+async func tn_run_failures()
+{
+    let listener: TcpListener = tcp_listen("127.0.0.1", 0)
+    let port: int = listener.addr.port
+    let second: TcpListener = tcp_listen("127.0.0.1", port)
+    t_false("a port in use", second.ok)
+    t_true("a port in use says so (" + string(second.code) + ")", second.code == ws2_EADDRINUSE || second.code == ws2_EACCES)
+    t_false("an address of another computer", tcp_listen("192.0.2.1", 0).ok)
+    t_false("a name that is no name", tcp_listen("no such host", 0).ok)
+
+    // Read timeout, and the stream still works afterwards
+    let accepting: Task<TcpStream> = spawn(tn_accept_one(listener))
+    let client: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
+    let server: TcpStream = await accepting
+    let buf: mut [uint8] = slice_alloc<uint8>(16)
+    let me: NetAddr = client->peer()
+    t_eq_int("peer of the client", me.port, port)
+    t_eq_str("peer of the server", server->peer()->host(), "127.0.0.1")
+    client.read_timeout_ms = 40
+    let t0: uint64 = aio_now_us()
+    t_eq_int("read times out", await client->read(buf), 0 - 1)
+    let ms: int = ((aio_now_us() - t0) / 1000) as int
+    t_eq_int("timeout code", client.code, ws2_ETIMEDOUT)
+    t_true("timeout length (" + string(ms) + " ms)", ms >= 40 && ms < 400)
+    await server->write(tn_pattern(5, 3))
+    t_eq_int("reads after a timeout", await client->read(buf), 5)
+
+    // Write timeout: the other side reads nothing
+    client.write_timeout_ms = 50
+    t_false("write times out", await client->write(slice_alloc<uint8>(20000000)))
+    t_eq_int("write timeout code", client.code, ws2_ETIMEDOUT)
+
+    // Closing under a pending read
+    spawn(tn_close_after(client, 20))
+    client.read_timeout_ms = 0
+    t_eq_int("closing ends a read", await client->read(buf), 0 - 1)
+    t_eq_int("closed code", client.code, ws2_ECONNABORTED)
+    t_eq_int("read on a closed stream", await client->read(buf), 0 - 1)
+    t_false("write on a closed stream", await client->write(buf))
+    t_true("peer of a closed stream", client->peer() == null)
+    client->close()
+    server->close()
+    listener->close()
+
+    // Nobody listens there any more
+    let refused: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
+    t_false("connection refused", refused.ok)
+    t_eq_int("refused code", refused.code, ws2_ECONNREFUSED)
+    t_eq_int("no operation is left behind", aio_pending_count, 0)
+    t_eq_int("no timer is left behind", aio_timer_count, 0)
+}
+
+async func tn_run_v6()
+{
+    let listener: TcpListener = tcp_listen("::1", 0)
+    if (!listener.ok)
+    {
+        print("  note: IPv6 is not available here (" + net_error_text(listener.code) + ")")
+        return
+    }
+    let accepting: Task<TcpStream> = spawn(tn_accept_one(listener))
+    let client: TcpStream = await tcp_connect("::1", listener.addr.port, 5000)
+    let server: TcpStream = await accepting
+    t_true("connect over IPv6", client.ok && server.ok)
+    t_eq_str("IPv6 peer", server->peer()->host(), "::1")
+    await client->write(tn_pattern(3, 1))
+    client->finish_writing()
+    let buf: mut [uint8] = slice_alloc<uint8>(16)
+    t_eq_int("IPv6 data", await server->read(buf), 3)
+    t_eq_int("end of data", await server->read(buf), 0)
+    await server->close_gently(100)
+    client->close()
+    listener->close()
+}
+
+func main()
+{
+    t_reset()
+    t_begin_module()
+    test_addresses()
+    t_end_module("net/addr")
+    t_begin_module()
+    block_on(tn_run_echo())
+    block_on(tn_run_failures())
+    block_on(tn_run_v6())
+    t_end_module("net/tcp")
+    t_report()
+}

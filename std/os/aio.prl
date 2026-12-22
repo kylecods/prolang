@@ -1,0 +1,446 @@
+/*
+ * Windows event driver for async tasks (`os/aio`)
+ *
+ * Native x86-64 only. The one place an async program waits: timers and an I/O completion port,
+ * installed as the idle function of the scheduler (`runtime/async`) by the first use of either.
+ * `std/async` builds `sleep_async` on the timers and `net/tcp` its sockets on the completion port;
+ * most programs want those, not this.
+ *
+ * An overlapped operation is an `AioOp`. Its first four fields are the operating system's
+ * OVERLAPPED structure, so the address of the object is what the system call takes and what the
+ * completion port hands back. From `begin` until it completes the system may write to the
+ * operation and its buffer at any time, so both stay on the pending list, which keeps the
+ * collector away from them even when the task that started it is gone:
+ *
+ *   op->begin(handle)
+ *   op.buf = buffer
+ *   ... the overlapped call, given `op->address()` ...
+ *   op->end()                    // only if the call failed, or finished with nothing queued
+ *   await op->wait(timeout_ms)   // otherwise; then `op.bytes` and `op.status`
+ */
+
+import "runtime/async"
+
+@[extern(lib = "kernel32.dll", symbol = "QueryPerformanceCounter")]
+extern func aio_os_query_counter(count: *mut uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "QueryPerformanceFrequency")]
+extern func aio_os_query_frequency(frequency: *mut uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CreateIoCompletionPort")]
+extern func aio_os_create_port(file: uint64, port: uint64, key: uint64, threads: uint32) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "GetQueuedCompletionStatusEx")]
+extern func aio_os_dequeue(port: uint64, entries: *mut uint64, count: uint32, removed: *mut uint32, milliseconds: uint32, alertable: int) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CancelIoEx")]
+extern func aio_os_cancel(file: uint64, overlapped: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "SetFileCompletionNotificationModes")]
+extern func aio_os_set_completion_modes(file: uint64, flags: uint8) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetLastError")]
+extern func aio_os_last_error() : uint32
+
+global aio_INVALID_HANDLE: uint64 = (0 - 1) as uint64
+global aio_INFINITE: uint32 = 0xFFFFFFFF
+global aio_WAIT_TIMEOUT: uint32 = 258
+
+// FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE
+global aio_SKIP_ON_SUCCESS: uint8 = 3
+
+// Completions taken from the port per call; an OVERLAPPED_ENTRY is 4 words.
+global aio_BATCH: int = 128
+
+// ── Clock ─────────────────────────────────────────────────────────────────────
+
+global aio_frequency: uint64 = 0
+
+// Microseconds on a clock that never goes back, from an arbitrary start.
+func aio_now_us() : uint64
+{
+    if (aio_frequency == 0)
+    {
+        aio_os_query_frequency(&mut aio_frequency)
+    }
+    let ticks: uint64 = 0
+    aio_os_query_counter(&mut ticks)
+    // Whole seconds apart: ticks * 1000000 overflows after some days of uptime
+    let seconds: uint64 = ticks / aio_frequency
+    let rest: uint64 = ticks % aio_frequency
+    return seconds * 1000000 + rest * 1000000 / aio_frequency
+}
+
+// ── Timers ────────────────────────────────────────────────────────────────────
+
+// Wakes a task at a point in time. Can be started again once it has fired or been stopped.
+class AioTimer
+{
+    deadline: uint64;       // on the `aio_now_us` clock
+    slot: int;              // index in `aio_timers`, -1 while not running
+    fired: bool;
+    waiter: uint64;         // the task to wake (`__prl_async_current`)
+}
+
+// Running timers as a binary heap, the earliest at 0; each knows its slot, so that stopping one,
+// which is how nearly all of them end, does not have to search for it.
+global aio_timers: mut [AioTimer] = slice_alloc<AioTimer>(16)
+global aio_timer_count: int = 0
+
+func aio_timer_place(timer: AioTimer, slot: int)
+{
+    aio_timers[slot] = timer
+    timer.slot = slot
+}
+
+func aio_timer_sift_up(timer: AioTimer, from: int)
+{
+    let slot: int = from
+    while (slot > 0)
+    {
+        let parent: int = (slot - 1) / 2
+        if (aio_timers[parent].deadline <= timer.deadline)
+        {
+            break
+        }
+        aio_timer_place(aio_timers[parent], slot)
+        slot = parent
+    }
+    aio_timer_place(timer, slot)
+}
+
+func aio_timer_sift_down(timer: AioTimer, from: int)
+{
+    let slot: int = from
+    while (true)
+    {
+        let child: int = slot * 2 + 1
+        if (child >= aio_timer_count)
+        {
+            break
+        }
+        if (child + 1 < aio_timer_count && aio_timers[child + 1].deadline < aio_timers[child].deadline)
+        {
+            child = child + 1
+        }
+        if (timer.deadline <= aio_timers[child].deadline)
+        {
+            break
+        }
+        aio_timer_place(aio_timers[child], slot)
+        slot = child
+    }
+    aio_timer_place(timer, slot)
+}
+
+imp AioTimer
+{
+    func new() : AioTimer
+    {
+        return AioTimer { deadline: 0, slot: 0 - 1, fired: false, waiter: 0 }
+    }
+
+    // Starts the timer, to fire once `ms` milliseconds have passed.
+    func start(self: AioTimer, ms: int)
+    {
+        self->stop()
+        self.fired = false
+        let delay: uint64 = 0
+        if (ms > 0)
+        {
+            delay = ms as uint64
+        }
+        self.deadline = aio_now_us() + delay * 1000
+        if (aio_timer_count == aio_timers.len)
+        {
+            let grown: mut [AioTimer] = slice_alloc<AioTimer>(aio_timers.len * 2)
+            let i: int = 0
+            while (i < aio_timer_count)
+            {
+                grown[i] = aio_timers[i]
+                i = i + 1
+            }
+            aio_timers = grown
+        }
+        aio_timer_count = aio_timer_count + 1
+        aio_timer_sift_up(self, aio_timer_count - 1)
+        __prl_async_set_idle(aio_idle)
+    }
+
+    // Stops the timer if it is running. `fired` keeps its value.
+    func stop(self: AioTimer)
+    {
+        let slot: int = self.slot
+        if (slot < 0)
+        {
+            return
+        }
+        self.slot = 0 - 1
+        aio_timer_count = aio_timer_count - 1
+        let last: AioTimer = aio_timers[aio_timer_count]
+        aio_timers[aio_timer_count] = null
+        if (slot == aio_timer_count)
+        {
+            return
+        }
+        if (slot > 0 && last.deadline < aio_timers[(slot - 1) / 2].deadline)
+        {
+            aio_timer_sift_up(last, slot)
+        }
+        else
+        {
+            aio_timer_sift_down(last, slot)
+        }
+    }
+
+    // Suspends the current task until the timer has fired.
+    async func wait(self: AioTimer)
+    {
+        while (!self.fired)
+        {
+            self.waiter = __prl_async_current()
+            await __prl_async_suspend()
+        }
+    }
+}
+
+// Fires every timer whose time has come and returns how many did.
+func aio_fire_timers(now: uint64) : int
+{
+    let fired: int = 0
+    while (aio_timer_count > 0 && aio_timers[0].deadline <= now)
+    {
+        let timer: AioTimer = aio_timers[0]
+        timer->stop()
+        timer.fired = true
+        __prl_async_wake(timer.waiter)
+        timer.waiter = 0
+        fired = fired + 1
+    }
+    return fired
+}
+
+// ── Overlapped operations ─────────────────────────────────────────────────────
+
+class AioOp
+{
+    internal: uint64;       // OVERLAPPED, 32 bytes: these four must come first
+    internal_high: uint64;
+    offset: uint64;
+    event: uint64;
+
+    handle: uint64;
+    busy: bool;             // the system still owns the operation and `buf`
+    cancelled: bool;        // `wait` gave up on it: its timeout ran out
+    bytes: int;             // how many it moved, once finished
+    status: uint32;         // its NTSTATUS, 0 for success
+    buf: [uint8];           // the memory it works on, kept alive until it finishes
+    waiter: uint64;         // the task to wake
+    timer: AioTimer;
+    prev: AioOp;
+    next: AioOp;
+}
+
+global aio_no_buffer: [uint8] = slice_alloc<uint8>(0)
+global aio_port: uint64 = 0
+global aio_pending: AioOp = null
+global aio_pending_count: int = 0
+global aio_entries: mut [uint64] = slice_alloc<uint64>(aio_BATCH * 4)
+
+// Has the completion port report operations on `handle`. False when the system refuses.
+func aio_attach(handle: uint64) : bool
+{
+    if (aio_port == 0)
+    {
+        aio_port = aio_os_create_port(aio_INVALID_HANDLE, 0, 0, 1)
+        if (aio_port == 0)
+        {
+            return false
+        }
+    }
+    return aio_os_create_port(handle, aio_port, 0, 0) != 0
+}
+
+imp AioOp
+{
+    func new() : AioOp
+    {
+        return AioOp {
+            internal: 0, internal_high: 0, offset: 0, event: 0,
+            handle: 0, busy: false, cancelled: false, bytes: 0, status: 0,
+            buf: aio_no_buffer, waiter: 0, timer: AioTimer->new(), prev: null, next: null
+        }
+    }
+
+    // What the system calls take as their LPOVERLAPPED.
+    func address(self: AioOp) : uint64
+    {
+        return self as uint64
+    }
+
+    // Readies the operation for a system call on `handle`. It must not be in use already.
+    func begin(self: AioOp, handle: uint64)
+    {
+        assert(!self.busy, "AioOp: an operation is already in progress")
+        self.internal = 0
+        self.internal_high = 0
+        self.offset = 0
+        self.event = 0
+        self.handle = handle
+        self.busy = true
+        self.cancelled = false
+        self.bytes = 0
+        self.status = 0
+        self.waiter = 0
+
+        self.prev = null
+        self.next = aio_pending
+        if (aio_pending != null)
+        {
+            aio_pending.prev = self
+        }
+        aio_pending = self
+        aio_pending_count = aio_pending_count + 1
+        __prl_async_set_idle(aio_idle)
+    }
+
+    // The system is done with the operation. The driver calls this for one it takes from the
+    // port; the caller of `begin` does when none will arrive there.
+    func end(self: AioOp)
+    {
+        if (!self.busy)
+        {
+            return
+        }
+        self.busy = false
+        self.buf = aio_no_buffer
+        if (self.prev == null)
+        {
+            aio_pending = self.next
+        }
+        else
+        {
+            self.prev.next = self.next
+        }
+        if (self.next != null)
+        {
+            self.next.prev = self.prev
+        }
+        self.prev = null
+        self.next = null
+        aio_pending_count = aio_pending_count - 1
+    }
+
+    // Asks the system to abandon the operation. It still completes, normally with an error, and
+    // is busy until then.
+    func cancel(self: AioOp)
+    {
+        if (self.busy)
+        {
+            aio_os_cancel(self.handle, self->address())
+        }
+    }
+
+    // Suspends the current task until the operation has finished. After `timeout_ms` milliseconds
+    // (0 for no limit) it is cancelled, which `cancelled` then says.
+    async func wait(self: AioOp, timeout_ms: int)
+    {
+        if (!self.busy)
+        {
+            return
+        }
+        if (timeout_ms > 0)
+        {
+            self.timer->start(timeout_ms)
+        }
+        while (self.busy)
+        {
+            self.waiter = __prl_async_current()
+            self.timer.waiter = self.waiter
+            await __prl_async_suspend()
+            if (self.busy && timeout_ms > 0 && self.timer.fired && !self.cancelled)
+            {
+                self.cancelled = true
+                self->cancel()
+            }
+        }
+        self.timer->stop()
+        self.timer.waiter = 0
+        self.waiter = 0
+    }
+}
+
+// Takes the completions that are there from the port, waiting up to `wait_ms` for the first.
+func aio_dequeue(wait_ms: uint32)
+{
+    let removed: uint32 = 0
+    let ok: int = aio_os_dequeue(aio_port, &mut aio_entries[0], aio_BATCH as uint32, &mut removed, wait_ms, 0)
+    if (ok == 0)
+    {
+        let err: uint32 = aio_os_last_error()
+        assert(err == aio_WAIT_TIMEOUT, "GetQueuedCompletionStatusEx failed (" + string(err) + ")")
+        return
+    }
+    let n: int = removed as int
+    let i: int = 0
+    while (i < n)
+    {
+        // OVERLAPPED_ENTRY: completion key, OVERLAPPED address, status, byte count
+        let addr: uint64 = aio_entries[i * 4 + 1]
+        if (addr != 0)
+        {
+            let op: AioOp = addr as AioOp
+            op.status = op.internal as uint32
+            op.bytes = (aio_entries[i * 4 + 3] as uint32) as int
+            let waiter: uint64 = op.waiter
+            op->end()
+            __prl_async_wake(waiter)
+        }
+        i = i + 1
+    }
+}
+
+// The scheduler's idle function (see `__prl_async_set_idle`).
+func aio_idle(block: int) : int
+{
+    if (aio_timer_count == 0 && aio_pending_count == 0)
+    {
+        return 0
+    }
+    let wait_ms: uint32 = 0
+    if (block != 0)
+    {
+        wait_ms = aio_INFINITE
+    }
+    if (aio_timer_count > 0)
+    {
+        let now: uint64 = aio_now_us()
+        if (aio_fire_timers(now) > 0)
+        {
+            wait_ms = 0
+        }
+        else if (block != 0)
+        {
+            // Rounded up, or the last fraction of a millisecond would be spent spinning
+            let left: uint64 = (aio_timers[0].deadline - now + 999) / 1000
+            if (left > 0x7FFFFFFF)
+            {
+                left = 0x7FFFFFFF
+            }
+            wait_ms = left as uint32
+        }
+    }
+    if (aio_pending_count > 0)
+    {
+        aio_dequeue(wait_ms)
+    }
+    else if (wait_ms > 0)
+    {
+        thread_sleep(wait_ms as int)
+    }
+    if (wait_ms > 0 && aio_timer_count > 0)
+    {
+        aio_fire_timers(aio_now_us())
+    }
+    return 1
+}

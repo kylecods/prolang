@@ -1,0 +1,180 @@
+/*
+ * Example 34: TCP Sockets (`std/net`)
+ *
+ * Demonstrates:
+ *   - `tcp_listen` / `TcpListener.accept` and `tcp_connect`
+ *   - One task per connection: `spawn` a function that reads as if it were the only one
+ *   - Partial reads: TCP delivers bytes, so a line can arrive in pieces and pieces can be joined
+ *   - Timeouts and errors as results (`ok`, `code`, `net_error_text`), never as a crash
+ *
+ * The program is a server that answers every line with its length and the line in upper case, and
+ * a few clients that talk to it at the same time.
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/34-tcp-sockets/tcp_sockets.prl --target x86_64 -o tcp_sockets.exe
+ *   .\tcp_sockets.exe
+ */
+
+import "io"
+import "async"
+import "collections/list"
+import "collections/bytebuf"
+import "text/builder"
+import "net/tcp"
+
+func to_bytes(text: string) : [uint8]
+{
+    let out: mut [uint8] = slice_alloc<uint8>(text.length())
+    let i: int = 0
+    while (i < out.len)
+    {
+        out[i] = text.charCode(i) as uint8
+        i = i + 1
+    }
+    return out
+}
+
+// ── Server ────────────────────────────────────────────────────────────────────
+
+func answer(line: string) : string
+{
+    let sb: StringBuilder = StringBuilder->new()
+    sb->append(string(line.length()) + " ")
+    let i: int = 0
+    while (i < line.length())
+    {
+        let c: int = line.charCode(i)
+        if (c >= 'a' && c <= 'z')
+        {
+            c = c - 32
+        }
+        sb->append_char(c as char)
+        i = i + 1
+    }
+    sb->append("\n")
+    return sb->to_string()
+}
+
+// Serves one client until it stops sending.
+async func serve(conn: TcpStream)
+{
+    conn.read_timeout_ms = 5000
+    let buf: mut [uint8] = slice_alloc<uint8>(16)       // small, so that lines do come in pieces
+    let line: StringBuilder = StringBuilder->new()
+    while (true)
+    {
+        let n: int = await conn->read(buf)
+        if (n <= 0)
+        {
+            break
+        }
+        let i: int = 0
+        while (i < n)
+        {
+            if (buf[i] == '\n')
+            {
+                await conn->write(to_bytes(answer(line->to_string())))
+                line->truncate(0)
+            }
+            else
+            {
+                line->append_char(buf[i] as char)
+            }
+            i = i + 1
+        }
+    }
+    conn->close()
+}
+
+async func accept_all(listener: TcpListener)
+{
+    while (true)
+    {
+        let conn: TcpStream = await listener->accept()
+        if (!conn.ok)
+        {
+            break       // the listener was closed
+        }
+        spawn(serve(conn))
+    }
+}
+
+// ── Clients ───────────────────────────────────────────────────────────────────
+
+// Sends `text`, says that this was all, and returns everything the server answers.
+async func ask(port: int, text: string) : Task<string>
+{
+    let conn: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
+    if (!conn.ok)
+    {
+        return "cannot connect: " + net_error_text(conn.code)
+    }
+    await conn->write(to_bytes(text))
+    conn->finish_writing()
+
+    let reply: StringBuilder = StringBuilder->new()
+    let buf: mut [uint8] = slice_alloc<uint8>(256)
+    while (true)
+    {
+        let n: int = await conn->read(buf)
+        if (n <= 0)
+        {
+            break
+        }
+        let i: int = 0
+        while (i < n)
+        {
+            reply->append_char(buf[i] as char)
+            i = i + 1
+        }
+    }
+    conn->close()
+    return reply->to_string()
+}
+
+async func main()
+{
+    let listener: TcpListener = tcp_listen("127.0.0.1", 0)      // port 0: any free one
+    if (!listener.ok)
+    {
+        print("cannot listen: " + net_error_text(listener.code))
+        assert(false, "no listener")
+        return
+    }
+    let port: int = listener.addr.port
+    let server: Task<void> = spawn(accept_all(listener))
+
+    print("=== One client, two lines ===")
+    let two: string = await ask(port, "hello\nsockets in prolang\n")
+    print(two)
+    assert(two == "5 HELLO\n18 SOCKETS IN PROLANG\n", "both lines are answered")
+
+    print("=== Fifty clients at once ===")
+    let asked: List<Task<string>> = List<Task<string>>->new()
+    for (let i = 1 to 50)
+    {
+        asked->push(spawn(ask(port, "client " + string(i) + "\n")))
+    }
+    let right: int = 0
+    for (let i = 1 to 50)
+    {
+        if ((await asked->get(i - 1)) == answer("client " + string(i)))
+        {
+            right = right + 1
+        }
+    }
+    print(string(right) + " of 50 answered correctly")
+    assert(right == 50, "every client gets its own answer")
+
+    print("=== A read that times out ===")
+    let silent: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
+    silent.read_timeout_ms = 50
+    let got: int = await silent->read(slice_alloc<uint8>(1))
+    print("read: " + string(got) + ", " + net_error_text(silent.code))
+    assert(got == 0 - 1 && silent.code == ws2_ETIMEDOUT, "the server has nothing to say")
+    silent->close()
+
+    listener->close()
+    await server
+    print("done")
+}

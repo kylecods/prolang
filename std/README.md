@@ -30,6 +30,15 @@ so an application's own modules and the library's never collide.
 | `pkg/graph` | resolves a package and everything it depends on: `pkg_graph_resolve`, `PkgGraph` — missing packages, name and version mismatches, cycles, conflicting native libraries |
 | `runtime/gc` | **native x86-64 only.** The allocator, conservative garbage collector and scoped regions every `prolangc` executable is built with (`__prl_alloc`, `__prl_region_begin`, …); loaded automatically, importable to call directly |
 | `runtime/string` | **native x86-64 only.** The string runtime behind `==`, `+`, `substring`, `indexOf`, `prolang_hash` and `string(x)` (`__prl_str_eq`, `__prl_str_concat`, `__prl_str_hash`, …); loaded automatically, importable to call directly |
+| `runtime/async` | **native x86-64 only.** The wake-driven task scheduler behind `async` / `await` (`__prl_async_wake`, `__prl_async_suspend`, `__prl_async_set_idle`, …); loaded automatically into programs that use async, importable to make something new awaitable |
+| `async` | **native x86-64 only.** Waiting in tasks: `sleep_async`, `AsyncEvent` (`set`, `reset`, `wait`), `async_join_sum`, `async_all_int` |
+| `os/aio` | **native x86-64 only.** Timers (`AioTimer`), overlapped operations on an I/O completion port (`AioOp`) and a monotonic clock (`aio_now_us`): what `async` and `net/tcp` wait with |
+| `net/winsock` | **native x86-64 only.** Winsock 2 externs, constants and error codes (`ws2_*`) |
+| `net/addr` | **native x86-64 only.** IPv4 and IPv6 addresses (`NetAddr`, `net_addr_parse`), blocking name lookup (`net_resolve`), error texts (`net_error_text`) |
+| `net/tcp` | **native x86-64 only.** Awaitable TCP: `tcp_listen`, `TcpListener.accept`, `tcp_connect`, `TcpStream` (`read`, `write`, `write_both`, `finish_writing`, `close`, `close_gently`), timeouts, errors as results; see `docs/architecture/networking.md` |
+| `http/message` | **native x86-64 only.** `HttpRequest`, `HttpResponse`, `HttpHeaders`, percent-decoding, status texts |
+| `http/parse` | **native x86-64 only.** Strict RFC 9112 request parsing without I/O: `http_find_head_end`, `http_parse_head`, `HttpChunks` |
+| `http/server` | **native x86-64 only.** HTTP/1.1 server with async handlers: `HttpServer` (`route`, `listen`, `run`, `stop`), keep-alive, pipelining, chunked bodies, `100-continue`, size and time limits |
 | `os/win32` | **native x86-64 only.** `kernel32`/`user32`/`gdi32` externs and constants, C-string helpers, and little-endian structure buffer readers/writers (`win32_*`) |
 | `os/clipboard` | **native x86-64 only.** Windows `CF_UNICODETEXT` clipboard read/write helpers (`clipboard_get_text`, `clipboard_set_text`) |
 | `os/fs` | **native x86-64 only.** Wide-string Win32 directory listing, path existence, directory creation, current working directory, executable path helpers, and calls that report failure instead of ending the process: `os_fs_write_file`, `os_fs_create_new_file` and `os_fs_create_new_dir` (Win32 error code, `os_fs_error_text`) (`os_fs_*`, `OsDirEntry`) |
