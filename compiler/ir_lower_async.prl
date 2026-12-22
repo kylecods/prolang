@@ -2,15 +2,19 @@
  * Self-hosted ProLang Compiler — Async/Await State-Machine Lowering (`compiler/ir_lower_async.prl`).
  *
  * Lowers `async func` declarations, `await` expressions, `Task<T>` handles, `async main()`,
- * and the cooperative executor builtins (`block_on`, `spawn`, `yield_now`, `task_ready`,
- * `task_is_ready`) directly into target-independent `ScIrModule` IR.
+ * and the task builtins (`block_on`, `spawn`, `yield_now`, `task_ready`, `task_is_ready`) into
+ * target-independent `ScIrModule` IR. The scheduler that runs the state machines is ordinary
+ * ProLang in the standard library, `std/runtime/async.prl`, which the loader adds to every x86-64
+ * program that uses async; the code generated here calls it by name (`__prl_async_await`,
+ * `__prl_async_spawn`, `__prl_async_block_on`, `__prl_async_yield_poll`).
  *
  * Uniform `Task<T>` prefix layout (shared by every async state-machine frame on the GC heap):
  *   offset  0 : __poll    (ptr_size bytes) — pointer to `<fn>$poll(frame) : int` (0=Pending, 1=Ready)
  *   offset  8 : __state   (4 bytes, int)   — 0 = initial, 1..K = resume point, -1 = completed
- *   offset 12 : __spawned (4 bytes, int)   — 0 = inline-polled by `await`, 1 = owned by executor queue
- *   offset 16 : __result  (sizeof(T))      — completed result value (omitted/0 bytes for Task<void>)
- *   offset 16 + aligned(sizeof(T)) ..      — captured parameters, locals, loop bounds, awaited child slots
+ *   offset 12 : __sched   (4 bytes, int)   — 0 = polled by its awaiter, else the scheduler's state
+ *   offset 16 : __link    (ptr_size bytes) — the task awaiting this one, or its list of awaiters
+ *   offset 24 : __result  (sizeof(T))      — completed result value (omitted/0 bytes for Task<void>)
+ *   offset 24 + aligned(sizeof(T)) ..      — captured parameters, locals, loop bounds, awaited child slots
  *
  * Every parameter and local variable of an `async func` lives in the heap frame so nothing
  * depends on stack storage across suspension points, and the conservative GC traces every
@@ -24,39 +28,7 @@ import "ir.prl"
 
 imp ScIrLower
 {
-    // ── Detection & Task<T> type helpers ──────────────────────────────────────
-
-    func program_uses_async(self: ScIrLower) : bool
-    {
-        let fi: int = 0
-        while (fi < self.prog.funcs->len())
-        {
-            if (self.prog.funcs->get(fi).is_async)
-            {
-                return true
-            }
-            fi = fi + 1
-        }
-        let ei: int = 0
-        while (ei < self.prog.exprs->len())
-        {
-            let e: ScExprNode = self.prog.exprs->get(ei)
-            if (e.kind == ScExprKind.EX_AWAIT)
-            {
-                return true
-            }
-            if (e.kind == ScExprKind.EX_CALL)
-            {
-                let bi: int = sc_lookup_builtin(e.text)
-                if (bi >= ScBuiltinKind.BI_BLOCK_ON && bi <= ScBuiltinKind.BI_TASK_IS_READY)
-                {
-                    return true
-                }
-            }
-            ei = ei + 1
-        }
-        return false
-    }
+    // ── Task<T> type helpers ──────────────────────────────────────────────────
 
     func is_task_type(self: ScIrLower, tid: int) : bool
     {
@@ -88,8 +60,7 @@ imp ScIrLower
 
     func async_result_off(self: ScIrLower) : int
     {
-        if (self.tgt.ptr_size == 4) { return 12 }
-        return 16
+        return self.tgt.ptr_size * 2 + 8
     }
 
     func async_state_off(self: ScIrLower) : int
@@ -97,9 +68,23 @@ imp ScIrLower
         return self.tgt.ptr_size
     }
 
-    func async_spawned_off(self: ScIrLower) : int
+    func async_sched_off(self: ScIrLower) : int
     {
         return self.tgt.ptr_size + 4
+    }
+
+    func async_link_off(self: ScIrLower) : int
+    {
+        return self.tgt.ptr_size + 8
+    }
+
+    // A new task's header: its poll function, state `state`, not scheduled, awaited by nobody.
+    func async_init_header(self: ScIrLower, task_v: int, poll_v: int, state: int)
+    {
+        self->store_sized(self->addr_vreg(task_v, 0), poll_v, self.tgt.ptr_size)
+        self->store_sized(self->addr_vreg(task_v, self->async_state_off()), self->e_const(state), 4)
+        self->store_sized(self->addr_vreg(task_v, self->async_sched_off()), self->e_const(0), 4)
+        self->store_sized(self->addr_vreg(task_v, self->async_link_off()), self->e_const(0), self.tgt.ptr_size)
     }
 
     // Allocates an 8-byte aligned field inside the current async function's heap frame.
@@ -112,13 +97,6 @@ imp ScIrLower
         let off: int = self.async_frame_size
         self.async_frame_size = off + sz
         return off
-    }
-
-    func async_data_addr(self: ScIrLower, data_off: int) : ScIrAddr
-    {
-        let t: int = self->nv()
-        self.fn->emit(ScIrOp.IR_LEA_DATA, t, 0 - 1, 0 - 1, data_off, 0, 0)
-        return self->addr_vreg(t, 0)
     }
 
     // ── AST Await-Hoisting Pass ───────────────────────────────────────────────
@@ -837,9 +815,7 @@ imp ScIrLower
 
         let fptr: int = self->rt_call1("__prl_alloc", self->e_const(final_frame_sz))
         let poll_addr: int = self->e_lea_func(poll_name)
-        self->store_sized(self->addr_vreg(fptr, 0), poll_addr, self.tgt.ptr_size)
-        self->store_sized(self->addr_vreg(fptr, self->async_state_off()), self->e_const(0), 4)
-        self->store_sized(self->addr_vreg(fptr, self->async_spawned_off()), self->e_const(0), 4)
+        self->async_init_header(fptr, poll_addr, 0)
 
         pi = 0
         while (pi < fn.params->len())
@@ -869,7 +845,6 @@ imp ScIrLower
         // 4. If this was `async func main`, emit synchronous `main` wrapper driving `__prl_async_block_on`
         if (is_async_main)
         {
-            self.need_async_runtime = true
             self.func_seen->set("main", 1)
             self->begin_function("main", true)
             let mvals: List<int> = List<int>->new()
@@ -920,21 +895,11 @@ imp ScIrLower
         let c_ptr: int = self->load_sized(self->addr_vreg(self.async_frame_vreg, child_off), self.tgt.ptr_size, 0)
         let c_st: int = self->load_sized(self->addr_vreg(c_ptr, self->async_state_off()), 4, 1)
         let lbl_ready: int = self.fn->new_label()
-        let lbl_pend: int = self.fn->new_label()
         self->e_bri(ScIrCc.CC_LT, c_st, 0, lbl_ready)
 
-        let c_sp: int = self->load_sized(self->addr_vreg(c_ptr, self->async_spawned_off()), 4, 1)
-        self->e_bri(ScIrCc.CC_NE, c_sp, 0, lbl_pend)
-
-        let c_fn: int = self->load_sized(self->addr_vreg(c_ptr, 0), self.tgt.ptr_size, 0)
-        let pvals: List<int> = List<int>->new()
-        pvals->push(c_ptr)
-        let pkinds: List<int> = List<int>->new()
-        pkinds->push(0)
-        let poll_res: int = self->emit_call_ind_inst(c_fn, pvals, pkinds, 0, false)
+        // Not finished: let the scheduler poll it for this task, or register this task as waiting
+        let poll_res: int = self->rt_call1("__prl_async_await", c_ptr)
         self->e_bri(ScIrCc.CC_NE, poll_res, 0, lbl_ready)
-
-        self->e_label(lbl_pend)
         self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(0), 0 - 1, 0, 0, 0)
 
         self->e_label(lbl_ready)
@@ -970,8 +935,6 @@ imp ScIrLower
 
     func lower_async_builtin(self: ScIrLower, bi: int, name: string, args: List<int>, type_arg: int) : int
     {
-        self.need_async_runtime = true
-
         if (bi == ScBuiltinKind.BI_BLOCK_ON)
         {
             if (args->len() != 1)
@@ -1017,9 +980,7 @@ imp ScIrLower
                 return self->e_const(0)
             }
             let tptr: int = self->rt_call1("__prl_alloc", self->e_const(self->async_result_off() + 8))
-            self->store_sized(self->addr_vreg(tptr, 0), self->e_lea_func("__prl_async_yield_poll"), self.tgt.ptr_size)
-            self->store_sized(self->addr_vreg(tptr, self->async_state_off()), self->e_const(0), 4)
-            self->store_sized(self->addr_vreg(tptr, self->async_spawned_off()), self->e_const(0), 4)
+            self->async_init_header(tptr, self->e_lea_func("__prl_async_yield_poll"), 0)
             return tptr
         }
 
@@ -1036,9 +997,7 @@ imp ScIrLower
             let rem: int = total & 7
             if (rem != 0) { total = total + (8 - rem) }
             let tptr: int = self->rt_call1("__prl_alloc", self->e_const(total))
-            self->store_sized(self->addr_vreg(tptr, 0), self->e_const(0), self.tgt.ptr_size)
-            self->store_sized(self->addr_vreg(tptr, self->async_state_off()), self->e_const(0 - 1), 4)
-            self->store_sized(self->addr_vreg(tptr, self->async_spawned_off()), self->e_const(0), 4)
+            self->async_init_header(tptr, self->e_const(0), 0 - 1)
             let dest: ScIrAddr = self->addr_vreg(tptr, self->async_result_off())
             if (self->is_aggregate_type(val_ty))
             {
@@ -1071,176 +1030,5 @@ imp ScIrLower
         }
 
         return self->e_const(0)
-    }
-
-    // ── Synthesized Cooperative Executor Helpers (IR) ─────────────────────────
-
-    func emit_async_runtime_helpers(self: ScIrLower)
-    {
-        if (!self.need_async_runtime && !self.has_async_queue)
-        {
-            return
-        }
-        let ws: int = self.tgt.ptr_size
-
-        // 1. __prl_async_yield_poll(frame) : int — PENDING on 1st poll, READY on 2nd poll
-        self->begin_function("__prl_async_yield_poll", false)
-        self.func_seen->set("__prl_async_yield_poll", 1)
-        let yf: int = self->new_raw_var()
-        self.fn.param_kinds->push(0)
-        self.fn.param_slots = 1
-        self.fn->emit(ScIrOp.IR_PARAM, yf, 0 - 1, 0 - 1, 0, 0, 0)
-        let yst: int = self->load_sized(self->addr_vreg(yf, self->async_state_off()), 4, 1)
-        let lbl_y_done: int = self.fn->new_label()
-        self->e_bri(ScIrCc.CC_NE, yst, 0, lbl_y_done)
-        self->store_sized(self->addr_vreg(yf, self->async_state_off()), self->e_const(1), 4)
-        self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(0), 0 - 1, 0, 0, 0)
-        self->e_label(lbl_y_done)
-        self->store_sized(self->addr_vreg(yf, self->async_state_off()), self->e_const(0 - 1), 4)
-        self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(1), 0 - 1, 0, 0, 0)
-        self->end_function()
-
-        // 2. __prl_async_spawn(task) : task — marks __spawned=1 and appends to GC-traced FIFO queue
-        self->begin_function("__prl_async_spawn", false)
-        self.func_seen->set("__prl_async_spawn", 1)
-        let stask: int = self->new_raw_var()
-        self.fn.param_kinds->push(0)
-        self.fn.param_slots = 1
-        self.fn->emit(ScIrOp.IR_PARAM, stask, 0 - 1, 0 - 1, 0, 0, 0)
-        let lbl_sp_ret: int = self.fn->new_label()
-        self->e_bri(ScIrCc.CC_EQ, stask, 0, lbl_sp_ret)
-        let s_state: int = self->load_sized(self->addr_vreg(stask, self->async_state_off()), 4, 1)
-        self->e_bri(ScIrCc.CC_LT, s_state, 0, lbl_sp_ret)
-        let s_flag: int = self->load_sized(self->addr_vreg(stask, self->async_spawned_off()), 4, 1)
-        self->e_bri(ScIrCc.CC_NE, s_flag, 0, lbl_sp_ret)
-        self->store_sized(self->addr_vreg(stask, self->async_spawned_off()), self->e_const(1), 4)
-
-        let qlen: int = self->load_sized(self->async_data_addr(self.async_q_len_off), ws, 0)
-        let qcap: int = self->load_sized(self->async_data_addr(self.async_q_cap_off), ws, 0)
-        let lbl_has_cap: int = self.fn->new_label()
-        self->e_br(ScIrCc.CC_LT, qlen, qcap, lbl_has_cap)
-
-        // Grow queue: new_cap = (qcap == 0 ? 16 : qcap * 2)
-        let new_cap: int = self->new_raw_var()
-        let lbl_double: int = self.fn->new_label()
-        let lbl_alloc_q: int = self.fn->new_label()
-        self->e_bri(ScIrCc.CC_NE, qcap, 0, lbl_double)
-        self.fn->emit(ScIrOp.IR_CONST, new_cap, 0 - 1, 0 - 1, 16, 0, 0)
-        self->e_jmp(lbl_alloc_q)
-        self->e_label(lbl_double)
-        self.fn->emit(ScIrOp.IR_ADD, new_cap, qcap, qcap, 0, 0, 0)
-        self->e_label(lbl_alloc_q)
-        let new_bytes: int = self->scale(new_cap, ws)
-        let new_buf: int = self->rt_call1("__prl_alloc", new_bytes)
-        let old_buf: int = self->load_sized(self->async_data_addr(self.async_q_ptr_off), ws, 0)
-        let ci: int = self->new_raw_var()
-        self.fn->emit(ScIrOp.IR_CONST, ci, 0 - 1, 0 - 1, 0, 0, 0)
-        let lbl_cp_head: int = self.fn->new_label()
-        let lbl_cp_done: int = self.fn->new_label()
-        self->e_label(lbl_cp_head)
-        self->e_br(ScIrCc.CC_GE, ci, qlen, lbl_cp_done)
-        let coff: int = self->scale(ci, ws)
-        let cval: int = self->load_sized(self->addr_vreg(self->e_bin(ScIrOp.IR_ADD, old_buf, coff), 0), ws, 0)
-        self->store_sized(self->addr_vreg(self->e_bin(ScIrOp.IR_ADD, new_buf, coff), 0), cval, ws)
-        self.fn->emit(ScIrOp.IR_ADD, ci, ci, 0 - 1, 1, 0, 0)
-        self->e_jmp(lbl_cp_head)
-        self->e_label(lbl_cp_done)
-        self->store_sized(self->async_data_addr(self.async_q_ptr_off), new_buf, ws)
-        self->store_sized(self->async_data_addr(self.async_q_cap_off), new_cap, ws)
-
-        self->e_label(lbl_has_cap)
-        let cur_buf: int = self->load_sized(self->async_data_addr(self.async_q_ptr_off), ws, 0)
-        let cur_len: int = self->load_sized(self->async_data_addr(self.async_q_len_off), ws, 0)
-        let slot_addr: int = self->e_bin(ScIrOp.IR_ADD, cur_buf, self->scale(cur_len, ws))
-        self->store_sized(self->addr_vreg(slot_addr, 0), stask, ws)
-        self->store_sized(self->async_data_addr(self.async_q_len_off), self->e_bini(ScIrOp.IR_ADD, cur_len, 1), ws)
-
-        self->e_label(lbl_sp_ret)
-        self.fn->emit(ScIrOp.IR_RET, 0 - 1, stask, 0 - 1, 0, 0, 0)
-        self->end_function()
-
-        // 3. __prl_async_block_on(root_task) — cooperative round-robin FIFO executor
-        self->begin_function("__prl_async_block_on", false)
-        self.func_seen->set("__prl_async_block_on", 1)
-        let root: int = self->new_raw_var()
-        self.fn.param_kinds->push(0)
-        self.fn.param_slots = 1
-        self.fn->emit(ScIrOp.IR_PARAM, root, 0 - 1, 0 - 1, 0, 0, 0)
-        let lbl_done: int = self.fn->new_label()
-        self->e_bri(ScIrCc.CC_EQ, root, 0, lbl_done)
-
-        let lbl_tick: int = self.fn->new_label()
-        self->e_label(lbl_tick)
-
-        // Step A: check / poll root task if not already completed
-        let rst: int = self->load_sized(self->addr_vreg(root, self->async_state_off()), 4, 1)
-        self->e_bri(ScIrCc.CC_LT, rst, 0, lbl_done)
-        let rsp: int = self->load_sized(self->addr_vreg(root, self->async_spawned_off()), 4, 1)
-        let lbl_step_q: int = self.fn->new_label()
-        self->e_bri(ScIrCc.CC_NE, rsp, 0, lbl_step_q)
-        let rfn: int = self->load_sized(self->addr_vreg(root, 0), ws, 0)
-        let rvals: List<int> = List<int>->new()
-        rvals->push(root)
-        let rkinds: List<int> = List<int>->new()
-        rkinds->push(0)
-        let rres: int = self->emit_call_ind_inst(rfn, rvals, rkinds, 0, false)
-        self->e_bri(ScIrCc.CC_NE, rres, 0, lbl_done)
-
-        // Step B: poll each active spawned task in FIFO order once per tick
-        self->e_label(lbl_step_q)
-        let qi: int = self->new_raw_var()
-        self.fn->emit(ScIrOp.IR_CONST, qi, 0 - 1, 0 - 1, 0, 0, 0)
-        let lbl_q_loop: int = self.fn->new_label()
-        let lbl_q_end: int = self.fn->new_label()
-        self->e_label(lbl_q_loop)
-        let qn: int = self->load_sized(self->async_data_addr(self.async_q_len_off), ws, 0)
-        self->e_br(ScIrCc.CC_GE, qi, qn, lbl_q_end)
-
-        let qbuf: int = self->load_sized(self->async_data_addr(self.async_q_ptr_off), ws, 0)
-        let qt: int = self->load_sized(self->addr_vreg(self->e_bin(ScIrOp.IR_ADD, qbuf, self->scale(qi, ws)), 0), ws, 0)
-        let lbl_q_remove: int = self.fn->new_label()
-        let lbl_q_next: int = self.fn->new_label()
-        self->e_bri(ScIrCc.CC_EQ, qt, 0, lbl_q_remove)
-        let qst: int = self->load_sized(self->addr_vreg(qt, self->async_state_off()), 4, 1)
-        self->e_bri(ScIrCc.CC_LT, qst, 0, lbl_q_remove)
-
-        let qfn: int = self->load_sized(self->addr_vreg(qt, 0), ws, 0)
-        let qvals: List<int> = List<int>->new()
-        qvals->push(qt)
-        let qkinds: List<int> = List<int>->new()
-        qkinds->push(0)
-        let qres: int = self->emit_call_ind_inst(qfn, qvals, qkinds, 0, false)
-        self->e_bri(ScIrCc.CC_EQ, qres, 0, lbl_q_next)
-
-        // Remove completed task at index `qi` preserving FIFO order, zeroing vacated tail for GC
-        self->e_label(lbl_q_remove)
-        let rbuf: int = self->load_sized(self->async_data_addr(self.async_q_ptr_off), ws, 0)
-        let rlen: int = self->load_sized(self->async_data_addr(self.async_q_len_off), ws, 0)
-        let new_rlen: int = self->e_bini(ScIrOp.IR_SUB, rlen, 1)
-        let si: int = self->new_raw_var()
-        self->e_mov(si, qi)
-        let lbl_sh_head: int = self.fn->new_label()
-        let lbl_sh_done: int = self.fn->new_label()
-        self->e_label(lbl_sh_head)
-        self->e_br(ScIrCc.CC_GE, si, new_rlen, lbl_sh_done)
-        let nxt_i: int = self->e_bini(ScIrOp.IR_ADD, si, 1)
-        let sh_v: int = self->load_sized(self->addr_vreg(self->e_bin(ScIrOp.IR_ADD, rbuf, self->scale(nxt_i, ws)), 0), ws, 0)
-        self->store_sized(self->addr_vreg(self->e_bin(ScIrOp.IR_ADD, rbuf, self->scale(si, ws)), 0), sh_v, ws)
-        self.fn->emit(ScIrOp.IR_ADD, si, si, 0 - 1, 1, 0, 0)
-        self->e_jmp(lbl_sh_head)
-        self->e_label(lbl_sh_done)
-        self->store_sized(self->addr_vreg(self->e_bin(ScIrOp.IR_ADD, rbuf, self->scale(new_rlen, ws)), 0), self->e_const(0), ws)
-        self->store_sized(self->async_data_addr(self.async_q_len_off), new_rlen, ws)
-        self->e_jmp(lbl_q_loop)
-
-        self->e_label(lbl_q_next)
-        self.fn->emit(ScIrOp.IR_ADD, qi, qi, 0 - 1, 1, 0, 0)
-        self->e_jmp(lbl_q_loop)
-
-        self->e_label(lbl_q_end)
-        self->e_jmp(lbl_tick)
-
-        self->e_label(lbl_done)
-        self->end_function()
     }
 }

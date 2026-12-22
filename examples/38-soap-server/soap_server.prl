@@ -1,0 +1,338 @@
+/*
+ * Example 38: SOAP Server (`std/soap`)
+ *
+ * Demonstrates:
+ *   - `SoapService`: operations, served over HTTP to SOAP 1.1 and SOAP 1.2 clients alike
+ *   - `SoapRequest`: reading an operation's element, header blocks
+ *   - `SoapResponse`: replies, header blocks, faults with a code and a detail, no reply at all
+ *   - `WsdlDescription`: a WSDL document made from a description, for client generators
+ *
+ * A small shop, whose elements are all in the namespace "http://example.org/shop":
+ *
+ *   GetPrice     sku                          its price in cents
+ *   PlaceOrder   item (sku, count) ...        a number for the order and its total; needs the
+ *                                             header block Customer
+ *   Restock      sku, count                   nothing: the client does not wait for a reply
+ *
+ * Its description is at http://127.0.0.1:8080/shop?wsdl
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/38-soap-server/soap_server.prl --target x86_64 -o soap_server.exe
+ *   .\soap_server.exe 8080          then, in Windows PowerShell 5.1:
+ *                                   $shop = New-WebServiceProxy http://127.0.0.1:8080/shop?wsdl
+ *                                   $shop.GetPrice('PEN')
+ *   .\soap_server.exe --self-test   serves itself a few requests and exits
+ */
+
+import "io"
+import "async"
+import "collections/bytebuf"
+import "collections/hashmap"
+import "xml/reader"
+import "xml/writer"
+import "http/server"
+import "soap/service"
+
+global SHOP: string = "http://example.org/shop"
+
+global shop: SoapService = SoapService->new()
+global prices: HashMap<string, int> = HashMap<string, int>->new()
+global stock: HashMap<string, int> = HashMap<string, int>->new()
+global orders: int = 0
+
+// The number `text` stands for, -1 when it is none or too long to be one of ours.
+func parse_count(text: string) : int
+{
+    let digits: string = soap_trimmed(text)
+    let n: int = 0
+    let i: int = 0
+    while (i < digits.length())
+    {
+        let c: int = digits.charCode(i)
+        if (c < '0' || c > '9' || i >= 6)
+        {
+            return 0 - 1
+        }
+        n = n * 10 + c - 48
+        i = i + 1
+    }
+    if (i == 0)
+    {
+        return 0 - 1
+    }
+    return n
+}
+
+// ── Operations ────────────────────────────────────────────────────────────────
+
+// What an item consists of, wherever it occurs.
+class Item
+{
+    sku: string;
+    count: int;
+}
+
+// Reads the element `x` is at, and leaves `x` at its end.
+func read_item(x: XmlReader) : Item
+{
+    let item: Item = Item { sku: "", count: 1 }
+    let depth: int = x.depth
+    while (x->next_child(depth))
+    {
+        if (x->is(SHOP, "sku")) { item.sku = x->read_text() }
+        else if (x->is(SHOP, "count")) { item.count = parse_count(x->read_text()) }
+    }
+    return item
+}
+
+// A fault that a program can tell from others, by its code, and act on, by its detail.
+func unknown_sku(res: SoapResponse, sku: string)
+{
+    res->fault_as(SoapCode.SENDER, SHOP, "UnknownSku", "there is no '" + sku + "' in this shop")
+    res->detail()->element(SHOP, "UnknownSku", sku)
+}
+
+async func get_price(req: SoapRequest, res: SoapResponse)
+{
+    let item: Item = read_item(req.body)
+    if (req.body.error != "")
+    {
+        // Something was not as expected, and the service replies with a fault that says what
+        return
+    }
+    if (!prices->contains(item.sku))
+    {
+        unknown_sku(res, item.sku)
+        return
+    }
+    let w: XmlWriter = res->body()
+    w->start(SHOP, "GetPriceResponse")
+    w->element(SHOP, "price", string(prices->get_or(item.sku, 0)))
+    w->end()
+}
+
+async func place_order(req: SoapRequest, res: SoapResponse)
+{
+    let customer: XmlReader = req->header(SHOP, "Customer")
+    if (customer == null)
+    {
+        res->fault(SoapCode.SENDER, "who is ordering? The header block Customer is missing")
+        return
+    }
+    let name: string = customer->read_text()
+    if (customer.error != "")
+    {
+        res->fault(SoapCode.SENDER, "the header block Customer is just a name")
+        return
+    }
+
+    let x: XmlReader = req.body
+    let total: int = 0
+    let operation: int = x.depth
+    while (x->next_child(operation))
+    {
+        let item: Item = read_item(x)
+        if (x.error != "")
+        {
+            return
+        }
+        if (!prices->contains(item.sku))
+        {
+            unknown_sku(res, item.sku)
+            return
+        }
+        if (item.count < 0)
+        {
+            res->fault(SoapCode.SENDER, "how many of '" + item.sku + "'?")
+            return
+        }
+        total = total + item.count * prices->get_or(item.sku, 0)
+    }
+
+    orders = orders + 1
+    res->header()->element(SHOP, "ServedBy", "the shop, for " + name)
+    let w: XmlWriter = res->body()
+    w->start(SHOP, "PlaceOrderResponse")
+    w->element(SHOP, "order", string(orders))
+    w->element(SHOP, "total", string(total))
+    w->end()
+}
+
+async func restock(req: SoapRequest, res: SoapResponse)
+{
+    let item: Item = read_item(req.body)
+    if (prices->contains(item.sku) && item.count > 0)
+    {
+        stock->set(item.sku, stock->get_or(item.sku, 0) + item.count)
+        print("restocked " + item.sku + ", now " + string(stock->get_or(item.sku, 0)))
+    }
+}
+
+async func answer(req: HttpRequest, res: HttpResponse)
+{
+    await shop->answer(req, res)
+}
+
+// What client generators need to know. `SoapService.describe` compares it with the service, so that it
+// does not promise operations that are not there.
+func describe_shop() : WsdlDescription
+{
+    let d: WsdlDescription = WsdlDescription->new("Shop", SHOP)
+    d.documentation = "A shop that sells pens and ink"
+    let item: WsdlType = d->type("Item")
+    item->one("sku", "string")
+    item->maybe("count", "int")
+    d->text_element("Customer", "string")
+    d->text_element("ServedBy", "string")
+    d->text_element("UnknownSku", "string")
+
+    let price: WsdlOperation = d->operation("GetPrice")
+    price.documentation = "The price of one item in cents"
+    price.request->one("sku", "string")
+    price.response->one("price", "int")
+    price->fault("UnknownSku")
+
+    let place: WsdlOperation = d->operation("PlaceOrder")
+    place.documentation = "Orders the items, one of each unless there is a count. Customer is required"
+    place.request->many("item", "Item")
+    place.response->one("order", "int")
+    place.response->one("total", "int")
+    place->header("Customer")
+    place->reply_header("ServedBy")
+    place->fault("UnknownSku")
+
+    let restock: WsdlOperation = d->one_way("Restock")
+    restock.request->one("sku", "string")
+    restock.request->one("count", "int")
+    return d
+}
+
+func make_server() : HttpServer
+{
+    prices->set("PEN", 250)
+    prices->set("INK", 1200)
+
+    shop->on(SHOP, "GetPrice", get_price)
+    shop->on(SHOP, "PlaceOrder", place_order)
+    shop->on(SHOP, "Restock", restock)
+    // Clients may mark this block as one that must not be ignored, and it is not
+    shop->understand(SHOP, "Customer")
+    assert(shop->describe(describe_shop()), shop.error)
+
+    let server: HttpServer = HttpServer->new()
+    server->route("", "/shop", answer)
+    return server
+}
+
+// ── Self-test ─────────────────────────────────────────────────────────────────
+
+// Sends a request that asks for the connection to be closed, and returns the status and the document
+// of the reply.
+async func exchange(port: int, request: ByteBuffer) : Task<string>
+{
+    let conn: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
+    assert(conn.ok, "cannot connect to the server")
+    await conn->write(request->as_slice())
+    let all: ByteBuffer = ByteBuffer->new()
+    let buf: mut [uint8] = slice_alloc<uint8>(4096)
+    let n: int = await conn->read(buf)
+    while (n > 0)
+    {
+        http_append_bytes(all, buf[0..n])
+        n = await conn->read(buf)
+    }
+    conn->close()
+    let reply: string = http_text(all->as_slice(), 0, all->len())
+    let head_end: int = reply.indexOf("\r\n\r\n")
+    assert(head_end > 12, "not a reply: " + reply)
+    let from: int = reply.indexOf("?>")
+    if (from < 0)
+    {
+        from = head_end + 2
+    }
+    return reply.substring(9, 12) + " " + reply.substring(from + 2, reply.length())
+}
+
+// Sends an envelope with `inside` in it, "s" being the prefix for SOAP and none that for the shop.
+async func request(port: int, version: int, inside: string) : Task<string>
+{
+    let document: string = "<s:Envelope xmlns:s=\"" + soap_uri(version) + "\" xmlns=\"" + SHOP + "\">" + inside + "</s:Envelope>"
+    let content_type: string = "application/soap+xml; charset=utf-8"
+    if (version == SoapVersion.SOAP_11)
+    {
+        content_type = "text/xml; charset=utf-8"
+    }
+    let out: ByteBuffer = ByteBuffer->new()
+    http_append(out, "POST /shop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: " + content_type)
+    http_append(out, "\r\nContent-Length: " + string(document.length()) + "\r\n\r\n" + document)
+    return await exchange(port, out)
+}
+
+// Sends the same to the service as SOAP 1.1 and as SOAP 1.2. Both replies have to contain `want`.
+async func check(port: int, inside: string, status_11: string, status_12: string, want: string)
+{
+    print(inside)
+    let got: string = await request(port, SoapVersion.SOAP_11, inside)
+    print("  1.1 => " + got)
+    assert(got.substring(0, 3) == status_11 && got.indexOf(want) >= 0, "expected " + status_11 + " with " + want)
+    got = await request(port, SoapVersion.SOAP_12, inside)
+    print("  1.2 => " + got)
+    assert(got.substring(0, 3) == status_12 && got.indexOf(want) >= 0, "expected " + status_12 + " with " + want)
+}
+
+async func self_test()
+{
+    let server: HttpServer = make_server()
+    assert(server->listen("127.0.0.1", 0), "cannot listen: " + server.error)
+    let running: Task<void> = spawn(server->run())
+    let port: int = server->port()
+
+    await check(port, "<s:Body><GetPrice><sku>PEN</sku></GetPrice></s:Body>", "200", "200", "<price>250</price>")
+    await check(port, "<s:Body><GetPrice><sku>CAT</sku></GetPrice></s:Body>", "500", "400", ":UnknownSku<")
+    await check(port, "<s:Header><Customer s:mustUnderstand='1'>Ada</Customer></s:Header><s:Body><PlaceOrder>"
+        + "<item><sku>PEN</sku><count>2</count></item><item><sku>INK</sku></item></PlaceOrder></s:Body>",
+        "200", "200", "<total>1700</total>")
+    await check(port, "<s:Body><PlaceOrder/></s:Body>", "500", "400", "who is ordering?")
+    await check(port, "<s:Body><Restock><sku>INK</sku><count>5</count></Restock></s:Body>", "202", "202", "")
+    assert(stock->get_or("INK", 0) == 10, "both orders should have arrived")
+
+    // What the service takes care of by itself
+    await check(port, "<s:Header><Coupon s:mustUnderstand='1'>half price</Coupon></s:Header><s:Body><GetPrice/></s:Body>",
+        "500", "500", "MustUnderstand")
+    await check(port, "<s:Body><GetCat/></s:Body>", "500", "400", "there is no operation 'GetCat'")
+    await check(port, "<s:Body><GetPrice><sku>PEN</price></GetPrice></s:Body>", "500", "400", "the end tag does not match")
+
+    // The description says where the service is: where the client found it
+    let ask: ByteBuffer = ByteBuffer->new()
+    http_append(ask, "GET /shop?wsdl HTTP/1.1\r\nHost: shop.example\r\nConnection: close\r\n\r\n")
+    let wsdl: string = await exchange(port, ask)
+    print("GET /shop?wsdl => " + wsdl.substring(0, 3) + ", " + string(wsdl.length() - 4) + " characters")
+    assert(wsdl.substring(0, 3) == "200" && wsdl.indexOf("<operation name=\"PlaceOrder\">") > 0
+        && wsdl.indexOf("<soap12:address location=\"http://shop.example/shop\"/>") > 0, "that is not the description of the shop")
+
+    server->stop()
+    await running
+    print("self-test passed")
+}
+
+async func main(args: [string])
+{
+    let port: int = 8080
+    if (args.len > 0)
+    {
+        if (args[0] == "--self-test")
+        {
+            await self_test()
+            return
+        }
+        port = parse_count(args[0])
+    }
+    let server: HttpServer = make_server()
+    if (!server->listen("127.0.0.1", port))
+    {
+        print("cannot listen on port " + string(port) + ": " + server.error)
+        return
+    }
+    print("listening on http://127.0.0.1:" + string(server->port()) + "/shop")
+    await server->run()
+}

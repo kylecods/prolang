@@ -1,0 +1,699 @@
+/*
+ * HTTP bodies on their way (`http/transfer`)
+ *
+ * Native x86-64 only. What `http/server` does with a connection below the level of requests and
+ * responses: `HttpInput` is what has been received and not used yet, `HttpBody` reads one request's
+ * body from it, `HttpChunks` undoes the chunked transfer coding, and `HttpOutput` is the state of a
+ * reply. Handlers use them through `HttpRequest` and `HttpResponse`.
+ *
+ * A body is read in pieces as it arrives, into memory the reader brings, and no faster than it is
+ * read: what nobody asks for stays in the system's buffers, and when those are full the client has
+ * to wait. So a body costs as much memory as its reader wants to spend on it. Only `read_all` holds
+ * a whole one, and an `HttpBudget` limits what all of those come to together.
+ */
+
+import "runtime/string"
+import "collections/bytebuf"
+import "async"
+import "net/winsock"
+import "net/addr"
+import "net/tcp"
+
+// As the size a body may have: any size.
+global http_NO_LIMIT: int64 = ((0 - 1) as uint64 / 2) as int64
+
+// The most `read_all` holds in memory, whatever the limit. Buffers double, and the one after 1 GB would
+// be too large for an `int`.
+global http_MOST_IN_MEMORY: int = 1073741823
+
+// How much of a body nobody wanted is read to be able to use its connection again. When there is
+// more, closing it costs less.
+global http_DRAIN_BYTES: int = 65536
+
+global http_CONTINUE: string = "HTTP/1.1 100 Continue\r\n\r\n"
+
+// The bytes of `text`, without a copy.
+func http_bytes(text: string) : [uint8]
+{
+    let first: *uint8 = (text as uint64) as *uint8
+    return first[0..text.length()]
+}
+
+func http_copy(target: mut [uint8], source: [uint8], count: int)
+{
+    if (count > 0)
+    {
+        assert(count <= target.len && count <= source.len, "http_copy: too many bytes")
+        __prl_rt_copy((&target[0]) as uint64, (&source[0]) as uint64, count as uint64)
+    }
+}
+
+// ── What has been received ────────────────────────────────────────────────────
+
+class HttpInput
+{
+    stream: TcpStream;
+    buf: mut [uint8];       // received and not used yet: the bytes [from, size)
+    from: int;
+    size: int;
+}
+
+imp HttpInput
+{
+    func new(stream: TcpStream) : HttpInput
+    {
+        return HttpInput { stream: stream, buf: slice_alloc<uint8>(4096), from: 0, size: 0 }
+    }
+
+    // Makes room to read into: at least one byte after `size`, moving or growing the buffer.
+    func make_room(self: HttpInput)
+    {
+        if (self.from == self.size)
+        {
+            self.from = 0
+            self.size = 0
+        }
+        if (self.size < self.buf.len)
+        {
+            return
+        }
+        let target: mut [uint8] = self.buf
+        let kept: int = self.size - self.from
+        if (kept * 2 > self.buf.len)
+        {
+            target = slice_alloc<uint8>(self.buf.len * 2)
+        }
+        let i: int = 0
+        while (i < kept)
+        {
+            target[i] = self.buf[self.from + i]
+            i = i + 1
+        }
+        self.buf = target
+        self.from = 0
+        self.size = kept
+    }
+
+    // Reads whatever the client has sent; see `TcpStream.read` for the result.
+    async func fill(self: HttpInput, timeout_ms: int) : Task<int>
+    {
+        self->make_room()
+        self.stream.read_timeout_ms = timeout_ms
+        let n: int = await self.stream->read(self.buf[self.size..self.buf.len])
+        if (n > 0)
+        {
+            self.size = self.size + n
+        }
+        return n
+    }
+}
+
+// ── Chunked bodies ────────────────────────────────────────────────────────────
+
+enum HttpChunkState
+{
+    SIZE = 0,               // in a chunk's size
+    EXTENSION = 1,          // after it, up to the CR: allowed, and ignored
+    SIZE_LF = 2,
+    DATA = 3,
+    DATA_CR = 4,
+    DATA_LF = 5,
+    TRAILER = 6,            // at the start of a line after the last chunk
+    TRAILER_LINE = 7,
+    TRAILER_LF = 8,
+    LAST_LF = 9,
+    DONE = 10,
+    SIZE_SPACE = 11         // in space after the size: only an extension may follow it
+}
+
+class HttpChunks
+{
+    most: int64;            // the size the body may have
+    size: int64;            // what there has been of it so far
+    put: int;               // how many bytes the last `feed` put into `out`
+    status: int;            // 0, or the error status to refuse the request with
+    done: bool;
+    state: int;
+    left: int64;            // SIZE: the size so far; DATA: bytes of the chunk still to come
+    line: int;              // length of the current line or, after the last chunk, of all of them
+}
+
+imp HttpChunks
+{
+    func new(most: int64) : HttpChunks
+    {
+        return HttpChunks {
+            most: most, size: 0, put: 0, status: 0, done: false, state: HttpChunkState.SIZE, left: 0, line: 0
+        }
+    }
+
+    // Decodes `src`, which continues where the last call left off, into `out`. Returns how many
+    // bytes of `src` it used: not all when the body ends before (`done`), is refused (`status`), or
+    // has more data than fits into `out`.
+    func feed(self: HttpChunks, src: [uint8], out: mut [uint8]) : int
+    {
+        let i: int = 0
+        self.put = 0
+        while (i < src.len && !self.done && self.status == 0)
+        {
+            if (self.state != HttpChunkState.DATA)
+            {
+                self->step(src[i] as int)
+                i = i + 1
+                continue
+            }
+            let n: int = src.len - i
+            if (n > out.len - self.put)
+            {
+                n = out.len - self.put
+            }
+            if (n as int64 > self.left)
+            {
+                n = self.left as int
+            }
+            if (n == 0)
+            {
+                break
+            }
+            http_copy(out[self.put..out.len], src[i..src.len], n)
+            self.put = self.put + n
+            self->pass(n)
+            i = i + n
+        }
+        return i
+    }
+
+    // Counts `n` bytes of the current chunk's data as decoded.
+    func pass(self: HttpChunks, n: int)
+    {
+        self.size = self.size + n as int64
+        self.left = self.left - n as int64
+        if (self.left == 0)
+        {
+            self.state = HttpChunkState.DATA_CR
+        }
+    }
+
+    // One byte of what surrounds the data.
+    func step(self: HttpChunks, c: int)
+    {
+        let s: int = self.state
+        self.line = self.line + 1
+        if (s == HttpChunkState.SIZE)
+        {
+            let d: int = net_hex_digit(c)
+            if (d >= 0)
+            {
+                let room: int64 = self.most - self.size
+                if (d as int64 > room || self.left > (room - d as int64) / 16)
+                {
+                    self.status = 413
+                    return
+                }
+                self.left = self.left * 16 + d as int64
+                if (self.line > 16)
+                {
+                    self.status = 400
+                }
+                return
+            }
+            if (self.line == 1)
+            {
+                self.status = 400
+                return
+            }
+            if (c == '\r')
+            {
+                self.state = HttpChunkState.SIZE_LF
+            }
+            else if (c == ';')
+            {
+                self.state = HttpChunkState.EXTENSION
+            }
+            else if (c == ' ' || c == '\t')
+            {
+                self.state = HttpChunkState.SIZE_SPACE
+            }
+            else
+            {
+                self.status = 400
+            }
+        }
+        else if (s == HttpChunkState.SIZE_SPACE)
+        {
+            if (c == '\r')
+            {
+                self.state = HttpChunkState.SIZE_LF
+            }
+            else if (c == ';')
+            {
+                self.state = HttpChunkState.EXTENSION
+            }
+            else if ((c != ' ' && c != '\t') || self.line > 256)
+            {
+                self.status = 400
+            }
+        }
+        else if (s == HttpChunkState.EXTENSION)
+        {
+            if (c == '\r')
+            {
+                self.state = HttpChunkState.SIZE_LF
+            }
+            else if (c == '\n' || self.line > 256)
+            {
+                self.status = 400
+            }
+        }
+        else if (s == HttpChunkState.SIZE_LF)
+        {
+            self->expect(c, '\n', HttpChunkState.DATA)
+            self.line = 0
+            if (self.left == 0)
+            {
+                self.state = HttpChunkState.TRAILER
+            }
+        }
+        else if (s == HttpChunkState.DATA_CR)
+        {
+            self->expect(c, '\r', HttpChunkState.DATA_LF)
+        }
+        else if (s == HttpChunkState.DATA_LF)
+        {
+            self->expect(c, '\n', HttpChunkState.SIZE)
+            self.line = 0
+        }
+        else if (s == HttpChunkState.TRAILER || s == HttpChunkState.TRAILER_LINE)
+        {
+            if (c == '\r')
+            {
+                self.state = HttpChunkState.TRAILER_LF
+                if (s == HttpChunkState.TRAILER)
+                {
+                    self.state = HttpChunkState.LAST_LF
+                }
+            }
+            else
+            {
+                self.state = HttpChunkState.TRAILER_LINE
+                if (c == '\n')
+                {
+                    self.status = 400
+                }
+                else if (self.line > 8192)
+                {
+                    self.status = 431
+                }
+            }
+        }
+        else if (s == HttpChunkState.TRAILER_LF)
+        {
+            self->expect(c, '\n', HttpChunkState.TRAILER)
+        }
+        else
+        {
+            self->expect(c, '\n', HttpChunkState.DONE)
+            self.done = self.status == 0
+        }
+    }
+
+    func expect(self: HttpChunks, c: int, wanted: int, next: int)
+    {
+        if (c != wanted)
+        {
+            self.status = 400
+            return
+        }
+        self.state = next
+    }
+}
+
+// ── Memory for bodies ─────────────────────────────────────────────────────────
+
+// What the bodies that are held whole may come to, of all requests together.
+class HttpBudget
+{
+    most: int64;
+    used: int64;
+}
+
+// ── Sending ───────────────────────────────────────────────────────────────────
+
+// How far the reply to one request has got. `HttpResponse.put` is what moves it on.
+class HttpOutput
+{
+    stream: TcpStream;
+    frame: ByteBuffer;      // the header, or what goes around a chunk
+    minor: int;             // the N of the request's HTTP/1.N
+    is_head: bool;          // the client wants the header only
+    keep: bool;             // the connection stays open afterwards
+    begun: bool;            // the header has been sent: status and fields are settled
+    ended: bool;            // nothing more belongs to it
+    failed: bool;           // it cannot be completed, so the client must not think that it is
+    busy: bool;             // something is being sent
+    has_body: bool;         // from here on: not known before it has begun
+    chunked: bool;
+    to_end: bool;           // the body ends where the connection does
+    left: int64;            // bytes still to be sent when the length was announced
+    pieces: int;
+}
+
+imp HttpOutput
+{
+    // `frame` is only used while something is sent, so all replies on a connection can share one.
+    func new(stream: TcpStream, frame: ByteBuffer) : HttpOutput
+    {
+        return HttpOutput {
+            stream: stream, frame: frame, minor: 1, is_head: false, keep: false, begun: false, ended: false,
+            failed: false, busy: false, has_body: true, chunked: false, to_end: false, left: 0, pieces: 0
+        }
+    }
+}
+
+// ── A request's body ──────────────────────────────────────────────────────────
+
+class HttpBody
+{
+    input: HttpInput;
+    output: HttpOutput;     // of the reply: "100 Continue" must not get into one that has begun
+    chunks: HttpChunks;     // null when the length is known,
+    left: int64;            // and this is how much of it is still to come
+    most: int64;            // the size it may have
+    timeout_ms: int;        // how long the client may send nothing
+    is_awaited: bool;       // the client waits for "100 Continue" before it sends it
+    budget: HttpBudget;
+    held: int64;            // what `read_all` has taken from it
+
+    done: bool;             // all of it has been read
+    status: int;            // 0, or why no more can be read: an error status, -1 when the connection is over
+    is_told: bool;          // the handler knows, from a read that failed. Else it does not matter to the reply
+    busy: bool;             // a read is in progress
+    reads: int;
+}
+
+imp HttpBody
+{
+    // A body of `length` bytes, -1 for a chunked one.
+    func new(input: HttpInput, output: HttpOutput, length: int64, most: int64, budget: HttpBudget) : HttpBody
+    {
+        let chunks: HttpChunks = null
+        if (length < 0)
+        {
+            chunks = HttpChunks->new(most)
+        }
+        return HttpBody {
+            input: input, output: output, chunks: chunks, left: length, most: most, timeout_ms: 0, is_awaited: false,
+            budget: budget, held: 0, done: length == 0, status: 0, is_told: false, busy: false, reads: 0
+        }
+    }
+
+    func limit(self: HttpBody, most: int64)
+    {
+        self.most = most
+        if (self.chunks != null)
+        {
+            self.chunks.most = most
+        }
+    }
+
+    // Refuses a body whose length is known to be too large.
+    func check(self: HttpBody)
+    {
+        if (self.status == 0 && self.chunks == null && self.left > self.most)
+        {
+            self.status = 413
+        }
+    }
+
+    // Moves what has been received of it into `buf`, without waiting. Returns how many bytes that was.
+    func take(self: HttpBody, buf: mut [uint8]) : int
+    {
+        let input: HttpInput = self.input
+        let have: int = input.size - input.from
+        if (have == 0 || self.done || self.status != 0)
+        {
+            return 0
+        }
+        self.is_awaited = false
+        if (self.chunks != null)
+        {
+            input.from = input.from + self.chunks->feed(input.buf[input.from..input.size], buf)
+            self.status = self.chunks.status
+            self.done = self.chunks.done
+            return self.chunks.put
+        }
+        let n: int = have
+        if (n > buf.len)
+        {
+            n = buf.len
+        }
+        if (n as int64 > self.left)
+        {
+            n = self.left as int
+        }
+        http_copy(buf, input.buf[input.from..input.size], n)
+        input.from = input.from + n
+        self->pass(n)
+        return n
+    }
+
+    // Counts `n` bytes of data as read.
+    func pass(self: HttpBody, n: int)
+    {
+        if (self.chunks != null)
+        {
+            self.chunks->pass(n)
+            return
+        }
+        self.left = self.left - n as int64
+        self.done = self.left == 0
+    }
+
+    // How much of what comes next is data and nothing else, up to `most`. It can be received straight
+    // into place, and nothing that belongs to the next request gets there.
+    func direct(self: HttpBody, most: int) : int
+    {
+        let sure: int64 = self.left
+        if (self.chunks != null)
+        {
+            sure = 0
+            if (self.chunks.state == HttpChunkState.DATA)
+            {
+                sure = self.chunks.left
+            }
+        }
+        if (sure > most as int64)
+        {
+            return most
+        }
+        return sure as int
+    }
+
+    // Moves the next of it into `buf`, waiting until there is some. Returns how many bytes that was, 0
+    // at its end, or -1 when no more can be read, see `status`.
+    async func read(self: HttpBody, buf: mut [uint8]) : Task<int>
+    {
+        assert(buf.len > 0, "HttpRequest: read into an empty buffer")
+        self.busy = true
+        self->check()
+        self.reads = self.reads + 1
+        if (self.reads % 16 == 0)
+        {
+            // A client that is always ahead would keep the other tasks from running
+            await yield_now()
+        }
+        while (self.status == 0 && !self.done)
+        {
+            let n: int = self->take(buf)
+            if (n > 0)
+            {
+                self.busy = false
+                return n
+            }
+            if (self.status != 0 || self.done)
+            {
+                break
+            }
+            if (self.is_awaited)
+            {
+                self.is_awaited = false
+                if (!self.output.begun)
+                {
+                    let sent: bool = await self.input.stream->write(http_bytes(http_CONTINUE))
+                    if (!sent)
+                    {
+                        self.status = 0 - 1
+                        break
+                    }
+                }
+            }
+            let room: int = self->direct(buf.len)
+            if (room > 0)
+            {
+                self.input.stream.read_timeout_ms = self.timeout_ms
+                n = await self.input.stream->read(buf[0..room])
+            }
+            else
+            {
+                n = await self.input->fill(self.timeout_ms)
+            }
+            if (self.status != 0)
+            {
+                // The request is over: whoever reads this did not wait for it
+                break
+            }
+            if (n <= 0)
+            {
+                self.status = 0 - 1
+                if (n < 0 && self.input.stream.code == ws2_ETIMEDOUT)
+                {
+                    self.status = 408
+                }
+                break
+            }
+            if (room > 0)
+            {
+                self->pass(n)
+                self.busy = false
+                return n
+            }
+        }
+        self.busy = false
+        if (self.status != 0)
+        {
+            self.is_told = true
+            return 0 - 1
+        }
+        return 0
+    }
+
+    // Reads all that is left of it into memory. The result is null when that cannot be done.
+    async func read_all(self: HttpBody) : Task<ByteBuffer>
+    {
+        if (self.most > http_MOST_IN_MEMORY as int64)
+        {
+            self->limit(http_MOST_IN_MEMORY as int64)
+        }
+        self->check()
+        let all: ByteBuffer = self->grow(null)
+        while (all != null && self.status == 0 && !self.done)
+        {
+            if (all.size == all.data.len)
+            {
+                all = self->grow(all)
+                continue
+            }
+            let n: int = self->take(all.data[all.size..all.data.len])
+            if (n == 0 && self.status == 0 && !self.done)
+            {
+                n = await self->read(all.data[all.size..all.data.len])
+            }
+            if (n > 0)
+            {
+                all.size = all.size + n
+            }
+        }
+        if (self.status != 0)
+        {
+            self.is_told = true
+            return null
+        }
+        return all
+    }
+
+    // A larger buffer with what is in `all`, or the first one. It grows as the body arrives, so that
+    // announcing a large one costs the server nothing. Null when that would exceed the budget.
+    func grow(self: HttpBody, all: ByteBuffer) : ByteBuffer
+    {
+        let size: int64 = 1024
+        if (self.chunks == null)
+        {
+            size = 65536
+        }
+        let kept: int = 0
+        if (all != null)
+        {
+            kept = all.size
+            size = kept as int64 * 2
+        }
+        if (self.chunks == null && size > kept as int64 + self.left)
+        {
+            size = kept as int64 + self.left
+        }
+        if (self.status != 0)
+        {
+            return null
+        }
+        if (self.budget.used + size - self.held > self.budget.most)
+        {
+            self.status = 503
+            return null
+        }
+        self.budget.used = self.budget.used + size - self.held
+        self.held = size
+        let next: ByteBuffer = ByteBuffer->with_capacity(size as int)
+        if (all != null)
+        {
+            http_copy(next.data, all.data, kept)
+            next.size = kept
+        }
+        return next
+    }
+
+    // Says that nobody will read the rest of it. Returns whether the connection can be used for the
+    // next request, once `drain` has got rid of that rest.
+    func abandon(self: HttpBody) : bool
+    {
+        if (self.busy)
+        {
+            return false
+        }
+        let scrap: mut [uint8] = self.input.buf[0..0]
+        while (!self.done && self.status == 0 && self.input.from < self.input.size)
+        {
+            if (scrap.len == 0)
+            {
+                scrap = slice_alloc<uint8>(4096)
+            }
+            self->take(scrap)
+        }
+        if (self.done)
+        {
+            return true
+        }
+        // A client that waits for a 100 it does not get may send the body or not
+        return self.status == 0 && !self.is_awaited && self.chunks == null && self.left <= http_DRAIN_BYTES as int64
+    }
+
+    async func drain(self: HttpBody) : Task<bool>
+    {
+        self->limit(http_NO_LIMIT)
+        let scrap: mut [uint8] = slice_alloc<uint8>(4096)
+        while (!self.done && self.status == 0)
+        {
+            await self->read(scrap)
+        }
+        return self.done
+    }
+
+    // The request is over: nothing of the connection belongs to it any more.
+    func end(self: HttpBody)
+    {
+        if (!self.done && self.status == 0)
+        {
+            self.status = 0 - 1
+        }
+        self.budget.used = self.budget.used - self.held
+        self.held = 0
+    }
+}
+
+// What a request has for a body once its handler has returned, for tasks that still ask for it.
+global http_OVER: HttpBody = http_body_over()
+
+func http_body_over() : HttpBody
+{
+    let body: HttpBody = HttpBody->new(null, null, 0, 0, null)
+    body.status = 0 - 1
+    return body
+}

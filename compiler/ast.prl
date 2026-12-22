@@ -733,6 +733,14 @@ func sc_type_kind_group(prog: ScProgram, tid: int) : int
     return 0 - 1
 }
 
+// Compatibility of two generic arguments. `void` is no value's type, so it is not compatible with
+// anything as a value, but as an argument (`Task<void>`) it matches itself.
+func sc_type_args_compatible(prog: ScProgram, target_tid: int, value_tid: int) : bool
+{
+    if (sc_type_kind_group(prog, target_tid) == 0 && sc_type_kind_group(prog, value_tid) == 0) { return true }
+    return sc_type_kinds_compatible(prog, target_tid, value_tid)
+}
+
 func sc_type_kinds_compatible(prog: ScProgram, target_tid: int, value_tid: int) : bool
 {
     let tg: int = sc_type_kind_group(prog, target_tid)
@@ -745,8 +753,8 @@ func sc_type_kinds_compatible(prog: ScProgram, target_tid: int, value_tid: int) 
         let tn: ScTypeNode = prog.types->get(target_tid)
         let vn: ScTypeNode = prog.types->get(value_tid)
         if (tn.name != vn.name) { return false }
-        if (tn.type_arg >= 0 && vn.type_arg >= 0 && !sc_type_kinds_compatible(prog, tn.type_arg, vn.type_arg)) { return false }
-        if (tn.type_arg2 >= 0 && vn.type_arg2 >= 0 && !sc_type_kinds_compatible(prog, tn.type_arg2, vn.type_arg2)) { return false }
+        if (tn.type_arg >= 0 && vn.type_arg >= 0 && !sc_type_args_compatible(prog, tn.type_arg, vn.type_arg)) { return false }
+        if (tn.type_arg2 >= 0 && vn.type_arg2 >= 0 && !sc_type_args_compatible(prog, tn.type_arg2, vn.type_arg2)) { return false }
         return true
     }
     if (tg == 4 && vg == 4) { return true }
@@ -970,12 +978,47 @@ func sc_validate_stmt_types(prog: ScProgram, root_stmt: int, tp1: string, tp2: s
     }
 }
 
+// True when the program declares an `async func`, awaits, or calls one of the task builtins, and so
+// needs the scheduler in `runtime/async`.
+func sc_program_uses_async(prog: ScProgram) : bool
+{
+    let fi: int = 0
+    while (fi < prog.funcs->len())
+    {
+        if (prog.funcs->get(fi).is_async)
+        {
+            return true
+        }
+        fi = fi + 1
+    }
+    let ei: int = 0
+    while (ei < prog.exprs->len())
+    {
+        let e: ScExprNode = prog.exprs->get(ei)
+        if (e.kind == ScExprKind.EX_AWAIT)
+        {
+            return true
+        }
+        if (e.kind == ScExprKind.EX_CALL)
+        {
+            let bi: int = sc_lookup_builtin(e.text)
+            if (bi >= ScBuiltinKind.BI_BLOCK_ON && bi <= ScBuiltinKind.BI_TASK_IS_READY)
+            {
+                return true
+            }
+        }
+        ei = ei + 1
+    }
+    return false
+}
+
 // Registers the built-in generic reference class `Task<T>` when not already declared.
 // Every async state-machine frame shares its exact prefix layout:
 //   offset 0:  __poll    : uint64 (function pointer to poll(frame) : int)
 //   offset 8:  __state   : int    (0 = start, 1..N = resume points, -1 = completed)
-//   offset 12: __spawned : int    (0 = inline-polled, 1 = scheduled on executor queue)
-//   offset 16: __result  : T      (completed value)
+//   offset 12: __sched   : int    (0 = polled by its awaiter, else the scheduler's; see `runtime/async`)
+//   offset 16: __link    : uint64 (the awaiting task, or a spawned task's list of awaiters)
+//   offset 24: __result  : T      (completed value)
 func sc_ensure_task_decl(prog: ScProgram)
 {
     if (prog->find_struct("Task") >= 0)
@@ -988,7 +1031,8 @@ func sc_ensure_task_decl(prog: ScProgram)
     let fields: List<ScFieldDecl> = List<ScFieldDecl>->new()
     fields->push(ScFieldDecl { name: "__poll", type_idx: ty_u64, attrs: List<ScAttr>->new() })
     fields->push(ScFieldDecl { name: "__state", type_idx: ty_i32, attrs: List<ScAttr>->new() })
-    fields->push(ScFieldDecl { name: "__spawned", type_idx: ty_i32, attrs: List<ScAttr>->new() })
+    fields->push(ScFieldDecl { name: "__sched", type_idx: ty_i32, attrs: List<ScAttr>->new() })
+    fields->push(ScFieldDecl { name: "__link", type_idx: ty_u64, attrs: List<ScAttr>->new() })
     fields->push(ScFieldDecl { name: "__result", type_idx: ty_t, attrs: List<ScAttr>->new() })
     prog.structs->push(ScStructDecl {
         name: "Task",

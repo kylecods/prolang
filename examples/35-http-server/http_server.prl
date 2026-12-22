@@ -1,0 +1,228 @@
+/*
+ * Example 35: HTTP Server (`std/http`)
+ *
+ * Demonstrates:
+ *   - `HttpServer`: routes, path prefixes, listening, stopping
+ *   - Handlers as async functions: one that sleeps does not hold up the others
+ *   - `HttpRequest`: query values, header fields, the body
+ *   - `HttpResponse`: status, header fields, text and JSON bodies
+ *
+ * A small store of notes, kept in memory:
+ *
+ *   GET    /hello?name=Ada       a greeting
+ *   GET    /slow?ms=500          answers after that many milliseconds
+ *   GET    /notes                every note, as JSON
+ *   GET    /notes/<name>         one note
+ *   PUT    /notes/<name>         writes it: the request's body
+ *   DELETE /notes/<name>         removes it
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/35-http-server/http_server.prl --target x86_64 -o http_server.exe
+ *   .\http_server.exe 8080          then: curl http://127.0.0.1:8080/hello?name=Ada
+ *   .\http_server.exe --self-test   serves itself a few requests and exits
+ */
+
+import "io"
+import "async"
+import "json"
+import "collections/list"
+import "collections/bytebuf"
+import "collections/hashmap"
+import "http/server"
+
+global notes: HashMap<string, string> = HashMap<string, string>->new()
+
+// The number `text` starts with, 0 when it starts with none.
+func leading_number(text: string) : int
+{
+    let n: int = 0
+    let i: int = 0
+    while (i < text.length() && i < 9 && text.charCode(i) >= '0' && text.charCode(i) <= '9')
+    {
+        n = n * 10 + text.charCode(i) - 48
+        i = i + 1
+    }
+    return n
+}
+
+// ── Handlers ──────────────────────────────────────────────────────────────────
+
+async func hello(req: HttpRequest, res: HttpResponse)
+{
+    let name: string = req->query_value("name")
+    if (name == "")
+    {
+        name = "world"
+    }
+    res->text("Hello, " + name + "!\n")
+}
+
+async func slow(req: HttpRequest, res: HttpResponse)
+{
+    let ms: int = leading_number(req->query_value("ms"))
+    if (ms > 10000)
+    {
+        res->fail(400)
+        return
+    }
+    await sleep_async(ms)
+    res->text("waited " + string(ms) + " ms\n")
+}
+
+async func list_notes(req: HttpRequest, res: HttpResponse)
+{
+    let names: List<string> = notes->keys()
+    res->json("{")
+    let i: int = 0
+    while (i < names->len())
+    {
+        if (i > 0)
+        {
+            res->write(",")
+        }
+        res->write(json_quote(names->get(i)) + ":" + json_quote(notes->get_or(names->get(i), "")))
+        i = i + 1
+    }
+    res->write("}\n")
+}
+
+func note_name(req: HttpRequest) : string
+{
+    return http_percent_decode(req.path.substring("/notes/".length(), req.path.length()), false)
+}
+
+async func get_note(req: HttpRequest, res: HttpResponse)
+{
+    if (!notes->contains(note_name(req)))
+    {
+        res->fail(404)
+        return
+    }
+    res->text(notes->get_or(note_name(req), ""))
+}
+
+async func put_note(req: HttpRequest, res: HttpResponse)
+{
+    let is_new: bool = !notes->contains(note_name(req))
+    notes->set(note_name(req), req->text())
+    res.status = 204
+    if (is_new)
+    {
+        res.status = 201
+        res->header("Location", req.path)
+    }
+}
+
+async func delete_note(req: HttpRequest, res: HttpResponse)
+{
+    if (!notes->remove(note_name(req)))
+    {
+        res->fail(404)
+        return
+    }
+    res.status = 204
+}
+
+func make_server() : HttpServer
+{
+    let server: HttpServer = HttpServer->new()
+    server->route("GET", "/hello", hello)
+    server->route("GET", "/slow", slow)
+    server->route("GET", "/notes", list_notes)
+    server->route("GET", "/notes/*", get_note)
+    server->route("PUT", "/notes/*", put_note)
+    server->route("DELETE", "/notes/*", delete_note)
+    return server
+}
+
+// ── Self-test ─────────────────────────────────────────────────────────────────
+
+// Sends one request and returns "<status> <body>".
+async func request(port: int, method: string, target: string, body: string) : Task<string>
+{
+    let conn: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
+    assert(conn.ok, "cannot connect to the server")
+    let out: ByteBuffer = ByteBuffer->new()
+    http_append(out, method + " " + target + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+    http_append(out, "Content-Length: " + string(body.length()) + "\r\n\r\n" + body)
+    await conn->write(out->as_slice())
+
+    let all: ByteBuffer = ByteBuffer->new()
+    let buf: mut [uint8] = slice_alloc<uint8>(4096)
+    let n: int = await conn->read(buf)
+    while (n > 0)
+    {
+        http_append_bytes(all, buf[0..n])
+        n = await conn->read(buf)
+    }
+    conn->close()
+    let reply: string = http_text(all->as_slice(), 0, all->len())
+    let head_end: int = reply.indexOf("\r\n\r\n")
+    assert(head_end > 12, "not a reply: " + reply)
+    return reply.substring(9, 12) + " " + reply.substring(head_end + 4, reply.length())
+}
+
+async func check(port: int, method: string, target: string, body: string, want: string)
+{
+    let got: string = await request(port, method, target, body)
+    print(method + " " + target + " => " + json_quote(got))
+    assert(got == want, "expected " + json_quote(want))
+}
+
+async func self_test()
+{
+    let server: HttpServer = make_server()
+    assert(server->listen("127.0.0.1", 0), "cannot listen: " + server.error)
+    let running: Task<void> = spawn(server->run())
+    let port: int = server->port()
+
+    await check(port, "GET", "/hello?name=Ada%20Lovelace", "", "200 Hello, Ada Lovelace!\n")
+    await check(port, "GET", "/notes/milk", "", "404 404 Not Found\n")
+    await check(port, "PUT", "/notes/milk", "2 litres", "201 ")
+    await check(port, "PUT", "/notes/milk", "3 \"litres\"", "204 ")
+    await check(port, "GET", "/notes/milk", "", "200 3 \"litres\"")
+    await check(port, "GET", "/notes", "", "200 {\"milk\":\"3 \\\"litres\\\"\"}\n")
+    await check(port, "DELETE", "/notes/milk", "", "204 ")
+    await check(port, "POST", "/hello", "", "405 405 Method Not Allowed\n")
+
+    // Twenty requests that take 200 ms each, but not one after the other
+    let started: uint64 = aio_now_us()
+    let waiting: List<Task<string>> = List<Task<string>>->new()
+    for (let i = 1 to 20)
+    {
+        waiting->push(spawn(request(port, "GET", "/slow?ms=200", "")))
+    }
+    for (let i = 0 to 19)
+    {
+        assert((await waiting->get(i)) == "200 waited 200 ms\n", "a slow request failed")
+    }
+    let ms: int = ((aio_now_us() - started) / 1000) as int
+    print("20 requests of 200 ms each took " + string(ms) + " ms together")
+    assert(ms < 2000, "slow requests should overlap")
+
+    server->stop()
+    await running
+    print("self-test passed")
+}
+
+async func main(args: [string])
+{
+    let port: int = 8080
+    if (args.len > 0)
+    {
+        if (args[0] == "--self-test")
+        {
+            await self_test()
+            return
+        }
+        port = leading_number(args[0])
+    }
+    let server: HttpServer = make_server()
+    if (!server->listen("127.0.0.1", port))
+    {
+        print("cannot listen on port " + string(port) + ": " + server.error)
+        return
+    }
+    print("listening on http://127.0.0.1:" + string(server->port()) + "/hello")
+    await server->run()
+}

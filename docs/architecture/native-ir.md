@@ -150,6 +150,7 @@ of the standard library:
 |---|---|
 | [`std/runtime/gc.prl`](../../std/runtime/gc.prl) | allocator, conservative mark-and-sweep GC, scoped regions |
 | [`std/runtime/string.prl`](../../std/runtime/string.prl) | strings: equality, concatenation, `substring`, `indexOf`, hashing, and the `string(x)` conversions for `int`, `uint32`, `uint64`, `bool` and `char` |
+| [`std/runtime/async.prl`](../../std/runtime/async.prl) | the scheduler behind `async` / `await`, in programs that use them |
 | `compiler/x64_runtime.prl`, `compiler/x64_gc.prl` (machine code) | the entry point, operating-system calls (console, files, arguments, sleep), the failure path and trap thunks, the stack probe, the `__prl_gc_collect` register-spill trampoline, and the helpers that assembly itself calls (`__prl_memcpy`, `__prl_str_alloc`, `__prl_strlen`, the C-string and byte-slice string constructors) |
 
 For an x86-64 executable the loader (`compiler/loader.prl`) adds `runtime/gc` and
@@ -160,8 +161,10 @@ functions directly. Two rules make that safe:
 - `runtime/` modules are always parsed after everything else, however early they are imported,
   and `ScProgram.runtime_globals_from` records where their globals start. Globals from there on
   are laid out after the program's and are not scanned as GC roots, so the collector never
-  mistakes its own bookkeeping for live data.
-- An object file (COFF, ELF64) and MIPS output carry no runtime, so nothing is added for them.
+  mistakes its own bookkeeping for live data. `@[gc_root]` on such a global has it scanned after
+  all; the scheduler marks the ones that hold tasks.
+- An object file (COFF, ELF64) and MIPS output carry no runtime, so nothing is added for them, but
+  for `runtime/async` in x86-64 objects that use async.
 
 Because the runtime is in `std/`, `prolangc` has to find the standard library to build any
 executable. `--std <dir>` names it; otherwise the compiler looks for `std/` beside its own

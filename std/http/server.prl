@@ -1,0 +1,520 @@
+/*
+ * HTTP/1.1 server (`http/server`)
+ *
+ * Native x86-64 only. Serves requests with handlers, async functions that are given the request
+ * and a response to fill in:
+ *
+ *   async func hello(req: HttpRequest, res: HttpResponse)
+ *   {
+ *       res->text("Hello, " + req->query_value("name") + "\n")
+ *   }
+ *
+ *   async func main()
+ *   {
+ *       let server: HttpServer = HttpServer->new()
+ *       server->route("GET", "/hello", hello)
+ *       if (!server->listen("127.0.0.1", 8080))
+ *       {
+ *           print("cannot listen: " + server.error)
+ *           return
+ *       }
+ *       await server->run()
+ *   }
+ *
+ * Every connection is a task, so connections cost memory but no threads, and an idle server uses
+ * no processor time. All of them share the program's one thread: a handler that awaits lets the
+ * others run, and one that computes for a second, or blocks, stops everyone for that second.
+ *
+ * Handled here, and not the handlers' concern: persistent and pipelined connections, chunked and
+ * fixed-length request bodies, "Expect: 100-continue", HEAD, the Date, Content-Length and
+ * Connection fields, limits on what a client may send and how slowly, and refusing requests that
+ * are not well-formed (`http/parse`).
+ *
+ * A request's body has been received in full before the handler of a `route` starts. That of a
+ * `route_stream` starts right after the header, and reads the body itself, if it wants it: in pieces of
+ * any size (`HttpRequest.read`) or at once (`read_all`). Until then it can still turn the request down
+ * or change the limit for it. What it leaves unread is dealt with here. A response is sent when its
+ * handler has finished, unless the handler sends it in pieces before (`HttpResponse.send`).
+ *
+ * There is no TLS: to face the internet, put a proxy that has it in front.
+ */
+
+import "collections/list"
+import "collections/bytebuf"
+import "async"
+import "os/aio"
+import "net/addr"
+import "net/tcp"
+import "http/transfer"
+import "http/message"
+import "http/parse"
+
+// How long a client may go on sending after the last reply of its connection. Hanging up on it
+// earlier could destroy that reply before it has been read.
+global http_LINGER_MS: int = 3000
+
+// ── HttpServer ────────────────────────────────────────────────────────────────
+
+class HttpRoute
+{
+    method: string;
+    path: string;
+    is_prefix: bool;        // "/files/*": every path that starts with "/files/"
+    streams: bool;          // the handler reads the body itself
+    handler: func(HttpRequest, HttpResponse) : Task<void>;
+}
+
+class HttpServer
+{
+    // Limits, to be changed before `run`. A timeout of 0 is none.
+    max_head_bytes: int;    // request line and header fields together
+    max_fields: int;        // header fields
+    max_body_bytes: int64;  // of one request, unless a handler that streams changes it
+    max_buffered_bytes: int64;  // what bodies that are held whole may come to, of all requests together
+    max_connections: int;   // further ones wait until one of these ends
+    idle_timeout_ms: int;   // how long a connection may stay open without a request
+    head_timeout_ms: int;   // from a request's first byte to the end of its header
+    body_timeout_ms: int;   // how long the client may send nothing of a body that is waited for
+    write_timeout_ms: int;  // how long the client may accept nothing of a response
+
+    error: string;          // why `listen` returned false
+    listener: TcpListener;
+    routes: List<HttpRoute>;
+    connections: List<HttpConnection>;
+    budget: HttpBudget;
+    stopping: bool;         // `stop` has been called: handlers that never end by themselves should
+    connection_ended: AsyncEvent;
+}
+
+// One client connection.
+class HttpConnection
+{
+    stream: TcpStream;
+    index: int;             // in the server's `connections`
+    is_idle: bool;          // between requests, with nothing of the next one here yet
+    input: HttpInput;
+    frame: ByteBuffer;      // for the headers of replies
+}
+
+imp HttpServer
+{
+    func new() : HttpServer
+    {
+        return HttpServer {
+            max_head_bytes: 16384, max_fields: 100, max_body_bytes: 8388608, max_buffered_bytes: 268435456, max_connections: 10000,
+            idle_timeout_ms: 60000, head_timeout_ms: 10000, body_timeout_ms: 30000, write_timeout_ms: 30000,
+            error: "", listener: tcp_failed_listener(0), routes: List<HttpRoute>->new(),
+            connections: List<HttpConnection>->new(), budget: HttpBudget { most: 0, used: 0 }, stopping: false, connection_ended: AsyncEvent->new()
+        }
+    }
+
+    // Has `handler` answer `method` requests for `path`. "" as the method means all of them, and a
+    // handler for GET also gets HEAD, unless that has its own. A path that ends in "/*" stands for
+    // everything below it; an exact path is preferred to that, and a longer one to a shorter.
+    // Paths are compared as they are sent: with case, and without undoing escapes.
+    func route(self: HttpServer, method: string, path: string, handler: func(HttpRequest, HttpResponse) : Task<void>)
+    {
+        self->add_route(method, path, false, handler)
+    }
+
+    // The same for a handler that starts before the request's body has been received, and reads it with
+    // `HttpRequest.read` or `read_all`.
+    func route_stream(self: HttpServer, method: string, path: string, handler: func(HttpRequest, HttpResponse) : Task<void>)
+    {
+        self->add_route(method, path, true, handler)
+    }
+
+    func add_route(self: HttpServer, method: string, path: string, streams: bool, handler: func(HttpRequest, HttpResponse) : Task<void>)
+    {
+        let n: int = path.length()
+        let is_prefix: bool = false
+        let kept: string = path
+        if (n >= 2 && path.substring(n - 2, n) == "/*")
+        {
+            is_prefix = true
+            kept = path.substring(0, n - 1)
+        }
+        self.routes->push(HttpRoute { method: method, path: kept, is_prefix: is_prefix, streams: streams, handler: handler })
+    }
+
+    // Starts listening; see `tcp_listen` for what `host` can be. False means it cannot, and
+    // `error` says why. Clients can connect from here on and are served once `run` is.
+    func listen(self: HttpServer, host: string, port: int) : bool
+    {
+        self.listener = tcp_listen(host, port)
+        self.error = ""
+        if (!self.listener.ok)
+        {
+            self.error = net_error_text(self.listener.code)
+        }
+        return self.listener.ok
+    }
+
+    // The port it listens on: the one the system chose when `listen` was given 0.
+    func port(self: HttpServer) : int
+    {
+        if (self.listener.addr == null)
+        {
+            return 0
+        }
+        return self.listener.addr.port
+    }
+
+    // Serves connections until `stop` is called and the last of them has ended.
+    async func run(self: HttpServer)
+    {
+        let accepted: int = 0
+        while (self.listener.open)
+        {
+            if (self.connections->len() >= self.max_connections)
+            {
+                self.connection_ended->reset()
+                await self.connection_ended->wait()
+                continue
+            }
+            let stream: TcpStream = await self.listener->accept()
+            if (!stream.ok)
+            {
+                // Out of sockets or buffers: the connections there are may give some back
+                await sleep_async(20)
+                continue
+            }
+            stream.write_timeout_ms = self.write_timeout_ms
+            let conn: HttpConnection = HttpConnection {
+                stream: stream, index: self.connections->len(), is_idle: true,
+                input: HttpInput->new(stream), frame: ByteBuffer->with_capacity(256)
+            }
+            self.connections->push(conn)
+            spawn(http_serve(self, conn))
+            accepted = accepted + 1
+            if (accepted % 16 == 0)
+            {
+                // Connections that are already waiting are accepted without a pause
+                await yield_now()
+            }
+        }
+        while (self.connections->len() > 0)
+        {
+            self.connection_ended->reset()
+            await self.connection_ended->wait()
+        }
+    }
+
+    // Stops accepting connections, ends those that are between requests, and lets the others
+    // finish the request they are on. `run` returns when all have.
+    func stop(self: HttpServer)
+    {
+        self.stopping = true
+        self.listener->close()
+        let i: int = 0
+        while (i < self.connections->len())
+        {
+            let conn: HttpConnection = self.connections->get(i)
+            if (conn.is_idle)
+            {
+                conn.stream->close()
+            }
+            i = i + 1
+        }
+    }
+
+    func forget(self: HttpServer, conn: HttpConnection)
+    {
+        // The last one takes its place
+        let last: HttpConnection = self.connections->pop()
+        if (last.index != conn.index)
+        {
+            last.index = conn.index
+            self.connections->set(conn.index, last)
+        }
+        self.connection_ended->set()
+    }
+
+    // The route for `req`. When there is none the result is null, and `res` says so.
+    func find_route(self: HttpServer, req: HttpRequest, res: HttpResponse) : HttpRoute
+    {
+        let method: string = req.method
+        let best: int = 0 - 1
+        let best_score: int = 0 - 1
+        let allowed: string = ""
+        let i: int = 0
+        while (i < self.routes->len())
+        {
+            let r: HttpRoute = self.routes->get(i)
+            let score: int = 0 - 1
+            if (!r.is_prefix)
+            {
+                if (r.path == req.path) { score = 1000000 }
+            }
+            else if (req.path.length() >= r.path.length())
+            {
+                if (req.path.substring(0, r.path.length()) == r.path) { score = r.path.length() * 4 }
+            }
+            if (score >= 0)
+            {
+                // An exact method before HEAD served by GET before any method
+                if (r.method == method) { score = score + 2 }
+                else if (method == "HEAD" && r.method == "GET") { score = score + 1 }
+                else if (r.method != "")
+                {
+                    if (allowed != "") { allowed = allowed + ", " }
+                    allowed = allowed + r.method
+                    score = 0 - 1
+                }
+            }
+            if (score > best_score)
+            {
+                best = i
+                best_score = score
+            }
+            i = i + 1
+        }
+        if (best >= 0)
+        {
+            return self.routes->get(best)
+        }
+        if (allowed != "")
+        {
+            res->fail(405)
+            res->header("Allow", allowed)
+            return null
+        }
+        res->fail(404)
+        return null
+    }
+}
+
+// ── Serving a connection ──────────────────────────────────────────────────────
+
+// Receives the next request's header. The result is null when the connection is over, and has a
+// `status` when the request is to be refused.
+async func http_read_head(server: HttpServer, conn: HttpConnection) : Task<HttpHead>
+{
+    let input: HttpInput = conn.input
+    let scanned: int = 0            // of the bytes from `input.from` on
+    let deadline: uint64 = 0        // set once the request has begun
+    while (true)
+    {
+        // Empty lines before a request are left over from the one before
+        while (scanned == 0 && input.size - input.from >= 2 && input.buf[input.from] == '\r' && input.buf[input.from + 1] == '\n')
+        {
+            input.from = input.from + 2
+        }
+        let have: int = input.size - input.from
+        if (have > 0)
+        {
+            conn.is_idle = false
+            let stop: int = http_find_head_end(input.buf[0..input.size], input.from, input.from + scanned, input.size)
+            if (stop < 0)
+            {
+                return http_refused(400)
+            }
+            if (stop > 0 && stop - input.from <= server.max_head_bytes)
+            {
+                // A copy: the request may outlive what the buffer holds now
+                let raw: mut [uint8] = slice_alloc<uint8>(stop - input.from)
+                let i: int = 0
+                while (i < raw.len)
+                {
+                    raw[i] = input.buf[input.from + i]
+                    i = i + 1
+                }
+                input.from = stop
+                return http_parse_head(raw, server.max_fields)
+            }
+            if (stop > 0 || have >= server.max_head_bytes)
+            {
+                // Without the end of even the first line, it is the target that is too long
+                let k: int = input.from
+                while (k < input.size && input.buf[k] != '\n')
+                {
+                    k = k + 1
+                }
+                if (k == input.size)
+                {
+                    return http_refused(414)
+                }
+                return http_refused(431)
+            }
+            // A lone CR may be the first half of an empty line that is to be skipped
+            if (have > 1 || input.buf[input.from] != '\r')
+            {
+                scanned = have
+            }
+        }
+
+        let wait_ms: int = server.idle_timeout_ms
+        if (have > 0)
+        {
+            wait_ms = 0
+        }
+        if (have > 0 && server.head_timeout_ms > 0)
+        {
+            let now: uint64 = aio_now_us()
+            if (deadline == 0)
+            {
+                deadline = now + (server.head_timeout_ms as uint64) * 1000
+            }
+            if (now >= deadline)
+            {
+                return http_refused(408)
+            }
+            wait_ms = ((deadline - now) / 1000) as int + 1
+        }
+        if (have == 0 && server.stopping)
+        {
+            return null
+        }
+        let n: int = await input->fill(wait_ms)
+        if (n <= 0)
+        {
+            if (n < 0 && have > 0 && conn.stream.code == ws2_ETIMEDOUT)
+            {
+                return http_refused(408)
+            }
+            return null
+        }
+    }
+    return null
+}
+
+// Has the request of `head` answered: by its route's handler, or by saying what is wrong with it.
+// Returns whether the client has been told, or can be told now, and false when the connection is over.
+async func http_answer(server: HttpServer, head: HttpHead, res: HttpResponse) : Task<bool>
+{
+    if (head.status != 0)
+    {
+        res->fail(head.status)
+        return true
+    }
+    let req: HttpRequest = head.request
+    let body: HttpBody = req.source
+    let route: HttpRoute = server->find_route(req, res)
+    if (route != null)
+    {
+        let ready: bool = true
+        if (body != null && !route.streams)
+        {
+            ready = await req->read_all()
+        }
+        if (ready)
+        {
+            let handler: func(HttpRequest, HttpResponse) : Task<void> = route.handler
+            await handler(req, res)
+        }
+    }
+    if (body == null)
+    {
+        return true
+    }
+    if (!body.is_told)
+    {
+        return true
+    }
+    if (body.status > 0 && !res->has_begun())
+    {
+        // The handler cannot have done what it was asked to, whatever it says
+        if (res.status < 400)
+        {
+            res->fail(body.status)
+        }
+        return true
+    }
+    return false
+}
+
+// The task of one connection: its requests, one after the other.
+async func http_serve(server: HttpServer, conn: HttpConnection)
+{
+    let served: int = 0
+    while (true)
+    {
+        conn.is_idle = conn.input.from == conn.input.size
+        let head: HttpHead = await http_read_head(server, conn)
+        if (head == null)
+        {
+            break
+        }
+        let req: HttpRequest = head.request
+        let body: HttpBody = null
+        // A new one each time: a task that the handler leaves behind must not get into the next reply
+        let res: HttpResponse = HttpResponse->new()
+        let out: HttpOutput = HttpOutput->new(conn.stream, conn.frame)
+        res.output = out
+        if (req != null)
+        {
+            out.minor = req.minor
+            out.is_head = req.method == "HEAD"
+            // What a reply says that begins before its handler has finished
+            out.keep = head.keep_alive && !server.stopping
+            req.stream = conn.stream
+            if (head.length != 0)
+            {
+                server.budget.most = server.max_buffered_bytes
+                body = HttpBody->new(conn.input, out, head.length, server.max_body_bytes, server.budget)
+                body.timeout_ms = server.body_timeout_ms
+                body.is_awaited = head.expects_continue
+                req.source = body
+            }
+        }
+        let ok: bool = await http_answer(server, head, res)
+
+        // Without a request, or its whole body, where the next one would start is anyone's guess
+        let keep: bool = out.keep && !res.close && !server.stopping
+        let has_rest: bool = false
+        if (body != null)
+        {
+            if (!req->is_complete())
+            {
+                req.source = http_OVER
+            }
+            keep = body->abandon() && keep
+            has_rest = !body.done
+        }
+        if (ok && !out.failed && !out.busy)
+        {
+            if (!out.begun)
+            {
+                out.keep = keep
+            }
+            await res->put(res.body->as_slice(), true)
+            keep = keep && out.keep
+        }
+        else
+        {
+            out.failed = true
+        }
+        out.ended = true
+        if (keep && has_rest && !out.failed)
+        {
+            keep = await body->drain()
+        }
+        let is_used: bool = out.busy        // by something the handler has left behind
+        if (body != null)
+        {
+            is_used = is_used || body.busy
+            body->end()
+        }
+        if (out.failed && out.begun && out.to_end)
+        {
+            // Closed like any other, the reply would look complete
+            conn.stream->abort()
+        }
+        if (out.failed || !keep)
+        {
+            if (!is_used)
+            {
+                await conn.stream->close_gently(http_LINGER_MS)
+            }
+            break
+        }
+        served = served + 1
+        if (served % 32 == 0)
+        {
+            // A client that always has the next request here already would never let go
+            await yield_now()
+        }
+    }
+    conn.stream->close()
+    server->forget(conn)
+}

@@ -1,0 +1,286 @@
+/*
+ * Example 39: HTTP Bodies in Pieces (`std/http`)
+ *
+ * Demonstrates:
+ *   - `HttpServer.route_stream`: a handler that starts before the request's body is there
+ *   - `HttpRequest`: `limit_body`, `read` for a body of any size, `read_all` for one to have at once
+ *   - `HttpResponse`: `send` and `flush` for a reply that is made as it goes, `length`
+ *
+ * Nothing here holds more than a piece of a body in memory, however large the body is:
+ *
+ *   PUT  /count                  how many bytes and lines the body has
+ *   POST /upper                  the body in upper case, sent back while it still arrives
+ *   POST /login                  a small body, refused unread without the right header field
+ *   GET  /table?rows=1000000     a CSV table, made row by row
+ *   GET  /zeros?mb=100           that many megabytes, with the length known beforehand
+ *   GET  /ticks?n=5&ms=1000      events for a browser's EventSource, one at a time
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/39-http-streaming/http_streaming.prl --target x86_64 -o http_streaming.exe
+ *   .\http_streaming.exe 8080          then: curl -T large.iso http://127.0.0.1:8080/count
+ *                                            curl -N "http://127.0.0.1:8080/ticks?n=5&ms=1000"
+ *   .\http_streaming.exe --self-test   serves itself a few requests and exits
+ */
+
+import "io"
+import "async"
+import "collections/bytebuf"
+import "http/server"
+
+global server: HttpServer = HttpServer->new()
+
+// The number `text` starts with, `otherwise` when it starts with none.
+func leading_number(text: string, otherwise: int) : int
+{
+    let n: int = 0
+    let i: int = 0
+    while (i < text.length() && i < 9 && text.charCode(i) >= '0' && text.charCode(i) <= '9')
+    {
+        n = n * 10 + text.charCode(i) - 48
+        i = i + 1
+    }
+    if (i == 0)
+    {
+        return otherwise
+    }
+    return n
+}
+
+// ── Reading ───────────────────────────────────────────────────────────────────
+
+async func count(req: HttpRequest, res: HttpResponse)
+{
+    // In place of the server's limit, which is meant for bodies that are held in memory
+    req->limit_body(http_NO_LIMIT)
+    let buf: mut [uint8] = slice_alloc<uint8>(65536)
+    let bytes: int64 = 0
+    let lines: int64 = 0
+    let n: int = await req->read(buf)
+    while (n > 0)
+    {
+        let i: int = 0
+        while (i < n)
+        {
+            if (buf[i] == '\n') { lines = lines + 1 }
+            i = i + 1
+        }
+        bytes = bytes + n as int64
+        n = await req->read(buf)
+    }
+    if (n < 0)
+    {
+        // It broke off. The server tells the client, if that is still there
+        return
+    }
+    res->text(string(bytes) + " bytes, " + string(lines) + " lines\n")
+}
+
+// The header is enough to refuse a request: its body is not asked for, or not waited for.
+async func login(req: HttpRequest, res: HttpResponse)
+{
+    if (req->header("X-Key") != "secret")
+    {
+        res->fail(401)
+        return
+    }
+    req->limit_body(1000)
+    if (await req->read_all())
+    {
+        res->text("Welcome, " + req->text() + "\n")
+    }
+}
+
+// ── Sending ───────────────────────────────────────────────────────────────────
+
+async func upper(req: HttpRequest, res: HttpResponse)
+{
+    req->limit_body(http_NO_LIMIT)
+    res.content_type = req->header("Content-Type")
+    let buf: mut [uint8] = slice_alloc<uint8>(16384)
+    let n: int = await req->read(buf)
+    while (n > 0)
+    {
+        let i: int = 0
+        while (i < n)
+        {
+            if (buf[i] >= 'a' && buf[i] <= 'z') { buf[i] = buf[i] - 32 }
+            i = i + 1
+        }
+        if (!(await res->send(buf[0..n])))
+        {
+            return
+        }
+        n = await req->read(buf)
+    }
+}
+
+async func table(req: HttpRequest, res: HttpResponse)
+{
+    let rows: int = leading_number(req->query_value("rows"), 10)
+    res.content_type = "text/csv; charset=utf-8"
+    res->write("number,square\n")
+    let i: int = 1
+    while (i <= rows)
+    {
+        // `write` collects, and `flush` sends what there is
+        res->write(string(i) + "," + string(i as int64 * i as int64) + "\n")
+        if (res.body->len() > 32768)
+        {
+            if (!(await res->flush()))
+            {
+                return
+            }
+        }
+        i = i + 1
+    }
+}
+
+async func zeros(req: HttpRequest, res: HttpResponse)
+{
+    let left: int = leading_number(req->query_value("mb"), 1)
+    res.content_type = "application/octet-stream"
+    // With this the client can show how far it is, and tell a reply that breaks off from a whole one
+    res.length = left as int64 * 1048576
+    let piece: [uint8] = slice_alloc<uint8>(1048576)
+    while (left > 0)
+    {
+        if (!(await res->send(piece)))
+        {
+            // The client is gone, or asked for the header only
+            return
+        }
+        left = left - 1
+    }
+}
+
+async func ticks(req: HttpRequest, res: HttpResponse)
+{
+    let n: int = leading_number(req->query_value("n"), 5)
+    let ms: int = leading_number(req->query_value("ms"), 1000)
+    res.content_type = "text/event-stream"
+    res->header("Cache-Control", "no-store")
+    let i: int = 1
+    while (i <= n && !server.stopping)
+    {
+        res->write("id: " + string(i) + "\ndata: tick " + string(i) + "\n\n")
+        if (!(await res->flush()))
+        {
+            return
+        }
+        await sleep_async(ms)
+        i = i + 1
+    }
+}
+
+func add_routes()
+{
+    server->route_stream("PUT", "/count", count)
+    server->route_stream("POST", "/upper", upper)
+    server->route_stream("POST", "/login", login)
+    server->route("GET", "/table", table)
+    server->route("GET", "/zeros", zeros)
+    server->route("GET", "/ticks", ticks)
+}
+
+// ── Self-test ─────────────────────────────────────────────────────────────────
+
+// Sends the header `head`, `Host` and `Connection` added, then `body` in two halves with a pause between
+// them. Returns what comes back, but for the Date.
+async func request(head: string, body: string) : Task<string>
+{
+    let conn: TcpStream = await tcp_connect("127.0.0.1", server->port(), 5000)
+    assert(conn.ok, "cannot connect to the server")
+    conn.read_timeout_ms = 5000
+    let half: int = body.length() / 2
+    await conn->write(http_bytes(head + "\r\nHost: localhost\r\nConnection: close\r\n\r\n" + body.substring(0, half)))
+    if (half > 0)
+    {
+        await sleep_async(20)
+        await conn->write(http_bytes(body.substring(half, body.length())))
+    }
+    let all: ByteBuffer = ByteBuffer->new()
+    let buf: mut [uint8] = slice_alloc<uint8>(65536)
+    let n: int = await conn->read(buf)
+    while (n > 0)
+    {
+        http_append_bytes(all, buf[0..n])
+        n = await conn->read(buf)
+    }
+    conn->close()
+    let reply: string = http_text(all->as_slice(), 0, all->len())
+    let date: int = reply.indexOf("Date: ")
+    assert(date > 0, "not a reply: " + reply)
+    return reply.substring(9, date - 2) + reply.substring(date + 35, reply.length())
+}
+
+func expect(what: string, got: string, want: string)
+{
+    print(what)
+    assert(got.indexOf(want) >= 0, "expected " + want + " in " + got)
+}
+
+async func self_test()
+{
+    server.max_body_bytes = 100
+    add_routes()
+    assert(server->listen("127.0.0.1", 0), "cannot listen: " + server.error)
+    let running: Task<void> = spawn(server->run())
+
+    let text: ByteBuffer = ByteBuffer->new()
+    for (let i = 1 to 20000)
+    {
+        http_append(text, "a line of text\n")
+    }
+    let long: string = http_text(text->as_slice(), 0, text->len())
+    let got: string = await request("PUT /count HTTP/1.1\r\nContent-Length: " + string(long.length()), long)
+    expect("a body of 300000 bytes, larger than the server's limit", got, "300000 bytes, 20000 lines")
+
+    got = await request("POST /upper HTTP/1.1\r\nTransfer-Encoding: chunked", "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    expect("a reply that begins before the body has ended", got, "\r\nHELLO\r\n")
+    expect("and goes on with the rest", got, "\r\n0\r\n\r\n")
+
+    got = await request("POST /login HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 3", "")
+    expect("refused, and the body never asked for", got, "401 Unauthorized")
+    got = await request("POST /login HTTP/1.1\r\nX-Key: secret\r\nContent-Length: 3", "Ada")
+    expect("not refused", got, "Welcome, Ada")
+    got = await request("POST /login HTTP/1.1\r\nX-Key: secret\r\nContent-Length: 1001", "")
+    expect("too large", got, "413 Content Too Large")
+
+    got = await request("GET /table?rows=50000 HTTP/1.1", "")
+    expect("a table in pieces", got, "Transfer-Encoding: chunked")
+    expect("up to its last row", got, "50000,2500000000\n\r\n0\r\n\r\n")
+    got = await request("GET /zeros?mb=3 HTTP/1.1", "")
+    expect("three megabytes", got, "Content-Length: 3145728")
+    assert(got.length() - got.indexOf("\r\n\r\n") - 4 == 3145728, "not all of them")
+    got = await request("HEAD /zeros?mb=300 HTTP/1.1", "")
+    expect("only the header of three hundred", got, "Content-Length: 314572800")
+    got = await request("GET /ticks?n=3&ms=20 HTTP/1.1", "")
+    expect("events, each in a piece of its own", got, "data: tick 1\n\n\r\n")
+    expect("up to the last", got, "data: tick 3\n\n\r\n0\r\n\r\n")
+
+    server->stop()
+    await running
+    print("self-test passed")
+}
+
+async func main(args: [string])
+{
+    let port: int = 8080
+    if (args.len > 0)
+    {
+        if (args[0] == "--self-test")
+        {
+            await self_test()
+            return
+        }
+        port = leading_number(args[0], 8080)
+    }
+    add_routes()
+    if (!server->listen("127.0.0.1", port))
+    {
+        print("cannot listen on port " + string(port) + ": " + server.error)
+        return
+    }
+    print("listening on http://127.0.0.1:" + string(server->port()) + "/ticks")
+    await server->run()
+}

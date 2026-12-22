@@ -1,0 +1,350 @@
+/*
+ * Example 40: Files over HTTP (`std/os/file`, `std/http`)
+ *
+ * Demonstrates:
+ *   - `FileStream`: `file_open` and `file_create`, and `read` and `write` in pieces
+ *   - `file_move`: replacing a file that others may be reading
+ *   - `HttpServer.route_stream` with bodies that go straight to and from the disk
+ *
+ * A store of files in one folder. No file is held in memory, however large, and none is seen half
+ * written: an upload goes to a file of its own first, and takes the place of the old one when complete.
+ *
+ *   PUT    /files/NAME     stores the body
+ *   GET    /files/NAME     sends the file
+ *   DELETE /files/NAME     removes it
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/40-http-files/http_files.prl --target x86_64 -o http_files.exe
+ *   .\http_files.exe D:\store 8080     then: curl -T large.iso http://127.0.0.1:8080/files/large.iso
+ *                                            curl -O http://127.0.0.1:8080/files/large.iso
+ *   .\http_files.exe --self-test       serves itself a few requests and exits
+ */
+
+import "io"
+import "path"
+import "async"
+import "collections/bytebuf"
+import "collections/list"
+import "os/file"
+import "os/fs"
+import "os/win32"
+import "http/server"
+
+global server: HttpServer = HttpServer->new()
+global folder: string = ""
+global uploads: int = 0
+
+// ── The store ─────────────────────────────────────────────────────────────────
+
+// The file name a request is for, "" when it is not one to be used. Whatever a client sends must not
+// lead out of the folder, so this says what is allowed, not what is not.
+func requested_name(req: HttpRequest) : string
+{
+    let name: string = req.path.substring(7, req.path.length())
+    let n: int = name.length()
+    if (n == 0 || n > 100 || name.charCode(0) == '.' || name.charCode(n - 1) == '.')
+    {
+        return ""
+    }
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = name.charCode(i)
+        let is_letter: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if (!(is_letter || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'))
+        {
+            return ""
+        }
+        i = i + 1
+    }
+    return name
+}
+
+// Answers with what went wrong with a file.
+func answer_failure(res: HttpResponse, code: int)
+{
+    let c: uint32 = code as uint32
+    if (c == win32_ERROR_FILE_NOT_FOUND) { res->fail(404) }
+    // Some names, NUL for one, are those of devices, which are not where the folder is
+    elif (c == win32_ERROR_INVALID_NAME || c == win32_ERROR_NOT_SAME_DEVICE) { res->fail(400) }
+    elif (c == win32_ERROR_SHARING_VIOLATION) { res->fail(409) }
+    elif (c == win32_ERROR_DISK_FULL) { res->fail(507) }
+    else
+    {
+        print("file error: " + os_fs_error_text(code))
+        res->fail(500)
+    }
+}
+
+async func store(req: HttpRequest, res: HttpResponse)
+{
+    let name: string = requested_name(req)
+    if (name == "")
+    {
+        res->fail(400)
+        return
+    }
+    // A name that nobody can ask for, and no other upload has. Of two for one file the last to be
+    // complete stays
+    uploads = uploads + 1
+    let unfinished: string = path_join(folder, "~" + string(uploads))
+    let file: FileStream = await file_create(unfinished)
+    if (!file.ok)
+    {
+        answer_failure(res, file.code)
+        return
+    }
+    req->limit_body(http_NO_LIMIT)
+    let buf: mut [uint8] = slice_alloc<uint8>(65536)
+    let n: int = await req->read(buf)
+    while (n > 0)
+    {
+        if (!(await file->write(buf[0..n])))
+        {
+            break
+        }
+        n = await req->read(buf)
+    }
+    let size: int64 = file->size()
+    await file->close()
+    if (n != 0)
+    {
+        await file_remove(unfinished)
+        // For n < 0 the body broke off. The server tells the client, if that is still there
+        if (n > 0)
+        {
+            answer_failure(res, file.code)
+        }
+        return
+    }
+    let code: int = await file_move(unfinished, path_join(folder, name))
+    if (code != 0)
+    {
+        await file_remove(unfinished)
+        answer_failure(res, code)
+        return
+    }
+    res.status = 201
+    res->text(string(size) + " bytes stored\n")
+}
+
+async func fetch(req: HttpRequest, res: HttpResponse)
+{
+    let name: string = requested_name(req)
+    if (name == "")
+    {
+        res->fail(404)
+        return
+    }
+    let file: FileStream = await file_open(path_join(folder, name))
+    if (!file.ok)
+    {
+        answer_failure(res, file.code)
+        return
+    }
+    res.content_type = "application/octet-stream"
+    res.length = file->size()
+    let buf: mut [uint8] = slice_alloc<uint8>(65536)
+    let n: int = await file->read(buf)
+    while (n > 0)
+    {
+        if (!(await res->send(buf[0..n])))
+        {
+            // The client is gone, or asked for the header only
+            break
+        }
+        n = await file->read(buf)
+    }
+    await file->close()
+}
+
+async func remove(req: HttpRequest, res: HttpResponse)
+{
+    let name: string = requested_name(req)
+    if (name == "")
+    {
+        res->fail(404)
+        return
+    }
+    let code: int = await file_remove(path_join(folder, name))
+    if (code != 0)
+    {
+        answer_failure(res, code)
+        return
+    }
+    res.status = 204
+}
+
+func add_routes()
+{
+    server->route_stream("PUT", "/files/*", store)
+    server->route("GET", "/files/*", fetch)
+    server->route("DELETE", "/files/*", remove)
+}
+
+// ── Self-test ─────────────────────────────────────────────────────────────────
+
+async func connect() : Task<TcpStream>
+{
+    let conn: TcpStream = await tcp_connect("127.0.0.1", server->port(), 5000)
+    assert(conn.ok, "cannot connect to the server")
+    conn.read_timeout_ms = 5000
+    return conn
+}
+
+// Everything the server still sends on `conn`.
+async func rest_of(conn: TcpStream) : Task<string>
+{
+    let all: ByteBuffer = ByteBuffer->new()
+    let buf: mut [uint8] = slice_alloc<uint8>(65536)
+    let n: int = await conn->read(buf)
+    while (n > 0)
+    {
+        http_append_bytes(all, buf[0..n])
+        n = await conn->read(buf)
+    }
+    conn->close()
+    return http_text(all->as_slice(), 0, all->len())
+}
+
+func head_of(line: string, length: int) : string
+{
+    return line + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " + string(length) + "\r\n\r\n"
+}
+
+async func request(line: string, body: string) : Task<string>
+{
+    let conn: TcpStream = await connect()
+    await conn->write_both(http_bytes(head_of(line, body.length())), http_bytes(body))
+    return await rest_of(conn)
+}
+
+func expect(what: string, reply: string, status: string, body: string)
+{
+    print(what)
+    let at: int = reply.indexOf("\r\n\r\n")
+    assert(at > 0 && reply.substring(9, 12) == status, "expected " + status + ", got " + reply)
+    if (body != "")
+    {
+        assert(reply.substring(at + 4, reply.length()) == body, "not the body that was expected")
+    }
+}
+
+func numbered_lines(word: string, count: int) : string
+{
+    let text: ByteBuffer = ByteBuffer->new()
+    for (let i = 1 to count)
+    {
+        http_append(text, word + " " + string(i) + "\n")
+    }
+    return http_text(text->as_slice(), 0, text->len())
+}
+
+async func self_test()
+{
+    folder = path_join(path_dir_of(os_fs_exe_path()), "_http_files_tmp")
+    assert(os_fs_create_dir(folder), "cannot create " + folder)
+    add_routes()
+    assert(server->listen("127.0.0.1", 0), "cannot listen: " + server.error)
+    let running: Task<void> = spawn(server->run())
+
+    expect("a file is stored", await request("PUT /files/notes.txt", "hello"), "201", "5 bytes stored\n")
+    expect("and sent", await request("GET /files/notes.txt", ""), "200", "hello")
+    let reply: string = await request("HEAD /files/notes.txt", "")
+    expect("only its header", reply, "200", "")
+    assert(reply.indexOf("Content-Length: 5\r\n") > 0 && reply.indexOf("hello") < 0, reply)
+    expect("an empty one", await request("PUT /files/empty", ""), "201", "0 bytes stored\n")
+    reply = await request("GET /files/empty", "")
+    expect("is sent as well", reply, "200", "")
+    assert(reply.indexOf("Content-Length: 0\r\n") > 0, reply)
+
+    let old: string = numbered_lines("old", 400000)
+    let new_text: string = numbered_lines("new", 300000)
+    expect("one of 4 MB", await request("PUT /files/list", old), "201", string(old.length()) + " bytes stored\n")
+    expect("comes back the same", await request("GET /files/list", ""), "200", old)
+
+    let slow: TcpStream = await connect()
+    await slow->write(http_bytes(head_of("GET /files/list", 0)))
+    let start: mut [uint8] = slice_alloc<uint8>(1000)
+    let n: int = await slow->read(start)
+    expect("replaced during a download", await request("PUT /files/list", new_text), "201", "")
+    expect("that is the new one", await request("GET /files/list", ""), "200", new_text)
+    expect("the download still is the old one", http_text(start, 0, n) + await rest_of(slow), "200", old)
+
+    let broken: TcpStream = await connect()
+    await broken->write(http_bytes(head_of("PUT /files/list", 1000) + "only the start"))
+    await sleep_async(50)
+    expect("another upload meanwhile", await request("PUT /files/list", new_text), "201", "")
+    let unfinished: string = path_join(folder, "~" + string(uploads - 1))
+    assert(os_fs_exists(unfinished), "where is the first?")
+    broken->abort()
+    while (os_fs_exists(unfinished))
+    {
+        await sleep_async(5)
+    }
+    expect("an upload that broke off changes nothing", await request("GET /files/list", ""), "200", new_text)
+
+    expect("not outside the folder", await request("PUT /files/..%2Fx", "x"), "400", "")
+    expect("nor there", await request("PUT /files/a/../../x", "x"), "400", "")
+    expect("nor to a device", await request("PUT /files/NUL", "x"), "400", "")
+    expect("nor from one", await request("GET /files/NUL", ""), "400", "")
+    let entries: List<OsDirEntry> = os_fs_list_dir(folder)
+    assert(entries->len() == 3, "expected 3 files, there are " + string(entries->len()))
+    for (let i = 0 to entries->len() - 1)
+    {
+        let name: string = entries->get(i).name
+        expect(name + " is removed", await request("DELETE /files/" + name, ""), "204", "")
+        expect("and gone", await request("GET /files/" + name, ""), "404", "")
+    }
+
+    server->stop()
+    await running
+    assert(os_fs_remove_dir(folder), "something is left in " + folder)
+    print("self-test passed")
+}
+
+// The number `text` is, or 0, which has the system pick a port.
+func port_number(text: string) : int
+{
+    let n: int = 0
+    let i: int = 0
+    while (i < text.length() && i < 5 && text.charCode(i) >= '0' && text.charCode(i) <= '9')
+    {
+        n = n * 10 + text.charCode(i) - 48
+        i = i + 1
+    }
+    return n
+}
+
+async func main(args: [string])
+{
+    if (args.len > 0 && args[0] == "--self-test")
+    {
+        await self_test()
+        return
+    }
+    if (args.len < 1)
+    {
+        print("usage: http_files FOLDER [PORT]")
+        return
+    }
+    folder = args[0]
+    let port: int = 8080
+    if (args.len > 1)
+    {
+        port = port_number(args[1])
+    }
+    if (!os_fs_create_dir(folder))
+    {
+        print("cannot create the folder " + folder)
+        return
+    }
+    add_routes()
+    if (!server->listen("127.0.0.1", port))
+    {
+        print("cannot listen on port " + string(port) + ": " + server.error)
+        return
+    }
+    print("listening on http://127.0.0.1:" + string(server->port()) + "/files/")
+    await server->run()
+}

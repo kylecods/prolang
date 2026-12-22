@@ -4,14 +4,13 @@
  * Native `prolangc` async combinators built on top of `async func`, `await`, `Task<T>`,
  * `block_on`, `spawn`, `yield_now`, `task_ready`, and `task_is_ready`.
  *
- * `sleep_async(ms)` uses Win32 `GetTickCount64` (declared by `std/prolang.json`) and
- * cooperatively yields to other spawned tasks between 1 ms timer ticks.
+ * Tasks take turns on one thread: a task runs until it awaits something that is not ready, and
+ * other tasks run meanwhile. `sleep_async` and `AsyncEvent` wait without using any processor time.
  */
 
 import "collections/list"
-
-@[extern(lib = "kernel32.dll", symbol = "GetTickCount64")]
-extern func __prl_async_tick_ms() : uint64
+import "runtime/async"
+import "os/aio"
 
 // Suspends the current async task for at least `ms` milliseconds while allowing other
 // spawned tasks on the cooperative executor to make progress.
@@ -22,12 +21,68 @@ async func sleep_async(ms: int) : Task<void>
         await yield_now()
         return
     }
-    let start: uint64 = __prl_async_tick_ms()
-    let wait_u: uint64 = ms as uint64
-    while ((__prl_async_tick_ms() - start) < wait_u)
+    let timer: AioTimer = AioTimer->new()
+    timer->start(ms)
+    await timer->wait()
+}
+
+// A task waiting for an `AsyncEvent`.
+class AsyncWaiter
+{
+    task: uint64;       // `__prl_async_current`
+    released: bool;     // the event has been set since it began to wait
+}
+
+// Something tasks can wait for and other code announces. Once `set`, waiting returns at once,
+// until `reset`.
+class AsyncEvent
+{
+    is_set: bool;
+    waiters: List<AsyncWaiter>;
+}
+
+imp AsyncEvent
+{
+    func new() : AsyncEvent
     {
-        await yield_now()
-        thread_sleep(1)
+        return AsyncEvent { is_set: false, waiters: List<AsyncWaiter>->new() }
+    }
+
+    // Announces the event: every waiting task runs again, in the order they began to wait.
+    func set(self: AsyncEvent)
+    {
+        self.is_set = true
+        let waiting: List<AsyncWaiter> = self.waiters
+        self.waiters = List<AsyncWaiter>->new()
+        let i: int = 0
+        while (i < waiting->len())
+        {
+            let waiter: AsyncWaiter = waiting->get(i)
+            waiter.released = true
+            __prl_async_wake(waiter.task)
+            i = i + 1
+        }
+    }
+
+    func reset(self: AsyncEvent)
+    {
+        self.is_set = false
+    }
+
+    // Suspends the current task until the event is set. A task that is waiting when the event is
+    // set continues even if it is reset before the task gets to run.
+    async func wait(self: AsyncEvent)
+    {
+        if (self.is_set)
+        {
+            return
+        }
+        let me: AsyncWaiter = AsyncWaiter { task: __prl_async_current(), released: false }
+        self.waiters->push(me)
+        while (!me.released)
+        {
+            await __prl_async_suspend()
+        }
     }
 }
 

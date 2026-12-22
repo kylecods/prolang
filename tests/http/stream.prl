@@ -1,0 +1,593 @@
+/*
+ * Tests for bodies in pieces (`http/transfer`, `HttpRequest.read`, `HttpResponse.send`): that they
+ * arrive whole however they are cut up, what happens when they do not, and what is left of the
+ * connection afterwards. Methods are PROBE where a web filter on the computer must not collect the body.
+ */
+
+import "testing"
+import "collections/bytebuf"
+import "async"
+import "os/aio"
+import "net/tcp"
+import "http/transfer"
+import "http/message"
+import "http/parse"
+import "http/server"
+import "server.prl"
+
+global thb_status: int = 0          // `body_status` after the last read that failed
+global thb_told: string = ""        // what `send` returned, "y" and "n" in turn
+global thb_moved: int = 0           // bytes one side has moved so far
+global thb_done: bool = false
+
+func thb_number(text: string) : int
+{
+    let n: int = 0
+    let i: int = 0
+    while (i < text.length())
+    {
+        n = n * 10 + text.charCode(i) - 48
+        i = i + 1
+    }
+    return n
+}
+
+// ── Handlers ──────────────────────────────────────────────────────────────────
+
+// Reads the body with a buffer of "buf" bytes and replies with it. "limit" is its limit.
+async func thb_echo(req: HttpRequest, res: HttpResponse)
+{
+    if (req->query_value("limit") != "") { req->limit_body(thb_number(req->query_value("limit")) as int64) }
+    let buf: mut [uint8] = slice_alloc<uint8>(thb_number(req->query_value("buf")))
+    res->write(string(req.length) + ":")
+    let n: int = await req->read(buf)
+    while (n > 0)
+    {
+        res->write_bytes(buf[0..n])
+        n = await req->read(buf)
+    }
+    thb_status = req->body_status()
+    if (n < 0 && req->query_value("own") != "")
+    {
+        res.status = 422
+        res->write("|own")
+    }
+}
+
+// Replies while it reads.
+async func thb_through(req: HttpRequest, res: HttpResponse)
+{
+    let buf: mut [uint8] = slice_alloc<uint8>(5)
+    let n: int = 0
+    if (req->query_value("first") != "") { await res->flush() }
+    while (true)
+    {
+        n = await req->read(buf)
+        if (n <= 0) { break }
+        await res->send(buf[0..n])
+    }
+    thb_status = req->body_status()
+}
+
+// Reads "n" bytes of the body, at most, and replies.
+async func thb_some(req: HttpRequest, res: HttpResponse)
+{
+    let n: int = thb_number(req->query_value("n"))
+    req->limit_body(http_NO_LIMIT)
+    if (n > 0) { await req->read(slice_alloc<uint8>(n)) }
+    res->text("enough")
+}
+
+async func thb_whole(req: HttpRequest, res: HttpResponse)
+{
+    if (req->query_value("n") != "") { await req->read(slice_alloc<uint8>(thb_number(req->query_value("n")))) }
+    let was: bool = req->is_complete()
+    let ok: bool = await req->read_all()
+    res->text(string(was) + " " + string(ok) + " " + string(req->is_complete()) + " " + req->text())
+}
+
+// Sends what the letters of "do" say.
+async func thb_send(req: HttpRequest, res: HttpResponse)
+{
+    let what: string = req->query_value("do")
+    let i: int = 0
+    thb_told = ""
+    while (i < what.length())
+    {
+        let c: int = what.charCode(i)
+        let is_sent: bool = false
+        let ok: bool = false
+        if (c == 'w') { res->write("written") }
+        else if (c == 'n') { res.length = 10 }
+        else if (c == 'g') { await yield_now() }
+        else if (c == 'c') { res.close = true }
+        else if (c == 'x') { res->fail(500) }
+        else if (c == '4') { res.status = 204 }
+        else if (c == 'h')
+        {
+            res.status = 201
+            res->header("X-A", "1")
+        }
+        else if (c == 's')
+        {
+            ok = await res->send(ths_bytes("sent!"))
+            is_sent = true
+        }
+        else if (c == 'f')
+        {
+            ok = await res->flush()
+            is_sent = true
+        }
+        else if (c == 'b')
+        {
+            ok = await res->send(slice_alloc<uint8>(5000))
+            is_sent = true
+        }
+        if (is_sent && ok) { thb_told = thb_told + "y" }
+        if (is_sent && !ok) { thb_told = thb_told + "n" }
+        i = i + 1
+    }
+    if (res->has_begun()) { thb_told = thb_told + "!" }
+}
+
+// Waits before it reads, and says how much the client had got rid of by then.
+async func thb_late(req: HttpRequest, res: HttpResponse)
+{
+    req->limit_body(http_NO_LIMIT)
+    await sleep_async(150)
+    let before: int = thb_moved
+    let buf: mut [uint8] = slice_alloc<uint8>(65536)
+    let all: int = 0
+    let n: int = await req->read(buf)
+    while (n > 0)
+    {
+        all = all + n
+        n = await req->read(buf)
+    }
+    res->text(string(before < all / 2) + " " + string(all))
+}
+
+// Sends 20 MB, counting.
+async func thb_plenty(req: HttpRequest, res: HttpResponse)
+{
+    let piece: mut [uint8] = slice_alloc<uint8>(100000)
+    thb_moved = 0
+    thb_done = false
+    let i: int = 0
+    while (i < 200)
+    {
+        if (!(await res->send(piece))) { break }
+        thb_moved = thb_moved + piece.len
+        i = i + 1
+    }
+    thb_done = true
+}
+
+async func thb_read_on(req: HttpRequest)
+{
+    thb_told = string(await req->read(slice_alloc<uint8>(10)))
+}
+
+async func thb_send_on(res: HttpResponse)
+{
+    await res->send(slice_alloc<uint8>(20000000))
+}
+
+async func thb_use_later(req: HttpRequest, res: HttpResponse)
+{
+    await sleep_async(30)
+    let n: int = await req->read(slice_alloc<uint8>(10))
+    res->write("late")
+    thb_told = string(n) + " " + string(await res->send(ths_bytes("later")))
+}
+
+// Leaves a task behind that still uses the request, or the response.
+async func thb_leave(req: HttpRequest, res: HttpResponse)
+{
+    if (req->query_value("send") != "") { spawn(thb_send_on(res)) }
+    else if (req->query_value("later") != "") { spawn(thb_use_later(req, res)) }
+    else { spawn(thb_read_on(req)) }
+    await yield_now()
+    res->text("left")
+}
+
+func thb_server() : HttpServer
+{
+    let s: HttpServer = HttpServer->new()
+    s->route_stream("", "/echo", thb_echo)
+    s->route_stream("", "/through", thb_through)
+    s->route_stream("", "/some", thb_some)
+    s->route_stream("", "/whole", thb_whole)
+    s->route("", "/kept/whole", thb_whole)
+    s->route("", "/kept/echo", thb_echo)
+    s->route("", "/send", thb_send)
+    s->route_stream("", "/late", thb_late)
+    s->route("", "/plenty", thb_plenty)
+    s->route_stream("", "/leave", thb_leave)
+    s->route("", "/hello", ths_hello)
+    s->route("", "/slow", ths_slow)
+    s.max_body_bytes = 100000
+    if (!s->listen("127.0.0.1", 0)) { t_fail("listen", s.error) }
+    return s
+}
+
+// ── Requests and replies ──────────────────────────────────────────────────────
+
+func thb_sized(target: string, body: string) : string
+{
+    return "POST " + target + " HTTP/1.1\r\nHost: x\r\nContent-Length: " + string(body.length()) + "\r\n\r\n" + body
+}
+
+func thb_chunked(target: string, chunks: string) : string
+{
+    return "POST " + target + " HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks
+}
+
+global thb_LAST: string = "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+
+// The reply to `thb_LAST`: that it comes shows that the connection was still good.
+func thb_last() : string
+{
+    return ths_plain("200 OK", "hello", "close")
+}
+
+func thb_repeat(text: string, times: int) : string
+{
+    let out: ByteBuffer = ByteBuffer->new()
+    let i: int = 0
+    while (i < times)
+    {
+        http_append(out, text)
+        i = i + 1
+    }
+    return http_text(out->as_slice(), 0, out->len())
+}
+
+func thb_pieces(status: string, fields: string, chunks: string) : string
+{
+    return "HTTP/1.1 " + status + "\r\nTransfer-Encoding: chunked\r\n" + fields + "Connection: keep-alive\r\n\r\n" + chunks
+}
+
+// ── Reading ───────────────────────────────────────────────────────────────────
+
+async func thb_reading(s: HttpServer)
+{
+    let steps: [int; 4] = [1, 3, 40, 100000]
+    let bufs: [int; 3] = [1, 4, 70000]
+    let chunks: string = "4\r\nWiki\r\n5;x=y\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nT: x\r\n\r\n"
+    let i: int = 0
+    while (i < 12)
+    {
+        let step: int = steps[i / 3]
+        let buf: string = string(bufs[i % 3])
+        let got: string = await ths_send(s, thb_sized("/echo?buf=" + buf, "Hello, world") + thb_chunked("/echo?buf=" + buf, chunks)
+            + thb_chunked("/echo?buf=" + buf, "0\r\n\r\n") + thb_sized("/echo?buf=" + buf, "") + thb_LAST, step)
+        t_eq_str("pieces of " + string(step) + " read by " + buf, got, ths_reply("200 OK", "", "12:Hello, world", "keep-alive")
+            + ths_reply("200 OK", "", "-1:Wikipedia in\r\n\r\nchunks.", "keep-alive") + ths_reply("200 OK", "", "-1:", "keep-alive")
+            + ths_reply("200 OK", "", "0:", "keep-alive") + thb_last())
+        i = i + 1
+    }
+    let large: string = thb_repeat("0123456789", 9000)
+    t_true("a large one", (await ths_send(s, thb_sized("/echo?buf=1000", large) + thb_LAST, 100000))
+        == ths_reply("200 OK", "", "90000:" + large, "keep-alive") + thb_last())
+    t_true("in large chunks", (await ths_send(s, thb_chunked("/echo?buf=1000", "15f90\r\n" + large + "\r\n5\r\nabcde\r\n0\r\n\r\n") + thb_LAST, 100000))
+        == ths_reply("200 OK", "", "-1:" + large + "abcde", "keep-alive") + thb_last())
+    t_eq_str("on a route that does not stream", await ths_send(s, thb_sized("/kept/echo?buf=5", "Hello, world") + thb_LAST, 100000),
+        ths_reply("200 OK", "", "12:Hello, world", "keep-alive") + thb_last())
+
+    // At once
+    t_eq_str("read_all", await ths_send(s, thb_sized("/whole", "abcdef") + thb_chunked("/whole?n=2", "3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n")
+        + thb_sized("/whole", "") + thb_sized("/kept/whole", "abc") + thb_sized("/kept/whole?n=1", "abc") + thb_LAST, 100000),
+        ths_plain("200 OK", "False True True abcdef", "keep-alive") + ths_plain("200 OK", "False True True cdef", "keep-alive")
+        + ths_plain("200 OK", "True True True ", "keep-alive") + ths_plain("200 OK", "True True True abc", "keep-alive")
+        + ths_plain("200 OK", "True True True bc", "keep-alive") + thb_last())
+    t_true("a large one at once", (await ths_send(s, thb_chunked("/whole", "15f90\r\n" + large + "\r\n0\r\n\r\n") + thb_LAST, 100000))
+        == ths_plain("200 OK", "False True True " + large, "keep-alive") + thb_last())
+}
+
+async func thb_failing(s: HttpServer)
+{
+    let too_large: string = ths_plain("413 Content Too Large", "413 Content Too Large\n", "close")
+    let bad: string = ths_plain("400 Bad Request", "400 Bad Request\n", "close")
+    t_eq_str("at the limit", await ths_send(s, thb_sized("/echo?buf=9&limit=5", "abcde") + thb_chunked("/echo?buf=9&limit=5", "5\r\nabcde\r\n0\r\n\r\n") + thb_LAST, 1000),
+        ths_reply("200 OK", "", "5:abcde", "keep-alive") + ths_reply("200 OK", "", "-1:abcde", "keep-alive") + thb_last())
+    t_eq_str("over it", await ths_send(s, thb_sized("/echo?buf=9&limit=5", "abcdef") + thb_LAST, 1000), too_large)
+    t_eq_int("which the handler is told", thb_status, 413)
+    t_eq_str("over it in chunks", await ths_send(s, thb_chunked("/echo?buf=9&limit=5", "3\r\nabc\r\n3\r\nabc\r\n0\r\n\r\n") + thb_LAST, 1000), too_large)
+    let large: string = thb_repeat("0123456789", 10001)
+    t_eq_str("over the server's", await ths_send(s, thb_sized("/echo?buf=9", large), 1000000), too_large)
+    t_eq_str("at once", await ths_send(s, thb_sized("/whole", large), 1000000), too_large)
+    t_true("over the server's, but the handler allows it", (await ths_send(s, thb_sized("/echo?buf=99999&limit=200000", large) + thb_LAST, 1000000))
+        == ths_reply("200 OK", "", "100010:" + large, "keep-alive") + thb_last())
+    t_eq_str("not on a route that does not stream", await ths_send(s, thb_sized("/kept/echo?buf=9&limit=200000", large), 1000000), too_large)
+
+    t_eq_str("malformed", await ths_send(s, thb_chunked("/echo?buf=9", "3\r\nabcd\r\n") + thb_LAST, 1000), bad)
+    t_eq_int("which the handler is told", thb_status, 400)
+    t_eq_str("a reply of the handler's own", await ths_send(s, thb_chunked("/echo?buf=9&own=1", "3\r\nabcd\r\n") + thb_LAST, 1000),
+        ths_reply("422 Unprocessable Content", "", "-1:abc|own", "close"))
+    t_eq_str("not what nobody asked for", await ths_send(s, thb_chunked("/some?n=3", "3\r\nabcd\r\n") + thb_LAST, 1000), ths_plain("200 OK", "enough", "close"))
+    t_eq_str("a reply that has begun is cut off", await ths_send(s, thb_chunked("/through", "3\r\nabcd\r\n") + thb_LAST, 1000),
+        thb_pieces("200 OK", "", "3\r\nabc\r\n"))
+
+    s.body_timeout_ms = 60
+    ths_starts("too slow", await ths_send(s, "PROBE /echo?buf=9 HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nabc", 1000), "HTTP/1.1 408 ")
+    t_eq_int("which the handler is told", thb_status, 408)
+    s.body_timeout_ms = 30000
+
+    // The client hangs up in the middle
+    thb_status = 0
+    let conn: TcpStream = await tcp_connect("127.0.0.1", s->port(), 5000)
+    await conn->write(ths_bytes("PROBE /echo?buf=9 HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nabc"))
+    await sleep_async(20)
+    conn->close()
+    let tries: int = 0
+    while (thb_status == 0 && tries < 200)
+    {
+        await sleep_async(5)
+        tries = tries + 1
+    }
+    t_eq_int("gone", thb_status, 0 - 1)
+}
+
+// What becomes of a body, or the rest of one, that the handler does not read.
+async func thb_unread(s: HttpServer)
+{
+    let enough: string = ths_plain("200 OK", "enough", "keep-alive")
+    let steps: [int; 3] = [1, 10, 100000]
+    let i: int = 0
+    while (i < 3)
+    {
+        let step: int = steps[i]
+        t_eq_str("small ones, in pieces of " + string(step), await ths_send(s, thb_sized("/some?n=0", "GET /x HTTP/1.1\r\n\r\n") + thb_sized("/some?n=3", "abcdef")
+            + thb_sized("/some?n=6", "abcdef") + thb_sized("/no/such", "abc") + thb_LAST, step),
+            enough + enough + enough + ths_plain("404 Not Found", "404 Not Found\n", "keep-alive") + thb_last())
+        i = i + 1
+    }
+    t_eq_str("chunks that are there already", await ths_send(s, thb_chunked("/some?n=0", "3\r\nabc\r\n0\r\n\r\n") + thb_LAST, 100000), enough + thb_last())
+    t_eq_str("chunks that are not", await ths_send(s, thb_chunked("/some?n=0", "3\r\nab"), 100000), ths_plain("200 OK", "enough", "close"))
+    t_eq_str("a large one", await ths_send(s, thb_sized("/some?n=5", thb_repeat("0123456789", 100000)), 1000000), ths_plain("200 OK", "enough", "close"))
+}
+
+async func thb_expecting(s: HttpServer)
+{
+    let ask: string = " HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n"
+    let buf: mut [uint8] = slice_alloc<uint8>(1000)
+    let conn: TcpStream = await tcp_connect("127.0.0.1", s->port(), 5000)
+    conn.read_timeout_ms = 2000
+    await conn->write(ths_bytes("POST /echo?buf=9" + ask))
+    let n: int = await conn->read(buf)
+    t_eq_str("asked for when it is read", http_text(buf, 0, n), "HTTP/1.1 100 Continue\r\n\r\n")
+    await conn->write(ths_bytes("ok" + thb_LAST))
+    t_eq_str("then the reply", ths_undated(await ths_read_all(conn)), ths_reply("200 OK", "", "2:ok", "keep-alive") + thb_last())
+    conn->close()
+
+    t_eq_str("not asked for when nobody wants it", await ths_send(s, "POST /some?n=0" + ask, 1000), ths_plain("200 OK", "enough", "close"))
+    t_eq_str("nor when it is too large", await ths_send(s, "POST /echo?buf=9&limit=1" + ask, 1000), ths_plain("413 Content Too Large", "413 Content Too Large\n", "close"))
+    t_eq_str("nor when it came anyway", await ths_send(s, "POST /echo?buf=9" + ask + "ok" + thb_LAST, 1000), ths_reply("200 OK", "", "2:ok", "keep-alive") + thb_last())
+
+    // The 100 would become a part of the reply
+    conn = await tcp_connect("127.0.0.1", s->port(), 5000)
+    await conn->write(ths_bytes("PROBE /through?first=1" + ask))
+    await sleep_async(50)
+    await conn->write(ths_bytes("ok" + thb_LAST))
+    t_eq_str("nor once the reply has begun", ths_undated(await ths_read_all(conn)), thb_pieces("200 OK", "", "2\r\nok\r\n0\r\n\r\n") + thb_last())
+    conn->close()
+}
+
+// ── Sending ───────────────────────────────────────────────────────────────────
+
+// Has `thb_send` do `what`. The request after it shows whether the connection is still good.
+async func thb_sends(s: HttpServer, what: string, want: string, told: string)
+{
+    t_eq_str("send " + what, await ths_send(s, "GET /send?do=" + what + " HTTP/1.1\r\nHost: x\r\n\r\n" + thb_LAST, 1000), want)
+    t_eq_str("told " + what, thb_told, told)
+}
+
+async func thb_sending(s: HttpServer)
+{
+    let zeros: string = thb_repeat(string(0 as char), 5000)
+    await thb_sends(s, "s", thb_pieces("200 OK", "", "5\r\nsent!\r\n0\r\n\r\n") + thb_last(), "y!")
+    await thb_sends(s, "hsgs", thb_pieces("201 Created", "X-A: 1\r\n", "5\r\nsent!\r\n5\r\nsent!\r\n0\r\n\r\n") + thb_last(), "yy!")
+    await thb_sends(s, "wsw", thb_pieces("200 OK", "", "C\r\nwrittensent!\r\n7\r\nwritten\r\n0\r\n\r\n") + thb_last(), "y!")
+    await thb_sends(s, "wfwwfw", thb_pieces("200 OK", "", "7\r\nwritten\r\nE\r\nwrittenwritten\r\n7\r\nwritten\r\n0\r\n\r\n") + thb_last(), "yy!")
+    await thb_sends(s, "f", thb_pieces("200 OK", "", "0\r\n\r\n") + thb_last(), "y!")
+    await thb_sends(s, "ff", thb_pieces("200 OK", "", "0\r\n\r\n") + thb_last(), "yy!")
+    await thb_sends(s, "wbb", thb_pieces("200 OK", "", "7\r\nwritten\r\n1388\r\n" + zeros + "\r\n1388\r\n" + zeros + "\r\n0\r\n\r\n") + thb_last(), "yy!")
+    await thb_sends(s, "sh", thb_pieces("200 OK", "", "5\r\nsent!\r\n0\r\n\r\n") + thb_last(), "y!")
+    await thb_sends(s, "w", ths_reply("200 OK", "", "written", "keep-alive") + thb_last(), "")
+
+    // With a length
+    let ten: string = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: keep-alive\r\n\r\n"
+    await thb_sends(s, "nss", ten + "sent!sent!" + thb_last(), "yy!")
+    await thb_sends(s, "nfss", ten + "sent!sent!" + thb_last(), "yyy!")
+    await thb_sends(s, "ns", ten + "sent!", "y!")
+    await thb_sends(s, "nsss", ten + "sent!sent!", "yyn!")
+    await thb_sends(s, "nw", "", "")
+
+    // Without a body
+    await thb_sends(s, "4ss", "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n" + thb_last(), "nn!")
+    let head: string = "HEAD /send?do=" + "ss HTTP/1.1\r\nHost: x\r\n\r\n" + "HEAD /send?do=nss HTTP/1.1\r\nHost: x\r\n\r\n" + "HEAD /send?do=n HTTP/1.1\r\nHost: x\r\n\r\n"
+    t_eq_str("HEAD", await ths_send(s, head + thb_LAST, 1000), thb_pieces("200 OK", "", "") + ten + ten + thb_last())
+
+    // What a client gets for a reply that cannot be completed must not look complete
+    await thb_sends(s, "sx", thb_pieces("200 OK", "", "5\r\nsent!\r\n"), "y!")
+    await thb_sends(s, "sxs", thb_pieces("200 OK", "", "5\r\nsent!\r\n"), "yn!")
+    await thb_sends(s, "x", ths_plain("500 Internal Server Error", "500 Internal Server Error\n", "keep-alive") + thb_last(), "")
+
+    await thb_sends(s, "cs", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nsent!\r\n0\r\n\r\n", "y!")
+    await thb_sends(s, "sc", thb_pieces("200 OK", "", "5\r\nsent!\r\n0\r\n\r\n"), "y!")
+
+    // HTTP/1.0 has no chunks: the end of the connection is that of the body, or a failure
+    let old: string = " HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+    let to_end: string = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+    t_eq_str("HTTP/1.0", await ths_send(s, "GET /send?do=wsgs" + old, 1000), to_end + "writtensent!sent!")
+    t_eq_str("HTTP/1.0 with a length", await ths_send(s, "GET /send?do=nss" + old + thb_LAST, 1000), ten + "sent!sent!" + thb_last())
+    let cut: string = await ths_send(s, "PROBE /send?do=sgx" + old, 1000)
+    t_true("HTTP/1.0, cut off: " + cut, cut.length() > 0 && cut.substring(cut.length() - 1, cut.length()) == ">")
+}
+
+// ── Neither side outruns the other ────────────────────────────────────────────
+
+async func thb_pace(s: HttpServer)
+{
+    // 20 MB to a handler that takes its time
+    let conn: TcpStream = await tcp_connect("127.0.0.1", s->port(), 5000)
+    let piece: mut [uint8] = slice_alloc<uint8>(100000)
+    thb_moved = 0
+    await conn->write(ths_bytes("PROBE /late HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 20000000\r\n\r\n"))
+    let i: int = 0
+    while (i < 200)
+    {
+        if (!(await conn->write(piece))) { break }
+        thb_moved = thb_moved + piece.len
+        i = i + 1
+    }
+    t_eq_str("the client waits for the handler", ths_undated(await ths_read_all(conn)), ths_plain("200 OK", "True 20000000", "close"))
+    conn->close()
+
+    // And from one to a client that does
+    conn = await tcp_connect("127.0.0.1", s->port(), 5000)
+    await conn->write(ths_bytes("PROBE /plenty HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+    await sleep_async(150)
+    t_true("the handler waits for the client", thb_moved < 10000000 && !thb_done)
+    let all: string = await ths_read_all(conn)
+    t_true("which gets everything", thb_moved == 20000000 && all.length() > 20000000 && all.substring(all.length() - 7, all.length()) == "\r\n0\r\n\r\n")
+    conn->close()
+
+    // One that hangs up: the handler is told, and does not send to nobody for ever
+    conn = await tcp_connect("127.0.0.1", s->port(), 5000)
+    await conn->write(ths_bytes("PROBE /plenty HTTP/1.1\r\nHost: x\r\n\r\n"))
+    await sleep_async(30)
+    conn->close()
+    i = 0
+    while (!thb_done && i < 200)
+    {
+        await sleep_async(5)
+        i = i + 1
+    }
+    t_true("the handler learns that the client is gone", thb_done && thb_moved < 20000000)
+}
+
+// ── Limits of memory, and misuse ──────────────────────────────────────────────
+
+async func thb_budget(s: HttpServer)
+{
+    s.max_buffered_bytes = 100000
+    let part: string = "PROBE /kept/whole HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 60000\r\n\r\n"
+    let conn: TcpStream = await tcp_connect("127.0.0.1", s->port(), 5000)
+    await conn->write(ths_bytes(part))
+    let i: int = 0
+    while (s.budget.used == 0 && i < 200)
+    {
+        await sleep_async(5)
+        i = i + 1
+    }
+    t_true("a body is counted when there is memory for it", s.budget.used == 60000 as int64)
+    let body: string = thb_repeat("0123456789", 6000)
+    t_eq_str("one too many", await ths_send(s, part + body, 100000), ths_plain("503 Service Unavailable", "503 Service Unavailable\n", "close"))
+    t_true("a small one", (await ths_send(s, thb_sized("/kept/whole", "abc") + thb_LAST, 1000)) == ths_plain("200 OK", "True True True abc", "keep-alive") + thb_last())
+    t_true("one that is not held", (await ths_send(s, thb_sized("/echo?buf=100", body) + thb_LAST, 100000)) == ths_reply("200 OK", "", "60000:" + body, "keep-alive") + thb_last())
+    await conn->write(ths_bytes(body))
+    t_true("the first", ths_undated(await ths_read_all(conn)) == ths_plain("200 OK", "True True True " + body, "close"))
+    conn->close()
+    t_true("now there is room", (await ths_send(s, part + body, 100000)) == ths_plain("200 OK", "True True True " + body, "close"))
+    t_true("nothing is counted any more", s.budget.used == 0 as int64)
+    s.max_buffered_bytes = 268435456
+}
+
+async func thb_misuse(s: HttpServer)
+{
+    // The handler is gone, but what it left behind still waits for the body or sends the reply
+    thb_told = ""
+    let got: string = await ths_send(s, "PROBE /leave HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 9\r\n\r\nabc", 1000)
+    ths_starts("a read that is left behind", got, "HTTP/1.1 200 OK\r\n")
+    thb_told = ""
+    let conn: TcpStream = await tcp_connect("127.0.0.1", s->port(), 5000)
+    await conn->write(ths_bytes("PROBE /leave HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n"))
+    got = await ths_read_all(conn)
+    conn->close()
+    ths_starts("one that has nothing yet", got, "HTTP/1.1 200 OK\r\n")
+    let i: int = 0
+    while (thb_told == "" && i < 200)
+    {
+        await sleep_async(5)
+        i = i + 1
+    }
+    t_eq_str("is told that it is over", thb_told, "-1")
+    conn = await tcp_connect("127.0.0.1", s->port(), 5000)
+    thb_told = ""
+    await conn->write(ths_bytes("PROBE /leave?later=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nabcdefghiGET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+    t_eq_str("one that comes later gets nothing into the next reply", ths_undated(await ths_read_all(conn)),
+        ths_plain("200 OK", "left", "keep-alive") + ths_plain("200 OK", "slow ", "close"))
+    conn->close()
+    t_eq_str("and is told that it is over", thb_told, "-1 False")
+    got = await ths_send(s, "PROBE /leave?send=1 HTTP/1.1\r\nHost: x\r\n\r\n" + thb_LAST, 1000)
+    t_true("a reply that is left behind is not completed", got.indexOf("0\r\n\r\n") < 0 && got.indexOf("hello") < 0)
+}
+
+// All of a server's paths in one handler, which decides by the header what to do with the body.
+async func thb_any(req: HttpRequest, res: HttpResponse)
+{
+    if (req.path == "/upload") { await thb_echo(req, res) }
+    else if (req.path == "/form")
+    {
+        req->limit_body(4)
+        if (await req->read_all()) { res->text(req.method + " " + req->text()) }
+    }
+    else { res->fail(404) }
+}
+
+async func thb_catch_all()
+{
+    let s: HttpServer = HttpServer->new()
+    s->route_stream("", "/*", thb_any)
+    s->listen("127.0.0.1", 0)
+    let running: Task<void> = spawn(s->run())
+    t_eq_str("one route for everything", await ths_send(s, thb_sized("/form", "abcd") + thb_sized("/upload?buf=3", "abcdefgh") + thb_sized("/no", "abc")
+        + "GET / HTTP/1.1\r\nHost: x\r\n\r\n" + thb_sized("/form", "abcde"), 1000),
+        ths_plain("200 OK", "POST abcd", "keep-alive") + ths_reply("200 OK", "", "8:abcdefgh", "keep-alive")
+        + ths_plain("404 Not Found", "404 Not Found\n", "keep-alive") + ths_plain("404 Not Found", "404 Not Found\n", "keep-alive")
+        + ths_plain("413 Content Too Large", "413 Content Too Large\n", "close"))
+    s->stop()
+    await running
+}
+
+func thb_in_memory()
+{
+    let req: HttpRequest = http_parse_head(ths_bytes("POST /echo?buf=4 HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\n"), 20).request
+    req.body = ths_bytes("abcdef")
+    let res: HttpResponse = HttpResponse->new()
+    block_on(thb_echo(req, res))
+    t_eq_str("a request without a connection", http_text(res.body->as_slice(), 0, res.body->len()), "6:abcdef")
+    req.read_to = 0
+    res->reset()
+    block_on(thb_through(req, res))
+    t_eq_str("a response without one", http_text(res.body->as_slice(), 0, res.body->len()), "abcdef")
+    t_false("which never begins", res->has_begun())
+    t_true("all of it is there", req->is_complete() && block_on(req->read_all()) && req->body_status() == 0)
+}
+
+async func thb_all()
+{
+    let s: HttpServer = thb_server()
+    let running: Task<void> = spawn(s->run())
+    await thb_reading(s)
+    await thb_failing(s)
+    await thb_unread(s)
+    await thb_expecting(s)
+    await thb_sending(s)
+    await thb_pace(s)
+    await thb_budget(s)
+    await thb_misuse(s)
+    s->stop()
+    await running
+    t_true("no memory is counted any more", s.budget.used == 0 as int64)
+    t_eq_int("no operation is left behind", aio_pending_count, 0)
+}
+
+func test_http_streams()
+{
+    thb_in_memory()
+    block_on(thb_all())
+    block_on(thb_catch_all())
+}

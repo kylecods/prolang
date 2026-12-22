@@ -1,0 +1,570 @@
+/*
+ * Tests for `soap/wsdl`: a description's document to the byte, what is refused, documents written by
+ * hand, and how `soap/service` serves them.
+ */
+
+import "testing"
+import "collections/list"
+import "collections/bytebuf"
+import "async"
+import "net/tcp"
+import "xml/chars"
+import "xml/reader"
+import "http/message"
+import "http/parse"
+import "http/server"
+import "soap/message"
+import "soap/service"
+import "soap/wsdl"
+import "envelope.prl"
+
+func tsw_text(raw: [uint8]) : string
+{
+    return http_text(raw, 0, raw.len)
+}
+
+// ── The document of a description ─────────────────────────────────────────────
+
+func tsw_shop() : WsdlDescription
+{
+    let d: WsdlDescription = WsdlDescription->new("Shop", "urn:shop")
+    d.documentation = "Pens & ink"
+    let item: WsdlType = d->type("Item")
+    item->one("sku", "string")
+    item->maybe("note", "string")
+    d->text_element("Customer", "string")
+    let gone: WsdlType = d->element("Gone")
+    gone->one("since", "date")
+
+    let order: WsdlOperation = d->operation("Order")
+    order.documentation = "Orders items"
+    order.request->many("item", "Item")
+    order.request->part("code", "int", 2, 5)
+    order.response->one("total", "decimal")
+    order->header("Customer")
+    order->reply_header("Customer")
+    order->fault("Gone")
+    let note: WsdlOperation = d->one_way("Note")
+    note.action = "urn:note"
+    return d
+}
+
+// How the operations of `tsw_shop` are bound to a version of SOAP.
+func tsw_binding(name: string, soap: string) : string
+{
+    return "  <binding name=\"" + name + "\" type=\"tns:Shop\">\n"
+        + "    <" + soap + ":binding transport=\"http://schemas.xmlsoap.org/soap/http\" style=\"document\"/>\n"
+        + "    <operation name=\"Order\">\n"
+        + "      <" + soap + ":operation soapAction=\"urn:shop/Order\" style=\"document\"/>\n"
+        + "      <input>\n"
+        + "        <" + soap + ":body use=\"literal\"/>\n"
+        + "        <" + soap + ":header message=\"tns:CustomerElement\" part=\"Customer\" use=\"literal\"/>\n"
+        + "      </input>\n"
+        + "      <output>\n"
+        + "        <" + soap + ":body use=\"literal\"/>\n"
+        + "        <" + soap + ":header message=\"tns:CustomerElement\" part=\"Customer\" use=\"literal\"/>\n"
+        + "      </output>\n"
+        + "      <fault name=\"Gone\">\n"
+        + "        <" + soap + ":fault name=\"Gone\" use=\"literal\"/>\n"
+        + "      </fault>\n"
+        + "    </operation>\n"
+        + "    <operation name=\"Note\">\n"
+        + "      <" + soap + ":operation soapAction=\"urn:note\" style=\"document\"/>\n"
+        + "      <input>\n"
+        + "        <" + soap + ":body use=\"literal\"/>\n"
+        + "      </input>\n"
+        + "    </operation>\n"
+        + "  </binding>\n"
+}
+
+// The document of `tsw_shop` for a service at `address`.
+func tsw_shop_document(address: string) : string
+{
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        + "<definitions xmlns=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:tns=\"urn:shop\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\""
+        + " xmlns:soap=\"http://schemas.xmlsoap.org/wsdl/soap/\" xmlns:soap12=\"http://schemas.xmlsoap.org/wsdl/soap12/\""
+        + " name=\"Shop\" targetNamespace=\"urn:shop\">\n"
+        + "  <types>\n"
+        + "    <xs:schema targetNamespace=\"urn:shop\" elementFormDefault=\"qualified\">\n"
+        + "      <xs:complexType name=\"Item\">\n"
+        + "        <xs:sequence>\n"
+        + "          <xs:element name=\"sku\" type=\"xs:string\"/>\n"
+        + "          <xs:element name=\"note\" type=\"xs:string\" minOccurs=\"0\"/>\n"
+        + "        </xs:sequence>\n"
+        + "      </xs:complexType>\n"
+        + "      <xs:element name=\"Customer\">\n"
+        + "        <xs:complexType>\n"
+        + "          <xs:simpleContent>\n"
+        + "            <xs:extension base=\"xs:string\"/>\n"
+        + "          </xs:simpleContent>\n"
+        + "        </xs:complexType>\n"
+        + "      </xs:element>\n"
+        + "      <xs:element name=\"Gone\">\n"
+        + "        <xs:complexType>\n"
+        + "          <xs:sequence>\n"
+        + "            <xs:element name=\"since\" type=\"xs:date\"/>\n"
+        + "          </xs:sequence>\n"
+        + "        </xs:complexType>\n"
+        + "      </xs:element>\n"
+        + "      <xs:element name=\"Order\">\n"
+        + "        <xs:complexType>\n"
+        + "          <xs:sequence>\n"
+        + "            <xs:element name=\"item\" type=\"tns:Item\" minOccurs=\"0\" maxOccurs=\"unbounded\"/>\n"
+        + "            <xs:element name=\"code\" type=\"xs:int\" minOccurs=\"2\" maxOccurs=\"5\"/>\n"
+        + "          </xs:sequence>\n"
+        + "        </xs:complexType>\n"
+        + "      </xs:element>\n"
+        + "      <xs:element name=\"OrderResponse\">\n"
+        + "        <xs:complexType>\n"
+        + "          <xs:sequence>\n"
+        + "            <xs:element name=\"total\" type=\"xs:decimal\"/>\n"
+        + "          </xs:sequence>\n"
+        + "        </xs:complexType>\n"
+        + "      </xs:element>\n"
+        + "      <xs:element name=\"Note\">\n"
+        + "        <xs:complexType>\n"
+        + "          <xs:sequence/>\n"
+        + "        </xs:complexType>\n"
+        + "      </xs:element>\n"
+        + "    </xs:schema>\n"
+        + "  </types>\n"
+        + "  <message name=\"CustomerElement\">\n"
+        + "    <part name=\"Customer\" element=\"tns:Customer\"/>\n"
+        + "  </message>\n"
+        + "  <message name=\"GoneElement\">\n"
+        + "    <part name=\"Gone\" element=\"tns:Gone\"/>\n"
+        + "  </message>\n"
+        + "  <message name=\"OrderInput\">\n"
+        + "    <part name=\"parameters\" element=\"tns:Order\"/>\n"
+        + "  </message>\n"
+        + "  <message name=\"OrderOutput\">\n"
+        + "    <part name=\"parameters\" element=\"tns:OrderResponse\"/>\n"
+        + "  </message>\n"
+        + "  <message name=\"NoteInput\">\n"
+        + "    <part name=\"parameters\" element=\"tns:Note\"/>\n"
+        + "  </message>\n"
+        + "  <portType name=\"Shop\">\n"
+        + "    <operation name=\"Order\">\n"
+        + "      <documentation>Orders items</documentation>\n"
+        + "      <input message=\"tns:OrderInput\"/>\n"
+        + "      <output message=\"tns:OrderOutput\"/>\n"
+        + "      <fault name=\"Gone\" message=\"tns:GoneElement\"/>\n"
+        + "    </operation>\n"
+        + "    <operation name=\"Note\">\n"
+        + "      <input message=\"tns:NoteInput\"/>\n"
+        + "    </operation>\n"
+        + "  </portType>\n"
+        + tsw_binding("ShopSoap11", "soap") + tsw_binding("ShopSoap12", "soap12")
+        + "  <service name=\"Shop\">\n"
+        + "    <documentation>Pens &amp; ink</documentation>\n"
+        + "    <port name=\"ShopSoap11\" binding=\"tns:ShopSoap11\">\n"
+        + "      <soap:address location=\"" + address + "\"/>\n"
+        + "    </port>\n"
+        + "    <port name=\"ShopSoap12\" binding=\"tns:ShopSoap12\">\n"
+        + "      <soap12:address location=\"" + address + "\"/>\n"
+        + "    </port>\n"
+        + "  </service>\n"
+        + "</definitions>"
+}
+
+func test_soap_describing()
+{
+    let d: WsdlDescription = tsw_shop()
+    t_eq_str("a description", tsw_text(d->document()), tsw_shop_document(""))
+    t_eq_str("nothing wrong with it", d.error, "")
+    t_eq_str("the same once more", tsw_text(d->document()), tsw_shop_document(""))
+    t_eq_str("an action", WsdlDescription->new("S", "http://a.example/b")->operation("Do").action, "http://a.example/b/Do")
+    t_eq_str("one after a slash", WsdlDescription->new("S", "http://a.example/")->operation("Do").action, "http://a.example/Do")
+}
+
+// Checks that the description `d` is refused for a reason that contains `why`.
+func tsw_refuses(d: WsdlDescription, why: string)
+{
+    let raw: [uint8] = d->document()
+    if (d.error.indexOf(why) < 0 || d.error == "" || raw.len != 0)
+    {
+        t_fail(why, "the error is '" + d.error + "', with " + string(raw.len) + " bytes")
+        return
+    }
+    t_pass()
+}
+
+// One that has nothing wrong with it, to spoil.
+func tsw_small() : WsdlDescription
+{
+    let d: WsdlDescription = WsdlDescription->new("S", "urn:s")
+    d->text_element("E", "string")
+    d->operation("Do")
+    return d
+}
+
+func test_soap_bad_descriptions()
+{
+    let d: WsdlDescription = tsw_small()
+    d->document()
+    t_eq_str("the one to spoil", d.error, "")
+
+    tsw_refuses(WsdlDescription->new("S", "urn:s"), "the service has no operations")
+    d.name = "two words"
+    tsw_refuses(d, "the service 'two words': not a name")
+    d.name = "S"
+    d.uri = ""
+    tsw_refuses(d, "a namespace of its own")
+    d.uri = wsdl_SCHEMA_URI
+    tsw_refuses(d, "a namespace of its own")
+    d.uri = "urn:s"
+    d->document()
+    t_eq_str("a description that was corrected", d.error, "")
+
+    // Names
+    d->operation("Do")
+    tsw_refuses(d, "the element of the operation 'Do' is there twice")
+    d = tsw_small()
+    d->one_way("DoResponse")
+    tsw_refuses(d, "the element of the operation 'DoResponse' is there twice")
+    d = tsw_small()
+    d->operation("E")
+    tsw_refuses(d, "the element of the operation 'E' is there twice")
+    d = tsw_small()
+    d->operation("a:b")
+    tsw_refuses(d, "the element of the operation 'a:b': not a name")
+    d = tsw_small()
+    d->element("E")
+    tsw_refuses(d, "the element 'E' is there twice")
+    d = tsw_small()
+    d->type("T")
+    d->type("T")
+    tsw_refuses(d, "the type 'T' is there twice")
+    d = tsw_small()
+    d->type("")
+    tsw_refuses(d, "the type '': not a name")
+    d = tsw_small()
+    d->operation("More").request->one("1st", "int")
+    tsw_refuses(d, "in 'More', the element '1st': not a name")
+    d = tsw_small()
+    let o: WsdlOperation = d->operation("More")
+    o.response->one("a", "int")
+    o.response->maybe("a", "string")
+    tsw_refuses(d, "in 'MoreResponse', the element 'a' is there twice")
+
+    // Types
+    d = tsw_small()
+    d->type("T")->one("a", "String")
+    tsw_refuses(d, "in 'T', the element 'a' is of the type 'String', which is neither")
+    d = tsw_small()
+    d->type("T")->one("a", "E")
+    tsw_refuses(d, "in 'T', the element 'a' is of the type 'E', which is neither")
+    d = tsw_small()
+    d->type("T")->one("a", "int long")
+    tsw_refuses(d, "of the type 'int long', which is neither")
+    d = tsw_small()
+    d->type("T")->one("a", "")
+    tsw_refuses(d, "of the type '', which is neither")
+    d = tsw_small()
+    d->type("T")
+    d->text_element("F", "T")
+    tsw_refuses(d, "the text of 'F' is of the type 'T'")
+    d = tsw_small()
+    d->text_element("F", "anyType")
+    tsw_refuses(d, "the text of 'F' is of the type 'anyType'")
+    d = tsw_small()
+    d.elements->get(0)->one("a", "int")
+    tsw_refuses(d, "'E' cannot have both text and elements")
+    d = tsw_small()
+    d->type("T")->part("a", "int", 3, 2)
+    tsw_refuses(d, "an impossible number of times")
+    d = tsw_small()
+    d->type("T")->part("a", "int", 0, 0)
+    tsw_refuses(d, "an impossible number of times")
+    d = tsw_small()
+    d->type("T")->part("a", "int", 0 - 1, 1)
+    tsw_refuses(d, "an impossible number of times")
+
+    // What operations refer to
+    d = tsw_small()
+    d.operations->get(0)->header("Do")
+    tsw_refuses(d, "in 'Do', the header block 'Do' is not an element that is described")
+    d = tsw_small()
+    d.operations->get(0)->reply_header("F")
+    tsw_refuses(d, "in 'Do', the header block of the reply 'F' is not an element that is described")
+    d = tsw_small()
+    d.operations->get(0)->fault("F")
+    tsw_refuses(d, "in 'Do', the fault 'F' is not an element that is described")
+    d = tsw_small()
+    d.operations->get(0)->fault("E")
+    d.operations->get(0)->fault("E")
+    tsw_refuses(d, "in 'Do', the fault 'E' is there twice")
+    d = tsw_small()
+    d->one_way("Go")->fault("E")
+    tsw_refuses(d, "the operation 'Go' has no reply")
+    d = tsw_small()
+    d->one_way("Go")->reply_header("E")
+    tsw_refuses(d, "the operation 'Go' has no reply")
+
+    // What only writing it shows
+    d = tsw_small()
+    d.documentation = "a" + string(7 as char)
+    d->document()
+    t_true("a character that XML does not have", d.error != "")
+    d = tsw_small()
+    d.operations->get(0).action = string(255 as char)
+    d->document()
+    t_true("an action that is not UTF-8", d.error != "")
+
+    // A type can refer to itself and to those after it
+    d = tsw_small()
+    let tree: WsdlType = d->type("Tree")
+    tree->many("branch", "Tree")
+    tree->maybe("leaf", "Leaf")
+    d->type("Leaf")->one("any", "anyType")
+    d->document()
+    t_eq_str("types that refer to each other", d.error, "")
+}
+
+// ── Documents written by hand ─────────────────────────────────────────────────
+
+func tsw_written(inside: string) : string
+{
+    return "<w:definitions xmlns:w='http://schemas.xmlsoap.org/wsdl/' xmlns:a='http://schemas.xmlsoap.org/wsdl/soap/'"
+        + " xmlns:b='http://schemas.xmlsoap.org/wsdl/soap12/'>" + inside + "</w:definitions>\n<!-- end -->"
+}
+
+func tsw_filled(inside: string, address: string) : string
+{
+    let d: WsdlDocument = wsdl_read(tse_bytes(tsw_written(inside)))
+    t_eq_str("can be served", d.error, "")
+    let out: ByteBuffer = ByteBuffer->new()
+    d->write(address, out)
+    return tsw_text(out->as_slice())
+}
+
+func tsw_fills(name: string, inside: string, address: string, want: string)
+{
+    t_eq_str(name, tsw_filled(inside, address), tsw_written(want))
+}
+
+func tsw_unfit(name: string, document: string, why: string)
+{
+    let s: SoapService = SoapService->new()
+    if (s->use_wsdl(tse_bytes(document)) || s.error.indexOf(why) < 0 || s.error == "" || s.wsdl != null)
+    {
+        t_fail(name, "the error is '" + s.error + "'")
+        return
+    }
+    t_pass()
+}
+
+func test_soap_written_wsdl()
+{
+    tsw_fills("both versions", "<a:address location=''/><b:address location=\"\" />", "http://h/s",
+        "<a:address location='http://h/s'/><b:address location=\"http://h/s\" />")
+    tsw_fills("addresses that are given", "<a:address location='http://x/'/><a:address location=' '/>", "http://h/s",
+        "<a:address location='http://x/'/><a:address location=' '/>")
+    tsw_fills("other attributes and elements", "<a:address a:location='' id=''/><a:address/><address location=''/><w:address location=''/>",
+        "http://h/s", "<a:address a:location='' id=''/><a:address/><address location=''/><w:address location=''/>")
+    tsw_fills("nothing but the place changes", "<?p location=''?><a:address  x='&lt;'\r\n location = ''><![CDATA[<a:address location=''/>]]></a:address>", "u",
+        "<?p location=''?><a:address  x='&lt;'\r\n location = 'u'><![CDATA[<a:address location=''/>]]></a:address>")
+    tsw_fills("between either quotes", "<a:address location=''/><a:address location=\"\"/>", "'\"<&>",
+        "<a:address location='&#39;&quot;&lt;&amp;>'/><a:address location=\"&#39;&quot;&lt;&amp;>\"/>")
+    tsw_fills("no address", "<a:address location=''/>", "", "<a:address location=''/>")
+    tsw_fills("what XML does not have", "<a:address location=''/>", string(1 as char) + string(255 as char),
+        "<a:address location='" + string(0xEF as char) + string(0xBF as char) + string(0xBD as char)
+        + string(0xEF as char) + string(0xBF as char) + string(0xBD as char) + "'/>")
+
+    tsw_unfit("nothing", "", "")
+    tsw_unfit("something else", "<html/>", "not a WSDL 1.1 document")
+    tsw_unfit("no namespace", "<definitions/>", "not a WSDL 1.1 document")
+    tsw_unfit("WSDL 2.0", "<description xmlns='http://www.w3.org/ns/wsdl'/>", "not a WSDL 1.1 document")
+    tsw_unfit("not well-formed", tsw_written("<w:types>"), "end tag")
+    tsw_unfit("more after the end", tsw_written("") + "<w:types/>", "")
+    let wide: ByteBuffer = ByteBuffer->new()
+    wide->push_u16_le(0xFEFF as uint16)
+    let text: string = tsw_written("")
+    let i: int = 0
+    while (i < text.length())
+    {
+        wide->push_u16_le(text.charCode(i) as uint16)
+        i = i + 1
+    }
+    tsw_unfit("UTF-16", tsw_text(wide->as_slice()), "has to be in UTF-8")
+
+    // One that is unfit leaves the last one in place
+    let s: SoapService = SoapService->new()
+    t_true("a fit one", s->use_wsdl(tse_bytes(tsw_written(""))))
+    t_false("an unfit one after it", s->use_wsdl(tse_bytes("<a/>")))
+    t_true("the fit one is still there", s.wsdl != null)
+    t_true("another fit one", s->use_wsdl(tse_bytes(tsw_written("<w:types/>"))) && s.error == "")
+}
+
+// ── Serving ───────────────────────────────────────────────────────────────────
+
+async func tsw_nothing(req: SoapRequest, res: SoapResponse)
+{
+    res->body()
+}
+
+async func tsw_refusal(req: SoapRequest, res: SoapResponse)
+{
+    res->fault(SoapCode.SENDER, "no")
+}
+
+func test_soap_describe()
+{
+    let s: SoapService = SoapService->new()
+    let d: WsdlDescription = tsw_shop()
+    t_false("no operations", s->describe(d))
+    t_eq_str("which", s.error, "the operation 'Order' is described, but the service does not have it")
+    s->on("urn:shop", "Order", tsw_nothing)
+    s->on("urn:other", "Note", tsw_nothing)
+    t_false("no header block", s->describe(d))
+    t_eq_str("which", s.error, "the header block 'Customer' is described, but the service does not understand it")
+    s->understand("urn:other", "Customer")
+    t_false("one of another namespace", s->describe(d))
+    s->understand("urn:shop", "Customer")
+    t_false("an operation of another namespace", s->describe(d))
+    t_eq_str("which", s.error, "the operation 'Note' is described, but the service does not have it")
+    t_true("nothing to serve yet", s.wsdl == null)
+    s->on_action("urn:note", tsw_nothing)
+    t_true("one found by its action", s->describe(d))
+    t_eq_str("no error", s.error, "")
+    t_true("something to serve", s.wsdl != null)
+    d.name = ""
+    t_false("a description that is wrong", s->describe(d))
+    t_eq_str("in what way", s.error, d.error)
+}
+
+global tsw_service: SoapService = SoapService->new()
+
+// What the service answers to `method` for `target`, with the header lines `lines`.
+async func tsw_get(method: string, target: string, lines: string) : Task<string>
+{
+    let head: HttpHead = http_parse_head(tse_bytes(method + " " + target + " HTTP/1.1\r\n" + lines + "\r\n"), 20)
+    let res: HttpResponse = HttpResponse->new()
+    t_eq_int("test request", head.status, 0)
+    head.request.body = tse_bytes(tse_envelope(SoapVersion.SOAP_12, "<e:Body><Order xmlns='urn:shop'/></e:Body>"))
+    await tsw_service->answer(head.request, res)
+    return string(res.status) + " " + res.content_type + "\n" + tsw_text(res.body->as_slice())
+}
+
+func tsw_reply(address: string) : string
+{
+    return "200 text/xml; charset=utf-8\n" + tsw_shop_document(address)
+}
+
+async func tsw_run_serving()
+{
+    let host: string = "Host: a.example:81\r\n"
+    let s: SoapService = tsw_service
+    s->on("urn:shop", "Order", tsw_nothing)
+    s->on("urn:shop", "Note", tsw_nothing)
+    s->understand("urn:shop", "Customer")
+    let got: string = await tsw_get("GET", "/shop?wsdl", host)
+    t_eq_str("nothing to serve", got.substring(0, 4), "405 ")
+    t_true("a description", s->describe(tsw_shop()))
+
+    t_eq_str("GET", await tsw_get("GET", "/shop?wsdl", host), tsw_reply("http://a.example:81/shop"))
+    t_eq_str("another case and path", await tsw_get("GET", "/a%20b/?WSDL", host), tsw_reply("http://a.example:81/a%20b/"))
+    t_eq_str("HEAD", await tsw_get("HEAD", "/shop?wsdl", host), tsw_reply("http://a.example:81/shop"))
+    t_eq_str("a host that is none", await tsw_get("GET", "/s?wsdl", "Host: \"><&'\r\n"),
+        tsw_reply("http://&quot;>&lt;&amp;&#39;/s"))
+    s.address = "https://shop.example/?a&b"
+    t_eq_str("an address that is given", await tsw_get("GET", "/shop?wsdl", host), tsw_reply("https://shop.example/?a&amp;b"))
+    s.address = ""
+
+    got = await tsw_get("GET", "/shop", host)
+    t_eq_str("not asking for it", got.substring(0, 4), "405 ")
+    got = await tsw_get("GET", "/shop?wsdl=1", host)
+    t_eq_str("asking for something else", got.substring(0, 4), "405 ")
+    got = await tsw_get("DELETE", "/shop?wsdl", host)
+    t_eq_str("another method", got.substring(0, 4), "405 ")
+    got = await tsw_get("POST", "/shop?wsdl", host + "Content-Type: application/soap+xml\r\n")
+    t_eq_str("a request", got, "200 application/soap+xml; charset=utf-8\n<?xml version=\"1.0\" encoding=\"UTF-8\"?><soap:Envelope xmlns:soap=\""
+        + soap_uri(SoapVersion.SOAP_12) + "\"><soap:Body/></soap:Envelope>")
+}
+
+func test_soap_serving_wsdl()
+{
+    block_on(tsw_run_serving())
+}
+
+async func tsw_route(req: HttpRequest, res: HttpResponse)
+{
+    await tsw_service->answer(req, res)
+}
+
+// GET and HEAD over a connection: the length is the same, and only one has the document.
+async func tsw_over_connection()
+{
+    let server: HttpServer = HttpServer->new()
+    server->route("", "/shop", tsw_route)
+    t_true("listens", server->listen("127.0.0.1", 0))
+    let running: Task<void> = spawn(server->run())
+    let conn: TcpStream = await tcp_connect("127.0.0.1", server->port(), 5000)
+    conn.read_timeout_ms = 5000
+    await conn->write(tse_bytes("HEAD /shop?wsdl HTTP/1.1\r\nHost: b.example\r\n\r\n"
+        + "GET /shop?wsdl HTTP/1.1\r\nHost: b.example\r\nConnection: close\r\n\r\n"))
+    let all: ByteBuffer = ByteBuffer->new()
+    let buf: mut [uint8] = slice_alloc<uint8>(4096)
+    let n: int = await conn->read(buf)
+    while (n > 0)
+    {
+        http_append_bytes(all, buf[0..n])
+        n = await conn->read(buf)
+    }
+    conn->close()
+    let got: string = tsw_text(all->as_slice())
+    let document: string = tsw_shop_document("http://b.example/shop")
+    let length: string = "Content-Length: " + string(document.length()) + "\r\n"
+    let second: int = got.substring(1, got.length()).indexOf("HTTP/1.1 200 OK\r\n") + 1
+    t_true("two replies", got.indexOf("HTTP/1.1 200 OK\r\n") == 0 && second > 0)
+    t_true("the length of both", got.substring(0, second).indexOf(length) > 0 && got.substring(second, got.length()).indexOf(length) > 0)
+    t_eq_str("nothing after the first", got.substring(second - 4, second), "\r\n\r\n")
+    t_eq_int("the document only once", got.indexOf("<?xml"), got.length() - document.length())
+    t_eq_str("the document", got.substring(got.length() - document.length(), got.length()), document)
+    server->stop()
+    await running
+}
+
+func test_soap_wsdl_connection()
+{
+    block_on(tsw_over_connection())
+}
+
+// ── The status of Sender faults ───────────────────────────────────────────────
+
+async func tsw_run_status()
+{
+    let s: SoapService = SoapService->new()
+    s->on("urn:t", "a", tsw_refusal)
+    let i: int = 0
+    while (i < 4)
+    {
+        let version: int = SoapVersion.SOAP_12
+        let content_type: string = "application/soap+xml"
+        if (i % 2 == 1)
+        {
+            version = SoapVersion.SOAP_11
+            content_type = "text/xml"
+        }
+        if (i == 2)
+        {
+            s.sender_status = 500
+        }
+        let head: HttpHead = http_parse_head(tse_bytes("POST / HTTP/1.1\r\nHost: h\r\nContent-Type: " + content_type + "\r\n\r\n"), 20)
+        let res: HttpResponse = HttpResponse->new()
+        head.request.body = tse_bytes(tse_envelope(version, "<e:Body><a xmlns='urn:t'/></e:Body>"))
+        await s->answer(head.request, res)
+        let want: int = 500
+        if (i == 0)
+        {
+            want = 400
+        }
+        t_eq_int("status " + string(i), res.status, want)
+        i = i + 1
+    }
+}
+
+func test_soap_sender_status()
+{
+    block_on(tsw_run_status())
+}

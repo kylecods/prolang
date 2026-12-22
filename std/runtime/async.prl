@@ -1,0 +1,380 @@
+/*
+ * Native runtime: the task scheduler behind `async` / `await` (`runtime/async`)
+ *
+ * Runs the state machines `compiler/ir_lower_async.prl` turns async functions into, in ordinary
+ * prolang. `prolangc` loads this module into every x86-64 program that uses async and calls it by
+ * name: `__prl_async_block_on`, `__prl_async_spawn`, `__prl_async_await` for an `await` whose task
+ * is not finished yet, and `__prl_async_yield_poll` as the poll function of `yield_now()`.
+ *
+ * A task runs only when something wakes it. A task that cannot go on is parked: it is in no list
+ * here and costs nothing until whatever it waits for calls `__prl_async_wake`. One parked task or
+ * ten thousand, a turn of the scheduler looks only at those that can make progress, and when none
+ * can the program sleeps in the operating system rather than spinning.
+ *
+ * Every task starts with the header the compiler lays out:
+ *
+ *   offset  0 : poll    func(frame) : int, 0 = pending, 1 = finished
+ *   offset  8 : state   -1 once finished
+ *   offset 12 : sched   0 while the task is polled by whoever awaits it, else a `PrlAsyncSched`
+ *   offset 16 : link    sched == 0: the scheduled task that awaits it; else its list of waiters
+ *   offset 24 : result
+ *
+ * Only spawned tasks and the task given to `block_on` are scheduled. An `await` on any other task
+ * polls it in place, so a whole chain of nested calls is one scheduled task, and that task is what
+ * `__prl_async_current` names and what a wake refers to.
+ *
+ * To wait for something the scheduler does not know about, a module records the current task where
+ * the event will find it, suspends, and checks again when it runs, since a wake says that something
+ * may have changed and not what:
+ *
+ *   while (!op.done)
+ *   {
+ *       op.waiter = __prl_async_current()
+ *       await __prl_async_suspend()
+ *   }
+ *
+ * The handle is the task's address. Keep it in a field of a class, as above, and never in a slice
+ * or list of integers: the collector does not look inside those, and where a task is waiting may be
+ * the only place that refers to it. (That is also how a task nothing can wake any more goes away.)
+ *
+ * What such events have in common is that the program has to wait for them somewhere.
+ * `__prl_async_set_idle` installs that place (`os/aio` does: timers and an I/O completion port).
+ *
+ * Unlike the rest of `runtime/`, this module uses no operating system function and no other
+ * module, so x86-64 objects carry it too; all it needs from outside is the allocator. The runtime
+ * is not scanned for roots (see `runtime/gc`), hence `@[gc_root]` on the globals that hold tasks.
+ */
+
+// States of a scheduled task (`sched` in its header).
+enum PrlAsyncSched
+{
+    PARKED = 1,         // waiting to be woken, or finished
+    QUEUED = 2,         // in the run queue
+    RUNNING = 3,        // being polled
+    WOKEN = 4           // being polled, and woken meanwhile: runs again
+}
+
+// Tasks that can run, oldest first: a ring of `cap` (a power of two) slots.
+@[gc_root]
+global __prl_async_queue: uint64 = 0
+global __prl_async_queue_cap: int = 0
+global __prl_async_queue_head: int = 0
+global __prl_async_queue_len: int = 0
+
+// The scheduled task being polled, 0 outside the scheduler.
+@[gc_root]
+global __prl_async_running: uint64 = 0
+
+// Address of the idle function, 0 when none is installed.
+global __prl_async_idle: uint64 = 0
+
+func __prl_async_state(task: uint64) : int
+{
+    let p: *int = (task + 8) as *int
+    return p.*
+}
+
+func __prl_async_sched(task: uint64) : int
+{
+    let p: *int = (task + 12) as *int
+    return p.*
+}
+
+func __prl_async_set_sched(task: uint64, sched: int)
+{
+    let p: *mut int = (task + 12) as *mut int
+    p.* = sched
+}
+
+func __prl_async_link(task: uint64) : uint64
+{
+    let p: *uint64 = (task + 16) as *uint64
+    return p.*
+}
+
+func __prl_async_set_link(task: uint64, link: uint64)
+{
+    let p: *mut uint64 = (task + 16) as *mut uint64
+    p.* = link
+}
+
+func __prl_async_poll(task: uint64) : int
+{
+    let p: *uint64 = task as *uint64
+    let poll: func(uint64) : int = p.* as func(uint64) : int
+    return poll(task)
+}
+
+// ── Run queue ─────────────────────────────────────────────────────────────────
+
+func __prl_async_push(task: uint64)
+{
+    let cap: int = __prl_async_queue_cap
+    if (__prl_async_queue_len == cap)
+    {
+        let grown_cap: int = 16
+        if (cap > 0)
+        {
+            grown_cap = cap * 2
+        }
+        let grown: mut [uint64] = __prl_async_words(grown_cap)
+        let old: *uint64 = __prl_async_queue as *uint64
+        let i: int = 0
+        while (i < cap)
+        {
+            grown[i] = old[(__prl_async_queue_head + i) & (cap - 1)]
+            i = i + 1
+        }
+        __prl_async_queue = (&grown[0]) as uint64
+        __prl_async_queue_cap = grown_cap
+        __prl_async_queue_head = 0
+        cap = grown_cap
+    }
+    let slots: *mut uint64 = __prl_async_queue as *mut uint64
+    slots[(__prl_async_queue_head + __prl_async_queue_len) & (cap - 1)] = task
+    __prl_async_queue_len = __prl_async_queue_len + 1
+}
+
+func __prl_async_pop() : uint64
+{
+    let slots: *mut uint64 = __prl_async_queue as *mut uint64
+    let head: int = __prl_async_queue_head
+    let task: uint64 = slots[head]
+    // a slot left behind would keep a finished task alive
+    slots[head] = 0
+    __prl_async_queue_head = (head + 1) & (__prl_async_queue_cap - 1)
+    __prl_async_queue_len = __prl_async_queue_len - 1
+    return task
+}
+
+// `count` zeroed words the collector scans. A slice of integers would not do: the collector does
+// not look inside those.
+func __prl_async_words(count: int) : mut [uint64]
+{
+    let slots: mut [*mut uint8] = slice_alloc<*mut uint8>(count)
+    let first: *mut uint64 = ((&slots[0]) as uint64) as *mut uint64
+    return first[0..count]
+}
+
+// ── Waking and waiting ────────────────────────────────────────────────────────
+
+// The scheduled task that is running, to be woken later; 0 outside the scheduler.
+func __prl_async_current() : uint64
+{
+    return __prl_async_running
+}
+
+// Makes a parked task run again. Waking one that is finished or about to run anyway does nothing.
+func __prl_async_wake(task: uint64)
+{
+    if (task == 0)
+    {
+        return
+    }
+    if (__prl_async_state(task) < 0)
+    {
+        return
+    }
+    let sched: int = __prl_async_sched(task)
+    if (sched == PrlAsyncSched.PARKED)
+    {
+        __prl_async_set_sched(task, PrlAsyncSched.QUEUED)
+        __prl_async_push(task)
+    }
+    else if (sched == PrlAsyncSched.RUNNING)
+    {
+        __prl_async_set_sched(task, PrlAsyncSched.WOKEN)
+    }
+}
+
+// Records that the scheduled task `waiter` is to be woken when the scheduled task `task` finishes.
+func __prl_async_add_waiter(task: uint64, waiter: uint64)
+{
+    if (waiter == 0)
+    {
+        return
+    }
+    // A list of [waiting task, next] pairs
+    let node: uint64 = __prl_async_link(task)
+    while (node != 0)
+    {
+        let words: *uint64 = node as *uint64
+        if (words[0] == waiter)
+        {
+            return
+        }
+        node = words[1]
+    }
+    let pair: mut [uint64] = __prl_async_words(2)
+    pair[0] = waiter
+    pair[1] = __prl_async_link(task)
+    __prl_async_set_link(task, (&pair[0]) as uint64)
+}
+
+func __prl_async_wake_waiters(task: uint64)
+{
+    let node: uint64 = __prl_async_link(task)
+    __prl_async_set_link(task, 0)
+    while (node != 0)
+    {
+        let words: *uint64 = node as *uint64
+        __prl_async_wake(words[0])
+        node = words[1]
+    }
+}
+
+// spawn(task): hands `task` to the scheduler, which runs it whether or not anyone awaits it.
+func __prl_async_spawn(task: uint64) : uint64
+{
+    if (task == 0)
+    {
+        return task
+    }
+    if (__prl_async_state(task) < 0 || __prl_async_sched(task) != 0)
+    {
+        return task
+    }
+    let awaited_by: uint64 = __prl_async_link(task)
+    __prl_async_set_link(task, 0)
+    __prl_async_add_waiter(task, awaited_by)
+    __prl_async_set_sched(task, PrlAsyncSched.QUEUED)
+    __prl_async_push(task)
+    return task
+}
+
+// `await task` in the current task, when `task` has not finished: 1 if it now has, and 0 if the
+// current task is to suspend, which something will then wake it from.
+func __prl_async_await(task: uint64) : int
+{
+    let current: uint64 = __prl_async_running
+    if (__prl_async_sched(task) == 0)
+    {
+        let awaited_by: uint64 = __prl_async_link(task)
+        if (awaited_by == 0 || awaited_by == current)
+        {
+            __prl_async_set_link(task, current)
+            return __prl_async_poll(task)
+        }
+        // Another task awaits it as well, and whichever of the two is polled last would be the
+        // only one woken: schedule it on its own and let both wait for it to finish.
+        __prl_async_spawn(task)
+    }
+    __prl_async_add_waiter(task, current)
+    return 0
+}
+
+// The poll function of `yield_now()`: pending once, with the task already woken again.
+func __prl_async_yield_poll(frame: uint64) : int
+{
+    let state: *mut int = (frame + 8) as *mut int
+    if (state.* == 0)
+    {
+        state.* = 1
+        __prl_async_wake(__prl_async_running)
+        return 0
+    }
+    state.* = 0 - 1
+    return 1
+}
+
+func __prl_async_suspend_poll(frame: uint64) : int
+{
+    let state: *mut int = (frame + 8) as *mut int
+    if (state.* == 0)
+    {
+        state.* = 1
+        return 0
+    }
+    state.* = 0 - 1
+    return 1
+}
+
+// A task that is pending once and finished the next time its awaiter runs. Unlike `yield_now()` it
+// does not arrange for that: the caller must have recorded `__prl_async_current()` somewhere it
+// will be woken from.
+func __prl_async_suspend() : Task<void>
+{
+    let frame: mut [uint64] = __prl_async_words(4)
+    frame[0] = __prl_async_suspend_poll as uint64
+    return ((&frame[0]) as uint64) as Task<void>
+}
+
+// ── Running ───────────────────────────────────────────────────────────────────
+
+// Installs the function the scheduler calls between turns. `idle(1)` means no task can run: it
+// waits until it has woken one and returns 1, or returns 0 at once when it waits for nothing, so
+// nothing can ever be woken. `idle(0)` means tasks are waiting to run: it wakes what it can
+// without waiting.
+func __prl_async_set_idle(idle: func(int) : int)
+{
+    __prl_async_idle = idle as uint64
+}
+
+// Polls a scheduled task once.
+func __prl_async_run(task: uint64)
+{
+    if (__prl_async_state(task) >= 0)
+    {
+        let outer: uint64 = __prl_async_running
+        __prl_async_running = task
+        __prl_async_set_sched(task, PrlAsyncSched.RUNNING)
+        __prl_async_poll(task)
+        __prl_async_running = outer
+    }
+    if (__prl_async_state(task) < 0)
+    {
+        __prl_async_set_sched(task, PrlAsyncSched.PARKED)
+        __prl_async_wake_waiters(task)
+    }
+    else if (__prl_async_sched(task) == PrlAsyncSched.WOKEN)
+    {
+        __prl_async_set_sched(task, PrlAsyncSched.QUEUED)
+        __prl_async_push(task)
+    }
+    else
+    {
+        __prl_async_set_sched(task, PrlAsyncSched.PARKED)
+    }
+}
+
+// block_on(root): runs `root`, and every other scheduled task with it, until `root` has finished.
+func __prl_async_block_on(root: uint64)
+{
+    if (root == 0)
+    {
+        return
+    }
+    __prl_async_spawn(root)
+    while (__prl_async_state(root) >= 0)
+    {
+        // One turn: the tasks queued by now. Those they wake wait for the next, so that a task
+        // that keeps waking itself cannot keep events from being noticed. (A task that calls
+        // `block_on` itself runs turns of its own, and may leave fewer tasks than were counted.)
+        let turn: int = __prl_async_queue_len
+        while (turn > 0 && __prl_async_queue_len > 0)
+        {
+            __prl_async_run(__prl_async_pop())
+            if (__prl_async_state(root) < 0)
+            {
+                return
+            }
+            turn = turn - 1
+        }
+
+        let block: int = 0
+        if (__prl_async_queue_len == 0)
+        {
+            block = 1
+        }
+        let waiting: int = 0
+        if (__prl_async_idle != 0)
+        {
+            let idle: func(int) : int = __prl_async_idle as func(int) : int
+            waiting = idle(block)
+        }
+        if (waiting == 0 && __prl_async_queue_len == 0)
+        {
+            assert(false, "async deadlock: every task is waiting and nothing can wake one")
+        }
+    }
+}

@@ -1,0 +1,129 @@
+/*
+ * Example 36: Reading XML (`std/xml`)
+ *
+ * Demonstrates:
+ *   - `XmlReader`: moving through a document without building a tree of it
+ *   - `next_child`, `read_text`, `attr`: reading an element whose content is known
+ *   - Namespaces: names are compared by what their prefix stands for, not by the prefix
+ *   - Errors with their position, and why to check for them before using what was read
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/36-xml-reader/xml_reader.prl --target x86_64 -o xml_reader.exe
+ *   .\xml_reader.exe
+ */
+
+import "io"
+import "collections/list"
+import "xml/reader"
+
+global SHOP: string = "http://example.org/shop"
+
+class Item
+{
+    sku: string;
+    note: string;
+}
+
+class Order
+{
+    id: string;
+    items: List<Item>;
+    error: string;          // "" or why it could not be read
+}
+
+func to_bytes(text: string) : [uint8]
+{
+    let out: mut [uint8] = slice_alloc<uint8>(text.length())
+    let i: int = 0
+    while (i < out.len)
+    {
+        out[i] = text.charCode(i) as uint8
+        i = i + 1
+    }
+    return out
+}
+
+func read_item(x: XmlReader) : Item
+{
+    let item: Item = Item { sku: x->attr("", "sku"), note: "" }
+    let depth: int = x.depth
+    while (x->next_child(depth))
+    {
+        if (x->is(SHOP, "note"))
+        {
+            item.note = x->read_text()
+        }
+    }
+    return item
+}
+
+func read_order(document: string) : Order
+{
+    let order: Order = Order { id: "", items: List<Item>->new(), error: "" }
+    let x: XmlReader = XmlReader->new(to_bytes(document))
+    x->next()
+    if (x.error == "" && !x->is(SHOP, "order"))
+    {
+        order.error = "not an order"
+        return order
+    }
+    order.id = x->attr("", "id")
+    while (x->next_child(1))
+    {
+        // Elements it does not know are passed over, with everything in them
+        if (x->is(SHOP, "item"))
+        {
+            order.items->push(read_item(x))
+        }
+    }
+    x->finish()
+    order.error = x.error
+    return order
+}
+
+func show(order: Order)
+{
+    if (order.error != "")
+    {
+        print("cannot read the order: " + order.error)
+        return
+    }
+    print("order " + order.id)
+    let i: int = 0
+    while (i < order.items->len())
+    {
+        let item: Item = order.items->get(i)
+        print("  " + item.sku + ": " + item.note)
+        i = i + 1
+    }
+}
+
+func main()
+{
+    print("=== An order ===")
+    let order: Order = read_order("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        + "<order xmlns=\"http://example.org/shop\" id=\"4711\">\n"
+        + "  <item sku=\"A-1\"><note>Pens &amp; ink<!-- ask first -->, blue</note></item>\n"
+        + "  <gift><item sku=\"none of ours\"/></gift>\n"
+        + "  <item sku=\"B-2\"><note><![CDATA[a < b]]></note></item>\n"
+        + "</order>")
+    show(order)
+    assert(order.items->len() == 2, "the gift's item is not the order's")
+    assert(order.items->get(0).note == "Pens & ink, blue", "the comment does not cut the text short")
+
+    print("=== The same with another prefix ===")
+    order = read_order("<s:order xmlns:s='http://example.org/shop' id='4712'><s:item sku='A-1'/></s:order>")
+    show(order)
+    assert(order.items->len() == 1, "the prefix does not matter")
+
+    print("=== Orders that are none ===")
+    order = read_order("<order id='4713'/>")
+    show(order)
+    assert(order.error == "not an order", "an order in no namespace is another element")
+    order = read_order("<order xmlns='http://example.org/shop'>\n  <item sku='A-1'>\n</order>")
+    show(order)
+    assert(order.error == "line 3, column 1: the end tag does not match <item>", "the item is not closed")
+    order = read_order("<!DOCTYPE order [<!ENTITY a 'aaaaaaaaaa'>]><order>&a;</order>")
+    show(order)
+    assert(order.error != "", "document types are refused")
+}

@@ -24,6 +24,7 @@ Attributes may appear on:
 | `@[packed]` | `struct` | Disables inter-field alignment and tail padding (`ScStructDecl.is_packed = true`). |
 | `@[extern(lib = "...", symbol = "...")]` | `extern func` | Binds foreign DLL/library name (`str_arg1`) and exported symbol (`str_arg2`). Positional `(lib, symbol)` is also accepted. |
 | `@[psp_import(module = "...", nid = 0x...)]` | `extern func` | Declares a PlayStation Portable firmware NID import (`u32_arg = nid`), emitting a `.sceNid.table` entry on MIPS and a local no-op stub on x86-64. |
+| `@[gc_root]` | `global` | In a `runtime/` module only: has the garbage collector scan the global, which it otherwise does not do there (`global_is_gc_root` in `compiler/ir_lower.prl`). Globals of all other modules are always scanned. |
 | `@[attribute_usage(targets = "...", repeatable = bool)]` | `attribute` | Configures valid targets and repeatability for a custom attribute schema. |
 | `@[align(N)]`, `@[inline]`, `@[noinline]`, `@[cold]`, `@[hot]`, `@[deprecated]`, `@[export]`, `@[abi(...)]` | Various | Recognized as known compiler attributes by `sc_is_builtin_attr` (`compiler/attr_check.prl`) so they never trigger custom-attribute schema errors. |
 

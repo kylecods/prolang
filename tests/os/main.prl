@@ -1,0 +1,645 @@
+/*
+ * Tests for `std/os/file`: files read and written in pieces, moved and removed.
+ *
+ * They work in a folder of their own next to the program and remove it at the end.
+ */
+
+import "io"
+import "testing"
+import "path"
+import "collections/list"
+import "async"
+import "os/aio"
+import "os/file"
+import "os/fs"
+import "os/win32"
+
+@[extern(lib = "kernel32.dll", symbol = "DeviceIoControl")]
+extern func tfs_device_control(file: uint64, code: uint32, input: uint64, input_size: uint32, output: uint64, output_size: uint32, moved: *mut uint32, overlapped: uint64) : int
+
+global tfs_dir: string = ""
+
+func tfs_path(name: string) : string
+{
+    return path_join(tfs_dir, name)
+}
+
+// The byte at `at` of the contents numbered `seed`: no piece of them looks like another.
+func tfs_byte(at: int64, seed: int) : uint8
+{
+    let x: int64 = at + seed as int64 * 7919
+    return ((x * 31 + (x >> 8) * 17 + (x >> 16) * 5) & 255) as uint8
+}
+
+func tfs_fill(buf: mut [uint8], at: int64, seed: int)
+{
+    let i: int = 0
+    while (i < buf.len)
+    {
+        buf[i] = tfs_byte(at + i as int64, seed)
+        i = i + 1
+    }
+}
+
+func tfs_data(size: int, seed: int) : mut [uint8]
+{
+    let data: mut [uint8] = slice_alloc<uint8>(size)
+    tfs_fill(data, 0, seed)
+    return data
+}
+
+func tfs_is_data(buf: [uint8], at: int64, seed: int) : bool
+{
+    let i: int = 0
+    while (i < buf.len)
+    {
+        if (buf[i] != tfs_byte(at + i as int64, seed))
+        {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+func tfs_text(buf: [uint8]) : string
+{
+    if (buf.len == 0)
+    {
+        return ""
+    }
+    let chars: *char = (&buf[0]) as *char
+    return string_from_chars(chars[0..buf.len])
+}
+
+func tfs_bytes(text: string) : mut [uint8]
+{
+    let out: mut [uint8] = slice_alloc<uint8>(text.length())
+    let i: int = 0
+    while (i < out.len)
+    {
+        out[i] = text.charCode(i) as uint8
+        i = i + 1
+    }
+    return out
+}
+
+func tfs_eq_long(name: string, actual: int64, expected: int64)
+{
+    t_eq_str(name, string(actual), string(expected))
+}
+
+async func tfs_put(name: string, data: [uint8]) : Task<bool>
+{
+    let file: FileStream = await file_create(tfs_path(name))
+    let done: bool = await file->write(data)
+    await file->close()
+    return done
+}
+
+// All of a small file as text, or why there is none.
+async func tfs_get(name: string) : Task<string>
+{
+    let file: FileStream = await file_open(tfs_path(name))
+    if (!file.ok)
+    {
+        return "error " + string(file.code)
+    }
+    let buf: mut [uint8] = slice_alloc<uint8>(4096)
+    let n: int = await file->read(buf)
+    await file->close()
+    return tfs_text(buf[0..n])
+}
+
+// ── Sizes ─────────────────────────────────────────────────────────────────────
+
+async func tfs_round_trip(size: int, write_piece: int, read_piece: int)
+{
+    let what: string = string(size) + " bytes, written by " + string(write_piece) + ", read by " + string(read_piece)
+    let file: FileStream = await file_create(tfs_path("round"))
+    t_true(what + ": created", file.ok && file.open)
+    let data: [uint8] = tfs_data(size, 1)
+    let at: int = 0
+    let good: bool = true
+    while (at < size)
+    {
+        let end: int = at + write_piece
+        if (end > size) { end = size }
+        if (!(await file->write(data[at..end]))) { good = false }
+        at = end
+    }
+    t_true(what + ": written", good)
+    tfs_eq_long(what + ": position", file.position, size as int64)
+    tfs_eq_long(what + ": size", file->size(), size as int64)
+    await file->close()
+
+    file = await file_open(tfs_path("round"))
+    let buf: mut [uint8] = slice_alloc<uint8>(read_piece)
+    at = 0
+    let n: int = await file->read(buf)
+    while (n > 0)
+    {
+        if (!tfs_is_data(buf[0..n], at as int64, 1)) { good = false }
+        // Only the end of the file makes a read shorter than its buffer
+        if (n < read_piece && at + n != size) { good = false }
+        at = at + n
+        n = await file->read(buf)
+    }
+    t_eq_int(what + ": at the end", n, 0)
+    t_eq_int(what + ": and still there", await file->read(buf), 0)
+    t_eq_int(what + ": all of them", at, size)
+    t_true(what + ": as they were", good)
+    await file->close()
+}
+
+async func tfs_run_sizes()
+{
+    await tfs_round_trip(0, 1, 1)
+    await tfs_round_trip(1, 1, 1)
+    await tfs_round_trip(255, 7, 1)
+    await tfs_round_trip(4096, 4096, 4096)
+    await tfs_round_trip(65537, 65536, 100)
+    await tfs_round_trip(file_PIECE - 1, 1000000, file_PIECE)
+    await tfs_round_trip(file_PIECE, 1000000, file_PIECE)
+    await tfs_round_trip(file_PIECE + 1, 1000000, file_PIECE)
+    await tfs_round_trip(3000001, 3000001, 5000000)
+    await tfs_round_trip(3000001, 700001, 300001)
+    await tfs_round_trip(file_PIECE * 8, file_PIECE * 2, file_PIECE * 4)
+}
+
+// ── Positions ─────────────────────────────────────────────────────────────────
+
+async func tfs_run_positions()
+{
+    await tfs_put("position", tfs_data(1000, 2))
+    let file: FileStream = await file_open(tfs_path("position"))
+    let buf: mut [uint8] = slice_alloc<uint8>(300)
+    file.position = 600
+    t_eq_int("read from the middle", await file->read(buf), 300)
+    t_true("what is there", tfs_is_data(buf, 600, 2))
+    t_eq_int("and on", await file->read(buf), 100)
+    t_true("to the end", tfs_is_data(buf[0..100], 900, 2))
+    file.position = 0
+    t_eq_int("back to the start", await file->read(buf), 300)
+    t_true("what is there", tfs_is_data(buf, 0, 2))
+    file.position = 1000
+    t_eq_int("at the end", await file->read(buf), 0)
+    file.position = 5000
+    t_eq_int("past the end", await file->read(buf), 0)
+    tfs_eq_long("stays where it was", file.position, 5000)
+    file.position = (0 - 1) as int64
+    t_eq_int("before the start", await file->read(buf), 0 - 1)
+    t_eq_int("why", file.code, win32_ERROR_NEGATIVE_SEEK as int)
+    file.position = 999
+    t_eq_int("goes on after a failure", await file->read(buf), 1)
+    t_false("a file opened to read is not written", await file->write(buf))
+    t_eq_int("why", file.code, win32_ERROR_ACCESS_DENIED as int)
+    await file->close()
+
+    file = await file_update(tfs_path("position"))
+    tfs_eq_long("updating keeps what there is", file->size(), 1000)
+    file.position = 500
+    t_true("write in the middle", await file->write(tfs_data(100, 3)))
+    tfs_eq_long("the size is the same", file->size(), 1000)
+    file.position = 1200
+    t_true("write past the end", await file->write(tfs_data(10, 4)))
+    tfs_eq_long("the size is not", file->size(), 1210)
+    file.position = 0
+    let all: mut [uint8] = slice_alloc<uint8>(2000)
+    t_eq_int("read it back through the same stream", await file->read(all), 1210)
+    t_true("before", tfs_is_data(all[0..500], 0, 2))
+    t_true("written", tfs_is_data(all[500..600], 0, 3))
+    t_true("after", tfs_is_data(all[600..1000], 600, 2))
+    let zeros: bool = true
+    for (let i = 1000 to 1199)
+    {
+        if (all[i] != 0) { zeros = false }
+    }
+    t_true("zeros between", zeros)
+    t_true("past the end", tfs_is_data(all[1200..1210], 0, 4))
+    file.position = 0 - 5
+    t_false("not before the start", await file->write(all))
+    tfs_eq_long("nor anywhere else", file->size(), 1210)
+
+    t_true("shorter", file->set_size(700))
+    tfs_eq_long("is", file->size(), 700)
+    file.position = 690
+    t_eq_int("ends there", await file->read(all), 10)
+    t_true("longer", file->set_size(800))
+    file.position = 690
+    t_eq_int("ends there", await file->read(all), 110)
+    t_true("what was cut off is gone", all[10] == 0 && all[109] == 0)
+    t_false("no size at all", file->set_size((0 - 1) as int64))
+    t_true("which has a reason", file.code != 0)
+    await file->close()
+}
+
+// Beyond what 32 bits can hold. The file is a sparse one, so nearly nothing of it is on the disk.
+async func tfs_run_large()
+{
+    let path: string = tfs_path("large")
+    await tfs_put("large", tfs_data(1, 5))
+    let w: mut [uint16] = win32_to_wstr(path)
+    let handle: uint64 = win32_create_file(&w[0], win32_GENERIC_WRITE, 0, 0 as *uint8, win32_OPEN_EXISTING, win32_FILE_ATTRIBUTE_NORMAL, 0)
+    let moved: uint32 = 0
+    let FSCTL_SET_SPARSE: uint32 = 0x000900C4
+    let sparse: int = tfs_device_control(handle, FSCTL_SET_SPARSE, 0, 0, 0, 0, &mut moved, 0)
+    win32_close_handle(handle)
+    if (sparse == 0)
+    {
+        print("  note: no sparse files here, so none of more than 4 GB is tested")
+        return
+    }
+    let start: int64 = (6000000 as int64) * 1000 - 100000
+    let file: FileStream = await file_update(path)
+    file.position = start
+    t_true("write near 6 GB", await file->write(tfs_data(600000, 5)))
+    tfs_eq_long("position", file.position, start + 600000)
+    tfs_eq_long("size", file->size(), start + 600000)
+    await file->close()
+    file = await file_open(path)
+    let buf: mut [uint8] = slice_alloc<uint8>(600001)
+    file.position = start
+    t_eq_int("read it back", await file->read(buf), 600000)
+    t_true("the same", tfs_is_data(buf[0..600000], 0, 5))
+    let low: int64 = start & 0xFFFFFFFF
+    file.position = low
+    t_eq_int("where the low half of that position points", await file->read(buf[0..10]), 10)
+    t_true("is nothing", buf[0] == 0 && buf[9] == 0)
+    await file->close()
+}
+
+// ── Opening ───────────────────────────────────────────────────────────────────
+
+async func tfs_open_fails(name: string, path: string, code: uint32)
+{
+    let file: FileStream = await file_open(path)
+    t_true("not opened: " + name, !file.ok && !file.open)
+    t_eq_int("why: " + name, file.code, code as int)
+}
+
+async func tfs_run_opening()
+{
+    await tfs_open_fails("no file", tfs_path("missing"), win32_ERROR_FILE_NOT_FOUND)
+    await tfs_open_fails("no folder", tfs_path("missing/x"), win32_ERROR_PATH_NOT_FOUND)
+    await tfs_open_fails("a folder", tfs_dir, win32_ERROR_ACCESS_DENIED)
+    await tfs_open_fails("no name", "", win32_ERROR_INVALID_NAME)
+    await tfs_open_fails("a device", "CON", win32_ERROR_INVALID_NAME)
+    await tfs_open_fails("a device in a folder", tfs_path("NUL"), win32_ERROR_INVALID_NAME)
+    await tfs_open_fails("characters no name has", tfs_path("a<b"), win32_ERROR_INVALID_NAME)
+    await tfs_put("name", tfs_bytes("contents"))
+    let with_nul: string = tfs_path("name") + tfs_text(slice_alloc<uint8>(1)) + ".txt"
+    await tfs_open_fails("a name with a NUL in it", with_nul, win32_ERROR_INVALID_NAME)
+    t_eq_str("file text", os_fs_error_text(win32_ERROR_FILE_NOT_FOUND as int), "the file does not exist")
+    t_eq_str("folder text", os_fs_error_text(win32_ERROR_PATH_NOT_FOUND as int), "the folder does not exist")
+    t_eq_str("closed text", os_fs_error_text(win32_ERROR_OPERATION_ABORTED as int), "it has been closed")
+
+    // A program that does not look at `ok` still learns of it, and why
+    let none: FileStream = await file_open(tfs_path("missing"))
+    t_eq_int("reading it", await none->read(slice_alloc<uint8>(10)), 0 - 1)
+    t_false("writing it", await none->write(tfs_bytes("x")))
+    t_false("writing nothing", await none->write(tfs_bytes("")))
+    tfs_eq_long("its size", none->size(), (0 - 1) as int64)
+    t_false("setting that", none->set_size(1))
+    await none->close()
+    t_eq_int("still the reason", none.code, win32_ERROR_FILE_NOT_FOUND as int)
+
+    let file: FileStream = await file_create_new(tfs_path("name"))
+    t_eq_int("a new file must not be there", file.code, win32_ERROR_FILE_EXISTS as int)
+    t_eq_str("and is not touched", await tfs_get("name"), "contents")
+    file = await file_create_new(tfs_path("fresh"))
+    t_true("otherwise it is made", file.ok)
+    t_true("and written", await file->write(tfs_bytes("fresh")))
+    file.position = 1
+    let buf: mut [uint8] = slice_alloc<uint8>(10)
+    let n: int = await file->read(buf)
+    t_eq_str("and read back", tfs_text(buf[0..n]), "resh")
+
+    // While it is written nobody else has it
+    t_eq_int("not read meanwhile", (await file_open(tfs_path("fresh"))).code, win32_ERROR_SHARING_VIOLATION as int)
+    t_eq_int("not written meanwhile", (await file_create(tfs_path("fresh"))).code, win32_ERROR_SHARING_VIOLATION as int)
+    t_eq_int("not moved meanwhile", await file_move(tfs_path("fresh"), tfs_path("other")), win32_ERROR_SHARING_VIOLATION as int)
+    t_eq_int("not replaced meanwhile", await file_move(tfs_path("name"), tfs_path("fresh")), win32_ERROR_SHARING_VIOLATION as int)
+    await file->close()
+    await file->close()
+    t_true("still ok, no longer open", file.ok && !file.open)
+    t_eq_int("reading after that", await file->read(buf), 0 - 1)
+    t_eq_int("why", file.code, win32_ERROR_OPERATION_ABORTED as int)
+    t_eq_str("afterwards", await tfs_get("fresh"), "fresh")
+
+    // While it is read it does not change
+    let one: FileStream = await file_open(tfs_path("fresh"))
+    let two: FileStream = await file_open(tfs_path("fresh"))
+    t_true("read twice at once", one.ok && two.ok)
+    t_eq_int("not emptied meanwhile", (await file_create(tfs_path("fresh"))).code, win32_ERROR_SHARING_VIOLATION as int)
+    t_eq_int("not added to meanwhile", (await file_append(tfs_path("fresh"))).code, win32_ERROR_SHARING_VIOLATION as int)
+    await one->close()
+    await two->close()
+    file = await file_create(tfs_path("fresh"))
+    t_true("emptied afterwards", file.ok)
+    tfs_eq_long("which it is", file->size(), 0)
+    await file->close()
+
+    os_fs_set_read_only(tfs_path("fresh"), true)
+    t_eq_int("a read-only file", (await file_create(tfs_path("fresh"))).code, win32_ERROR_ACCESS_DENIED as int)
+    os_fs_set_read_only(tfs_path("fresh"), false)
+}
+
+async func tfs_run_appending()
+{
+    await tfs_put("log", tfs_bytes("old"))
+    let one: FileStream = await file_append(tfs_path("log"))
+    let two: FileStream = await file_append(tfs_path("log"))
+    t_true("two that add to one file", one.ok && two.ok)
+    tfs_eq_long("position", one.position, 3)
+    await one->write(tfs_bytes(" one"))
+    await two->write(tfs_bytes(" two"))
+    one.position = 0
+    await one->write(tfs_bytes(" three"))
+    t_eq_int("they do not read", await one->read(slice_alloc<uint8>(10)), 0 - 1)
+    await one->close()
+    await two->close()
+    t_eq_str("one after the other", await tfs_get("log"), "old one two three")
+    one = await file_append(tfs_path("log2"))
+    tfs_eq_long("a new one", one.position, 0)
+    await one->write(tfs_bytes("first"))
+    await one->close()
+    t_eq_str("is made", await tfs_get("log2"), "first")
+}
+
+// ── Moving ────────────────────────────────────────────────────────────────────
+
+async func tfs_run_moving()
+{
+    let old: [uint8] = tfs_data(1000000, 6)
+    await tfs_put("page", old)
+    await tfs_put("page.new", tfs_bytes("new"))
+    let reader: FileStream = await file_open(tfs_path("page"))
+    let buf: mut [uint8] = slice_alloc<uint8>(400000)
+    t_eq_int("a part of the old one", await reader->read(buf), 400000)
+    t_eq_int("replaced while it is read", await file_move(tfs_path("page.new"), tfs_path("page")), 0)
+    t_eq_str("the new one is there", await tfs_get("page"), "new")
+    t_false("under one name", os_fs_exists(tfs_path("page.new")))
+    t_eq_int("the rest of the old one", await reader->read(buf), 400000)
+    t_true("as it was", tfs_is_data(buf, 400000, 6))
+    tfs_eq_long("with its size", reader->size(), 1000000)
+    t_eq_int("to its end", await reader->read(buf), 200000)
+    t_true("as it was", tfs_is_data(buf[0..200000], 800000, 6))
+    await reader->close()
+
+    reader = await file_open(tfs_path("page"))
+    t_eq_int("moved while it is read", await file_move(tfs_path("page"), tfs_path("moved")), 0)
+    t_eq_int("removed while it is read", await file_remove(tfs_path("moved")), 0)
+    t_eq_int("only once", await file_remove(tfs_path("moved")), win32_ERROR_FILE_NOT_FOUND as int)
+    t_eq_int("without a name", await file_remove(""), win32_ERROR_INVALID_NAME as int)
+    t_eq_int("still read", await reader->read(buf), 3)
+    await reader->close()
+    t_false("gone", os_fs_exists(tfs_path("moved")))
+
+    t_eq_int("no file", await file_move(tfs_path("page"), tfs_path("x")), win32_ERROR_FILE_NOT_FOUND as int)
+    await tfs_put("page", tfs_bytes("page"))
+    t_eq_int("no folder", await file_move(tfs_path("page"), tfs_path("missing/x")), win32_ERROR_PATH_NOT_FOUND as int)
+    t_eq_int("no name", await file_move(tfs_path("page"), ""), win32_ERROR_INVALID_NAME as int)
+    t_eq_int("onto itself", await file_move(tfs_path("page"), tfs_path("page")), 0)
+    t_eq_int("another case", await file_move(tfs_path("page"), tfs_path("PAGE é.txt")), 0)
+    t_eq_str("and other characters", await tfs_get("page é.txt"), "page")
+    os_fs_create_dir(tfs_path("folder"))
+    t_true("not onto a folder", await file_move(tfs_path("PAGE é.txt"), tfs_path("folder")) != 0)
+    t_eq_str("where it was", await tfs_get("page é.txt"), "page")
+}
+
+// ── Tasks ─────────────────────────────────────────────────────────────────────
+
+class TfsShared
+{
+    done: bool;
+    turns: int;
+    result: int;
+}
+
+async func tfs_count_turns(shared: TfsShared)
+{
+    while (!shared.done)
+    {
+        shared.turns = shared.turns + 1
+        await yield_now()
+    }
+}
+
+async func tfs_copy(name: string, new_name: string, piece: int) : Task<bool>
+{
+    let source: FileStream = await file_open(tfs_path(name))
+    let target: FileStream = await file_create(tfs_path(new_name))
+    let buf: mut [uint8] = slice_alloc<uint8>(piece)
+    let n: int = await source->read(buf)
+    let good: bool = true
+    while (n > 0 && good)
+    {
+        // Rubbish for the collector, which must leave alone what an operation is working on
+        slice_alloc<uint8>(100000)
+        good = await target->write(buf[0..n])
+        n = await source->read(buf)
+    }
+    await source->close()
+    await target->close()
+    return good && n == 0
+}
+
+async func tfs_read_once(file: FileStream, shared: TfsShared)
+{
+    shared.result = await file->read(slice_alloc<uint8>(200000))
+    shared.done = true
+}
+
+class TfsResult
+{
+    value: int;
+}
+
+class TfsWork
+{
+    value: int;
+    result: TfsResult;
+}
+
+// For another thread: a call that blocks, and after that a look at what it was given.
+func tfs_block(at: uint64)
+{
+    win32_sleep(50)
+    let work: TfsWork = at as TfsWork
+    let result: TfsResult = work.result
+    result.value = work.value
+}
+
+// Nothing but the operation refers to the work once this has returned.
+func tfs_start_work(op: AioOp, result: TfsResult)
+{
+    op->run(TfsWork { value: 1234, result: result } as uint64, tfs_block)
+}
+
+async func tfs_run_tasks()
+{
+    // One that has a lot to do leaves room for the others
+    let size: int = 16777216
+    let shared: TfsShared = TfsShared { done: false, turns: 0, result: 0 }
+    let counting: Task<void> = spawn(tfs_count_turns(shared))
+    let source: FileStream = await file_create(tfs_path("source"))
+    let all: mut [uint8] = tfs_data(size, 7)
+    // Counted from here on, since opening and closing leave a lot of room
+    shared.turns = 0
+    t_true("16 MB at once", await source->write(all))
+    t_true("others run while it is written", shared.turns >= 15)
+    await source->close()
+    source = await file_open(tfs_path("source"))
+    all = slice_alloc<uint8>(size + 1)
+    shared.turns = 0
+    t_eq_int("16 MB in one read", await source->read(all), size)
+    t_true("and while it is read", shared.turns >= 15)
+    source.position = 0
+    shared.turns = 0
+    let small: mut [uint8] = slice_alloc<uint8>(4096)
+    while (await source->read(small) > 0) { }
+    t_true("in small pieces too", shared.turns >= 15)
+    await source->close()
+    shared.done = true
+    await counting
+
+    // Several at once
+    await tfs_put("source", all[0..2000003])
+    let copies: mut [Task<bool>] = slice_alloc<Task<bool>>(8)
+    for (let i = 0 to 7)
+    {
+        copies[i] = spawn(tfs_copy("source", "copy" + string(i), 10000 + i * 37001))
+    }
+    gc_collect()
+    for (let i = 0 to 7)
+    {
+        t_true("copy " + string(i), await copies[i])
+        source = await file_open(tfs_path("copy" + string(i)))
+        let n: int = await source->read(all)
+        await source->close()
+        t_true("is the same", n == 2000003 && tfs_is_data(all[0..n], 0, 7))
+    }
+
+    // Closed while a task is reading
+    source = await file_open(tfs_path("source"))
+    shared = TfsShared { done: false, turns: 0, result: 0 }
+    let reading: Task<void> = spawn(tfs_read_once(source, shared))
+    await yield_now()
+    let expected: int = 200000
+    if (source.op.busy)
+    {
+        expected = 0 - 1
+    }
+    source->close()
+    await reading
+    t_eq_int("closed meanwhile", shared.result, expected)
+    if (expected < 0)
+    {
+        t_eq_int("why", source.code, win32_ERROR_OPERATION_ABORTED as int)
+    }
+
+    // Closing starts with the call, so the file is let go of even when nobody waits for that
+    let written: FileStream = await file_create(tfs_path("unawaited"))
+    await written->write(tfs_bytes("text"))
+    written->close()
+    t_false("closed at once for the program", written.open)
+    let code: int = win32_ERROR_SHARING_VIOLATION as int
+    let tries: int = 0
+    while (code == win32_ERROR_SHARING_VIOLATION as int && tries < 1000)
+    {
+        await sleep_async(2)
+        code = await file_remove(tfs_path("unawaited"))
+        tries = tries + 1
+    }
+    t_eq_int("and soon for the system", code, 0)
+
+    // Many calls on other threads at once, with the collector running in between
+    let opening: mut [Task<FileStream>] = slice_alloc<Task<FileStream>>(200)
+    for (let i = 0 to 199)
+    {
+        opening[i] = spawn(file_open(tfs_path("copy" + string(i % 10))))
+        if (i % 20 == 0) { gc_collect() }
+    }
+    let opened: int = 0
+    let missing: int = 0
+    for (let i = 0 to 199)
+    {
+        let file: FileStream = await opening[i]
+        if (i % 20 == 0) { gc_collect() }
+        if (file.ok)
+        {
+            file.position = i as int64
+            let few: mut [uint8] = slice_alloc<uint8>(100)
+            if (await file->read(few) == 100 && tfs_is_data(few, i as int64, 7)) { opened = opened + 1 }
+        }
+        else if (file.code == win32_ERROR_FILE_NOT_FOUND as int)
+        {
+            missing = missing + 1
+        }
+        await file->close()
+    }
+    t_eq_int("opened at once", opened, 160)
+    t_eq_int("those that are there", missing, 40)
+
+    // A call that blocks its thread leaves the program's alone
+    shared = TfsShared { done: false, turns: 0, result: 0 }
+    counting = spawn(tfs_count_turns(shared))
+    let slow: AioOp = AioOp->new()
+    let result: TfsResult = TfsResult { value: 0 }
+    tfs_start_work(slow, result)
+    await yield_now()
+    gc_collect()
+    for (let i = 1 to 10000)
+    {
+        TfsWork { value: 0 - i, result: result }
+    }
+    await slow->wait(0)
+    t_eq_int("what it works with stays", result.value, 1234)
+    shared.done = true
+    await counting
+    t_true("others run during a call that blocks", shared.turns > 100)
+    t_eq_int("nothing is left over", aio_pending_count, 0)
+}
+
+async func tfs_run()
+{
+    await tfs_run_sizes()
+    await tfs_run_positions()
+    await tfs_run_large()
+    await tfs_run_opening()
+    await tfs_run_appending()
+    await tfs_run_moving()
+    await tfs_run_tasks()
+}
+
+func tfs_clean_up()
+{
+    let entries: List<OsDirEntry> = os_fs_list_dir(tfs_dir)
+    for (let i = 0 to entries->len() - 1)
+    {
+        let entry: OsDirEntry = entries->get(i)
+        if (entry.is_dir)
+        {
+            os_fs_remove_dir(entry.path)
+        }
+        else
+        {
+            os_fs_set_read_only(entry.path, false)
+            os_fs_remove_file(entry.path)
+        }
+    }
+    t_true("cleaned up", os_fs_remove_dir(tfs_dir))
+}
+
+func main()
+{
+    t_reset()
+    tfs_dir = path_join(path_dir_of(os_fs_exe_path()), "_os_test_tmp")
+    t_begin_module()
+    t_true("a folder to work in", os_fs_create_dir(tfs_dir))
+    block_on(tfs_run())
+    tfs_clean_up()
+    t_end_module("os/file")
+    t_report()
+}
