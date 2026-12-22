@@ -46,5 +46,8 @@ pwsh -NoProfile -File compiler/verify.ps1
 | 33 | [33-native-gui/main.prl](33-native-gui/main.prl) | Zero-.NET Win32 + OpenGL 1.1 desktop GUI (`std/gui` `GuiForm`, docking layout, buttons, labels, `--self-test` headless verification) |
 | 34 | [34-tcp-sockets/tcp_sockets.prl](34-tcp-sockets/tcp_sockets.prl) | `tcp_listen`, `accept`, `tcp_connect`, one task per connection, partial reads, read timeouts, errors as results (`std/net`) |
 | 35 | [35-http-server/http_server.prl](35-http-server/http_server.prl) | HTTP/1.1 server (`std/http` `HttpServer`): routes, async handlers, query values, JSON and text replies (`--self-test` serves itself a few requests) |
+| 36 | [36-xml-reader/xml_reader.prl](36-xml-reader/xml_reader.prl) | Reading XML without a tree (`std/xml` `XmlReader`): children, attributes, text, namespaces, errors with positions |
+| 37 | [37-xml-writer/xml_writer.prl](37-xml-writer/xml_writer.prl) | Writing XML into a `ByteBuffer` (`std/xml` `XmlWriter`): escaping, namespaces and their prefixes, names in values, one check for errors at the end |
+| 38 | [38-soap-server/soap_server.prl](38-soap-server/soap_server.prl) | SOAP 1.1 and 1.2 server (`std/soap` `SoapService`): operations, header blocks, faults with a code and a detail, one-way requests, a WSDL at `?wsdl` (`--self-test` serves itself a few requests) |
 
 > **Legacy Stage-0 Examples:** Historical `.NET`, WinForms, `GLHelper`, and Stage-0 `--emit-psp` examples have been moved to [legacy-stage0/](legacy-stage0/README.md).

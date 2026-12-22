@@ -36,9 +36,16 @@ so an application's own modules and the library's never collide.
 | `net/winsock` | **native x86-64 only.** Winsock 2 externs, constants and error codes (`ws2_*`) |
 | `net/addr` | **native x86-64 only.** IPv4 and IPv6 addresses (`NetAddr`, `net_addr_parse`), blocking name lookup (`net_resolve`), error texts (`net_error_text`) |
 | `net/tcp` | **native x86-64 only.** Awaitable TCP: `tcp_listen`, `TcpListener.accept`, `tcp_connect`, `TcpStream` (`read`, `write`, `write_both`, `finish_writing`, `close`, `close_gently`), timeouts, errors as results; see `docs/architecture/networking.md` |
-| `http/message` | **native x86-64 only.** `HttpRequest`, `HttpResponse`, `HttpHeaders`, percent-decoding, status texts |
+| `http/message` | **native x86-64 only.** `HttpRequest`, `HttpResponse`, `HttpHeaders`, percent-decoding, values with parameters (`http_parameter`), status texts |
 | `http/parse` | **native x86-64 only.** Strict RFC 9112 request parsing without I/O: `http_find_head_end`, `http_parse_head`, `HttpChunks` |
 | `http/server` | **native x86-64 only.** HTTP/1.1 server with async handlers: `HttpServer` (`route`, `listen`, `run`, `stop`), keep-alive, pipelining, chunked bodies, `100-continue`, size and time limits |
+| `xml/chars` | **native x86-64 only.** What the two below share: character classes, names (`xml_is_name`), the namespace of `xml:` (`xml_XML_URI`), strings as bytes without a copy (`xml_bytes`) and back (`xml_string`), text of unknown origin made writable (`xml_clean`) |
+| `xml/reader` | **native x86-64 only.** Namespace-aware XML pull parser over bytes without a tree: `XmlReader` (`next`, `next_child`, `read_text`, `skip`, `is`, `attr`, `namespace_of`), errors with line and column, no document type declarations, limits on nesting and attributes |
+| `xml/writer` | **native x86-64 only.** Namespace-aware XML writer into a `ByteBuffer`: `XmlWriter` (`declaration`, `declare`, `start`, `attr`, `text`, `end`, `element`, `qualified`, `finish`), escaping, prefixes declared as needed, one error check at the end |
+| `soap/message` | **native x86-64 only.** `SoapRequest` (`body`, `header`) and `SoapResponse` (`body`, `header`, `fault`, `fault_as`, `detail`), the same for SOAP 1.1 and 1.2 |
+| `soap/envelope` | **native x86-64 only.** Reads and checks SOAP envelopes without I/O: `soap_read` |
+| `soap/wsdl` | **native x86-64 only.** WSDL 1.1 without I/O: `WsdlDescription` (`type`, `element`, `text_element`, `operation`, `one_way`, `document`) makes a document/literal description for SOAP 1.1 and 1.2; `wsdl_read` checks one written by hand |
+| `soap/service` | **native x86-64 only.** SOAP 1.1 and 1.2 over HTTP with async operations: `SoapService` (`on`, `on_action`, `understand`, `describe`, `use_wsdl`, `answer`), dispatch, `mustUnderstand`, faults and their status codes, the WSDL at `?wsdl`; see `docs/architecture/networking.md` |
 | `os/win32` | **native x86-64 only.** `kernel32`/`user32`/`gdi32` externs and constants, C-string helpers, and little-endian structure buffer readers/writers (`win32_*`) |
 | `os/clipboard` | **native x86-64 only.** Windows `CF_UNICODETEXT` clipboard read/write helpers (`clipboard_get_text`, `clipboard_set_text`) |
 | `os/fs` | **native x86-64 only.** Wide-string Win32 directory listing, path existence, directory creation, current working directory, executable path helpers, and calls that report failure instead of ending the process: `os_fs_write_file`, `os_fs_create_new_file` and `os_fs_create_new_dir` (Win32 error code, `os_fs_error_text`) (`os_fs_*`, `OsDirEntry`) |

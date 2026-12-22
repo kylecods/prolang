@@ -1,0 +1,463 @@
+/*
+ * SOAP requests and replies (`soap/message`)
+ *
+ * Native x86-64 only. What an operation of `soap/service` is given: a `SoapRequest` to read and a
+ * `SoapResponse` to answer with. Both are the same for SOAP 1.1 and SOAP 1.2. What differs between
+ * the versions, the namespace, the shape and codes of a fault, the media type and the HTTP status,
+ * is taken care of here.
+ */
+
+import "collections/list"
+import "collections/bytebuf"
+import "xml/chars"
+import "xml/reader"
+import "xml/writer"
+import "http/message"
+
+enum SoapVersion
+{
+    SOAP_11 = 0,
+    SOAP_12 = 1
+}
+
+// Whose fault it is.
+enum SoapCode
+{
+    NONE = 0,
+    SENDER = 1,             // the message is wrong: sending it again will not help ("Client" in SOAP 1.1)
+    RECEIVER = 2,           // the message may be fine, but cannot be processed now ("Server" in SOAP 1.1)
+    MUST_UNDERSTAND = 3,    // a header block that is mandatory was not understood
+    VERSION_MISMATCH = 4,   // the message is not in a SOAP envelope, or in one of another version
+    DATA_ENCODING = 5       // `encodingStyle` names an encoding that is not known ("Client" in SOAP 1.1)
+}
+
+global soap_11_URI: string = "http://schemas.xmlsoap.org/soap/envelope/"
+global soap_12_URI: string = "http://www.w3.org/2003/05/soap-envelope"
+
+// The namespace of the envelope in `version`, and of the attributes for header blocks in it.
+func soap_uri(version: int) : string
+{
+    if (version == SoapVersion.SOAP_11)
+    {
+        return soap_11_URI
+    }
+    return soap_12_URI
+}
+
+func soap_code_name(version: int, code: int) : string
+{
+    if (code == SoapCode.MUST_UNDERSTAND) { return "MustUnderstand" }
+    if (code == SoapCode.VERSION_MISMATCH) { return "VersionMismatch" }
+    if (version == SoapVersion.SOAP_11)
+    {
+        if (code == SoapCode.RECEIVER) { return "Server" }
+        return "Client"
+    }
+    if (code == SoapCode.RECEIVER) { return "Receiver" }
+    if (code == SoapCode.DATA_ENCODING) { return "DataEncodingUnknown" }
+    return "Sender"
+}
+
+// `text` without the white space around it, as URIs and booleans are to be read.
+func soap_trimmed(text: string) : string
+{
+    let from: int = 0
+    let to_end: int = text.length()
+    while (from < to_end && (xml_classes[text.charCode(from)] & xml_SPACE) != 0)
+    {
+        from = from + 1
+    }
+    while (to_end > from && (xml_classes[text.charCode(to_end - 1)] & xml_SPACE) != 0)
+    {
+        to_end = to_end - 1
+    }
+    return text.substring(from, to_end)
+}
+
+// ── SoapRequest ───────────────────────────────────────────────────────────────
+
+// An operation gets its request only after all of it has been checked: it is well-formed, its
+// envelope is as it should be, and its mandatory header blocks are understood.
+class SoapRequest
+{
+    version: int;           // a `SoapVersion`
+    action: string;         // as the client gave it, "" when it did not; nothing vouches for it
+
+    // At the start tag of the body's first element, that is the operation's; at the body's end tag
+    // when it has none. The only errors left are those of not finding what one expects, such as
+    // `read_text` on an element with others in it.
+    body: XmlReader;
+    http: HttpRequest;      // that it came with, null for one read from memory
+
+    roles: List<string>;    // those played here, besides the last receiver's
+    headers: XmlReader;     // at the start tag of the Header, null when there is none
+    code: int;              // a `SoapCode`: why it is refused, and does not get to an operation
+    reason: string;
+    unknown: List<string>;  // namespaces and names, in turn, of the first mandatory header blocks not understood
+}
+
+imp SoapRequest
+{
+    // The first header block `name` in the namespace `uri` that is meant for this service: a reader at
+    // its start tag, or null when there is none. Blocks for other roles are not ours to look at.
+    // An operation that depends on a block has to ask for it, and to fail when it is not there. There
+    // can be more of that name; `next_header` moves on to them. The reader is one of its own, apart from
+    // `body`, and so is its `error`.
+    func header(self: SoapRequest, uri: string, name: string) : XmlReader
+    {
+        if (self.headers == null)
+        {
+            return null
+        }
+        let x: XmlReader = self.headers->copy()
+        if (!self->next_header(x, uri, name))
+        {
+            return null
+        }
+        return x
+    }
+
+    // Moves a reader that `header` returned on to the next such block. False when there is none.
+    func next_header(self: SoapRequest, x: XmlReader, uri: string, name: string) : bool
+    {
+        while (x->next_child(2))
+        {
+            if (x->is(uri, name) && self->is_for_us(x))
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    // True when the header block at whose start tag `x` is has a role that is played here.
+    func is_for_us(self: SoapRequest, x: XmlReader) : bool
+    {
+        let role: string = ""
+        if (self.version == SoapVersion.SOAP_11)
+        {
+            role = soap_trimmed(x->attr(soap_11_URI, "actor"))
+            if (role == "" || role == "http://schemas.xmlsoap.org/soap/actor/next")
+            {
+                return true
+            }
+        }
+        else
+        {
+            role = soap_trimmed(x->attr(soap_12_URI, "role"))
+            if (role == "" || role == "http://www.w3.org/2003/05/soap-envelope/role/ultimateReceiver"
+                || role == "http://www.w3.org/2003/05/soap-envelope/role/next")
+            {
+                return true
+            }
+            if (role == "http://www.w3.org/2003/05/soap-envelope/role/none")
+            {
+                return false
+            }
+        }
+        return self.roles->contains(role)
+    }
+
+    func refuse(self: SoapRequest, code: int, reason: string)
+    {
+        self.code = code
+        self.reason = reason
+    }
+}
+
+// ── SoapResponse ──────────────────────────────────────────────────────────────
+
+// How far the envelope has been written.
+enum SoapStage
+{
+    NOTHING = 0,
+    HEADER = 1,             // in the Header
+    BODY = 2,               // in the Body
+    DETAIL = 3              // in the detail of a fault
+}
+
+// An operation answers with one of these:
+//
+//   - A reply: `body` gives a writer for the elements in the envelope's body.
+//   - A fault: `fault` says what is wrong, and `detail` gives a writer for elements that say more.
+//   - Neither, for operations that have no reply: the client is told that it was accepted.
+//
+// `header` gives a writer for header blocks. It has to come before `body` or `detail`. All of them
+// return the same writer when they are called again.
+class SoapResponse
+{
+    version: int;           // a `SoapVersion`, that of the request
+    http: HttpResponse;     // for header fields; its status, content type and body are set from here
+    language: string;       // that the reasons of faults are in, "en"
+    sender_status: int;     // the HTTP status of SOAP 1.2's Sender faults, 400
+
+    code: int;              // a `SoapCode`: that of the fault, NONE when it is none
+    reason: string;
+    subcode_uri: string;
+    subcode: string;        // the service's own code, "" when it gave none
+    about_body: bool;       // the fault is due to what the body says
+
+    stage: int;             // a `SoapStage`
+    writer: XmlWriter;      // null while nothing has been written
+}
+
+imp SoapResponse
+{
+    func new(http: HttpResponse, version: int) : SoapResponse
+    {
+        return SoapResponse {
+            version: version, http: http, language: "en", sender_status: 400,
+            code: SoapCode.NONE, reason: "", subcode_uri: "", subcode: "", about_body: true,
+            stage: SoapStage.NOTHING, writer: null
+        }
+    }
+
+    // A writer in the Header, for elements that are header blocks.
+    func header(self: SoapResponse) : XmlWriter
+    {
+        if (self.stage == SoapStage.NOTHING)
+        {
+            self->begin()
+            self->enter("Header", SoapStage.HEADER)
+        }
+        else if (self.stage != SoapStage.HEADER)
+        {
+            self.writer->fail("a header block after the body has begun")
+        }
+        return self.writer
+    }
+
+    // A writer in the Body, for the elements of the reply. After `fault` it leads nowhere.
+    func body(self: SoapResponse) : XmlWriter
+    {
+        if (self.code != SoapCode.NONE)
+        {
+            let nowhere: XmlWriter = XmlWriter->new(ByteBuffer->new())
+            nowhere->fail("the reply is a fault")
+            return nowhere
+        }
+        if (self.stage != SoapStage.BODY)
+        {
+            self->open_body()
+        }
+        return self.writer
+    }
+
+    // Makes the reply a fault, whatever has been written of it, header blocks included. `code` says
+    // whose fault it is, a `SoapCode`, and `reason` explains it to a person. It is sent to the client,
+    // so it is not the place for what only the server's owner should know. The operation can go on
+    // and write header blocks and a `detail`; other than that it has nothing left to do.
+    func fault(self: SoapResponse, code: int, reason: string)
+    {
+        self->fault_as(code, "", "", reason)
+    }
+
+    // The same with a code of the service's own: `name` in the namespace `uri`, for programs to tell
+    // faults apart by. SOAP 1.2 has it as the subcode of `code`, SOAP 1.1 in place of it.
+    func fault_as(self: SoapResponse, code: int, uri: string, name: string, reason: string)
+    {
+        if (self.writer != null)
+        {
+            // Whoever still has it cannot write into the fault
+            self.writer->fail("the reply is a fault")
+            self.writer = null
+        }
+        self.http.body->clear()
+        self.stage = SoapStage.NOTHING
+        self.code = code
+        self.reason = xml_clean(reason)
+        self.subcode_uri = uri
+        self.subcode = name
+    }
+
+    // A writer in the fault's detail, for elements that say more about it.
+    func detail(self: SoapResponse) : XmlWriter
+    {
+        if (self.stage == SoapStage.DETAIL)
+        {
+            return self.writer
+        }
+        if (self.code == SoapCode.NONE)
+        {
+            let w: XmlWriter = self->body()
+            w->fail("a detail without a fault")
+            return w
+        }
+        self->open_body()
+        self->write_fault()
+        self->open_detail()
+        return self.writer
+    }
+
+    // Completes the reply. A reply that cannot be written becomes a fault that says why.
+    func finish(self: SoapResponse)
+    {
+        if (self.code == SoapCode.NONE && self.stage == SoapStage.NOTHING)
+        {
+            if (self.http.status == 200)
+            {
+                self.http.status = 202
+            }
+            return
+        }
+        if (!self->write_end())
+        {
+            let error: string = self.writer.error
+            if (self.code == SoapCode.NONE)
+            {
+                self->fault(SoapCode.RECEIVER, "the reply cannot be written: " + error)
+            }
+            else
+            {
+                self->fault(self.code, self.reason + " (more about it cannot be written: " + error + ")")
+            }
+            // Now there is nothing in it that did not go through `xml_clean`
+            self->write_end()
+        }
+        self.http.content_type = "application/soap+xml; charset=utf-8"
+        if (self.version == SoapVersion.SOAP_11)
+        {
+            self.http.content_type = "text/xml; charset=utf-8"
+        }
+        if (self.code == SoapCode.SENDER && self.version == SoapVersion.SOAP_12)
+        {
+            self.http.status = self.sender_status
+        }
+        else if (self.code != SoapCode.NONE)
+        {
+            self.http.status = 500
+        }
+    }
+
+    // ── Below: how it is written ──
+
+    func begin(self: SoapResponse)
+    {
+        self.http.body->clear()
+        self.writer = XmlWriter->new(self.http.body)
+        self.writer->declaration()
+        self.writer->declare("soap", soap_uri(self.version))
+        self.writer->start(soap_uri(self.version), "Envelope")
+    }
+
+    // Starts the envelope's element `name`, which whoever is given the writer cannot end.
+    func enter(self: SoapResponse, name: string, stage: int)
+    {
+        self.writer->start(soap_uri(self.version), name)
+        self.writer.floor = self.writer.depth
+        self.stage = stage
+    }
+
+    // Ends elements until `depth` are left. Those above the floor should have been ended already.
+    func leave(self: SoapResponse, depth: int)
+    {
+        let w: XmlWriter = self.writer
+        if (w.depth > w.floor)
+        {
+            w->fail("an element is not ended")
+        }
+        w.floor = 0
+        while (w.depth > depth)
+        {
+            w->end()
+        }
+    }
+
+    func open_body(self: SoapResponse)
+    {
+        if (self.stage == SoapStage.NOTHING)
+        {
+            self->begin()
+        }
+        else
+        {
+            self->leave(1)
+        }
+        self->enter("Body", SoapStage.BODY)
+    }
+
+    // Writes the fault up to where its detail goes, and leaves it open.
+    func write_fault(self: SoapResponse)
+    {
+        let w: XmlWriter = self.writer
+        let uri: string = soap_uri(self.version)
+        let code: string = w->qualified(uri, soap_code_name(self.version, self.code))
+        w->start(uri, "Fault")
+        if (self.version == SoapVersion.SOAP_11)
+        {
+            if (self.subcode == "")
+            {
+                w->element("", "faultcode", code)
+            }
+            else
+            {
+                self->write_subcode("", "faultcode")
+            }
+            w->element("", "faultstring", self.reason)
+        }
+        else
+        {
+            w->start(uri, "Code")
+            w->element(uri, "Value", code)
+            if (self.subcode != "")
+            {
+                w->start(uri, "Subcode")
+                self->write_subcode(uri, "Value")
+                w->end()
+            }
+            w->end()
+            w->start(uri, "Reason")
+            w->start(uri, "Text")
+            w->attr(xml_XML_URI, "lang", xml_clean(self.language))
+            w->text(self.reason)
+            w->end()
+            w->end()
+        }
+        w.floor = w.depth
+    }
+
+    func write_subcode(self: SoapResponse, uri: string, name: string)
+    {
+        if (self.subcode_uri != "")
+        {
+            self.writer->declare("code", self.subcode_uri)
+        }
+        self.writer->start(uri, name)
+        self.writer->text(self.writer->qualified(self.subcode_uri, self.subcode))
+        self.writer->end()
+    }
+
+    func open_detail(self: SoapResponse)
+    {
+        if (self.version == SoapVersion.SOAP_11)
+        {
+            self.writer->start("", "detail")
+        }
+        else
+        {
+            self.writer->start(soap_12_URI, "Detail")
+        }
+        self.writer.floor = self.writer.depth
+        self.stage = SoapStage.DETAIL
+    }
+
+    func write_end(self: SoapResponse) : bool
+    {
+        if (self.stage != SoapStage.BODY && self.stage != SoapStage.DETAIL)
+        {
+            // A fault without a detail, or nothing but header blocks
+            self->open_body()
+            if (self.code != SoapCode.NONE)
+            {
+                self->write_fault()
+                if (self.version == SoapVersion.SOAP_11 && self.about_body)
+                {
+                    // Without one, SOAP 1.1 takes the fault to be about something else
+                    self->open_detail()
+                }
+            }
+        }
+        self->leave(0)
+        return self.writer->finish()
+    }
+}

@@ -86,6 +86,8 @@ Installs the native `prolangc.exe`, `mips-disasm.exe`, and `std\` into `%LOCALAP
 - **Declarative Custom Attributes:** `attribute Route(path: string, version: int = 1)` with `@[attribute_usage(targets = "...", repeatable = ...)]`, compile-time validation, and reflection-free `has_attr` / `attr_count` / `attr_get*` queries.
 - **Stackless Async / Await:** `async func` returning `Task<T>`, `await`, `async func main()`, `spawn`, `yield_now`, `block_on`, `task_ready`, `task_is_ready`, and `std/async`.
 - **Sockets & HTTP (Windows x86-64):** Awaitable TCP on an I/O completion port (`std/net`) and an HTTP/1.1 server with async handlers (`std/http`); see [docs/architecture/networking.md](docs/architecture/networking.md).
+- **XML:** A namespace-aware pull parser over bytes and a writer into them (`std/xml`).
+- **SOAP (Windows x86-64):** SOAP 1.1 and 1.2 services over the HTTP server (`std/soap`): async operations, header blocks, faults, and a WSDL 1.1 description for client generators.
 - **FFI, Inline `asm` & Intrinsics:** `@[extern(lib = "...", symbol = "...")]`, `@[psp_import(module = "...", nid = 0x...)]`, inline `asm`, and all 14 PSP Allegrex bit-manipulation intrinsics.
 - **Zero-CRT Native Runtime:** Pure-ProLang bump/freelist allocator, conservative mark-and-sweep GC (`gc_collect`), opt-in scoped regions (`region_begin` / `region_end`), and managed string runtime (`std/runtime/gc.prl`, `std/runtime/string.prl`).
 - **Packages (`prolang.json`):** Local SemVer package graphs and native DLL dependency binding & shipping (`docs/architecture/build-system.md`).

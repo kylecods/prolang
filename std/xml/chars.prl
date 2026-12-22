@@ -1,0 +1,288 @@
+/*
+ * What XML is made of (`xml/chars`)
+ *
+ * Native x86-64 only. Characters, names and reserved namespaces, as `xml/reader` and `xml/writer`
+ * both need them. Programs import those.
+ */
+
+import "collections/bytebuf"
+import "text/utf8"
+
+// Reserved: the prefix "xml" always stands for the one, and "xmlns" for the other.
+global xml_XML_URI: string = "http://www.w3.org/XML/1998/namespace"
+global xml_XMLNS_URI: string = "http://www.w3.org/2000/xmlns/"
+
+global xml_NAME_START: int = 1      // may start a name; ':' may not, being taken care of separately
+global xml_NAME: int = 2            // may continue one
+global xml_TEXT: int = 4            // stands for itself in text
+global xml_VALUE: int = 8           // stands for itself in an attribute's value
+global xml_SPACE: int = 16
+global xml_PLAIN_TEXT: int = 32     // is written as itself in text
+global xml_PLAIN_VALUE: int = 64    // is written as itself in an attribute's value, which has "" around it
+
+// What each byte can be. Those of characters beyond ASCII are in no class: they take a closer look.
+global xml_classes: mut [uint8] = xml_make_classes()
+
+func xml_make_classes() : mut [uint8]
+{
+    let classes: mut [uint8] = slice_alloc<uint8>(256)
+    let c: int = 0
+    while (c < 128)
+    {
+        let is_start: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        let is_space: bool = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+        let bits: int = 0
+        if (is_start) { bits = bits | xml_NAME_START }
+        if (is_start || (c >= '0' && c <= '9') || c == '-' || c == '.') { bits = bits | xml_NAME }
+        if ((c >= 32 || c == '\t' || c == '\n') && c != '<' && c != '&' && c != ']') { bits = bits | xml_TEXT }
+        if (c >= 32 && c != '<' && c != '&' && c != '"' && c != '\'') { bits = bits | xml_VALUE }
+        if (is_space) { bits = bits | xml_SPACE }
+        // More than has to be is written as a reference, so that what is read back is the same:
+        // line ends and tabs change otherwise, and "]]>" needs no thought if '>' never appears
+        if ((c >= 32 || c == '\t' || c == '\n') && c != '<' && c != '>' && c != '&') { bits = bits | xml_PLAIN_TEXT }
+        if (c >= 32 && c != '<' && c != '&' && c != '"') { bits = bits | xml_PLAIN_VALUE }
+        classes[c] = bits as uint8
+        c = c + 1
+    }
+    return classes
+}
+
+// True for a character a document can contain, escaped or not.
+func xml_is_char(cp: int) : bool
+{
+    if (cp < 32)
+    {
+        return cp == '\t' || cp == '\n' || cp == '\r'
+    }
+    return cp <= 0xD7FF || (cp >= 0xE000 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0x10FFFF)
+}
+
+// True for a character beyond ASCII that can start a name.
+func xml_is_name_start(cp: int) : bool
+{
+    if (cp < 0x2000)
+    {
+        return cp >= 0xC0 && cp != 0xD7 && cp != 0xF7 && (cp <= 0x2FF || cp >= 0x370) && cp != 0x37E
+    }
+    return cp == 0x200C || cp == 0x200D || (cp >= 0x2070 && cp <= 0x218F) || (cp >= 0x2C00 && cp <= 0x2FEF)
+        || (cp >= 0x3001 && cp <= 0xD7FF) || (cp >= 0xF900 && cp <= 0xFDCF) || (cp >= 0xFDF0 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0xEFFFF)
+}
+
+// True for a character beyond ASCII that can be in a name.
+func xml_is_name_char(cp: int) : bool
+{
+    return xml_is_name_start(cp) || cp == 0xB7 || (cp >= 0x300 && cp <= 0x36F) || cp == 0x203F || cp == 0x2040
+}
+
+// The code point encoded at `at`, -1 where the bytes are not UTF-8. `utf8_encoded_length` of it is
+// how many bytes it takes.
+func xml_code_point(raw: [uint8], at: int) : int
+{
+    let lead: int = raw[at]
+    let n: int = utf8_sequence_length(lead)
+    if (n == 0 || at + n > raw.len)
+    {
+        return 0 - 1
+    }
+    if (n == 1)
+    {
+        return lead
+    }
+    let cp: int = lead & 0x1F
+    if (n == 3) { cp = lead & 0x0F }
+    if (n == 4) { cp = lead & 0x07 }
+    let i: int = 1
+    while (i < n)
+    {
+        let b: int = raw[at + i]
+        if (!utf8_is_continuation(b))
+        {
+            return 0 - 1
+        }
+        cp = cp * 64 + (b & 0x3F)
+        i = i + 1
+    }
+    // An overlong form, a surrogate, or a value past the last code point
+    if (utf8_encoded_length(cp) != n)
+    {
+        return 0 - 1
+    }
+    return cp
+}
+
+func xml_append_code_point(out: ByteBuffer, cp: int)
+{
+    let n: int = utf8_encoded_length(cp)
+    if (n == 1)
+    {
+        out->push_u8(cp as uint8)
+        return
+    }
+    let shift: int = (n - 1) * 6
+    let lead: int = 0xC0
+    if (n == 3) { lead = 0xE0 }
+    if (n == 4) { lead = 0xF0 }
+    out->push_u8((lead | (cp >> shift)) as uint8)
+    while (shift > 0)
+    {
+        shift = shift - 6
+        out->push_u8((0x80 | ((cp >> shift) & 0x3F)) as uint8)
+    }
+}
+
+// The end of the name without a colon that starts at `at` in `raw`; `at` when none does.
+func xml_name_end(raw: [uint8], at: int) : int
+{
+    let i: int = at
+    let wanted: int = xml_NAME_START
+    while (i < raw.len)
+    {
+        if ((xml_classes[raw[i]] & wanted) != 0)
+        {
+            i = i + 1
+        }
+        else if (raw[i] < 0x80)
+        {
+            break
+        }
+        else
+        {
+            let cp: int = xml_code_point(raw, i)
+            if (!(i == at && xml_is_name_start(cp)) && !(i > at && xml_is_name_char(cp)))
+            {
+                break
+            }
+            i = i + utf8_encoded_length(cp)
+        }
+        wanted = xml_NAME
+    }
+    return i
+}
+
+// True when `text` is a name without a colon, as elements, attributes and prefixes have.
+func xml_is_name(text: string) : bool
+{
+    let n: int = text.length()
+    return n > 0 && xml_name_end(xml_bytes(text), 0) == n
+}
+
+// `text` with every character that XML does not allow, and every byte that is not UTF-8, replaced by
+// U+FFFD. For text of unknown origin that must not keep a document from being written.
+func xml_clean(text: string) : string
+{
+    let raw: [uint8] = xml_bytes(text)
+    let out: ByteBuffer = null
+    let i: int = 0
+    while (i < raw.len)
+    {
+        let cp: int = raw[i]
+        let n: int = 1
+        if (cp >= 0x80)
+        {
+            cp = xml_code_point(raw, i)
+            if (cp >= 0)
+            {
+                n = utf8_encoded_length(cp)
+            }
+        }
+        if (cp < 0 || !xml_is_char(cp))
+        {
+            if (out == null)
+            {
+                out = ByteBuffer->with_capacity(raw.len + 16)
+                out->push_bytes(raw[0..i])
+            }
+            cp = 0xFFFD
+        }
+        if (out != null)
+        {
+            xml_append_code_point(out, cp)
+        }
+        i = i + n
+    }
+    if (out == null)
+    {
+        return text
+    }
+    return xml_string(out.data, 0, out.size)
+}
+
+// The bytes of `text`, not copied.
+func xml_bytes(text: string) : [uint8]
+{
+    let first: *uint8 = (text as uint64) as *uint8
+    return first[0..text.length()]
+}
+
+// The bytes [from, to_end) of `raw` as a string.
+func xml_string(raw: [uint8], from: int, to_end: int) : string
+{
+    if (to_end <= from)
+    {
+        return ""
+    }
+    let part: [uint8] = raw[from..to_end]
+    let chars: *char = (&part[0]) as *char
+    return string_from_chars(chars[0..part.len])
+}
+
+// True when the bytes [from, to_end) of `raw` are those of `text`.
+func xml_same(raw: [uint8], from: int, to_end: int, text: string) : bool
+{
+    let n: int = to_end - from
+    if (text.length() != n)
+    {
+        return false
+    }
+    let i: int = 0
+    while (i < n)
+    {
+        if (raw[from + i] != text.charCode(i))
+        {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The same without regard to the case of ASCII letters. `text` has only small ones.
+func xml_same_letters(raw: [uint8], from: int, to_end: int, text: string) : bool
+{
+    let n: int = to_end - from
+    if (text.length() != n)
+    {
+        return false
+    }
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = raw[from + i]
+        if (c >= 'A' && c <= 'Z')
+        {
+            c = c + 32
+        }
+        if (c != text.charCode(i))
+        {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// True when `raw` has the same `n` bytes at `a` and at `b`.
+func xml_same_bytes(raw: [uint8], a: int, b: int, n: int) : bool
+{
+    let i: int = 0
+    while (i < n)
+    {
+        if (raw[a + i] != raw[b + i])
+        {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}

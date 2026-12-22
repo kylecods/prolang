@@ -1,0 +1,549 @@
+/*
+ * Writing XML (`xml/writer`)
+ *
+ * Native x86-64 only. Writes a document straight into a `ByteBuffer`, such as the body of an
+ * `HttpResponse`:
+ *
+ *   let w: XmlWriter = XmlWriter->new(res.body)
+ *   w->declare("s", "urn:shop")
+ *   w->start("urn:shop", "order")
+ *   w->attr("", "id", "4711")
+ *   w->element("urn:shop", "note", "pens & ink")
+ *   w->end()
+ *   if (!w->finish()) { print(w.error) }
+ *
+ *   <s:order xmlns:s="urn:shop" id="4711"><s:note>pens &amp; ink</s:note></s:order>
+ *
+ * Names are given as the namespace and the name in it, "" for none, just as `XmlReader` reports
+ * them. Their prefixes are the writer's business: it uses the one in force for the namespace and
+ * declares one where there is none. `declare` is for choosing it, and for declaring at the root
+ * what would otherwise be declared at every element that needs it.
+ *
+ * What it writes is well-formed, and read back is what was given: everything is escaped that needs
+ * to be, and what cannot be written at all, such as a name with a space, a control character, or an
+ * attribute after the element's text, is an error. After the first one `error` says what was wrong,
+ * and nothing more is written. So one check at the end is enough: do not use the document unless
+ * `finish` returns true.
+ */
+
+import "collections/list"
+import "collections/bytebuf"
+import "text/utf8"
+import "xml/chars"
+
+class XmlWriter
+{
+    error: string;          // "" or the first thing that went wrong
+    depth: int;             // elements started and not ended
+    floor: int;             // so many of them `end` refuses to end, see `new`
+
+    out: ByteBuffer;
+    begin: int;             // the size `out` had before
+    in_tag: bool;           // the last start tag can still get attributes
+    seen_root: bool;
+    open: List<int>;        // per open element: its name in `out`, from and to, and the count of namespaces outside it
+    prefixes: List<string>; // per namespace declaration in force: its prefix
+    uris: List<string>;     // and its name
+    pending: int;           // how many of them, the last ones, are for the next start tag
+    attributes: List<string>;   // of the last start tag: their namespaces and names in turn
+}
+
+// Adds `raw` to `out`, as references where characters are not in the class `plain`. Returns false
+// at a character that no document can contain.
+func xml_append_escaped(out: ByteBuffer, raw: [uint8], plain: int) : bool
+{
+    let classes: [uint8] = xml_classes
+    let run: int = 0
+    let i: int = 0
+    while (i < raw.len)
+    {
+        let c: int = raw[i]
+        if ((classes[c] & plain) != 0)
+        {
+            i = i + 1
+            continue
+        }
+        if (c >= 0x80)
+        {
+            let cp: int = xml_code_point(raw, i)
+            if (cp < 0 || !xml_is_char(cp))
+            {
+                return false
+            }
+            i = i + utf8_encoded_length(cp)
+            continue
+        }
+        let reference: string = ""
+        if (c == '&') { reference = "&amp;" }
+        else if (c == '<') { reference = "&lt;" }
+        else if (c == '>') { reference = "&gt;" }
+        else if (c == '"') { reference = "&quot;" }
+        else if (c == '\t') { reference = "&#x9;" }
+        else if (c == '\n') { reference = "&#xA;" }
+        else if (c == '\r') { reference = "&#xD;" }
+        else
+        {
+            return false
+        }
+        out->push_bytes(raw[run..i])
+        out->push_bytes(xml_bytes(reference))
+        i = i + 1
+        run = i
+    }
+    out->push_bytes(raw[run..raw.len])
+    return true
+}
+
+imp XmlWriter
+{
+    // A writer that adds one document to what is in `out`. Until it is finished nothing else may be
+    // done with `out`. To have someone else write a part of the document, set `floor` to `depth`: the
+    // elements around that part cannot be ended until `floor` is lowered again.
+    func new(out: ByteBuffer) : XmlWriter
+    {
+        return XmlWriter {
+            error: "", depth: 0, floor: 0, out: out, begin: out.size, in_tag: false, seen_root: false,
+            open: List<int>->new(), prefixes: List<string>->new(), uris: List<string>->new(), pending: 0,
+            attributes: List<string>->new()
+        }
+    }
+
+    // ── Writing ──
+
+    // Writes the XML declaration, which has to come first but does not have to be there.
+    func declaration(self: XmlWriter)
+    {
+        if (self.out.size != self.begin)
+        {
+            self->fail("the XML declaration has to come first")
+            return
+        }
+        self->put("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    }
+
+    // Has `prefix` stand for the namespace `uri` in the next element. Nothing is written for it where
+    // it does already. The prefix "" makes it the default namespace, for elements without a prefix.
+    func declare(self: XmlWriter, prefix: string, uri: string)
+    {
+        self->close_tag()
+        if (prefix != "" && !xml_is_name(prefix))
+        {
+            self->fail("not a prefix: '" + prefix + "'")
+            return
+        }
+        if (prefix == "xmlns" || uri == xml_XMLNS_URI || (prefix == "xml") != (uri == xml_XML_URI))
+        {
+            self->fail("a reserved prefix or namespace")
+            return
+        }
+        if (prefix != "" && uri == "")
+        {
+            self->fail("the prefix '" + prefix + "' needs a namespace")
+            return
+        }
+        if (self.error != "")
+        {
+            return
+        }
+        if (prefix == "xml")
+        {
+            return
+        }
+        let i: int = self->find_prefix(prefix, self.uris->len())
+        if (i >= self.uris->len() - self.pending)
+        {
+            if (self.uris->get(i) != uri)
+            {
+                self->fail("the prefix '" + prefix + "' is declared twice")
+            }
+            return
+        }
+        self->bind(prefix, uri)
+        self.pending = self.pending + 1
+    }
+
+    // Starts the element `name` in the namespace `uri`.
+    func start(self: XmlWriter, uri: string, name: string)
+    {
+        self->close_tag()
+        if (self.depth == 0 && self.seen_root)
+        {
+            self->fail("a second root element")
+            return
+        }
+        if (!xml_is_name(name))
+        {
+            self->fail("not a name: '" + name + "'")
+            return
+        }
+        if (uri == xml_XMLNS_URI)
+        {
+            self->fail("a reserved prefix or namespace")
+            return
+        }
+        if (self.error != "")
+        {
+            return
+        }
+        let outside: int = self.uris->len() - self.pending
+        let prefix: string = self->element_prefix(uri, outside)
+        if (self.error != "")
+        {
+            return
+        }
+        self.pending = 0
+        self->put("<")
+        self.open->push(self.out.size)
+        self->put_name(prefix, name)
+        self.open->push(self.out.size)
+        self.open->push(outside)
+        let i: int = outside
+        while (i < self.uris->len())
+        {
+            if (self.uris->get(i) != self->uri_of(self.prefixes->get(i), outside))
+            {
+                self->put_declaration(i)
+            }
+            i = i + 1
+        }
+        self.attributes->clear()
+        self.depth = self.depth + 1
+        self.seen_root = true
+        self.in_tag = true
+    }
+
+    // Gives the element just started the attribute `name` in the namespace `uri`. That is usually
+    // "": an attribute is not in its element's namespace by itself.
+    func attr(self: XmlWriter, uri: string, name: string, value: string)
+    {
+        if (!self.in_tag)
+        {
+            self->fail("the attribute '" + name + "' is not right after a start tag")
+            return
+        }
+        if (!xml_is_name(name))
+        {
+            self->fail("not a name: '" + name + "'")
+            return
+        }
+        if (uri == xml_XMLNS_URI || (uri == "" && name == "xmlns"))
+        {
+            self->fail("namespaces are declared with 'declare'")
+            return
+        }
+        let i: int = 0
+        while (i < self.attributes->len())
+        {
+            if (self.attributes->get(i + 1) == name && self.attributes->get(i) == uri)
+            {
+                self->fail("the attribute '" + name + "' is there twice")
+                return
+            }
+            i = i + 2
+        }
+        self.attributes->push(uri)
+        self.attributes->push(name)
+
+        let prefix: string = ""
+        if (uri == xml_XML_URI)
+        {
+            prefix = "xml"
+        }
+        else if (uri != "")
+        {
+            // Not the default namespace: that is for elements only
+            let at: int = self->find_uri(uri, self.uris->len())
+            if (at < 0)
+            {
+                at = self->bind(self->new_prefix(), uri)
+                self->put_declaration(at)
+            }
+            prefix = self.prefixes->get(at)
+        }
+        self->put(" ")
+        self->put_name(prefix, name)
+        self->put("=\"")
+        self->put_escaped(value, xml_PLAIN_VALUE)
+        self->put("\"")
+    }
+
+    // Adds text to the current element.
+    func text(self: XmlWriter, value: string)
+    {
+        if (value.length() == 0)
+        {
+            return
+        }
+        self->close_tag()
+        if (self.depth == 0)
+        {
+            self->fail("text outside the root element")
+            return
+        }
+        self->put_escaped(value, xml_PLAIN_TEXT)
+    }
+
+    // Ends the element that was started last and has not been ended.
+    func end(self: XmlWriter)
+    {
+        if (self.error != "")
+        {
+            // Nothing is started any more, but a loop until `depth` is 0 has to come to an end
+            if (self.depth > 0)
+            {
+                self.depth = self.depth - 1
+            }
+            return
+        }
+        if (self.pending > 0)
+        {
+            self->fail("a namespace is declared, but no element follows")
+            return
+        }
+        if (self.depth <= self.floor)
+        {
+            self->fail("an end without a start")
+            return
+        }
+        let outside: int = self.open->pop()
+        let to_end: int = self.open->pop()
+        let from: int = self.open->pop()
+        if (self.in_tag)
+        {
+            self->put("/>")
+            self.in_tag = false
+        }
+        else
+        {
+            self->put("</")
+            self.out->push_bytes(self.out.data[from..to_end])
+            self->put(">")
+        }
+        while (self.uris->len() > outside)
+        {
+            self.uris->pop()
+            self.prefixes->pop()
+        }
+        self.depth = self.depth - 1
+    }
+
+    // Writes a whole element that has only text in it.
+    func element(self: XmlWriter, uri: string, name: string, value: string)
+    {
+        self->start(uri, name)
+        self->text(value)
+        self->end()
+    }
+
+    // True when the document is complete and nothing went wrong. Otherwise `error` says what did.
+    func finish(self: XmlWriter) : bool
+    {
+        if (self.pending > 0)
+        {
+            self->fail("a namespace is declared, but no element follows")
+        }
+        if (self.depth > 0)
+        {
+            self->fail("an element is not ended")
+        }
+        if (!self.seen_root)
+        {
+            self->fail("there is no root element")
+        }
+        return self.error == ""
+    }
+
+    // The name `name` in the namespace `uri` as text, "prefix:name", with the prefix in force at this
+    // place. For names within values, as in xsi:type="xsd:int". Those are not declared for you: it is
+    // an error when no prefix is.
+    func qualified(self: XmlWriter, uri: string, name: string) : string
+    {
+        if (!xml_is_name(name))
+        {
+            self->fail("not a name: '" + name + "'")
+            return ""
+        }
+        let in_force: int = self.uris->len() - self.pending
+        if (uri == self->uri_of("", in_force))
+        {
+            return name
+        }
+        if (uri == xml_XML_URI)
+        {
+            return "xml:" + name
+        }
+        let i: int = 0 - 1
+        if (uri != "")
+        {
+            i = self->find_uri(uri, in_force)
+        }
+        if (i < 0)
+        {
+            self->fail("no prefix is declared for the namespace '" + uri + "'")
+            return ""
+        }
+        return self.prefixes->get(i) + ":" + name
+    }
+
+    // ── Below: how it is written ──
+
+    func fail(self: XmlWriter, message: string)
+    {
+        if (self.error == "")
+        {
+            self.error = message
+        }
+        self.in_tag = false
+    }
+
+    func put(self: XmlWriter, markup: string)
+    {
+        if (self.error == "")
+        {
+            self.out->push_bytes(xml_bytes(markup))
+        }
+    }
+
+    func put_name(self: XmlWriter, prefix: string, name: string)
+    {
+        if (prefix != "")
+        {
+            self->put(prefix)
+            self->put(":")
+        }
+        self->put(name)
+    }
+
+    func put_escaped(self: XmlWriter, value: string, plain: int)
+    {
+        if (self.error == "" && !xml_append_escaped(self.out, xml_bytes(value), plain))
+        {
+            self->fail("text with a character XML does not allow, or that is not UTF-8")
+        }
+    }
+
+    func put_declaration(self: XmlWriter, index: int)
+    {
+        self->put(" xmlns")
+        if (self.prefixes->get(index) != "")
+        {
+            self->put(":")
+            self->put(self.prefixes->get(index))
+        }
+        self->put("=\"")
+        self->put_escaped(self.uris->get(index), xml_PLAIN_VALUE)
+        self->put("\"")
+    }
+
+    func close_tag(self: XmlWriter)
+    {
+        if (self.in_tag)
+        {
+            self->put(">")
+            self.in_tag = false
+        }
+    }
+
+    // ── Namespaces ──
+
+    func bind(self: XmlWriter, prefix: string, uri: string) : int
+    {
+        self.prefixes->push(prefix)
+        self.uris->push(uri)
+        return self.uris->len() - 1
+    }
+
+    // The one of the first `count` declarations that says what `prefix` stands for, -1 when none does.
+    func find_prefix(self: XmlWriter, prefix: string, count: int) : int
+    {
+        let i: int = count - 1
+        while (i >= 0 && self.prefixes->get(i) != prefix)
+        {
+            i = i - 1
+        }
+        return i
+    }
+
+    // What `prefix` stands for by the first `count` declarations, "" for no namespace.
+    func uri_of(self: XmlWriter, prefix: string, count: int) : string
+    {
+        let i: int = self->find_prefix(prefix, count)
+        if (i < 0)
+        {
+            return ""
+        }
+        return self.uris->get(i)
+    }
+
+    // The last of the first `count` declarations that gives `uri` a prefix, other than as the default
+    // namespace, and whose prefix has no other meaning since; -1 when there is none.
+    func find_uri(self: XmlWriter, uri: string, count: int) : int
+    {
+        let i: int = count - 1
+        while (i >= 0)
+        {
+            if (self.uris->get(i) == uri && self.prefixes->get(i) != "")
+            {
+                let k: int = i + 1
+                while (k < count && self.prefixes->get(k) != self.prefixes->get(i))
+                {
+                    k = k + 1
+                }
+                if (k == count)
+                {
+                    return i
+                }
+            }
+            i = i - 1
+        }
+        return 0 - 1
+    }
+
+    // A prefix that means nothing yet.
+    func new_prefix(self: XmlWriter) : string
+    {
+        let n: int = self.prefixes->len()
+        while (self->find_prefix("n" + string(n), self.prefixes->len()) >= 0)
+        {
+            n = n + 1
+        }
+        return "n" + string(n)
+    }
+
+    // The prefix for an element in `uri` that is about to start, having added the declaration it
+    // needs. Those from `outside` on are the element's own.
+    func element_prefix(self: XmlWriter, uri: string, outside: int) : string
+    {
+        if (uri == xml_XML_URI)
+        {
+            return "xml"
+        }
+        let count: int = self.uris->len()
+        if (uri == self->uri_of("", count))
+        {
+            return ""
+        }
+        let i: int = 0 - 1
+        if (uri != "")
+        {
+            i = self->find_uri(uri, count)
+        }
+        if (i >= 0)
+        {
+            return self.prefixes->get(i)
+        }
+        if (self->find_prefix("", count) < outside)
+        {
+            self->bind("", uri)
+            return ""
+        }
+        // The element declares a default namespace, but another one
+        if (uri == "")
+        {
+            self->fail("an element in no namespace cannot declare a default one")
+            return ""
+        }
+        i = self->bind(self->new_prefix(), uri)
+        return self.prefixes->get(i)
+    }
+}

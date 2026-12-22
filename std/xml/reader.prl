@@ -1,0 +1,1457 @@
+/*
+ * Reading XML (`xml/reader`)
+ *
+ * Native x86-64 only. A pull parser: the document stays the bytes it arrived as, and each `next` moves to
+ * the next element, end of an element, or piece of text in it. Nothing is built up in memory, and
+ * names and values become strings only when they are asked for.
+ *
+ *   let x: XmlReader = XmlReader->new(bytes)
+ *   x->next()
+ *   if (x->is("urn:shop", "order"))
+ *   {
+ *       let order: int = x.depth
+ *       while (x->next_child(order))
+ *       {
+ *           if (x->is("urn:shop", "item")) { add(x->attr("", "id"), x->read_text()) }
+ *       }
+ *   }
+ *   if (x.error != "") { print(x.error) }     // line 3, column 14: ...
+ *
+ * An error ends the document: `next` returns false from then on, and so does everything built on
+ * it, so checking `error` once at the end is enough, provided nothing is acted on before that. The
+ * end of the document has only been checked once `next` has returned false (see `finish`).
+ *
+ * It accepts what XML 1.0 (fifth edition) and Namespaces in XML 1.0 call well-formed, in UTF-8, or
+ * in UTF-16 with a byte order mark, with one exception: a document type declaration is an error.
+ * SOAP forbids them, and they are what makes XML from strangers dangerous: entities that expand to
+ * gigabytes or fetch files. Without one, only the five predefined entities exist, and nothing
+ * expands. Nesting, attributes and namespace declarations are limited as well (`max_...`), so the
+ * time a document takes is proportional to its size.
+ *
+ * Text comes in pieces: a comment, a CDATA section or a processing instruction within it ends one
+ * and starts another. `read_text` joins them. A program that takes the first piece for the whole
+ * reads "admin" in "admin<!---->istrator", which to everyone else, a signature's check included,
+ * is "administrator".
+ */
+
+import "collections/list"
+import "collections/bytebuf"
+import "text/utf8"
+import "xml/chars"
+
+// What an `XmlReader` is at.
+enum XmlKind
+{
+    START = 0,              // before the first `next`
+    ELEMENT = 1,            // a start tag
+    END_ELEMENT = 2,        // an end tag, also reported for <empty/>
+    TEXT = 3,               // a piece of text, or a CDATA section
+    FINISHED = 4,           // past the end of a well-formed document
+    FAILED = 5              // at an error, see `error`
+}
+
+// ── Encodings ─────────────────────────────────────────────────────────────────
+
+// The UTF-16 text after the byte order mark of `raw` as UTF-8; empty when it is not well-formed.
+func xml_from_utf16(raw: [uint8], little_endian: bool) : [uint8]
+{
+    let out: ByteBuffer = ByteBuffer->with_capacity(raw.len)
+    let low: int = 1
+    if (little_endian)
+    {
+        low = 0
+    }
+    if (raw.len % 2 != 0)
+    {
+        return raw[0..0]
+    }
+    let high_half: int = 0          // of a surrogate pair, while its other half is due
+    let i: int = 2
+    while (i < raw.len)
+    {
+        let unit: int = (raw[i + low] as int) + (raw[i + 1 - low] as int) * 256
+        i = i + 2
+        if (high_half != 0)
+        {
+            if (unit < 0xDC00 || unit > 0xDFFF)
+            {
+                return raw[0..0]
+            }
+            xml_append_code_point(out, 0x10000 + (high_half - 0xD800) * 1024 + unit - 0xDC00)
+            high_half = 0
+        }
+        else if (unit >= 0xD800 && unit <= 0xDBFF)
+        {
+            high_half = unit
+        }
+        else if (unit >= 0xDC00 && unit <= 0xDFFF)
+        {
+            return raw[0..0]
+        }
+        else
+        {
+            xml_append_code_point(out, unit)
+        }
+    }
+    if (high_half != 0)
+    {
+        return raw[0..0]
+    }
+    return out->as_slice()
+}
+
+// ── XmlReader ─────────────────────────────────────────────────────────────────
+
+class XmlReader
+{
+    // Limits, to be changed before the first `next`.
+    max_depth: int;         // elements within each other
+    max_attributes: int;    // of one element, its namespace declarations included
+    max_namespaces: int;    // declarations in force at one place
+
+    kind: int;              // an `XmlKind`
+    depth: int;             // of the current element, 1 for the root; for text, of the one it is in
+    from: int;              // the current tag or text is the bytes [from, to_end) of `raw`
+    to_end: int;
+    attributes: int;        // how many the current start tag has, not counting namespace declarations
+    instructions: int;      // processing instructions met so far; they are skipped, as comments are
+    error: string;          // "" or what is wrong, "line 3, column 14: ..."; columns count characters
+
+    raw: [uint8];           // the document in UTF-8
+    at: int;                // where to go on reading
+    was_utf16: bool;
+    seen_root: bool;
+
+    name: XmlSpan;          // of the current tag
+    plain: bool;            // the text or value just scanned stands for itself, byte for byte
+    cdata: bool;            // the current text is a CDATA section, in which "&" is just that
+    empty: bool;            // at a start tag "<a/>", whose end is still to be reported
+    open: mut [int];        // per open element: `name`, then the count of `uris` and `default_uri` outside
+    fields: mut [int];      // per attribute: its name, value from, value to, whether it is plain
+    prefixes: mut [int];    // per namespace declaration in force: its prefix, from and to
+    uris: List<string>;     // and its name
+    default_uri: int;       // the default namespace in force: an index in `uris`, -1 when there is none
+}
+
+// A name in the document: "[from, local)" is the prefix and its colon.
+struct XmlSpan
+{
+    from: int;
+    local: int;
+    to_end: int;
+    uri: int;               // index in `uris`, -1 when it is in no namespace
+}
+
+// Sizes of the records in the arrays above.
+global xml_OPEN_SIZE: int = 6
+global xml_FIELD_SIZE: int = 7
+
+// `words` with room for at least `needed`.
+func xml_room(words: mut [int], needed: int) : mut [int]
+{
+    if (needed <= words.len)
+    {
+        return words
+    }
+    let grown: mut [int] = slice_alloc<int>(needed * 2)
+    let i: int = 0
+    while (i < words.len)
+    {
+        grown[i] = words[i]
+        i = i + 1
+    }
+    return grown
+}
+
+func xml_copy_words(words: [int]) : mut [int]
+{
+    let copy: mut [int] = slice_alloc<int>(words.len)
+    let i: int = 0
+    while (i < words.len)
+    {
+        copy[i] = words[i]
+        i = i + 1
+    }
+    return copy
+}
+
+imp XmlReader
+{
+    // A reader at the start of `document`, which must not change while it is being read.
+    func new(document: [uint8]) : XmlReader
+    {
+        let x: XmlReader = XmlReader {
+            max_depth: 100, max_attributes: 100, max_namespaces: 200,
+            kind: XmlKind.START, depth: 0, from: 0, to_end: 0, attributes: 0, instructions: 0, error: "",
+            raw: document, at: 0, was_utf16: false, seen_root: false,
+            name: XmlSpan { from: 0, local: 0, to_end: 0, uri: 0 - 1 }, plain: true, cdata: false, empty: false,
+            open: slice_alloc<int>(xml_OPEN_SIZE * 8), fields: slice_alloc<int>(xml_FIELD_SIZE * 4),
+            prefixes: slice_alloc<int>(16), uris: List<string>->new(), default_uri: 0 - 1
+        }
+        // The prefix "xml" needs no declaration. Its entry has no place in the document.
+        x.uris->push(xml_XML_URI)
+        return x
+    }
+
+    // Another reader at the same place, for looking ahead: each goes on by itself.
+    func copy(self: XmlReader) : XmlReader
+    {
+        let uris: List<string> = List<string>->with_capacity(self.uris->len())
+        let i: int = 0
+        while (i < self.uris->len())
+        {
+            uris->push(self.uris->get(i))
+            i = i + 1
+        }
+        return XmlReader {
+            max_depth: self.max_depth, max_attributes: self.max_attributes, max_namespaces: self.max_namespaces,
+            kind: self.kind, depth: self.depth, from: self.from, to_end: self.to_end, attributes: self.attributes,
+            instructions: self.instructions, error: self.error,
+            raw: self.raw, at: self.at, was_utf16: self.was_utf16, seen_root: self.seen_root,
+            name: self.name, plain: self.plain, cdata: self.cdata, empty: self.empty,
+            open: xml_copy_words(self.open), fields: xml_copy_words(self.fields),
+            prefixes: xml_copy_words(self.prefixes), uris: uris, default_uri: self.default_uri
+        }
+    }
+
+    // ── Where it is ──
+
+    // Moves on to the next tag or text. False at the end of the document and at an error.
+    func next(self: XmlReader) : bool
+    {
+        let kind: int = self.kind
+        if (kind == XmlKind.FAILED || kind == XmlKind.FINISHED)
+        {
+            return false
+        }
+        self.attributes = 0
+        if (kind == XmlKind.START)
+        {
+            if (!self->read_prolog())
+            {
+                return false
+            }
+        }
+        else if (kind == XmlKind.ELEMENT && self.empty)
+        {
+            self.empty = false
+            self.kind = XmlKind.END_ELEMENT
+            self.from = self.to_end
+            return true
+        }
+        else if (kind == XmlKind.END_ELEMENT)
+        {
+            // Its namespaces were in force up to here
+            self.depth = self.depth - 1
+            let o: int = self.depth * xml_OPEN_SIZE
+            let kept: int = self.open[o + 4]
+            self.default_uri = self.open[o + 5]
+            while (self.uris->len() > kept)
+            {
+                self.uris->pop()
+            }
+        }
+
+        while (true)
+        {
+            if (self.depth == 0)
+            {
+                self.at = self->skip_space(self.at)
+            }
+            let i: int = self.at
+            let left: int = self.raw.len - i
+            if (left == 0)
+            {
+                return self->read_end()
+            }
+            if (self.raw[i] != '<')
+            {
+                return self->read_text_piece()
+            }
+            if (left < 2)
+            {
+                return self->fail_at_end()
+            }
+            let c: int = self.raw[i + 1]
+            if (c == '/')
+            {
+                return self->read_end_tag()
+            }
+            if (c != '!' && c != '?')
+            {
+                return self->read_start_tag()
+            }
+            if (c == '?')
+            {
+                if (!self->skip_instruction())
+                {
+                    return false
+                }
+            }
+            else if (self->has(i, "<!--"))
+            {
+                if (!self->skip_comment())
+                {
+                    return false
+                }
+            }
+            else if (self->has(i, "<![CDATA["))
+            {
+                if (!self->read_cdata())
+                {
+                    return false
+                }
+                if (self.to_end > self.from)
+                {
+                    return true
+                }
+            }
+            else if (self->has(i, "<!DOCTYPE"))
+            {
+                return self->fail(i, "document type declarations are not accepted")
+            }
+            else
+            {
+                return self->fail(i, "markup that is neither a comment nor a CDATA section")
+            }
+        }
+        return false
+    }
+
+    // Reads what is left, and returns true when the whole document is well-formed.
+    func finish(self: XmlReader) : bool
+    {
+        while (self->next())
+        {
+        }
+        return self.kind == XmlKind.FINISHED
+    }
+
+    // From a start tag, moves on to the element's end tag. Elsewhere it does nothing. False at an
+    // error.
+    func skip(self: XmlReader) : bool
+    {
+        if (self.kind == XmlKind.ELEMENT)
+        {
+            let depth: int = self.depth
+            while (self->next())
+            {
+                if (self.kind == XmlKind.END_ELEMENT && self.depth == depth)
+                {
+                    break
+                }
+            }
+        }
+        return self.kind != XmlKind.FAILED
+    }
+
+    // Moves on to the next start tag directly within the element at depth `parent`, over whatever
+    // is unread of the child before it, and over text. False at the parent's end tag, and at an
+    // error.
+    func next_child(self: XmlReader, parent: int) : bool
+    {
+        if (self.kind == XmlKind.END_ELEMENT && self.depth == parent)
+        {
+            return false
+        }
+        while (self->next())
+        {
+            if (self.kind == XmlKind.ELEMENT && self.depth == parent + 1)
+            {
+                return true
+            }
+            if (self.kind == XmlKind.END_ELEMENT && self.depth == parent)
+            {
+                return false
+            }
+        }
+        return false
+    }
+
+    // From a start tag, returns the element's text, all of it, and moves on to its end tag. It is an
+    // error if there are elements in it, or if the reader is not at a start tag.
+    func read_text(self: XmlReader) : string
+    {
+        if (self.kind != XmlKind.ELEMENT)
+        {
+            self->fail(self.from, "expected an element")
+            return ""
+        }
+        let text: string = ""
+        let pieces: int = 0
+        let all: ByteBuffer = null
+        while (self->next())
+        {
+            if (self.kind == XmlKind.END_ELEMENT)
+            {
+                if (pieces > 1)
+                {
+                    return xml_string(all.data, 0, all.size)
+                }
+                return text
+            }
+            if (self.kind == XmlKind.ELEMENT)
+            {
+                self->fail(self.from, "expected only text in the element")
+                return ""
+            }
+            pieces = pieces + 1
+            if (pieces == 1)
+            {
+                // Nearly always the only one
+                text = self->text()
+            }
+            else
+            {
+                if (pieces == 2)
+                {
+                    all = ByteBuffer->with_capacity(text.length() * 2)
+                    let i: int = 0
+                    while (i < text.length())
+                    {
+                        all->push_u8(text.charCode(i) as uint8)
+                        i = i + 1
+                    }
+                }
+                self->append_text(all)
+            }
+        }
+        return ""
+    }
+
+    // ── What is there ──
+
+    func at_tag(self: XmlReader) : bool
+    {
+        return self.kind == XmlKind.ELEMENT || self.kind == XmlKind.END_ELEMENT
+    }
+
+    // True at the start or end tag of the element `name` in the namespace `uri` ("" for none).
+    func is(self: XmlReader, uri: string, name: string) : bool
+    {
+        return self->at_tag() && xml_same(self.raw, self.name.local, self.name.to_end, name)
+            && self->uri_text(self.name.uri) == uri
+    }
+
+    // The current tag's name without its prefix.
+    func local_name(self: XmlReader) : string
+    {
+        if (!self->at_tag())
+        {
+            return ""
+        }
+        return xml_string(self.raw, self.name.local, self.name.to_end)
+    }
+
+    // The namespace the current tag's name is in, "" for none.
+    func namespace(self: XmlReader) : string
+    {
+        if (!self->at_tag())
+        {
+            return ""
+        }
+        return self->uri_text(self.name.uri)
+    }
+
+    // The current piece of text, with references replaced and line ends as "\n".
+    func text(self: XmlReader) : string
+    {
+        if (self.kind != XmlKind.TEXT)
+        {
+            return ""
+        }
+        return self->value_text(self.from, self.to_end, self.plain, false)
+    }
+
+    // The same, added to `out`.
+    func append_text(self: XmlReader, out: ByteBuffer)
+    {
+        if (self.kind == XmlKind.TEXT)
+        {
+            self->append_value(out, self.from, self.to_end, self.plain, false)
+        }
+    }
+
+    // The index of the current tag's attribute `name` in the namespace `uri`, -1 when it has none.
+    // An attribute without a prefix is in no namespace, whatever its element is in.
+    func find_attr(self: XmlReader, uri: string, name: string) : int
+    {
+        let i: int = 0
+        while (i < self.attributes)
+        {
+            let f: int = i * xml_FIELD_SIZE
+            if (xml_same(self.raw, self.fields[f + 1], self.fields[f + 2], name) && self->uri_text(self.fields[f + 3]) == uri)
+            {
+                return i
+            }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    // The value of the current tag's attribute `name` in the namespace `uri`, "" when it has none.
+    func attr(self: XmlReader, uri: string, name: string) : string
+    {
+        let i: int = self->find_attr(uri, name)
+        if (i < 0)
+        {
+            return ""
+        }
+        return self->attr_value(i)
+    }
+
+    // Attributes by index, from 0 up to but not including `attributes`, as they were written.
+    func attr_name(self: XmlReader, index: int) : string
+    {
+        let f: int = index * xml_FIELD_SIZE
+        return xml_string(self.raw, self.fields[f + 1], self.fields[f + 2])
+    }
+
+    func attr_namespace(self: XmlReader, index: int) : string
+    {
+        return self->uri_text(self.fields[index * xml_FIELD_SIZE + 3])
+    }
+
+    func attr_value(self: XmlReader, index: int) : string
+    {
+        let f: int = index * xml_FIELD_SIZE
+        return self->value_text(self.fields[f + 4], self.fields[f + 5], self.fields[f + 6] != 0, true)
+    }
+
+    // Where in `raw` the value of an attribute starts, for programs that change a document in place.
+    func attr_place(self: XmlReader, index: int) : int
+    {
+        return self.fields[index * xml_FIELD_SIZE + 4]
+    }
+
+    // The namespace `prefix` stands for here, "" when it is not declared; the prefix "" asks for the
+    // default namespace. For names within values, as in xsi:type="xsd:int".
+    func namespace_of(self: XmlReader, prefix: string) : string
+    {
+        let i: int = self.uris->len() - 1
+        while (i > 0)
+        {
+            if (xml_same(self.raw, self.prefixes[i * 2], self.prefixes[i * 2 + 1], prefix))
+            {
+                return self.uris->get(i)
+            }
+            i = i - 1
+        }
+        if (prefix == "xml")
+        {
+            return xml_XML_URI
+        }
+        return ""
+    }
+
+    // ── Below: how it is read ──
+
+    func uri_text(self: XmlReader, index: int) : string
+    {
+        if (index < 0)
+        {
+            return ""
+        }
+        return self.uris->get(index)
+    }
+
+    // Stops at an error at the byte `at`.
+    func fail(self: XmlReader, at: int, message: string) : bool
+    {
+        if (self.kind == XmlKind.FAILED)
+        {
+            return false
+        }
+        let line: int = 1
+        let column: int = 1
+        let i: int = 0
+        while (i < at && i < self.raw.len)
+        {
+            let c: int = self.raw[i]
+            if (c == '\n' || (c == '\r' && (i + 1 == self.raw.len || self.raw[i + 1] != '\n')))
+            {
+                line = line + 1
+                column = 1
+            }
+            else if (!utf8_is_continuation(c))
+            {
+                column = column + 1
+            }
+            i = i + 1
+        }
+        self.kind = XmlKind.FAILED
+        self.attributes = 0
+        self.error = "line " + string(line) + ", column " + string(column) + ": " + message
+        return false
+    }
+
+    func fail_at_end(self: XmlReader) : bool
+    {
+        return self->fail(self.raw.len, "the document ends too early")
+    }
+
+    // For a byte that is not allowed where it is: says so, or that it is no character at all.
+    func fail_char(self: XmlReader, at: int, message: string) : bool
+    {
+        if (at >= self.raw.len)
+        {
+            return self->fail_at_end()
+        }
+        let cp: int = xml_code_point(self.raw, at)
+        if (cp < 0)
+        {
+            return self->fail(at, "malformed UTF-8")
+        }
+        if (!xml_is_char(cp))
+        {
+            return self->fail(at, "a character XML does not allow")
+        }
+        return self->fail(at, message)
+    }
+
+    // True when the ASCII text `text` is at `at`.
+    func has(self: XmlReader, at: int, text: string) : bool
+    {
+        let n: int = text.length()
+        return self.raw.len - at >= n && xml_same(self.raw, at, at + n, text)
+    }
+
+    func skip_space(self: XmlReader, at: int) : int
+    {
+        let raw: [uint8] = self.raw
+        let i: int = at
+        while (i < raw.len && (xml_classes[raw[i]] & xml_SPACE) != 0)
+        {
+            i = i + 1
+        }
+        return i
+    }
+
+    // The length of the character beyond ASCII at `at`, 0 when it is malformed or not allowed.
+    func char_length(self: XmlReader, at: int) : int
+    {
+        let cp: int = xml_code_point(self.raw, at)
+        if (cp < 0x80 || !xml_is_char(cp))
+        {
+            return 0
+        }
+        return utf8_encoded_length(cp)
+    }
+
+    // The end of the name, perhaps with a prefix, that starts at `at`; -1, at an error, when none
+    // does.
+    func scan_qualified(self: XmlReader, at: int) : int
+    {
+        let i: int = xml_name_end(self.raw, at)
+        if (i == at)
+        {
+            self->fail_char(at, "expected a name")
+            return 0 - 1
+        }
+        if (i < self.raw.len && self.raw[i] == ':')
+        {
+            let local: int = i + 1
+            i = xml_name_end(self.raw, local)
+            if (i == local)
+            {
+                self->fail_char(local, "expected a name after the prefix")
+                return 0 - 1
+            }
+        }
+        return i
+    }
+
+    // Where the local part of the name [from, to_end) starts.
+    func local_part(self: XmlReader, from: int, to_end: int) : int
+    {
+        let i: int = from
+        while (i < to_end)
+        {
+            if (self.raw[i] == ':')
+            {
+                return i + 1
+            }
+            i = i + 1
+        }
+        return from
+    }
+
+    // The character a reference at `at` stands for, -1 when it is not a valid one.
+    func reference_char(self: XmlReader, at: int) : int
+    {
+        let raw: [uint8] = self.raw
+        if (!self->has(at, "&#"))
+        {
+            if (self->has(at, "&lt;")) { return '<' }
+            if (self->has(at, "&gt;")) { return '>' }
+            if (self->has(at, "&amp;")) { return '&' }
+            if (self->has(at, "&quot;")) { return '"' }
+            if (self->has(at, "&apos;")) { return '\'' }
+            return 0 - 1
+        }
+        let base: int = 10
+        let i: int = at + 2
+        if (i < raw.len && raw[i] == 'x')
+        {
+            base = 16
+            i = i + 1
+        }
+        let first: int = i
+        let cp: int = 0
+        while (i < raw.len && raw[i] != ';')
+        {
+            let c: int = raw[i]
+            let digit: int = 99
+            if (c >= '0' && c <= '9') { digit = c - '0' }
+            else if (c >= 'a' && c <= 'f') { digit = c - 'a' + 10 }
+            else if (c >= 'A' && c <= 'F') { digit = c - 'A' + 10 }
+            if (digit >= base)
+            {
+                return 0 - 1
+            }
+            cp = cp * base + digit
+            if (cp > 0x10FFFF)
+            {
+                return 0 - 1
+            }
+            i = i + 1
+        }
+        if (i == first || i >= raw.len || !xml_is_char(cp))
+        {
+            return 0 - 1
+        }
+        return cp
+    }
+
+    // Just past the reference at `at`, -1 when it is not a valid one.
+    func scan_reference(self: XmlReader, at: int) : int
+    {
+        if (self->reference_char(at) < 0)
+        {
+            self->fail(at, "not a character reference or predefined entity")
+            return 0 - 1
+        }
+        return self->reference_end(at)
+    }
+
+    func reference_end(self: XmlReader, at: int) : int
+    {
+        let i: int = at
+        while (self.raw[i] != ';')
+        {
+            i = i + 1
+        }
+        return i + 1
+    }
+
+    // ── Values ──
+
+    func value_text(self: XmlReader, from: int, to_end: int, plain: bool, is_attribute: bool) : string
+    {
+        if (plain)
+        {
+            return xml_string(self.raw, from, to_end)
+        }
+        let out: ByteBuffer = ByteBuffer->with_capacity(to_end - from)
+        self->append_value(out, from, to_end, false, is_attribute)
+        return xml_string(out.data, 0, out.size)
+    }
+
+    // Adds what the bytes [from, to_end), the current text or a value of the current tag, stand for.
+    func append_value(self: XmlReader, out: ByteBuffer, from: int, to_end: int, plain: bool, is_attribute: bool)
+    {
+        let raw: [uint8] = self.raw
+        if (plain)
+        {
+            out->push_bytes(raw[from..to_end])
+            return
+        }
+        let is_cdata: bool = !is_attribute && self.cdata
+        let run: int = from
+        let i: int = from
+        while (i < to_end)
+        {
+            let c: int = raw[i]
+            let is_break: bool = c == '\r' || (is_attribute && (c == '\n' || c == '\t'))
+            if (!is_break && (c != '&' || is_cdata))
+            {
+                i = i + 1
+                continue
+            }
+            out->push_bytes(raw[run..i])
+            if (c == '&')
+            {
+                xml_append_code_point(out, self->reference_char(i))
+                i = self->reference_end(i)
+            }
+            else
+            {
+                // CR LF is one line end, and a line end or tab in an attribute is a space
+                if (c == '\r' && i + 1 < to_end && raw[i + 1] == '\n')
+                {
+                    i = i + 1
+                }
+                i = i + 1
+                if (is_attribute)
+                {
+                    out->push_u8(32)
+                }
+                else
+                {
+                    out->push_u8(10)
+                }
+            }
+            run = i
+        }
+        out->push_bytes(raw[run..to_end])
+    }
+
+    // ── Outside the root element ──
+
+    // The byte order mark and the XML declaration.
+    func read_prolog(self: XmlReader) : bool
+    {
+        let raw: [uint8] = self.raw
+        if (raw.len >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF)))
+        {
+            self.was_utf16 = true
+            self.raw = xml_from_utf16(raw, raw[0] == 0xFF)
+            if (self.raw.len == 0 && raw.len > 2)
+            {
+                return self->fail(0, "malformed UTF-16")
+            }
+        }
+        else if (raw.len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+        {
+            self.at = 3
+        }
+        if (self->has(self.at, "<?xml") && self->skip_space(self.at + 5) > self.at + 5)
+        {
+            return self->read_declaration()
+        }
+        return true
+    }
+
+    // <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    func read_declaration(self: XmlReader) : bool
+    {
+        let i: int = self->read_setting(self.at + 5, "version")
+        if (i < 0)
+        {
+            return self->fail(self.at, "malformed XML declaration")
+        }
+        let k: int = self.from + 2
+        while (k < self.to_end && self.raw[k] >= '0' && self.raw[k] <= '9')
+        {
+            k = k + 1
+        }
+        if (!self->has(self.from, "1.") || k != self.to_end || k == self.from + 2)
+        {
+            return self->fail(self.from, "not a version of XML 1")
+        }
+
+        let next: int = self->read_setting(i, "encoding")
+        if (next >= 0)
+        {
+            let wanted: string = "utf-8"
+            if (self.was_utf16)
+            {
+                wanted = "utf-16"
+            }
+            // "utf8" is not a name for it, but some clients think so
+            if (!xml_same_letters(self.raw, self.from, self.to_end, wanted)
+                && (self.was_utf16 || !xml_same_letters(self.raw, self.from, self.to_end, "utf8")))
+            {
+                return self->fail(self.from, "the encoding is not " + wanted)
+            }
+            i = next
+        }
+
+        next = self->read_setting(i, "standalone")
+        if (next >= 0)
+        {
+            if (!xml_same(self.raw, self.from, self.to_end, "yes") && !xml_same(self.raw, self.from, self.to_end, "no"))
+            {
+                return self->fail(self.from, "expected yes or no")
+            }
+            i = next
+        }
+        i = self->skip_space(i)
+        if (!self->has(i, "?>"))
+        {
+            return self->fail(i, "malformed XML declaration")
+        }
+        self.at = i + 2
+        return true
+    }
+
+    // Reads ` name="value"` at `at` in the XML declaration. Returns where it ends, with the value as
+    // [from, to_end), or -1 when it is not there.
+    func read_setting(self: XmlReader, at: int, name: string) : int
+    {
+        let raw: [uint8] = self.raw
+        let i: int = self->skip_space(at)
+        if (i == at || !self->has(i, name))
+        {
+            return 0 - 1
+        }
+        i = self->skip_space(i + name.length())
+        if (i >= raw.len || raw[i] != '=')
+        {
+            return 0 - 1
+        }
+        i = self->skip_space(i + 1)
+        if (i >= raw.len || (raw[i] != '"' && raw[i] != '\''))
+        {
+            return 0 - 1
+        }
+        let quote: int = raw[i]
+        self.from = i + 1
+        i = i + 1
+        while (i < raw.len && raw[i] != quote)
+        {
+            i = i + 1
+        }
+        if (i >= raw.len)
+        {
+            return 0 - 1
+        }
+        self.to_end = i
+        return i + 1
+    }
+
+    // The end of the bytes.
+    func read_end(self: XmlReader) : bool
+    {
+        if (self.depth > 0 || !self.seen_root)
+        {
+            return self->fail_at_end()
+        }
+        self.kind = XmlKind.FINISHED
+        self.from = self.at
+        self.to_end = self.at
+        return false
+    }
+
+    func skip_comment(self: XmlReader) : bool
+    {
+        let raw: [uint8] = self.raw
+        let i: int = self.at + 4
+        while (i < raw.len)
+        {
+            if (raw[i] == '-' && i + 1 < raw.len && raw[i + 1] == '-')
+            {
+                if (i + 2 < raw.len && raw[i + 2] != '>')
+                {
+                    return self->fail(i, "'--' within a comment")
+                }
+                if (i + 2 >= raw.len)
+                {
+                    break
+                }
+                self.at = i + 3
+                return true
+            }
+            i = self->skip_any(i)
+            if (i < 0)
+            {
+                return false
+            }
+        }
+        return self->fail_at_end()
+    }
+
+    func skip_instruction(self: XmlReader) : bool
+    {
+        let raw: [uint8] = self.raw
+        let target: int = self.at + 2
+        let i: int = xml_name_end(self.raw, target)
+        if (i == target)
+        {
+            return self->fail_char(target, "expected a name")
+        }
+        if (i - target == 3 && (raw[target] | 32) == 'x' && (raw[target + 1] | 32) == 'm' && (raw[target + 2] | 32) == 'l')
+        {
+            return self->fail(self.at, "an XML declaration is only allowed at the very start")
+        }
+        if (!self->has(i, "?>") && self->skip_space(i) == i)
+        {
+            return self->fail_char(i, "expected white space")
+        }
+        while (i < raw.len)
+        {
+            if (raw[i] == '?' && i + 1 < raw.len && raw[i + 1] == '>')
+            {
+                self.instructions = self.instructions + 1
+                self.at = i + 2
+                return true
+            }
+            i = self->skip_any(i)
+            if (i < 0)
+            {
+                return false
+            }
+        }
+        return self->fail_at_end()
+    }
+
+    // Past the character at `i`, -1 when it is not one a document can contain.
+    func skip_any(self: XmlReader, i: int) : int
+    {
+        let c: int = self.raw[i]
+        if ((xml_classes[c] & xml_TEXT) != 0 || c == '<' || c == '&' || c == ']' || c == '\r')
+        {
+            return i + 1
+        }
+        let n: int = 0
+        if (c >= 0x80)
+        {
+            n = self->char_length(i)
+        }
+        if (n == 0)
+        {
+            self->fail_char(i, "")
+            return 0 - 1
+        }
+        return i + n
+    }
+
+    // ── Text ──
+
+    func read_text_piece(self: XmlReader) : bool
+    {
+        let raw: [uint8] = self.raw
+        let classes: [uint8] = xml_classes
+        let i: int = self.at
+        if (self.depth == 0)
+        {
+            return self->fail_char(i, "text outside the root element")
+        }
+        self.plain = true
+        self.cdata = false
+        self.from = i
+        while (i < raw.len && raw[i] != '<')
+        {
+            let c: int = raw[i]
+            if ((classes[c] & xml_TEXT) != 0)
+            {
+                i = i + 1
+            }
+            else if (c == '&')
+            {
+                self.plain = false
+                i = self->scan_reference(i)
+                if (i < 0)
+                {
+                    return false
+                }
+            }
+            else if (c == ']')
+            {
+                if (self->has(i, "]]>"))
+                {
+                    return self->fail(i, "']]>' in text")
+                }
+                i = i + 1
+            }
+            else if (c == '\r')
+            {
+                self.plain = false
+                i = i + 1
+            }
+            else
+            {
+                i = self->skip_any(i)
+                if (i < 0)
+                {
+                    return false
+                }
+            }
+        }
+        self.kind = XmlKind.TEXT
+        self.to_end = i
+        self.at = i
+        return true
+    }
+
+    func read_cdata(self: XmlReader) : bool
+    {
+        let raw: [uint8] = self.raw
+        if (self.depth == 0)
+        {
+            return self->fail(self.at, "text outside the root element")
+        }
+        let i: int = self.at + 9
+        self.plain = true
+        self.cdata = true
+        self.from = i
+        while (i < raw.len)
+        {
+            if (raw[i] == ']' && self->has(i, "]]>"))
+            {
+                self.kind = XmlKind.TEXT
+                self.to_end = i
+                self.at = i + 3
+                return true
+            }
+            if (raw[i] == '\r')
+            {
+                self.plain = false
+            }
+            i = self->skip_any(i)
+            if (i < 0)
+            {
+                return false
+            }
+        }
+        return self->fail_at_end()
+    }
+
+    // ── Tags ──
+
+    func read_end_tag(self: XmlReader) : bool
+    {
+        let raw: [uint8] = self.raw
+        let start: int = self.at
+        if (self.depth == 0)
+        {
+            return self->fail(start, "an end tag without a start tag")
+        }
+        // It has to repeat the start tag's name, prefix included
+        let o: int = (self.depth - 1) * xml_OPEN_SIZE
+        let from: int = self.open[o]
+        let n: int = self.open[o + 2] - from
+        let i: int = start + 2 + n
+        if (i > raw.len || !xml_same_bytes(raw, from, start + 2, n) || (i < raw.len && self->continues_name(i)))
+        {
+            if (self->scan_qualified(start + 2) < 0)
+            {
+                return false
+            }
+            return self->fail(start, "the end tag does not match <" + xml_string(raw, from, from + n) + ">")
+        }
+        i = self->skip_space(i)
+        if (i >= raw.len || raw[i] != '>')
+        {
+            return self->fail_char(i, "expected '>'")
+        }
+        self.name = XmlSpan { from: from, local: self.open[o + 1], to_end: from + n, uri: self.open[o + 3] }
+        self.kind = XmlKind.END_ELEMENT
+        self.from = start
+        self.to_end = i + 1
+        self.at = i + 1
+        return true
+    }
+
+    func continues_name(self: XmlReader, at: int) : bool
+    {
+        let c: int = self.raw[at]
+        if (c < 0x80)
+        {
+            return (xml_classes[c] & xml_NAME) != 0 || c == ':'
+        }
+        return xml_is_name_char(xml_code_point(self.raw, at))
+    }
+
+    func read_start_tag(self: XmlReader) : bool
+    {
+        let raw: [uint8] = self.raw
+        let start: int = self.at
+        if (self.depth == 0 && self.seen_root)
+        {
+            return self->fail(start, "a second root element")
+        }
+        let i: int = self->scan_qualified(start + 1)
+        if (i < 0)
+        {
+            return false
+        }
+        let name_to: int = i
+        let outside: int = self.uris->len()
+        let default_outside: int = self.default_uri
+        let found: int = 0          // attributes, `self.attributes` once all is known to be right
+        let empty: bool = false
+        while (true)
+        {
+            let gap: int = i
+            i = self->skip_space(i)
+            if (i >= raw.len)
+            {
+                return self->fail_at_end()
+            }
+            if (raw[i] == '>')
+            {
+                i = i + 1
+                break
+            }
+            if (raw[i] == '/')
+            {
+                if (!self->has(i, "/>"))
+                {
+                    return self->fail_char(i + 1, "expected '>'")
+                }
+                empty = true
+                i = i + 2
+                break
+            }
+            if (i == gap)
+            {
+                return self->fail_char(i, "expected white space, '>' or '/>'")
+            }
+            if (found + self.uris->len() - outside >= self.max_attributes)
+            {
+                return self->fail(i, "too many attributes")
+            }
+
+            let from: int = i
+            let to_end: int = self->scan_qualified(from)
+            if (to_end < 0)
+            {
+                return false
+            }
+            i = self->skip_space(to_end)
+            if (i >= raw.len || raw[i] != '=')
+            {
+                return self->fail_char(i, "expected '='")
+            }
+            i = self->skip_space(i + 1)
+            if (i >= raw.len || (raw[i] != '"' && raw[i] != '\''))
+            {
+                return self->fail_char(i, "expected a value in quotes")
+            }
+            let value_from: int = i + 1
+            let value_to: int = self->scan_value(value_from, raw[i] as int)
+            if (value_to < 0)
+            {
+                return false
+            }
+            i = value_to + 1
+
+            if (self->has(from, "xmlns") && (to_end == from + 5 || raw[from + 5] == ':'))
+            {
+                if (!self->declare(from, to_end, value_from, value_to, outside))
+                {
+                    return false
+                }
+                continue
+            }
+            let f: int = found * xml_FIELD_SIZE
+            self.fields = xml_room(self.fields, f + xml_FIELD_SIZE)
+            self.fields[f] = from
+            self.fields[f + 1] = self->local_part(from, to_end)
+            self.fields[f + 2] = to_end
+            self.fields[f + 3] = 0 - 1
+            self.fields[f + 4] = value_from
+            self.fields[f + 5] = value_to
+            self.fields[f + 6] = 0
+            if (self.plain)
+            {
+                self.fields[f + 6] = 1
+            }
+            found = found + 1
+        }
+
+        // Only now are all declarations known that this tag's own names depend on
+        if (!self->resolve_attributes(found))
+        {
+            return false
+        }
+        let local: int = self->local_part(start + 1, name_to)
+        let uri: int = self->find_uri(start + 1, local)
+        if (uri == 0 - 2)
+        {
+            return self->fail(start + 1, "the prefix is not declared")
+        }
+        if (self.depth == self.max_depth)
+        {
+            return self->fail(start, "too many elements within each other")
+        }
+        self.name = XmlSpan { from: start + 1, local: local, to_end: name_to, uri: uri }
+        let o: int = self.depth * xml_OPEN_SIZE
+        self.open = xml_room(self.open, o + xml_OPEN_SIZE)
+        self.open[o] = start + 1
+        self.open[o + 1] = local
+        self.open[o + 2] = name_to
+        self.open[o + 3] = uri
+        self.open[o + 4] = outside
+        self.open[o + 5] = default_outside
+        self.depth = self.depth + 1
+        self.seen_root = true
+        self.attributes = found
+        self.empty = empty
+        self.kind = XmlKind.ELEMENT
+        self.from = start
+        self.to_end = i
+        self.at = i
+        return true
+    }
+
+    // Where the attribute value that starts at `from` ends, -1 at an error. `plain` says whether it
+    // stands for itself.
+    func scan_value(self: XmlReader, from: int, quote: int) : int
+    {
+        let raw: [uint8] = self.raw
+        let classes: [uint8] = xml_classes
+        let i: int = from
+        self.plain = true
+        while (i < raw.len)
+        {
+            let c: int = raw[i]
+            if ((classes[c] & xml_VALUE) != 0)
+            {
+                i = i + 1
+            }
+            else if (c == quote)
+            {
+                return i
+            }
+            else if (c == '&')
+            {
+                self.plain = false
+                i = self->scan_reference(i)
+                if (i < 0)
+                {
+                    return 0 - 1
+                }
+            }
+            else if (c == '<')
+            {
+                self->fail(i, "'<' in an attribute")
+                return 0 - 1
+            }
+            else
+            {
+                if (c == '\t' || c == '\n' || c == '\r')
+                {
+                    self.plain = false
+                }
+                if (c == '"' || c == '\'')
+                {
+                    i = i + 1
+                }
+                else
+                {
+                    i = self->skip_any(i)
+                }
+                if (i < 0)
+                {
+                    return 0 - 1
+                }
+            }
+        }
+        self->fail_at_end()
+        return 0 - 1
+    }
+
+    // ── Namespaces ──
+
+    // The namespace of the prefix of a name, [from, local) with its colon or empty: an index in
+    // `uris`, -1 for none, or -2 when the prefix is not declared.
+    func find_uri(self: XmlReader, from: int, local: int) : int
+    {
+        if (local == from)
+        {
+            return self.default_uri
+        }
+        let raw: [uint8] = self.raw
+        let n: int = local - from - 1
+        let i: int = self.uris->len() - 1
+        while (i > 0)
+        {
+            let p: int = self.prefixes[i * 2]
+            if (self.prefixes[i * 2 + 1] - p == n && xml_same_bytes(raw, p, from, n))
+            {
+                return i
+            }
+            i = i - 1
+        }
+        if (xml_same(raw, from, from + n, "xml"))
+        {
+            return 0
+        }
+        return 0 - 2
+    }
+
+    // Puts a namespace declaration in force: the attribute [from, to_end) is "xmlns" or
+    // "xmlns:prefix". The tag's own ones are those from `outside` on.
+    func declare(self: XmlReader, from: int, to_end: int, value_from: int, value_to: int, outside: int) : bool
+    {
+        let raw: [uint8] = self.raw
+        let prefix: int = to_end        // the default namespace has an empty prefix
+        if (to_end > from + 5)
+        {
+            prefix = from + 6
+        }
+        let n: int = to_end - prefix
+        let uri: string = self->value_text(value_from, value_to, self.plain, true)
+        let is_xml: bool = xml_same(raw, prefix, to_end, "xml")
+        if (is_xml != (uri == xml_XML_URI) || uri == xml_XMLNS_URI || xml_same(raw, prefix, to_end, "xmlns"))
+        {
+            return self->fail(from, "a reserved prefix or namespace")
+        }
+        if (n > 0 && uri == "")
+        {
+            return self->fail(value_from, "a prefix needs a namespace")
+        }
+        let i: int = self.uris->len()
+        if (i > self.max_namespaces)
+        {
+            return self->fail(from, "too many namespace declarations")
+        }
+        let k: int = outside
+        while (k < i)
+        {
+            let p: int = self.prefixes[k * 2]
+            if (self.prefixes[k * 2 + 1] - p == n && xml_same_bytes(raw, p, prefix, n))
+            {
+                return self->fail(from, "the same attribute twice")
+            }
+            k = k + 1
+        }
+        self.prefixes = xml_room(self.prefixes, i * 2 + 2)
+        self.prefixes[i * 2] = prefix
+        self.prefixes[i * 2 + 1] = to_end
+        self.uris->push(uri)
+        if (n == 0)
+        {
+            self.default_uri = i
+        }
+        return true
+    }
+
+    // Finds the namespaces of the first `count` attributes, no two of which may be the same.
+    func resolve_attributes(self: XmlReader, count: int) : bool
+    {
+        let raw: [uint8] = self.raw
+        let fields: mut [int] = self.fields
+        let i: int = 0
+        while (i < count)
+        {
+            let f: int = i * xml_FIELD_SIZE
+            let from: int = fields[f]
+            let local: int = fields[f + 1]
+            let n: int = fields[f + 2] - local
+            if (local > from)
+            {
+                fields[f + 3] = self->find_uri(from, local)
+                if (fields[f + 3] == 0 - 2)
+                {
+                    return self->fail(from, "the prefix is not declared")
+                }
+            }
+            let k: int = 0
+            while (k < f)
+            {
+                let other: int = fields[k + 1]
+                if (fields[k + 2] - other == n && xml_same_bytes(raw, other, local, n)
+                    && self->uri_text(fields[k + 3]) == self->uri_text(fields[f + 3]))
+                {
+                    return self->fail(from, "the same attribute twice")
+                }
+                k = k + xml_FIELD_SIZE
+            }
+            i = i + 1
+        }
+        return true
+    }
+}

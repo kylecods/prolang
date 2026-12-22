@@ -1,0 +1,406 @@
+/*
+ * Tests for `xml/writer`.
+ */
+
+import "testing"
+import "collections/bytebuf"
+import "xml/chars"
+import "xml/reader"
+import "xml/writer"
+
+func txw_new() : XmlWriter
+{
+    return XmlWriter->new(ByteBuffer->new())
+}
+
+func txw_written(w: XmlWriter) : string
+{
+    return xml_string(w.out.data, 0, w.out.size)
+}
+
+// Checks that `w` has finished the document `want`, and that a reader takes it for one.
+func txw_check(name: string, w: XmlWriter, want: string)
+{
+    if (!w->finish())
+    {
+        t_fail(name, w.error)
+        return
+    }
+    t_eq_str(name, txw_written(w), want)
+    let x: XmlReader = XmlReader->new(w.out->as_slice())
+    if (!x->finish())
+    {
+        t_fail(name, "the reader refuses it: " + x.error)
+    }
+}
+
+// Checks that `w` has failed with an error that contains `message`, and stays failed.
+func txw_failed(name: string, w: XmlWriter, message: string)
+{
+    let error: string = w.error
+    let size: int = w.out.size
+    w->start("", "more")
+    w->attr("u", "a", "b")
+    w->text("text")
+    w->end()
+    w->end()
+    if (error.indexOf(message) < 0 || w->finish() || w.error != error || w.out.size != size)
+    {
+        t_fail(name, "expected an error with '" + message + "' but got '" + error + "', later '" + w.error + "'")
+        return
+    }
+    t_pass()
+}
+
+func test_xml_writing()
+{
+    let w: XmlWriter = txw_new()
+    w->start("", "a")
+    w->end()
+    txw_check("one element", w, "<a/>")
+
+    w = txw_new()
+    w->declaration()
+    w->start("", "a")
+    w->attr("", "b", "1")
+    w->attr("", "c", "")
+    w->text("x")
+    w->start("", "d")
+    w->text("")
+    w->end()
+    w->element("", "e", "y")
+    w->element("", "f", "")
+    w->text("z")
+    w->end()
+    txw_check("a document", w, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a b=\"1\" c=\"\">x<d/><e>y</e><f/>z</a>")
+
+    // After what is there already, and past the size the buffer had
+    let out: ByteBuffer = ByteBuffer->with_capacity(16)
+    out->push_ascii("before ")
+    w = XmlWriter->new(out)
+    w->declaration()
+    w->start("urn:a-namespace", "a-long-name")
+    let i: int = 0
+    while (i < 200)
+    {
+        w->start("urn:a-namespace", "n" + string(i))
+        i = i + 1
+    }
+    while (w.depth > 0)
+    {
+        w->end()
+    }
+    t_true("deep", w->finish())
+    let x: XmlReader = XmlReader->new(out.data[7..out.size])
+    x.max_depth = 201
+    t_true("is read back", x->finish())
+    t_eq_str("after what was there", xml_string(out.data, 0, 13), "before <?xml ")
+}
+
+func test_xml_writer_escapes()
+{
+    let w: XmlWriter = txw_new()
+    w->start("", "a")
+    w->attr("", "b", "<&>\"'\t\n\r é€😀]]>")
+    w->text("<&>\"'\t\n\r é€😀]]>")
+    w->end()
+    txw_check("escapes", w, "<a b=\"&lt;&amp;>&quot;'&#x9;&#xA;&#xD; é€😀]]>\">&lt;&amp;&gt;\"'\t\n&#xD; é€😀]]&gt;</a>")
+
+    w = txw_new()
+    w->start("u&\"v", "a")
+    w->end()
+    txw_check("in a namespace", w, "<a xmlns=\"u&amp;&quot;v\"/>")
+
+    w = txw_new()
+    w->start("", "é")
+    w->attr("", "x·", "1")
+    w->end()
+    txw_check("names beyond ASCII", w, "<é x·=\"1\"/>")
+}
+
+func test_xml_writer_namespaces()
+{
+    let w: XmlWriter = txw_new()
+    w->start("u", "a")
+    w->start("u", "b")
+    w->end()
+    w->start("v", "c")
+    w->element("u", "d", "")
+    w->end()
+    w->element("", "e", "")
+    w->element("u", "f", "")
+    w->end()
+    txw_check("default namespaces where none is declared", w, "<a xmlns=\"u\"><b/><c xmlns=\"v\"><d xmlns=\"u\"/></c><e xmlns=\"\"/><f/></a>")
+
+    w = txw_new()
+    w->declare("p", "u")
+    w->declare("", "v")
+    w->start("u", "a")
+    w->attr("u", "b", "1")
+    w->attr("", "c", "2")
+    w->element("v", "d", "")
+    w->declare("p", "w")
+    w->start("u", "e")
+    w->element("w", "f", "")
+    w->end()
+    w->element("u", "g", "")
+    w->end()
+    txw_check("declared prefixes", w, "<p:a xmlns:p=\"u\" xmlns=\"v\" p:b=\"1\" c=\"2\"><d/><e xmlns:p=\"w\" xmlns=\"u\"><p:f/></e><p:g/></p:a>")
+
+    // An attribute needs a prefix even where its namespace is the default one
+    w = txw_new()
+    w->start("u", "a")
+    w->attr("u", "b", "1")
+    w->attr("u", "c", "2")
+    w->attr("v", "c", "3")
+    w->element("v", "d", "")
+    w->end()
+    txw_check("attributes with a namespace", w, "<a xmlns=\"u\" xmlns:n1=\"u\" n1:b=\"1\" n1:c=\"2\" xmlns:n2=\"v\" n2:c=\"3\"><n2:d/></a>")
+
+    w = txw_new()
+    w->declare("n1", "v")
+    w->declare("", "w")
+    w->start("u", "a")
+    w->end()
+    txw_check("a made-up prefix is a new one", w, "<n2:a xmlns:n1=\"v\" xmlns=\"w\" xmlns:n2=\"u\"/>")
+
+    w = txw_new()
+    w->declare("p", "u")
+    w->start("u", "a")
+    w->declare("p", "u")
+    w->declare("", "")
+    w->declare("xml", xml_XML_URI)
+    w->start("u", "b")
+    w->attr(xml_XML_URI, "lang", "en")
+    w->end()
+    w->end()
+    txw_check("nothing is declared twice", w, "<p:a xmlns:p=\"u\"><p:b xml:lang=\"en\"/></p:a>")
+
+    // but what is declared is so for the element, whichever namespace that is in
+    w = txw_new()
+    w->start("u", "a")
+    w->declare("", "u")
+    w->start("v", "b")
+    w->element("u", "c", "")
+    w->end()
+    w->declare("", "")
+    w->start("v", "d")
+    w->element("", "e", "")
+    w->end()
+    w->end()
+    txw_check("a default namespace that is asked for stays", w, "<a xmlns=\"u\"><n2:b xmlns:n2=\"v\"><c/></n2:b><n2:d xmlns=\"\" xmlns:n2=\"v\"><e/></n2:d></a>")
+
+    w = txw_new()
+    w->declare("p", "u")
+    w->declare("q", "u")
+    w->start("u", "a")
+    w->declare("q", "v")
+    w->start("u", "b")
+    w->end()
+    w->end()
+    txw_check("two prefixes, one hidden", w, "<q:a xmlns:p=\"u\" xmlns:q=\"u\"><p:b xmlns:q=\"v\"/></q:a>")
+
+    w = txw_new()
+    w->declare("p", "u")
+    w->start("", "a")
+    t_eq_str("a name in a value", w->qualified("u", "x"), "p:x")
+    t_eq_str("in no namespace", w->qualified("", "x"), "x")
+    t_eq_str("in that of xml", w->qualified(xml_XML_URI, "x"), "xml:x")
+    w->declare("p", "v")
+    t_eq_str("not by what is only declared for the next element", w->qualified("u", "x"), "p:x")
+    w->start("w", "b")
+    t_eq_str("in the default namespace", w->qualified("w", "x"), "x")
+    t_eq_str("by the inner declaration", w->qualified("v", "x"), "p:x")
+    t_eq_str("in one not declared any more", w->qualified("u", "x"), "")
+    txw_failed("is an error", w, "no prefix is declared for the namespace 'u'")
+}
+
+func test_xml_writer_errors()
+{
+    let w: XmlWriter = txw_new()
+    t_false("nothing written", w->finish())
+    t_eq_str("is no document", w.error, "there is no root element")
+    w = txw_new()
+    w->start("", "a")
+    t_false("a root that is not ended", w->finish())
+    t_eq_str("is none either", w.error, "an element is not ended")
+
+    w = txw_new()
+    w->element("", "a", "")
+    w->element("", "b", "")
+    txw_failed("two roots", w, "a second root element")
+    w = txw_new()
+    w->text("a")
+    txw_failed("text without a root", w, "text outside the root element")
+    w = txw_new()
+    w->element("", "a", "")
+    w->text("\n")
+    txw_failed("text after the root", w, "text outside the root element")
+    w = txw_new()
+    w->element("", "a", "")
+    w->end()
+    txw_failed("an end too many", w, "an end without a start")
+    w = txw_new()
+    w->start("", "a")
+    w->start("", "b")
+    w.floor = w.depth
+    w->element("", "c", "")
+    w.floor = 0
+    w->end()
+    w->end()
+    txw_check("a floor is no hindrance", w, "<a><b><c/></b></a>")
+    w = txw_new()
+    w->start("", "a")
+    w.floor = w.depth
+    w->element("", "c", "")
+    w->end()
+    txw_failed("an end below the floor", w, "an end without a start")
+    w = txw_new()
+    w->start("", "a")
+    t_eq_str("a prefix for what is not a name", w->qualified("", "b c"), "")
+    txw_failed("is an error too", w, "not a name: 'b c'")
+    w = txw_new()
+    w->start("", "a")
+    w->declaration()
+    txw_failed("a late declaration", w, "has to come first")
+
+    w = txw_new()
+    w->start("", "a")
+    w->text("b")
+    w->attr("", "c", "")
+    txw_failed("an attribute after text", w, "not right after a start tag")
+    w = txw_new()
+    w->start("", "a")
+    w->attr("", "b", "1")
+    w->attr("", "b", "2")
+    txw_failed("an attribute twice", w, "the attribute 'b' is there twice")
+    w = txw_new()
+    w->start("", "a")
+    w->attr("", "xmlns", "u")
+    txw_failed("a declaration as an attribute", w, "declared with 'declare'")
+
+    txw_bad_name("", "not a name")
+    txw_bad_name("a b", "not a name")
+    txw_bad_name("p:a", "not a name")
+    txw_bad_name("1", "not a name")
+    txw_bad_name("a>", "not a name")
+    txw_bad_name("×", "not a name")
+    txw_bad_text(string_from_chars(txr_chars(1)))
+    txw_bad_text("a" + string_from_chars(txr_chars(0)))
+    txw_bad_text(string_from_chars(txr_chars(0xEFBFBF)))
+    txw_bad_text("a" + string_from_chars(txr_chars(0xE282)))
+
+    txw_bad_prefix("a b", "u", "not a prefix")
+    txw_bad_prefix("xmlns", "u", "a reserved prefix")
+    txw_bad_prefix("p", xml_XMLNS_URI, "a reserved prefix")
+    txw_bad_prefix("xml", "u", "a reserved prefix")
+    txw_bad_prefix("p", xml_XML_URI, "a reserved prefix")
+    txw_bad_prefix("p", "", "needs a namespace")
+    txw_bad_prefix("q", "v", "the prefix 'q' is declared twice")
+    w = txw_new()
+    w->declare("", "u")
+    w->start("", "a")
+    txw_failed("a default namespace it is not in", w, "cannot declare a default one")
+    w = txw_new()
+    w->start("", "a")
+    w->declare("p", "u")
+    w->end()
+    txw_failed("a declaration for no element", w, "no element follows")
+    w = txw_new()
+    w->element("", "a", "")
+    w->declare("p", "u")
+    t_false("a declaration after the root", w->finish())
+    t_eq_str("is for no element", w.error, "a namespace is declared, but no element follows")
+    w = txw_new()
+    w->start("", "a")
+    w->start("", "b")
+    w->text(string_from_chars(txr_chars(1)))
+    let ends: int = 0
+    while (w.depth > 0 && ends < 10)
+    {
+        w->end()
+        ends = ends + 1
+    }
+    t_eq_int("a loop that ends everything does so after an error too", ends, 2)
+    w = txw_new()
+    w->start(xml_XMLNS_URI, "a")
+    txw_failed("an element in the namespace of xmlns", w, "a reserved prefix")
+}
+
+func test_xml_clean()
+{
+    let good: string = "a <&> é€😀\t\r\n"
+    t_eq_str("nothing to clean", xml_clean(good) + xml_clean(""), good)
+    t_eq_str("control characters", xml_clean("a" + string_from_chars(txr_chars(0)) + string_from_chars(txr_chars(0x1F)) + "é"), "a��é")
+    t_eq_str("half a character", xml_clean("é" + string_from_chars(txr_chars(0xE282))), "é��")
+    t_eq_str("a character that is not allowed", xml_clean(string_from_chars(txr_chars(0xEFBFBF)) + "b"), "�b")
+}
+
+func txw_bad_name(name: string, message: string)
+{
+    let w: XmlWriter = txw_new()
+    w->start("", name)
+    txw_failed("element '" + name + "'", w, message)
+    w = txw_new()
+    w->start("", "a")
+    w->attr("", name, "")
+    txw_failed("attribute '" + name + "'", w, message)
+}
+
+func txw_bad_text(text: string)
+{
+    let w: XmlWriter = txw_new()
+    w->element("", "a", text)
+    t_true("bad text", w.error.indexOf("a character XML does not allow") > 0 && !w->finish())
+    w = txw_new()
+    w->start("", "a")
+    w->attr("", "b", text)
+    t_true("bad value", w.error.indexOf("a character XML does not allow") > 0 && !w->finish())
+    w = txw_new()
+    w->start(text, "a")
+    t_true("bad namespace", w.error.indexOf("a character XML does not allow") > 0 && !w->finish())
+}
+
+func txw_bad_prefix(prefix: string, uri: string, message: string)
+{
+    let w: XmlWriter = txw_new()
+    w->declare("q", "u")
+    w->declare(prefix, uri)
+    txw_failed("prefix '" + prefix + "' for '" + uri + "'", w, message)
+}
+
+// Writes what `x` reads. The names are the same afterwards, the prefixes need not be.
+func txw_copy(x: XmlReader, w: XmlWriter)
+{
+    while (x->next())
+    {
+        if (x.kind == XmlKind.TEXT)
+        {
+            w->text(x->text())
+        }
+        else if (x.kind == XmlKind.END_ELEMENT)
+        {
+            w->end()
+        }
+        else
+        {
+            w->start(x->namespace(), x->local_name())
+            let i: int = 0
+            while (i < x.attributes)
+            {
+                w->attr(x->attr_namespace(i), x->attr_name(i), x->attr_value(i))
+                i = i + 1
+            }
+        }
+    }
+}
+
+func test_xml_round_trip()
+{
+    let document: string = "<?xml version='1.0'?><s:e xmlns:s='urn:s' xmlns='d' xmlns:t='urn:t' s:u='1' v='2&#10;'>&#13;\n<b t:x='&lt;'>"
+        + "<c xmlns='' xml:lang='de'>ä&amp;b</c></b><t:b><t:c t:d='&quot;'/></t:b><s:f xmlns:s='urn:t'/></s:e>"
+    let w: XmlWriter = txw_new()
+    txw_copy(XmlReader->new(txr_bytes(document)), w)
+    t_true("a copy", w->finish())
+    t_eq_str("means the same", txr_events(XmlReader->new(w.out->as_slice())), txr_events(XmlReader->new(txr_bytes(document))))
+}
