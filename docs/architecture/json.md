@@ -7,16 +7,16 @@ import "json/convert"
 
 class Person
 {
-    @[JsonRequired] id: int;
+    @[json::Required] id: int;
     name: string;
-    @[JsonName("e-mail")] email: string;
-    @[JsonIgnore] password: string;
+    @[json::Name("e-mail")] email: string;
+    @[json::Ignore] password: string;
     tags: List<string>;
 }
 
-let text: string = json_text(person)                        // {"id":7,"name":"Ada","e-mail":"","tags":["new"]}
-let read: JsonResult<Person> = json_read<Person>(text)      // read.ok, read.value, read.error
-let wrong: string = json_read_into("{\"name\":\"Grace\"}", person)      // only what the text has changes
+let text: string = json::text(person)                        // {"id":7,"name":"Ada","e-mail":"","tags":["new"]}
+let read: json::Result<Person> = json::read<Person>(text)      // read.ok, read.value, read.error
+let wrong: string = json::read_into("{\"name\":\"Grace\"}", person)      // only what the text has changes
 ```
 
 ## Layers
@@ -27,7 +27,7 @@ let wrong: string = json_read_into("{\"name\":\"Grace\"}", person)      // only 
 | `json/reader`, `json/writer` | JSON piece by piece, for a type's own `to_json` and `from_json` and for JSON that follows no class |
 | `text/float`, `text/digits`, `text/base64` | numbers and bytes as text |
 
-The older `json` module (`json_parse`, a tree of nodes) stays as it is; manifests are read with it.
+The older `json` module (`json::parse`, a tree of nodes) stays as it is; manifests are read with it.
 
 ## No reflection, no generator
 
@@ -36,7 +36,7 @@ There is nothing in the language for JSON. `json/convert` is ordinary generic co
 ## Rules
 
 - **Types.** Whole numbers have to fit into the type of the field. `f32` and `f64` get the shortest text that gives the same number again; NaN and infinity become `null`. `[uint8]` is base64 text. `HashMap<string, T>` is an object with its members in no particular order. Classes, structs, `List<T>`, slices and arrays do as one expects.
-- **Missing and null.** A member that is missing leaves its field alone, and so does `null` in a field that cannot be null. Unknown members are checked and skipped. `@[JsonRequired]` asks for a member that is there and not null.
+- **Missing and null.** A member that is missing leaves its field alone, and so does `null` in a field that cannot be null. Unknown members are checked and skipped. `@[json::Required]` asks for a member that is there and not null.
 - **Lists and maps are never null** after reading, and one that was never set is written as `[]` or `{}`. Text that was never set is `""`.
 - **Strict.** RFC 8259 and nothing more, valid UTF-8 only, no member twice in a class or map, no more than 64 objects and lists in each other in either direction. The last also ends the writing of a value that contains itself.
 - **Errors are values.** The first mistake is kept with its position. Its place is only worked out for the message, by reading once more up to it: `items[2].price: expected a number, got text (line 3, column 14)`. Names from the text are cut and escaped in it.

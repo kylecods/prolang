@@ -16,7 +16,7 @@
  *
  * Nothing here ends the program or needs a check before use: an object that could not be made
  * has `ok == false`, an operation that failed says so in its result, and `code` holds the system's
- * error (`net_error_text` words it).
+ * error (`error_text` words it).
  *
  * Every operation is an overlapped one on the completion port of `os/aio`. The system tries it on
  * the spot first; only one that has to wait costs a trip through the scheduler. A stream carries
@@ -30,6 +30,8 @@ import "net/winsock"
 import "net/addr"
 import "net/share"
 
+namespace net
+
 // ── TcpStream ─────────────────────────────────────────────────────────────────
 
 class TcpStream
@@ -42,24 +44,24 @@ class TcpStream
 
     sock: uint64;
     skips: bool;            // operations that finish at once are not also queued to the port
-    reading: AioOp;
-    writing: AioOp;
+    reading: os::AioOp;
+    writing: os::AioOp;
     buffers: mut [uint64];  // WSABUFs: words 0-1 for reading, 2-7 for writing
 }
 
 // What starting an operation came to, besides a byte count.
-global tcp_FAILED: int = 0 - 1
-global tcp_PENDING: int = 0 - 2
+global TCP_FAILED: int = 0 - 1
+global TCP_PENDING: int = 0 - 2
 
 // The most bytes given to the system in one write. Each such piece gets the whole write timeout,
 // so the timeout measures progress however large the data.
-global tcp_WRITE_PIECE: int = 262144
+global TCP_WRITE_PIECE: int = 262144
 
 func tcp_failed_stream(code: int) : TcpStream
 {
     return TcpStream {
         ok: false, open: false, code: code, read_timeout_ms: 0, write_timeout_ms: 0,
-        sock: ws2_INVALID_SOCKET, skips: false, reading: AioOp->new(), writing: AioOp->new(),
+        sock: winsock::INVALID_SOCKET, skips: false, reading: os::AioOp->new(), writing: os::AioOp->new(),
         buffers: slice_alloc<uint64>(0)
     }
 }
@@ -68,10 +70,10 @@ func tcp_failed_stream(code: int) : TcpStream
 func tcp_stream_over(sock: uint64, skips: bool) : TcpStream
 {
     // Whole messages are written at once, so holding back small ones only adds delay
-    tcp_set_flag(sock, ws2_IPPROTO_TCP, ws2_TCP_NODELAY, 1)
+    tcp_set_flag(sock, winsock::IPPROTO_TCP, winsock::TCP_NODELAY, 1)
     return TcpStream {
         ok: true, open: true, code: 0, read_timeout_ms: 0, write_timeout_ms: 0,
-        sock: sock, skips: skips, reading: AioOp->new(), writing: AioOp->new(),
+        sock: sock, skips: skips, reading: os::AioOp->new(), writing: os::AioOp->new(),
         buffers: slice_alloc<uint64>(8)
     }
 }
@@ -80,27 +82,27 @@ func tcp_set_flag(sock: uint64, level: int, name: int, value: int) : bool
 {
     let v: int = value
     let p: *mut int = &mut v
-    return ws2_set_option(sock, level, name, p as uint64, 4) == 0
+    return winsock::set_option(sock, level, name, p as uint64, 4) == 0
 }
 
-// A new socket of `family` on the completion port, or `ws2_INVALID_SOCKET`.
+// A new socket of `family` on the completion port, or `winsock::INVALID_SOCKET`.
 func tcp_new_socket(family: int) : uint64
 {
-    let sock: uint64 = ws2_socket(family, ws2_SOCK_STREAM, ws2_IPPROTO_TCP, 0, 0, ws2_SOCKET_FLAGS)
-    if (sock == ws2_INVALID_SOCKET)
+    let sock: uint64 = winsock::socket(family, winsock::SOCK_STREAM, winsock::IPPROTO_TCP, 0, 0, winsock::SOCKET_FLAGS)
+    if (sock == winsock::INVALID_SOCKET)
     {
         return sock
     }
-    if (!aio_attach(sock))
+    if (!os::aio_attach(sock))
     {
-        ws2_close_socket(sock)
-        return ws2_INVALID_SOCKET
+        winsock::close_socket(sock)
+        return winsock::INVALID_SOCKET
     }
     return sock
 }
 
 // The socket error a finished operation ended with, 0 for success.
-func tcp_op_error(op: AioOp) : int
+func tcp_op_error(op: os::AioOp) : int
 {
     if (op.status == 0)
     {
@@ -108,84 +110,84 @@ func tcp_op_error(op: AioOp) : int
     }
     if (op.cancelled)
     {
-        return ws2_ETIMEDOUT
+        return winsock::ETIMEDOUT
     }
     let n: uint32 = 0
     let flags: uint32 = 0
-    if (ws2_overlapped_result(op.handle, op->address(), &mut n, 0, &mut flags) != 0)
+    if (winsock::overlapped_result(op.handle, op->address(), &mut n, 0, &mut flags) != 0)
     {
         return 0
     }
-    return ws2_last_error()
+    return winsock::last_error()
 }
 
 imp TcpStream
 {
     // Settles a call that returned `result` (0 is success, as in Winsock) for `op`: the bytes it
-    // moved if it is finished, `tcp_PENDING` if a completion will arrive, else `tcp_FAILED`.
-    func started(self: TcpStream, op: AioOp, result: int) : int
+    // moved if it is finished, `TCP_PENDING` if a completion will arrive, else `TCP_FAILED`.
+    func started(self: TcpStream, op: os::AioOp, result: int) : int
     {
         if (result == 0)
         {
             if (!self.skips)
             {
-                return tcp_PENDING
+                return TCP_PENDING
             }
             let n: int = op.internal_high as int
             op->end()
             return n
         }
-        let err: int = ws2_last_error()
-        if (err == ws2_IO_PENDING)
+        let err: int = winsock::last_error()
+        if (err == winsock::IO_PENDING)
         {
-            return tcp_PENDING
+            return TCP_PENDING
         }
         self.code = err
         op->end()
-        return tcp_FAILED
+        return TCP_FAILED
     }
 
-    // The bytes a finished operation moved, or `tcp_FAILED`.
-    func finished(self: TcpStream, op: AioOp) : int
+    // The bytes a finished operation moved, or `TCP_FAILED`.
+    func finished(self: TcpStream, op: os::AioOp) : int
     {
         if (!self.open)
         {
-            self.code = ws2_ECONNABORTED
-            return tcp_FAILED
+            self.code = winsock::ECONNABORTED
+            return TCP_FAILED
         }
         let err: int = tcp_op_error(op)
         if (err != 0)
         {
             self.code = err
-            return tcp_FAILED
+            return TCP_FAILED
         }
         return op.bytes
     }
 
     func start_read(self: TcpStream, buf: mut [uint8]) : int
     {
-        assert(buf.len > 0, "TcpStream: read into an empty buffer")
+        assert(buf.len > 0, "net::TcpStream: read into an empty buffer")
         if (!self.open)
         {
-            self.code = ws2_ECONNABORTED
-            return tcp_FAILED
+            self.code = winsock::ECONNABORTED
+            return TCP_FAILED
         }
-        let op: AioOp = self.reading
+        let op: os::AioOp = self.reading
         op->begin(self.sock)
         op.buf = buf
         self.buffers[0] = buf.len as uint64
         self.buffers[1] = (&buf[0]) as uint64
         let flags: uint32 = 0
-        return self->started(op, ws2_recv(self.sock, &self.buffers[0], 1, 0, &mut flags, op->address(), 0))
+        return self->started(op, winsock::recv(self.sock, &self.buffers[0], 1, 0, &mut flags, op->address(), 0))
     }
 
     // Waits for data and moves what is there, at most `buf.len` bytes, into `buf`. Returns how
     // many bytes that was, 0 when the other side has finished sending, or -1 when the connection
-    // failed, was closed, or `read_timeout_ms` passed (`code` is then `ws2_ETIMEDOUT`).
+    // failed, was closed, or `read_timeout_ms` passed (`code` is then `winsock::ETIMEDOUT`).
     async func read(self: TcpStream, buf: mut [uint8]) : Task<int>
     {
         let n: int = self->start_read(buf)
-        if (n != tcp_PENDING)
+        if (n != TCP_PENDING)
         {
             return n
         }
@@ -215,10 +217,10 @@ imp TcpStream
     {
         if (!self.open)
         {
-            self.code = ws2_ECONNABORTED
-            return tcp_FAILED
+            self.code = winsock::ECONNABORTED
+            return TCP_FAILED
         }
-        let room: int = tcp_WRITE_PIECE
+        let room: int = TCP_WRITE_PIECE
         let count: int = 0
         let n: int = self->gather(count, a, from, room)
         if (n > 0) { count = count + 1 }
@@ -228,18 +230,18 @@ imp TcpStream
         room = room - n
         n = self->gather(count, c, from - a.len - b.len, room)
         if (n > 0) { count = count + 1 }
-        let op: AioOp = self.writing
+        let op: os::AioOp = self.writing
         op->begin(self.sock)
-        return self->started(op, ws2_send(self.sock, &self.buffers[2], count as uint32, 0, 0, op->address(), 0))
+        return self->started(op, winsock::send(self.sock, &self.buffers[2], count as uint32, 0, 0, op->address(), 0))
     }
 
-    // Finishes a `start_write(a, b, c, 0)` that returned `first_n` (either `tcp_PENDING` or a
+    // Finishes a `start_write(a, b, c, 0)` that returned `first_n` (either `TCP_PENDING` or a
     // partial byte count). Keeps `a`, `b`, `c` rooted across any suspension points.
     async func finish_write_parts(self: TcpStream, a: [uint8], b: [uint8], c: [uint8], first_n: int) : Task<bool>
     {
         let total: int = a.len + b.len + c.len
         let n: int = first_n
-        if (n == tcp_PENDING)
+        if (n == TCP_PENDING)
         {
             await self.writing->wait(self.write_timeout_ms)
             n = self->finished(self.writing)
@@ -252,7 +254,7 @@ imp TcpStream
         while (sent < total)
         {
             n = self->start_write(a, b, c, sent)
-            if (n == tcp_PENDING)
+            if (n == TCP_PENDING)
             {
                 await self.writing->wait(self.write_timeout_ms)
                 n = self->finished(self.writing)
@@ -276,7 +278,7 @@ imp TcpStream
         while (sent < total)
         {
             let n: int = self->start_write(a, b, c, sent)
-            if (n == tcp_PENDING)
+            if (n == TCP_PENDING)
             {
                 await self.writing->wait(self.write_timeout_ms)
                 n = self->finished(self.writing)
@@ -307,7 +309,7 @@ imp TcpStream
     {
         if (self.open)
         {
-            ws2_shutdown(self.sock, ws2_SD_SEND)
+            winsock::shutdown(self.sock, winsock::SD_SEND)
         }
     }
 
@@ -317,7 +319,7 @@ imp TcpStream
         if (self.open)
         {
             self.open = false
-            ws2_close_socket(self.sock)
+            winsock::close_socket(self.sock)
         }
     }
 
@@ -328,7 +330,7 @@ imp TcpStream
         if (self.open)
         {
             // A struct linger that is on and 0 seconds long
-            tcp_set_flag(self.sock, ws2_SOL_SOCKET, ws2_SO_LINGER, 1)
+            tcp_set_flag(self.sock, winsock::SOL_SOCKET, winsock::SO_LINGER, 1)
         }
         self->close()
     }
@@ -339,12 +341,12 @@ imp TcpStream
     async func close_gently(self: TcpStream, timeout_ms: int)
     {
         self->finish_writing()
-        let deadline: uint64 = aio_now_us() + (timeout_ms as uint64) * 1000
+        let deadline: uint64 = os::aio_now_us() + (timeout_ms as uint64) * 1000
         let scrap: mut [uint8] = slice_alloc<uint8>(16384)
         let reads: int = 0
         while (true)
         {
-            let now: uint64 = aio_now_us()
+            let now: uint64 = os::aio_now_us()
             if (now >= deadline)
             {
                 break
@@ -366,15 +368,15 @@ imp TcpStream
     }
 
     // The address of the other side, or null when the connection is gone.
-    func peer(self: TcpStream) : NetAddr
+    func peer(self: TcpStream) : Addr
     {
         let sa: mut [uint8] = slice_alloc<uint8>(128)
         let n: int = 128
-        if (!self.open || ws2_get_peer_name(self.sock, &mut sa[0], &mut n) != 0)
+        if (!self.open || winsock::get_peer_name(self.sock, &mut sa[0], &mut n) != 0)
         {
             return null
         }
-        return net_addr_from_sockaddr(sa[0..n])
+        return addr_from_sockaddr(sa[0..n])
     }
 }
 
@@ -387,30 +389,30 @@ class TcpListener
     code: int;              // why `ok` is false
     sock: uint64;
     skips: bool;
-    addr: NetAddr;          // where it listens, with the port the system chose if that was 0
-    share: NetShare;        // for a socket other processes accept on as well, else null
+    addr: Addr;             // where it listens, with the port the system chose if that was 0
+    share: Share;           // for a socket other processes accept on as well, else null
 }
 
 func tcp_failed_listener(code: int) : TcpListener
 {
-    return TcpListener { ok: false, open: false, code: code, sock: ws2_INVALID_SOCKET, skips: false, addr: null, share: null }
+    return TcpListener { ok: false, open: false, code: code, sock: winsock::INVALID_SOCKET, skips: false, addr: null, share: null }
 }
 
 // Where a socket is bound, or null.
-func tcp_address_of(sock: uint64) : NetAddr
+func tcp_address_of(sock: uint64) : Addr
 {
     let bound: mut [uint8] = slice_alloc<uint8>(128)
     let n: int = 128
-    if (ws2_get_sock_name(sock, &mut bound[0], &mut n) != 0)
+    if (winsock::get_sock_name(sock, &mut bound[0], &mut n) != 0)
     {
         return null
     }
-    return net_addr_from_sockaddr(bound[0..n])
+    return addr_from_sockaddr(bound[0..n])
 }
 
 // Accepts connections on a listening socket that other processes accept on as well. A socket can report
 // to the completion port of one process only, so this one reports to the event `share.signal`.
-func tcp_shared_listener(sock: uint64, share: NetShare) : TcpListener
+func tcp_shared_listener(sock: uint64, share: Share) : TcpListener
 {
     return TcpListener { ok: true, open: true, code: 0, sock: sock, skips: false, addr: tcp_address_of(sock), share: share }
 }
@@ -420,48 +422,48 @@ func tcp_shared_listener(sock: uint64, share: NetShare) : TcpListener
 // and "::" from every network, IPv4 included.
 func tcp_listen(host: string, port: int) : TcpListener
 {
-    let err: int = net_start()
+    let err: int = start()
     if (err != 0)
     {
         return tcp_failed_listener(err)
     }
-    let found: List<NetAddr> = net_resolve(host, port)
+    let found: List<Addr> = resolve(host, port)
     if (found->len() == 0)
     {
-        return tcp_failed_listener(net_resolve_error)
+        return tcp_failed_listener(resolve_error)
     }
-    let addr: NetAddr = found->get(0)
+    let addr: Addr = found->get(0)
     let sock: uint64 = tcp_new_socket(addr->family())
-    if (sock == ws2_INVALID_SOCKET)
+    if (sock == winsock::INVALID_SOCKET)
     {
-        return tcp_failed_listener(ws2_last_error())
+        return tcp_failed_listener(winsock::last_error())
     }
     // Without this, another program could listen on the same port and take the connections
-    tcp_set_flag(sock, ws2_SOL_SOCKET, ws2_SO_EXCLUSIVEADDRUSE, 1)
+    tcp_set_flag(sock, winsock::SOL_SOCKET, winsock::SO_EXCLUSIVEADDRUSE, 1)
     if (addr->is_v6())
     {
-        tcp_set_flag(sock, ws2_IPPROTO_IPV6, ws2_IPV6_V6ONLY, 0)
+        tcp_set_flag(sock, winsock::IPPROTO_IPV6, winsock::IPV6_V6ONLY, 0)
     }
     let sa: mut [uint8] = addr->to_sockaddr()
-    if (ws2_bind(sock, &sa[0], sa.len) != 0 || ws2_listen(sock, ws2_SOMAXCONN) != 0)
+    if (winsock::bind(sock, &sa[0], sa.len) != 0 || winsock::listen(sock, winsock::SOMAXCONN) != 0)
     {
-        err = ws2_last_error()
-        ws2_close_socket(sock)
+        err = winsock::last_error()
+        winsock::close_socket(sock)
         return tcp_failed_listener(err)
     }
-    let bound: NetAddr = tcp_address_of(sock)
+    let bound: Addr = tcp_address_of(sock)
     if (bound != null)
     {
         addr = bound
     }
-    let skips: bool = aio_os_set_completion_modes(sock, aio_SKIP_ON_SUCCESS) != 0
+    let skips: bool = os::aio_os_set_completion_modes(sock, os::AIO_SKIP_ON_SUCCESS) != 0
     return TcpListener { ok: true, open: true, code: 0, sock: sock, skips: skips, addr: addr, share: null }
 }
 
 imp TcpListener
 {
     // Waits for the next connection. A stream with `ok == false` means there is none: the
-    // listener was closed, or `code` is an error such as `ws2_ENOBUFS` that may pass.
+    // listener was closed, or `code` is an error such as `winsock::ENOBUFS` that may pass.
     async func accept(self: TcpListener) : Task<TcpStream>
     {
         while (self.open)
@@ -475,11 +477,11 @@ imp TcpListener
                 }
             }
             let sock: uint64 = tcp_new_socket(self.addr->family())
-            if (sock == ws2_INVALID_SOCKET)
+            if (sock == winsock::INVALID_SOCKET)
             {
-                return tcp_failed_stream(ws2_last_error())
+                return tcp_failed_stream(winsock::last_error())
             }
-            let op: AioOp = AioOp->new()
+            let op: os::AioOp = os::AioOp->new()
             let err: int = self->start_accept(op, sock)
             if (err == 0)
             {
@@ -493,24 +495,24 @@ imp TcpListener
             }
             if (!self.open)
             {
-                ws2_close_socket(sock)
+                winsock::close_socket(sock)
                 break
             }
             if (err == 0)
             {
                 return self->accepted(sock)
             }
-            ws2_close_socket(sock)
+            winsock::close_socket(sock)
             // A client that was gone again before it was accepted is no reason to stop
-            if (err != ws2_ECONNRESET && err != ws2_ECONNABORTED)
+            if (err != winsock::ECONNRESET && err != winsock::ECONNABORTED)
             {
                 return tcp_failed_stream(err)
             }
         }
-        return tcp_failed_stream(ws2_ECONNABORTED)
+        return tcp_failed_stream(winsock::ECONNABORTED)
     }
 
-    func start_accept(self: TcpListener, op: AioOp, sock: uint64) : int
+    func start_accept(self: TcpListener, op: os::AioOp, sock: uint64) : int
     {
         // Room for the two addresses the call insists on writing, 16 bytes more than each takes
         let buf: mut [uint8] = slice_alloc<uint8>(88)
@@ -523,7 +525,7 @@ imp TcpListener
             op.event = self.share.signal | 1
             self.share->set_waiting(true)
         }
-        if (ws2_accept_ex(self.sock, sock, &mut buf[0], 0, 44, 44, &mut n, op->address()) != 0)
+        if (winsock::accept_ex(self.sock, sock, &mut buf[0], 0, 44, 44, &mut n, op->address()) != 0)
         {
             if (self.skips)
             {
@@ -531,8 +533,8 @@ imp TcpListener
             }
             return 0
         }
-        let err: int = ws2_last_error()
-        if (err == ws2_IO_PENDING)
+        let err: int = winsock::last_error()
+        if (err == winsock::IO_PENDING)
         {
             return 0
         }
@@ -541,9 +543,9 @@ imp TcpListener
         return err
     }
 
-    async func wait_for_signal(self: TcpListener, op: AioOp)
+    async func wait_for_signal(self: TcpListener, op: os::AioOp)
     {
-        let watch: AioOp = AioOp->new()
+        let watch: os::AioOp = os::AioOp->new()
         watch.context = self.share as uint64
         while (!watch->watch(self.share.signal, share_accepted))
         {
@@ -560,8 +562,8 @@ imp TcpListener
         // Until this is set the socket does not count as connected for shutdown or getpeername
         let listener: uint64 = self.sock
         let p: *mut uint64 = &mut listener
-        ws2_set_option(sock, ws2_SOL_SOCKET, ws2_SO_UPDATE_ACCEPT_CONTEXT, p as uint64, 8)
-        let skips: bool = aio_os_set_completion_modes(sock, aio_SKIP_ON_SUCCESS) != 0
+        winsock::set_option(sock, winsock::SOL_SOCKET, winsock::SO_UPDATE_ACCEPT_CONTEXT, p as uint64, 8)
+        let skips: bool = os::aio_os_set_completion_modes(sock, os::AIO_SKIP_ON_SUCCESS) != 0
         return tcp_stream_over(sock, skips)
     }
 
@@ -584,10 +586,10 @@ imp TcpListener
             // Closing it would leave the operations alone while other processes have it open
             if (self.share != null)
             {
-                aio_os_cancel(self.sock, 0)
+                os::aio_os_cancel(self.sock, 0)
                 self.share->look_again()
             }
-            ws2_close_socket(self.sock)
+            winsock::close_socket(self.sock)
         }
     }
 }
@@ -605,7 +607,7 @@ func tcp_find_connect_ex(sock: uint64) : uint64
         let guid: [uint8; 16] = [0xB9, 0x07, 0xA2, 0x25, 0xF3, 0xDD, 0x60, 0x46, 0x8E, 0xE9, 0x76, 0xE5, 0x8C, 0x74, 0x06, 0x3E]
         let addr: uint64 = 0
         let n: uint32 = 0
-        if (ws2_ioctl(sock, ws2_SIO_GET_EXTENSION_FUNCTION_POINTER, &guid[0], 16, &mut addr, 8, &mut n, 0, 0) == 0)
+        if (winsock::ioctl(sock, winsock::SIO_GET_EXTENSION_FUNCTION_POINTER, &guid[0], 16, &mut addr, 8, &mut n, 0, 0) == 0)
         {
             tcp_connect_ex = addr
         }
@@ -613,19 +615,19 @@ func tcp_find_connect_ex(sock: uint64) : uint64
     return tcp_connect_ex
 }
 
-func tcp_start_connect(sock: uint64, addr: NetAddr, op: AioOp) : int
+func tcp_start_connect(sock: uint64, addr: Addr, op: os::AioOp) : int
 {
     let any: mut [uint8] = slice_alloc<uint8>(28)
     any[0] = addr->family() as uint8
     let sa: mut [uint8] = addr->to_sockaddr()
-    if (ws2_bind(sock, &any[0], sa.len) != 0)
+    if (winsock::bind(sock, &any[0], sa.len) != 0)
     {
-        return ws2_last_error()
+        return winsock::last_error()
     }
     let found: uint64 = tcp_find_connect_ex(sock)
     if (found == 0)
     {
-        return ws2_last_error()
+        return winsock::last_error()
     }
     let connect_ex: func(uint64, *uint8, int, uint64, uint32, uint64, uint64) : int = found as func(uint64, *uint8, int, uint64, uint32, uint64, uint64) : int
     op->begin(sock)
@@ -634,8 +636,8 @@ func tcp_start_connect(sock: uint64, addr: NetAddr, op: AioOp) : int
     {
         return 0
     }
-    let err: int = ws2_last_error()
-    if (err == ws2_IO_PENDING)
+    let err: int = winsock::last_error()
+    if (err == winsock::IO_PENDING)
     {
         return 0
     }
@@ -645,26 +647,26 @@ func tcp_start_connect(sock: uint64, addr: NetAddr, op: AioOp) : int
 
 // Connects to `host` and `port`, trying each address of the name in turn, for `timeout_ms`
 // milliseconds each (0 for as long as the system does). `ok` of the result says whether one
-// answered. Looking up a name blocks, see `net_resolve`.
+// answered. Looking up a name blocks, see `net::resolve`.
 async func tcp_connect(host: string, port: int, timeout_ms: int) : Task<TcpStream>
 {
-    let err: int = net_start()
+    let err: int = start()
     if (err != 0)
     {
         return tcp_failed_stream(err)
     }
-    let addrs: List<NetAddr> = net_resolve(host, port)
-    err = net_resolve_error
+    let addrs: List<Addr> = resolve(host, port)
+    err = resolve_error
     let i: int = 0
     while (i < addrs->len())
     {
-        let addr: NetAddr = addrs->get(i)
+        let addr: Addr = addrs->get(i)
         let sock: uint64 = tcp_new_socket(addr->family())
-        if (sock == ws2_INVALID_SOCKET)
+        if (sock == winsock::INVALID_SOCKET)
         {
-            return tcp_failed_stream(ws2_last_error())
+            return tcp_failed_stream(winsock::last_error())
         }
-        let op: AioOp = AioOp->new()
+        let op: os::AioOp = os::AioOp->new()
         err = tcp_start_connect(sock, addr, op)
         if (err == 0)
         {
@@ -673,11 +675,11 @@ async func tcp_connect(host: string, port: int, timeout_ms: int) : Task<TcpStrea
         }
         if (err == 0)
         {
-            ws2_set_option(sock, ws2_SOL_SOCKET, ws2_SO_UPDATE_CONNECT_CONTEXT, 0, 0)
-            let skips: bool = aio_os_set_completion_modes(sock, aio_SKIP_ON_SUCCESS) != 0
+            winsock::set_option(sock, winsock::SOL_SOCKET, winsock::SO_UPDATE_CONNECT_CONTEXT, 0, 0)
+            let skips: bool = os::aio_os_set_completion_modes(sock, os::AIO_SKIP_ON_SUCCESS) != 0
             return tcp_stream_over(sock, skips)
         }
-        ws2_close_socket(sock)
+        winsock::close_socket(sock)
         i = i + 1
     }
     return tcp_failed_stream(err)

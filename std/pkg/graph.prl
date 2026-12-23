@@ -1,18 +1,18 @@
 /*
  * Dependency graphs (`import "pkg/graph"`)
  *
- * `pkg_graph_resolve` starts from one package's manifest, follows every dependency that is a
+ * `graph_resolve` starts from one package's manifest, follows every dependency that is a
  * ProLang package to that package's own manifest, and so on, until it has the whole set a build
  * needs — or a list of what is wrong with it.
  *
  *   import "pkg/graph"
  *
- *   let graph: PkgGraph = pkg_graph_resolve("app/prolang.json", "")
+ *   let graph: Graph = graph_resolve("app/prolang.json", "")
  *   if (!graph->ok())
  *   {
  *       // every error, each naming the manifest (and the line) it comes from
  *   }
- *   let root: PkgManifest = graph.packages->get(0)
+ *   let root: Manifest = graph.packages->get(0)
  *
  * Dependencies are local: `path` names a directory on this machine. Nothing is downloaded and
  * there is no registry, so there is nothing to lock either — the manifests are the whole truth.
@@ -44,9 +44,11 @@ import "path"
 import "semver"
 import "pkg/manifest"
 
-class PkgGraph
+namespace pkg
+
+class Graph
 {
-    packages: List<PkgManifest>;
+    packages: List<Manifest>;
     order: List<int>;
     errors: List<string>;
     by_file: HashMap<string, int>;   // lowercased manifest path -> package
@@ -56,12 +58,12 @@ class PkgGraph
     std_override: string;            // replaces the `path` of every dependency called "std", or ""
 }
 
-imp PkgGraph
+imp Graph
 {
-    func new(std_override: string) : PkgGraph
+    func new(std_override: string) : Graph
     {
-        return PkgGraph {
-            packages: List<PkgManifest>->new(),
+        return Graph {
+            packages: List<Manifest>->new(),
             order: List<int>->new(),
             errors: List<string>->new(),
             by_file: HashMap<string, int>->new(),
@@ -73,34 +75,34 @@ imp PkgGraph
     }
 
     // True when every package was found and nothing is wrong with any of them.
-    func ok(self: PkgGraph) : bool
+    func ok(self: Graph) : bool
     {
         return self.errors->len() == 0
     }
 
     // The package called `name`, or -1.
-    func find(self: PkgGraph, name: string) : int
+    func find(self: Graph, name: string) : int
     {
         return self.by_name->get_or(name, 0 - 1)
     }
 
     // The package that `pkg`'s dependency `name` resolved to, or -1 when it declares no
     // ProLang package by that name.
-    func dependency(self: PkgGraph, pkg: int, name: string) : int
+    func dependency(self: Graph, pkg: int, name: string) : int
     {
-        let manifest: PkgManifest = self.packages->get(pkg)
+        let manifest: Manifest = self.packages->get(pkg)
         let at: int = manifest->find_dep(name)
         if (at < 0) { return 0 - 1 }
         return manifest.dep_packages->get(at)
     }
 
-    func fail_dep(self: PkgGraph, manifest: PkgManifest, dep: PkgDep, message: string)
+    func fail_dep(self: Graph, manifest: Manifest, dep: Dep, message: string)
     {
         self.errors->push(manifest.file + ": line " + string(dep.line) + ", column " + string(dep.column) + ": " + message)
     }
 
     // "a -> b -> a": the packages being resolved from `start` on, closed with `start` again.
-    func cycle_text(self: PkgGraph, start: int) : string
+    func cycle_text(self: Graph, start: int) : string
     {
         let out: string = ""
         let seen: bool = false
@@ -111,27 +113,27 @@ imp PkgGraph
             if (at == start) { seen = true }
             if (seen)
             {
-                let m: PkgManifest = self.packages->get(at)
+                let m: Manifest = self.packages->get(at)
                 out = out + m.name + " -> "
             }
             i = i + 1
         }
-        let first: PkgManifest = self.packages->get(start)
+        let first: Manifest = self.packages->get(start)
         return out + first.name
     }
 
     // Loads the manifest at `file` and everything it depends on. Returns its package number, or
     // -1 when it could not be loaded (the errors are recorded).
-    func visit(self: PkgGraph, file: string) : int
+    func visit(self: Graph, file: string) : int
     {
-        let norm: string = path_normalize(file)
-        let file_key: string = path_ascii_lower(norm)
+        let norm: string = path::normalize(file)
+        let file_key: string = path::ascii_lower(norm)
         if (self.by_file->contains(file_key))
         {
             return self.by_file->get_or(file_key, 0 - 1)
         }
 
-        let manifest: PkgManifest = pkg_manifest_load(norm)
+        let manifest: Manifest = manifest_load(norm)
         if (!manifest->ok())
         {
             let ei: int = 0
@@ -146,7 +148,7 @@ imp PkgGraph
         let same_name: int = self.by_name->get_or(manifest.name, 0 - 1)
         if (same_name >= 0)
         {
-            let other: PkgManifest = self.packages->get(same_name)
+            let other: Manifest = self.packages->get(same_name)
             self.errors->push("two different packages are named '" + manifest.name + "': " + other.file + " and " + manifest.file)
             return 0 - 1
         }
@@ -161,12 +163,12 @@ imp PkgGraph
         let di: int = 0
         while (di < manifest.deps->len())
         {
-            let dep: PkgDep = manifest.deps->get(di)
+            let dep: Dep = manifest.deps->get(di)
             if (dep.is_native)
             {
                 if (dep.path != "")
                 {
-                    let shipped: string = path_join(manifest.dir, dep.path)
+                    let shipped: string = path::join(manifest.dir, dep.path)
                     if (!fileExists(shipped))
                     {
                         self->fail_dep(manifest, dep, "native dependency '" + dep.name + "': file not found: " + shipped)
@@ -186,14 +188,14 @@ imp PkgGraph
         return id
     }
 
-    func resolve_dependency(self: PkgGraph, manifest: PkgManifest, index: int, dep: PkgDep)
+    func resolve_dependency(self: Graph, manifest: Manifest, index: int, dep: Dep)
     {
-        let dep_dir: string = path_join(manifest.dir, dep.path)
+        let dep_dir: string = path::join(manifest.dir, dep.path)
         if (dep.name == "std" && self.std_override != "")
         {
-            dep_dir = path_normalize(self.std_override)
+            dep_dir = path::normalize(self.std_override)
         }
-        let dep_file: string = pkg_manifest_locate(dep_dir)
+        let dep_file: string = manifest_locate(dep_dir)
         if (!fileExists(dep_file))
         {
             self->fail_dep(manifest, dep, "dependency '" + dep.name + "' not found: there is no " + dep_file)
@@ -212,7 +214,7 @@ imp PkgGraph
             return
         }
 
-        let found: PkgManifest = self.packages->get(target)
+        let found: Manifest = self.packages->get(target)
         if (self.states->get(target) == 1)
         {
             self->fail_dep(manifest, dep, "dependency cycle: " + self->cycle_text(target))
@@ -225,7 +227,7 @@ imp PkgGraph
         }
         if (dep.version != "")
         {
-            if (!semver_satisfies(semver_parse(found.version), dep.version))
+            if (!semver::satisfies(semver::parse(found.version), dep.version))
             {
                 self->fail_dep(manifest, dep, "dependency '" + dep.name + "' must be version " + dep.version + ", but " + found.file + " is " + found.version)
                 return
@@ -236,28 +238,28 @@ imp PkgGraph
 
     // Reports two packages that ship different files as the same native library: only one file
     // of that name can sit beside the program.
-    func check_natives(self: PkgGraph)
+    func check_natives(self: Graph)
     {
         let files: HashMap<string, string> = HashMap<string, string>->new()
         let owners: HashMap<string, string> = HashMap<string, string>->new()
         let pi: int = 0
         while (pi < self.packages->len())
         {
-            let manifest: PkgManifest = self.packages->get(pi)
+            let manifest: Manifest = self.packages->get(pi)
             let di: int = 0
             while (di < manifest.deps->len())
             {
-                let dep: PkgDep = manifest.deps->get(di)
+                let dep: Dep = manifest.deps->get(di)
                 if (dep.is_native && dep.path != "")
                 {
-                    let key: string = pkg_library_key(dep.library)
-                    let shipped: string = path_join(manifest.dir, dep.path)
+                    let key: string = library_key(dep.library)
+                    let shipped: string = path::join(manifest.dir, dep.path)
                     if (!files->contains(key))
                     {
                         files->set(key, shipped)
                         owners->set(key, manifest.name)
                     }
-                    else if (path_ascii_lower(files->get_or(key, "")) != path_ascii_lower(shipped))
+                    else if (path::ascii_lower(files->get_or(key, "")) != path::ascii_lower(shipped))
                     {
                         self->fail_dep(manifest, dep, "native library '" + dep.library + "' is shipped from two different files: " + files->get_or(key, "") + " (package '" + owners->get_or(key, "") + "') and " + shipped)
                     }
@@ -272,16 +274,16 @@ imp PkgGraph
     // package the graph's manifests do not mention but the build brings in anyway — the standard
     // library the compiler found for itself. Does nothing when `dir` has no manifest or the
     // graph already has a package of that name; returns the package's number, or -1.
-    func attach(self: PkgGraph, name: string, dir: string) : int
+    func attach(self: Graph, name: string, dir: string) : int
     {
         let existing: int = self->find(name)
         if (existing >= 0) { return existing }
-        let file: string = pkg_manifest_locate(dir)
+        let file: string = manifest_locate(dir)
         if (!fileExists(file)) { return 0 - 1 }
         let was_ok: bool = self->ok()
         let id: int = self->visit(file)
         if (id < 0) { return 0 - 1 }
-        let manifest: PkgManifest = self.packages->get(id)
+        let manifest: Manifest = self.packages->get(id)
         if (manifest.name != name)
         {
             self.errors->push(manifest.file + ": expected the package '" + name + "' here, but this one is named '" + manifest.name + "'")
@@ -303,24 +305,24 @@ imp PkgGraph
     //     sqlite3 -> native sqlite3.dll (C:/work/editor/vendor/sqlite3.dll)
     //     user32 -> native user32.dll
     //   textkit 2.3.1 (C:/work/textkit)
-    func describe(self: PkgGraph) : List<string>
+    func describe(self: Graph) : List<string>
     {
         let lines: List<string> = List<string>->new()
         let pi: int = 0
         while (pi < self.packages->len())
         {
-            let manifest: PkgManifest = self.packages->get(pi)
+            let manifest: Manifest = self.packages->get(pi)
             lines->push(manifest.name + " " + manifest.version + " (" + manifest.dir + ")")
             let di: int = 0
             while (di < manifest.deps->len())
             {
-                let dep: PkgDep = manifest.deps->get(di)
+                let dep: Dep = manifest.deps->get(di)
                 if (dep.is_native)
                 {
                     let line: string = "  " + dep.name + " -> native " + dep.library
                     if (dep.path != "")
                     {
-                        line = line + " (" + path_join(manifest.dir, dep.path) + ")"
+                        line = line + " (" + path::join(manifest.dir, dep.path) + ")"
                     }
                     lines->push(line)
                 }
@@ -331,7 +333,7 @@ imp PkgGraph
                     let target: int = manifest.dep_packages->get(di)
                     if (target >= 0)
                     {
-                        let found: PkgManifest = self.packages->get(target)
+                        let found: Manifest = self.packages->get(target)
                         lines->push(head + " -> " + found.name + " " + found.version)
                     }
                     else
@@ -351,9 +353,9 @@ imp PkgGraph
 // non-empty `std_override`, that directory is used for every dependency called "std" whatever
 // path its manifest gives — how a `--std` option overrides the manifests. Package 0 is the root;
 // check `ok()` before using the graph.
-func pkg_graph_resolve(manifest_file: string, std_override: string) : PkgGraph
+func graph_resolve(manifest_file: string, std_override: string) : Graph
 {
-    let graph: PkgGraph = PkgGraph->new(std_override)
+    let graph: Graph = Graph->new(std_override)
     graph->visit(manifest_file)
     if (graph->ok())
     {

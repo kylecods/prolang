@@ -1,7 +1,7 @@
 /*
  * Reading JSON piece by piece (`json/reader`, RFC 8259).
  *
- *     let r: JsonReader = JsonReader->of_text("{\"id\":7,\"tags\":[\"new\"]}")
+ *     let r: Reader = Reader->of_text("{\"id\":7,\"tags\":[\"new\"]}")
  *     if (r->begin_object())
  *     {
  *         while (r->next_member())
@@ -35,7 +35,9 @@ import "text/base64"
 import "text/float"
 import "json/writer"
 
-class JsonReader
+namespace json
+
+class Reader
 {
     data: [uint8];
     at: int;            // the byte read next
@@ -51,7 +53,7 @@ class JsonReader
 }
 
 // The position in a word (0 to 7) of the lowest byte marked by its highest bit.
-func jsr_first_mark(marks: uint64) : int
+func first_mark(marks: uint64) : int
 {
     let low: uint32 = marks as uint32
     if (low != 0) { return (31 - allegrex_clz(low & (0 - low)) as int) >> 3 }
@@ -59,15 +61,18 @@ func jsr_first_mark(marks: uint64) : int
     return ((31 - allegrex_clz(high & (0 - high)) as int) >> 3) + 4
 }
 
-func jsr_hex(c: int) : int
+func hex(c: int) : int
 {
-    if (c >= '0' && c <= '9') { return c - '0' }
-    if (c >= 'a' && c <= 'f') { return c - 'a' + 10 }
-    if (c >= 'A' && c <= 'F') { return c - 'A' + 10 }
-    return 0 - 1
+    return switch (c)
+    {
+        '0' to '9' => c - '0'
+        'a' to 'f' => c - 'a' + 10
+        'A' to 'F' => c - 'A' + 10
+        _ => 0 - 1
+    }
 }
 
-func jsr_text(bytes: [uint8], from: int, to_end: int) : string
+func read_text(bytes: [uint8], from: int, to_end: int) : string
 {
     let n: int = to_end - from
     if (n <= 0) { return "" }
@@ -100,7 +105,7 @@ func jsr_text(bytes: [uint8], from: int, to_end: int) : string
 // A member's name as a part of a path: `.price`, or `["unit price"]` when it is no plain word. The
 // name may come from anywhere, so a long one is cut and nothing in it is left as it is that would
 // not show.
-func jsr_step(name: string) : string
+func step(name: string) : string
 {
     let shown: string = name
     if (name.length() > 60)
@@ -118,28 +123,28 @@ func jsr_step(name: string) : string
         i = i + 1
     }
     if (plain) { return "." + shown }
-    let w: JsonWriter = JsonWriter->new()
+    let w: Writer = Writer->new()
     w->write_text(shown)
     return "[" + w->finish() + "]"
 }
 
-global jsr_powers: [f64; 23] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+global powers: [f64; 23] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
 
-imp JsonReader
+imp Reader
 {
     // A reader of these bytes, which must not change while it is in use.
-    func new(data: [uint8]) : JsonReader { return JsonReader { data: data } }
+    func new(data: [uint8]) : Reader { return Reader { data: data } }
 
-    func of_text(text: string) : JsonReader
+    func of_text(text: string) : Reader
     {
         let bytes: *uint8 = text as uint64 as *uint8
-        return JsonReader->new(bytes[0..text.length()])
+        return Reader->new(bytes[0..text.length()])
     }
 
     // ── What comes next ───────────────────────────────────────────────────────
 
     // Skips white space and answers the byte that follows, or 0 at the end.
-    func peek(self: JsonReader) : int
+    func peek(self: Reader) : int
     {
         let at: int = self.at
         let size: int = self.data.len
@@ -161,16 +166,16 @@ imp JsonReader
         return c
     }
 
-    func next_is_text(self: JsonReader) : bool { return self->peek() == '"' }
-    func next_is_object(self: JsonReader) : bool { return self->peek() == '{' }
-    func next_is_list(self: JsonReader) : bool { return self->peek() == '[' }
-    func next_is_null(self: JsonReader) : bool { return self->peek() == 'n' }
-    func next_is_number(self: JsonReader) : bool
+    func next_is_text(self: Reader) : bool { return self->peek() == '"' }
+    func next_is_object(self: Reader) : bool { return self->peek() == '{' }
+    func next_is_list(self: Reader) : bool { return self->peek() == '[' }
+    func next_is_null(self: Reader) : bool { return self->peek() == 'n' }
+    func next_is_number(self: Reader) : bool
     {
         let c: int = self->peek()
         return c == '-' || (c >= '0' && c <= '9')
     }
-    func next_is_bool(self: JsonReader) : bool
+    func next_is_bool(self: Reader) : bool
     {
         let c: int = self->peek()
         return c == 't' || c == 'f'
@@ -179,9 +184,9 @@ imp JsonReader
     // ── Errors ────────────────────────────────────────────────────────────────
 
     // Says that the value read last is no use, such as a date with a thirteenth month.
-    func fail(self: JsonReader, what: string) { self->fail_at(self.value_at, what) }
+    func fail(self: Reader, what: string) { self->fail_at(self.value_at, what) }
 
-    func fail_at(self: JsonReader, at: int, what: string)
+    func fail_at(self: Reader, at: int, what: string)
     {
         if (self.error != "") { return }
         self.error = what
@@ -190,7 +195,7 @@ imp JsonReader
     }
 
     // Something else stands where `what` has to come.
-    func expected(self: JsonReader, what: string)
+    func expected(self: Reader, what: string)
     {
         let c: int = self->peek()
         let got: string = ", but the text ends"
@@ -201,16 +206,16 @@ imp JsonReader
             else if (c == '{') { got = got + "an object" }
             else if (c == '[') { got = got + "a list" }
             else if (c == '-' || (c >= '0' && c <= '9')) { got = got + "a number" }
-            else if (self->word_at("true") || self->word_at("false")) { got = got + jsr_text(self.data, self.at, self.at + 4 + (c == 'f') as int) }
+            else if (self->word_at("true") || self->word_at("false")) { got = got + read_text(self.data, self.at, self.at + 4 + (c == 'f') as int) }
             else if (self->word_at("null")) { got = got + "null" }
-            else if (c > 32 && c < 127) { got = got + "'" + jsr_text(self.data, self.at, self.at + 1) + "'" }
+            else if (c > 32 && c < 127) { got = got + "'" + read_text(self.data, self.at, self.at + 1) + "'" }
             else { got = got + "something else" }
         }
         self->fail_at(self.at, "expected " + what + got)
     }
 
     // The error with its place: "items[2].price: expected a number, got text (line 3, column 14)".
-    func message(self: JsonReader) : string
+    func message(self: Reader) : string
     {
         if (self.error == "") { return "" }
         let line: int = 1
@@ -228,7 +233,7 @@ imp JsonReader
             i = i + 1
         }
         let place: string = " (line " + string(line) + ", column " + string(column) + ")"
-        let again: JsonReader = JsonReader->new(self.data)
+        let again: Reader = Reader->new(self.data)
         again->find(self.error_at)
         let path: string = again.path
         if (path == "") { return self.error + place }
@@ -238,7 +243,7 @@ imp JsonReader
 
     // Reads once more up to the value that stands at `target`, and notes the way there in `path`
     // on the way back.
-    func find(self: JsonReader, target: int) : bool
+    func find(self: Reader, target: int) : bool
     {
         let c: int = self->peek()
         if (self.at >= target) { return true }
@@ -252,8 +257,8 @@ imp JsonReader
                 let text: string = self.name_text
                 if (self->find(target))
                 {
-                    if (text == "") { text = jsr_text(self.data, from, to_end) }
-                    self.path = jsr_step(text) + self.path
+                    if (text == "") { text = read_text(self.data, from, to_end) }
+                    self.path = step(text) + self.path
                     return true
                 }
             }
@@ -278,7 +283,7 @@ imp JsonReader
 
     // ── Objects and lists ─────────────────────────────────────────────────────
 
-    func open(self: JsonReader, bracket: int, what: string) : bool
+    func open(self: Reader, bracket: int, what: string) : bool
     {
         let c: int = self->peek()
         self.value_at = self.at
@@ -287,9 +292,9 @@ imp JsonReader
             self->expected(what)
             return false
         }
-        if (self.depth >= json_depth_limit())
+        if (self.depth >= depth_limit())
         {
-            self->fail("more than " + string(json_depth_limit()) + " objects and lists stand in each other")
+            self->fail("more than " + string(depth_limit()) + " objects and lists stand in each other")
             return false
         }
         self.at = self.at + 1
@@ -299,7 +304,7 @@ imp JsonReader
     }
 
     // Reads up to the next item or past the closing bracket; true when there is an item.
-    func next(self: JsonReader, bracket: int) : bool
+    func next(self: Reader, bracket: int) : bool
     {
         let c: int = self->peek()
         if (c == ',' && !self.first)
@@ -325,10 +330,10 @@ imp JsonReader
     }
 
     // Goes into an object. False, and an error, when something else comes.
-    func begin_object(self: JsonReader) : bool { return self->open('{', "an object") }
+    func begin_object(self: Reader) : bool { return self->open('{', "an object") }
 
     // Goes on to the next member, whose value then has to be read or skipped. False behind the last.
-    func next_member(self: JsonReader) : bool
+    func next_member(self: Reader) : bool
     {
         if (!self->next('}')) { return false }
         if (self->peek() != '"')
@@ -361,7 +366,7 @@ imp JsonReader
 
     // `next_member` and `name_is` in a single comparison: true when the next member stands here just
     // as `piece` says, which is the name in quotes with a colon behind it. False says nothing.
-    func next_is(self: JsonReader, piece: string) : bool
+    func next_is(self: Reader, piece: string) : bool
     {
         let at: int = self.at
         let size: int = self.data.len
@@ -396,13 +401,13 @@ imp JsonReader
     }
 
     // The name of the member reached last.
-    func name(self: JsonReader) : string
+    func name(self: Reader) : string
     {
         if (self.name_text != "") { return self.name_text }
-        return jsr_text(self.data, self.name_at, self.name_end)
+        return read_text(self.data, self.name_at, self.name_end)
     }
 
-    func name_is(self: JsonReader, name: string) : bool
+    func name_is(self: Reader, name: string) : bool
     {
         if (self.name_text != "") { return self.name_text == name }
         let n: int = self.name_end - self.name_at
@@ -419,16 +424,16 @@ imp JsonReader
     }
 
     // Goes into a list. False, and an error, when something else comes.
-    func begin_list(self: JsonReader) : bool { return self->open('[', "a list") }
+    func begin_list(self: Reader) : bool { return self->open('[', "a list") }
 
     // Goes on to the next item, which then has to be read or skipped. False behind the last.
-    func next_item(self: JsonReader) : bool { return self->next(']') }
+    func next_item(self: Reader) : bool { return self->next(']') }
 
     // ── Text ──────────────────────────────────────────────────────────────────
 
     // The end of the text that begins at `from`, or -1 when it holds anything but plain ASCII. The
-    // marks are those of `jsw_word_special`; the lowest is always right, the others need not be.
-    func plain_end(self: JsonReader, from: int) : int
+    // marks are those of `word_special`; the lowest is always right, the others need not be.
+    func plain_end(self: Reader, from: int) : int
     {
         let i: int = from
         let size: int = self.data.len
@@ -437,10 +442,10 @@ imp JsonReader
         {
             let word: *uint64 = (start + i as uint64) as *uint64
             let w: uint64 = word.*
-            let marks: uint64 = ((w - jsw_spaces) | ((w ^ jsw_quotes) - jsw_ones) | ((w ^ jsw_slashes) - jsw_ones)) & jsw_highs
+            let marks: uint64 = ((w - spaces) | ((w ^ quotes) - ones) | ((w ^ slashes) - ones)) & highs
             if (marks != 0)
             {
-                i = i + jsr_first_mark(marks)
+                i = i + first_mark(marks)
                 if (self.data[i] == '"') { return i }
                 return 0 - 1
             }
@@ -456,7 +461,7 @@ imp JsonReader
         return 0 - 1
     }
 
-    func read_text(self: JsonReader) : string
+    func read_text(self: Reader) : string
     {
         let c: int = self->peek()
         self.value_at = self.at
@@ -469,11 +474,11 @@ imp JsonReader
         let to_end: int = self->plain_end(from)
         if (to_end < 0) { return self->read_long_text(from) }
         self.at = to_end + 1
-        return jsr_text(self.data, from, to_end)
+        return read_text(self.data, from, to_end)
     }
 
     // Text with escapes or letters beyond ASCII, from `from` on.
-    func read_long_text(self: JsonReader, from: int) : string
+    func read_long_text(self: Reader, from: int) : string
     {
         let out: ByteBuffer = ByteBuffer->with_capacity(64)
         let i: int = from
@@ -485,7 +490,7 @@ imp JsonReader
             if (c == '"')
             {
                 self.at = i + 1
-                return jsr_text(out.data, 0, out.size)
+                return read_text(out.data, 0, out.size)
             }
             if (c < 32)
             {
@@ -500,7 +505,7 @@ imp JsonReader
             }
             if (c != '\\')
             {
-                let n: int = json_utf8_size(bytes, i, size)
+                let n: int = utf8_size(bytes, i, size)
                 if (n == 0)
                 {
                     self->fail_at(i, "this is not valid UTF-8")
@@ -534,7 +539,7 @@ imp JsonReader
                     code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
                     i = i + 6
                 }
-                jsr_push_char(out, code)
+                push_char(out, code)
                 continue
             }
             if (e == 'n') { e = 10 }
@@ -556,14 +561,14 @@ imp JsonReader
     }
 
     // The number in the \uXXXX at `at`, or -1 with an error.
-    func read_unit(self: JsonReader, at: int) : int
+    func read_unit(self: Reader, at: int) : int
     {
         let code: int = 0
         let k: int = 2
         while (k < 6)
         {
             let digit: int = 0 - 1
-            if (at + k < self.data.len) { digit = jsr_hex(self.data[at + k] as int) }
+            if (at + k < self.data.len) { digit = hex(self.data[at + k] as int) }
             if (digit < 0)
             {
                 self->fail_at(at, "\\u needs four hexadecimal digits")
@@ -576,7 +581,7 @@ imp JsonReader
     }
 
     // Text of a single ASCII character.
-    func read_char(self: JsonReader) : char
+    func read_char(self: Reader) : char
     {
         let text: string = self->read_text()
         if (self.error != "") { return 0 as char }
@@ -589,7 +594,7 @@ imp JsonReader
     }
 
     // Bytes that were written as base64 text.
-    func read_bytes(self: JsonReader) : mut [uint8]
+    func read_bytes(self: Reader) : mut [uint8]
     {
         let c: int = self->peek()
         self.value_at = self.at
@@ -598,18 +603,18 @@ imp JsonReader
         {
             let from: int = self.at + 1
             let to_end: int = self->plain_end(from)
-            let read: Base64Bytes = Base64Bytes { ok: false }
+            let read: base64::Bytes = base64::Bytes { ok: false }
             if (to_end < 0)
             {
                 // `\/` is allowed for the `/` of the alphabet
                 let text: string = self->read_long_text(from)
                 let bytes: *uint8 = text as uint64 as *uint8
-                if (self.error == "") { read = base64_read(bytes[0..text.length()], 0, text.length()) }
+                if (self.error == "") { read = base64::read(bytes[0..text.length()], 0, text.length()) }
             }
             else
             {
                 self.at = to_end + 1
-                read = base64_read(self.data, from, to_end)
+                read = base64::read(self.data, from, to_end)
             }
             if (read.ok) { return read.bytes }
             self->fail("this is not valid base64")
@@ -620,11 +625,11 @@ imp JsonReader
     // ── Numbers ───────────────────────────────────────────────────────────────
 
     // A number without fraction or exponent.
-    func read_int(self: JsonReader) : int64 { return self->read_signed(64) }
-    func read_uint(self: JsonReader) : uint64 { return self->read_unsigned(64) }
+    func read_int(self: Reader) : int64 { return self->read_signed(64) }
+    func read_uint(self: Reader) : uint64 { return self->read_unsigned(64) }
 
     // A whole number that fits into so many bits, one of which is the sign.
-    func read_signed(self: JsonReader, bits: int) : int64
+    func read_signed(self: Reader, bits: int) : int64
     {
         let c: int = self->peek()
         let at: int = self.at
@@ -643,7 +648,7 @@ imp JsonReader
     }
 
     // A whole number from 0 up that fits into so many bits.
-    func read_unsigned(self: JsonReader, bits: int) : uint64
+    func read_unsigned(self: Reader, bits: int) : uint64
     {
         let c: int = self->peek()
         self.value_at = self.at
@@ -665,7 +670,7 @@ imp JsonReader
     }
 
     // The digits from `from` on, as the whole of a number's text behind its sign.
-    func read_digits(self: JsonReader, from: int) : uint64
+    func read_digits(self: Reader, from: int) : uint64
     {
         let size: int = self.data.len
         let at: int = from
@@ -716,10 +721,10 @@ imp JsonReader
     }
 
     // Any number, as the nearest `f64`.
-    func read_float(self: JsonReader) : f64 { return self->read_real(false) }
-    func read_float32(self: JsonReader) : f32 { return self->read_real(true) as f32 }
+    func read_float(self: Reader) : f64 { return self->read_real(false) }
+    func read_float32(self: Reader) : f32 { return self->read_real(true) as f32 }
 
-    func read_real(self: JsonReader, single: bool) : f64
+    func read_real(self: Reader, single: bool) : f64
     {
         self->peek()
         let from: int = self.at
@@ -800,13 +805,13 @@ imp JsonReader
         if (plain && digits <= 15 && power >= 0 - 22 && !single)
         {
             let value: f64 = (m as int64) as f64
-            if (power < 0) { value = value / jsr_powers[0 - power] }
+            if (power < 0) { value = value / powers[0 - power] }
             if (negative) { return -value }
             return value
         }
         let value: f64 = 0.0
-        if (single) { value = float32_value(self.data, from, at) as f64 }
-        else { value = float_value(self.data, from, at) }
+        if (single) { value = float::float32_value(self.data, from, at) as f64 }
+        else { value = float::value(self.data, from, at) }
         if (value - value != 0.0) { self->fail("the number is too large") }
         return value
     }
@@ -814,7 +819,7 @@ imp JsonReader
     // ── The rest ──────────────────────────────────────────────────────────────
 
     // True when this word stands here.
-    func word_at(self: JsonReader, word: string) : bool
+    func word_at(self: Reader, word: string) : bool
     {
         let n: int = word.length()
         if (self.data.len - self.at < n) { return false }
@@ -827,7 +832,7 @@ imp JsonReader
         return true
     }
 
-    func read_bool(self: JsonReader) : bool
+    func read_bool(self: Reader) : bool
     {
         let c: int = self->peek()
         self.value_at = self.at
@@ -852,7 +857,7 @@ imp JsonReader
     }
 
     // Reads a null if one comes; anything else is left where it is.
-    func read_null(self: JsonReader) : bool
+    func read_null(self: Reader) : bool
     {
         if (self->peek() != 'n') { return false }
         self.value_at = self.at
@@ -862,7 +867,7 @@ imp JsonReader
     }
 
     // Reads the next value, whatever it is, and forgets it.
-    func skip_value(self: JsonReader)
+    func skip_value(self: Reader)
     {
         let c: int = self->peek()
         if (c == '"') { self->read_text() }
@@ -882,7 +887,7 @@ imp JsonReader
     }
 
     // Too large for f64 is no fault in a number that nobody reads.
-    func skip_number(self: JsonReader)
+    func skip_number(self: Reader)
     {
         let to_end: int = self.at
         while (to_end < self.data.len)
@@ -895,25 +900,25 @@ imp JsonReader
         let digits: int = self.at
         if (self.data[digits] == '-') { digits = digits + 1 }
         let zero_first: bool = false
-        if (digits + 1 < to_end) { zero_first = self.data[digits] == '0' && jsr_hex(self.data[digits + 1] as int) < 10 && jsr_hex(self.data[digits + 1] as int) >= 0 }
+        if (digits + 1 < to_end) { zero_first = self.data[digits] == '0' && hex(self.data[digits + 1] as int) < 10 && hex(self.data[digits + 1] as int) >= 0 }
         // `read_real` knows what is wrong. What is no number as a whole can begin with one, as in 1-2
-        if (!zero_first && float_is_number(self.data, self.at, to_end)) { self.at = to_end }
+        if (!zero_first && float::is_number(self.data, self.at, to_end)) { self.at = to_end }
         else { self->read_real(false) }
     }
 
     // The text of the next value as it stands, whatever it is.
-    func read_raw(self: JsonReader) : string
+    func read_raw(self: Reader) : string
     {
         self->peek()
         let from: int = self.at
         self->skip_value()
         self.value_at = from
         if (self.error != "") { return "" }
-        return jsr_text(self.data, from, self.at)
+        return read_text(self.data, from, self.at)
     }
 
     // Behind the outermost value: nothing else may follow.
-    func end(self: JsonReader)
+    func end(self: Reader)
     {
         self->peek()
         if (self.error == "" && self.at < self.data.len) { self->expected("the end") }
@@ -921,7 +926,7 @@ imp JsonReader
 }
 
 // Appends a character as UTF-8.
-func jsr_push_char(out: ByteBuffer, code: int)
+func push_char(out: ByteBuffer, code: int)
 {
     if (code < 0x80)
     {

@@ -40,6 +40,8 @@ import "net/addr"
 import "net/share"
 import "net/tcp"
 
+namespace net
+
 @[extern(lib = "kernel32.dll", symbol = "GetEnvironmentVariableA")]
 extern func workers_os_get_env(name: string, buf: *mut uint8, size: uint32) : uint32
 
@@ -113,17 +115,17 @@ extern func workers_os_set_job(job: uint64, kind: int, information: *uint32, siz
 @[extern(lib = "kernel32.dll", symbol = "AssignProcessToJobObject")]
 extern func workers_os_assign_job(job: uint64, process: uint64) : int
 
-global workers_VARIABLE: string = "PROLANG_WORKER"
+global WORKERS_VARIABLE: string = "PROLANG_WORKER"
 
 // Bytes of a WSAPROTOCOL_INFOW, and what each takes in the shared memory.
-global workers_SOCKET_INFO: int = 628
-global workers_INFO_ROOM: int = 640
+global WORKERS_SOCKET_INFO: int = 628
+global WORKERS_INFO_ROOM: int = 640
 
 // More would not fit into the 64 handles a thread can wait for, among other things.
-global workers_MOST: int = 256
+global WORKERS_MOST: int = 256
 
-global workers_HANDLE_INHERIT: uint32 = 1
-global workers_CREATE_SUSPENDED: uint32 = 4
+global WORKERS_HANDLE_INHERIT: uint32 = 1
+global WORKERS_CREATE_SUSPENDED: uint32 = 4
 
 // ── In a worker ───────────────────────────────────────────────────────────────
 
@@ -140,7 +142,7 @@ func workers_index() : int
     }
     workers_here = 0
     let buf: mut [uint8] = slice_alloc<uint8>(100)
-    let n: int = workers_os_get_env(workers_VARIABLE, &mut buf[0], 100) as int
+    let n: int = workers_os_get_env(WORKERS_VARIABLE, &mut buf[0], 100) as int
     if (n <= 0 || n >= 100)
     {
         return 0
@@ -170,14 +172,14 @@ func workers_index() : int
     workers_here = numbers[0] as int
     workers_pipe = numbers[1]
     // None of it is for the programs this one may start
-    workers_os_set_env(workers_VARIABLE, 0 as string)
-    workers_os_set_handle(workers_pipe, workers_HANDLE_INHERIT, 0)
-    workers_os_set_handle(numbers[2], workers_HANDLE_INHERIT, 0)
+    workers_os_set_env(WORKERS_VARIABLE, 0 as string)
+    workers_os_set_handle(workers_pipe, WORKERS_HANDLE_INHERIT, 0)
+    workers_os_set_handle(numbers[2], WORKERS_HANDLE_INHERIT, 0)
     let count: *uint64 = workers_memory as *uint64
     i = 1
     while (i <= count.* as int)
     {
-        workers_os_set_handle(share_word(workers_memory, i, ShareWord.EVENT).*, workers_HANDLE_INHERIT, 0)
+        workers_os_set_handle(share_word(workers_memory, i, ShareWord.EVENT).*, WORKERS_HANDLE_INHERIT, 0)
         i = i + 1
     }
     return workers_here
@@ -187,30 +189,30 @@ func workers_index() : int
 func workers_info_at(memory: uint64, index: int) : uint64
 {
     let count: *uint64 = memory as *uint64
-    return memory + (count.* + 1) * 64 + ((index - 1) * workers_INFO_ROOM) as uint64
+    return memory + (count.* + 1) * 64 + ((index - 1) * WORKERS_INFO_ROOM) as uint64
 }
 
 // The listener all workers share. To be called once, and in a worker only.
 func workers_listener() : TcpListener
 {
-    let err: int = net_start()
+    let err: int = start()
     if (err != 0)
     {
         return tcp_failed_listener(err)
     }
     let any: int = 0 - 1        // FROM_PROTOCOL_INFO
-    let sock: uint64 = ws2_socket(any, any, any, workers_info_at(workers_memory, workers_here), 0, ws2_SOCKET_FLAGS)
-    if (sock == ws2_INVALID_SOCKET)
+    let sock: uint64 = winsock::socket(any, any, any, workers_info_at(workers_memory, workers_here), 0, winsock::SOCKET_FLAGS)
+    if (sock == winsock::INVALID_SOCKET)
     {
-        return tcp_failed_listener(ws2_last_error())
+        return tcp_failed_listener(winsock::last_error())
     }
     let signal: uint64 = workers_os_create_event(0, 1, 0, 0)
     if (signal == 0)
     {
-        ws2_close_socket(sock)
-        return tcp_failed_listener(aio_os_last_error() as int)
+        winsock::close_socket(sock)
+        return tcp_failed_listener(os::aio_os_last_error() as int)
     }
-    return tcp_shared_listener(sock, NetShare { at: workers_memory, index: workers_here, signal: signal })
+    return tcp_shared_listener(sock, Share { at: workers_memory, index: workers_here, signal: signal })
 }
 
 // Tells the supervisor that this worker is up.
@@ -237,7 +239,7 @@ func workers_read_byte(at: uint64)
 async func workers_stopped()
 {
     let wait: WorkersWait = WorkersWait { pipe: workers_pipe, byte: 0, count: 0 }
-    let op: AioOp = AioOp->new()
+    let op: os::AioOp = os::AioOp->new()
     op->run(wait as uint64, workers_read_byte)
     await op->wait(0)
 }
@@ -301,9 +303,9 @@ imp WorkerGroup
         {
             n = workers_processors()
         }
-        if (n > workers_MOST)
+        if (n > WORKERS_MOST)
         {
-            n = workers_MOST
+            n = WORKERS_MOST
         }
         let live: List<WorkerProcess> = List<WorkerProcess>->new()
         let i: int = 0
@@ -384,8 +386,8 @@ imp WorkerGroup
     func make_memory(self: WorkerGroup) : bool
     {
         let inherited: mut [uint32] = workers_inherited()
-        let size: int = (self.count + 1) * 64 + self.count * workers_INFO_ROOM
-        self.memory = workers_os_create_memory(aio_INVALID_HANDLE, &inherited[0], 4, 0, size as uint32, 0)
+        let size: int = (self.count + 1) * 64 + self.count * WORKERS_INFO_ROOM
+        self.memory = workers_os_create_memory(os::AIO_INVALID_HANDLE, &inherited[0], 4, 0, size as uint32, 0)
         if (self.memory != 0) { self.memory_at = workers_os_map(self.memory, 0xF001F, 0, 0, 0) }
         if (self.memory_at == 0)
         {
@@ -448,7 +450,7 @@ imp WorkerGroup
         {
             return self->cannot_start("CreatePipe")
         }
-        workers_os_set_handle(ours, workers_HANDLE_INHERIT, 0)
+        workers_os_set_handle(ours, WORKERS_HANDLE_INHERIT, 0)
 
         let name: mut [uint16] = slice_alloc<uint16>(32768)
         workers_os_module_name(0, &mut name[0], 32767)
@@ -466,13 +468,13 @@ imp WorkerGroup
         let startup: mut [uint64] = slice_alloc<uint64>(13)     // STARTUPINFOW
         startup[0] = 104
         let made: mut [uint64] = slice_alloc<uint64>(3)         // PROCESS_INFORMATION
-        workers_os_set_env(workers_VARIABLE, string(index) + " " + string(theirs as int64) + " " + string(self.memory as int64))
-        let ok: bool = workers_os_create_process(&name[0], &mut line[0], 0, 0, 1, workers_CREATE_SUSPENDED, 0, 0, &startup[0], &mut made[0]) != 0
+        workers_os_set_env(WORKERS_VARIABLE, string(index) + " " + string(theirs as int64) + " " + string(self.memory as int64))
+        let ok: bool = workers_os_create_process(&name[0], &mut line[0], 0, 0, 1, WORKERS_CREATE_SUSPENDED, 0, 0, &startup[0], &mut made[0]) != 0
         if (!ok)
         {
             self->cannot_start("CreateProcess")
         }
-        workers_os_set_env(workers_VARIABLE, 0 as string)
+        workers_os_set_env(WORKERS_VARIABLE, 0 as string)
         workers_os_close(theirs)
         if (!ok)
         {
@@ -485,11 +487,11 @@ imp WorkerGroup
         {
             workers_os_assign_job(self.job, made[0])
         }
-        ok = ws2_duplicate_socket(self.listener.sock, id, workers_info_at(self.memory_at, index) as *mut uint8) == 0
+        ok = winsock::duplicate_socket(self.listener.sock, id, workers_info_at(self.memory_at, index) as *mut uint8) == 0
         if (ok) { workers_os_resume(made[1]) }
         else
         {
-            self.error = "worker " + string(index) + " cannot be given the socket: " + net_error_text(ws2_last_error())
+            self.error = "worker " + string(index) + " cannot be given the socket: " + error_text(winsock::last_error())
             workers_os_terminate(made[0], 1)
         }
         workers_os_close(made[1])
@@ -504,7 +506,7 @@ imp WorkerGroup
 
     func cannot_start(self: WorkerGroup, what: string) : WorkerProcess
     {
-        self.error = "a worker cannot be started: " + what + " failed (" + string(aio_os_last_error() as int) + ")"
+        self.error = "a worker cannot be started: " + what + " failed (" + string(os::aio_os_last_error() as int) + ")"
         return null
     }
 }
@@ -515,7 +517,7 @@ async func workers_look_after(group: WorkerGroup, index: int)
     let pause_ms: int = 0
     while (!group.stopping)
     {
-        let began: uint64 = aio_now_us()
+        let began: uint64 = os::aio_now_us()
         let worker: WorkerProcess = group->start(index)
         if (worker == null)
         {
@@ -529,8 +531,8 @@ async func workers_look_after(group: WorkerGroup, index: int)
         else
         {
             group.live->set(index - 1, worker)
-            let ended: AioOp = AioOp->new()
-            while (!ended->watch(worker.process, aio_watched)) { await sleep_async(100) }
+            let ended: os::AioOp = os::AioOp->new()
+            while (!ended->watch(worker.process, os::aio_watched)) { await sleep_async(100) }
             await ended->wait(0)
             group.live->set(index - 1, null)
 
@@ -575,7 +577,7 @@ async func workers_look_after(group: WorkerGroup, index: int)
             }
         }
         // One that crashes again and again is given more and more time
-        if (aio_now_us() - began > 10000000) { pause_ms = 0 }
+        if (os::aio_now_us() - began > 10000000) { pause_ms = 0 }
         else if (pause_ms == 0) { pause_ms = 100 }
         else if (pause_ms < 5000) { pause_ms = pause_ms * 2 }
         let waited: int = 0

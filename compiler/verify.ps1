@@ -144,7 +144,10 @@ try {
             "tests\json",
             "tests\runtime",
             "tests\web",
-            "tests\compress"
+            "tests\compress",
+            "tests\switch",
+            "tests\names",
+            "tests\std"
         )
         foreach ($pkg in $testPkgs) {
             $pkgPath = Join-Path $repoRoot $pkg
@@ -159,7 +162,7 @@ try {
             if ($pkg -eq "tests\debug") {
                 $dbgTargetsDir = Join-Path $workDir "debug_targets"
                 New-Item -ItemType Directory -Path $dbgTargetsDir -Force | Out-Null
-                $dbgTargetNames = @("flow", "values", "split", "crash", "exit_code", "spin", "failures")
+                $dbgTargetNames = @("flow", "values", "split", "crash", "exit_code", "spin", "failures", "arms")
                 $targetFail = $false
                 foreach ($tn in $dbgTargetNames) {
                     $tsrc = Join-Path $repoRoot "tests\debug\targets\$tn.prl"
@@ -234,7 +237,8 @@ try {
             @{ Path = "examples\40-http-files\http_files.prl"; Args = @("--self-test"); Interactive = $false },
             @{ Path = "examples\41-json\json.prl"; Args = @(); Interactive = $false },
             @{ Path = "examples\42-web-api\web_api.prl"; Args = @("--self-test"); Interactive = $false },
-            @{ Path = "examples\43-web-workers\web_workers.prl"; Args = @("--self-test"); Interactive = $false }
+            @{ Path = "examples\43-web-workers\web_workers.prl"; Args = @("--self-test"); Interactive = $false },
+            @{ Path = "examples\44-switch-and-namespaces\main.prl"; Args = @(); Interactive = $false }
         )
 
         $idx = 0

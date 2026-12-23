@@ -13,53 +13,55 @@ import "http/message"
 import "http/parse"
 import "http/server"
 
-global ths_active: int = 0
-global ths_most_active: int = 0
+namespace server_tests
 
-async func ths_hello(req: HttpRequest, res: HttpResponse)
+global active: int = 0
+global most_active: int = 0
+
+async func hello(req: http::Request, res: http::Response)
 {
     res->text("hello")
 }
 
-async func ths_echo(req: HttpRequest, res: HttpResponse)
+async func echo(req: http::Request, res: http::Response)
 {
     res.content_type = req->header("Content-Type")
     res->header("X-Method", req.method)
     res->write_bytes(req.body)
 }
 
-async func ths_slow(req: HttpRequest, res: HttpResponse)
+async func slow(req: http::Request, res: http::Response)
 {
-    ths_active = ths_active + 1
-    if (ths_active > ths_most_active) { ths_most_active = ths_active }
+    active = active + 1
+    if (active > most_active) { most_active = active }
     await sleep_async(60)
-    ths_active = ths_active - 1
+    active = active - 1
     res->text("slow " + req->query_value("n"))
 }
 
-async func ths_file(req: HttpRequest, res: HttpResponse)
+async func file(req: http::Request, res: http::Response)
 {
     res->text("file " + req.path)
 }
 
-async func ths_exact(req: HttpRequest, res: HttpResponse)
+async func exact(req: http::Request, res: http::Response)
 {
     res->text("exact")
 }
 
-async func ths_empty(req: HttpRequest, res: HttpResponse)
+async func empty(req: http::Request, res: http::Response)
 {
     res.status = 204
     res->write("dropped")
 }
 
-async func ths_closing(req: HttpRequest, res: HttpResponse)
+async func closing(req: http::Request, res: http::Response)
 {
     res.close = true
     res->text("bye")
 }
 
-async func ths_big(req: HttpRequest, res: HttpResponse)
+async func big(req: http::Request, res: http::Response)
 {
     let i: int = 0
     while (i < 200000)
@@ -69,18 +71,18 @@ async func ths_big(req: HttpRequest, res: HttpResponse)
     }
 }
 
-func ths_server() : HttpServer
+func server() : http::Server
 {
-    let s: HttpServer = HttpServer->new()
-    s->route("GET", "/hello", ths_hello)
-    s->route("POST", "/echo", ths_echo)
-    s->route("PUT", "/echo", ths_echo)
-    s->route("GET", "/slow", ths_slow)
-    s->route("GET", "/files/*", ths_file)
-    s->route("GET", "/files/exact", ths_exact)
-    s->route("", "/empty", ths_empty)
-    s->route("GET", "/closing", ths_closing)
-    s->route("GET", "/big", ths_big)
+    let s: http::Server = http::Server->new()
+    s->route("GET", "/hello", hello)
+    s->route("POST", "/echo", echo)
+    s->route("PUT", "/echo", echo)
+    s->route("GET", "/slow", slow)
+    s->route("GET", "/files/*", file)
+    s->route("GET", "/files/exact", exact)
+    s->route("", "/empty", empty)
+    s->route("GET", "/closing", closing)
+    s->route("GET", "/big", big)
     s.max_head_bytes = 1000
     s.max_body_bytes = 3000000
     if (!s->listen("127.0.0.1", 0))
@@ -92,7 +94,7 @@ func ths_server() : HttpServer
 
 // ── Client ────────────────────────────────────────────────────────────────────
 
-async func ths_read_all(conn: TcpStream) : Task<string>
+async func read_all(conn: net::TcpStream) : Task<string>
 {
     let all: ByteBuffer = ByteBuffer->new()
     let buf: mut [uint8] = slice_alloc<uint8>(16384)
@@ -102,26 +104,26 @@ async func ths_read_all(conn: TcpStream) : Task<string>
         let n: int = await conn->read(buf)
         if (n < 0)
         {
-            http_append(all, "<" + net_error_text(conn.code) + ">")
+            http::append(all, "<" + net::error_text(conn.code) + ">")
         }
         if (n <= 0)
         {
             break
         }
-        http_append_bytes(all, buf[0..n])
+        http::append_bytes(all, buf[0..n])
     }
-    return http_text(all->as_slice(), 0, all->len())
+    return http::text(all->as_slice(), 0, all->len())
 }
 
-func ths_bytes(text: string) : [uint8]
+func bytes(text: string) : [uint8]
 {
     let out: ByteBuffer = ByteBuffer->new()
-    http_append(out, text)
+    http::append(out, text)
     return out->as_slice()
 }
 
 // `text` without its Date lines, each of which must look like one.
-func ths_undated(text: string) : string
+func undated(text: string) : string
 {
     let out: string = ""
     let rest: string = text
@@ -145,14 +147,14 @@ func ths_undated(text: string) : string
 }
 
 // Sends `text` in pieces of `step` bytes and returns everything received until the server closes.
-async func ths_send(s: HttpServer, text: string, step: int) : Task<string>
+async func send(s: http::Server, text: string, step: int) : Task<string>
 {
-    let conn: TcpStream = await tcp_connect("127.0.0.1", s->port(), 5000)
+    let conn: net::TcpStream = await net::tcp_connect("127.0.0.1", s->port(), 5000)
     if (!conn.ok)
     {
-        return "<" + net_error_text(conn.code) + ">"
+        return "<" + net::error_text(conn.code) + ">"
     }
-    let data: [uint8] = ths_bytes(text)
+    let data: [uint8] = bytes(text)
     let at: int = 0
     while (at < data.len)
     {
@@ -162,22 +164,22 @@ async func ths_send(s: HttpServer, text: string, step: int) : Task<string>
         at = stop
         if (at < data.len) { await yield_now() }
     }
-    let got: string = await ths_read_all(conn)
+    let got: string = await read_all(conn)
     conn->close()
-    return ths_undated(got)
+    return undated(got)
 }
 
-func ths_reply(status: string, type_line: string, body: string, connection: string) : string
+func reply(status: string, type_line: string, body: string, connection: string) : string
 {
     return "HTTP/1.1 " + status + "\r\nContent-Length: " + string(body.length()) + "\r\n" + type_line + "Connection: " + connection + "\r\n\r\n" + body
 }
 
-func ths_plain(status: string, body: string, connection: string) : string
+func plain(status: string, body: string, connection: string) : string
 {
-    return ths_reply(status, "Content-Type: text/plain; charset=utf-8\r\n", body, connection)
+    return reply(status, "Content-Type: text/plain; charset=utf-8\r\n", body, connection)
 }
 
-func ths_starts(name: string, text: string, start: string)
+func starts(name: string, text: string, start: string)
 {
     let n: int = start.length()
     if (text.length() < n)
@@ -189,37 +191,37 @@ func ths_starts(name: string, text: string, start: string)
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-async func ths_requests(s: HttpServer)
+async func requests(s: http::Server)
 {
     let close: string = "Host: x\r\nConnection: close\r\n\r\n"
-    t_eq_str("GET", await ths_send(s, "GET /hello HTTP/1.1\r\n" + close, 10000), ths_plain("200 OK", "hello", "close"))
-    t_eq_str("a byte at a time", await ths_send(s, "GET /hello HTTP/1.1\r\n" + close, 1), ths_plain("200 OK", "hello", "close"))
-    t_eq_str("HTTP/1.0", await ths_send(s, "GET /hello HTTP/1.0\r\n\r\n", 10000), ths_plain("200 OK", "hello", "close"))
-    t_eq_str("not found", await ths_send(s, "GET /x HTTP/1.1\r\n" + close, 10000), ths_plain("404 Not Found", "404 Not Found\n", "close"))
-    t_eq_str("wrong method", await ths_send(s, "GET /echo HTTP/1.1\r\n" + close, 10000),
-        ths_reply("405 Method Not Allowed", "Content-Type: text/plain; charset=utf-8\r\nAllow: POST, PUT\r\n", "405 Method Not Allowed\n", "close"))
-    t_eq_str("path below a prefix", await ths_send(s, "GET /files/a/b?c HTTP/1.1\r\n" + close, 10000), ths_plain("200 OK", "file /files/a/b", "close"))
-    t_eq_str("exact path wins", await ths_send(s, "GET /files/exact HTTP/1.1\r\n" + close, 10000), ths_plain("200 OK", "exact", "close"))
-    t_eq_str("HEAD", await ths_send(s, "HEAD /hello HTTP/1.1\r\n" + close, 10000),
+    t_eq_str("GET", await send(s, "GET /hello HTTP/1.1\r\n" + close, 10000), plain("200 OK", "hello", "close"))
+    t_eq_str("a byte at a time", await send(s, "GET /hello HTTP/1.1\r\n" + close, 1), plain("200 OK", "hello", "close"))
+    t_eq_str("HTTP/1.0", await send(s, "GET /hello HTTP/1.0\r\n\r\n", 10000), plain("200 OK", "hello", "close"))
+    t_eq_str("not found", await send(s, "GET /x HTTP/1.1\r\n" + close, 10000), plain("404 Not Found", "404 Not Found\n", "close"))
+    t_eq_str("wrong method", await send(s, "GET /echo HTTP/1.1\r\n" + close, 10000),
+        reply("405 Method Not Allowed", "Content-Type: text/plain; charset=utf-8\r\nAllow: POST, PUT\r\n", "405 Method Not Allowed\n", "close"))
+    t_eq_str("path below a prefix", await send(s, "GET /files/a/b?c HTTP/1.1\r\n" + close, 10000), plain("200 OK", "file /files/a/b", "close"))
+    t_eq_str("exact path wins", await send(s, "GET /files/exact HTTP/1.1\r\n" + close, 10000), plain("200 OK", "exact", "close"))
+    t_eq_str("HEAD", await send(s, "HEAD /hello HTTP/1.1\r\n" + close, 10000),
         "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n")
-    t_eq_str("204 has no body", await ths_send(s, "PATCH /empty HTTP/1.1\r\n" + close, 10000), "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-    t_eq_str("the handler closes", await ths_send(s, "GET /closing HTTP/1.1\r\nHost: x\r\n\r\n", 10000), ths_plain("200 OK", "bye", "close"))
-    let big: string = await ths_send(s, "GET /big HTTP/1.1\r\n" + close, 10000)
+    t_eq_str("204 has no body", await send(s, "PATCH /empty HTTP/1.1\r\n" + close, 10000), "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+    t_eq_str("the handler closes", await send(s, "GET /closing HTTP/1.1\r\nHost: x\r\n\r\n", 10000), plain("200 OK", "bye", "close"))
+    let big: string = await send(s, "GET /big HTTP/1.1\r\n" + close, 10000)
     t_eq_int("a large reply", big.length(), 2000000 + "HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n".length())
 }
 
-async func ths_bodies(s: HttpServer)
+async func bodies(s: http::Server)
 {
     // Several on one connection, sent without waiting, whole and in small pieces
     let three: string = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Type: text/x\r\nContent-Length: 5\r\n\r\nfirst"
         + "\r\nPUT /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nsec\r\n3\r\nond\r\n0\r\nT: x\r\n\r\n"
         + "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
-    let want: string = ths_reply("200 OK", "Content-Type: text/x\r\nX-Method: POST\r\n", "first", "keep-alive")
-        + ths_reply("200 OK", "X-Method: PUT\r\n", "second", "keep-alive")
-        + ths_plain("200 OK", "hello", "close")
-    t_eq_str("pipelined", await ths_send(s, three, 10000), want)
-    t_eq_str("pipelined in pieces of 1", await ths_send(s, three, 1), want)
-    t_eq_str("pipelined in pieces of 7", await ths_send(s, three, 7), want)
+    let want: string = reply("200 OK", "Content-Type: text/x\r\nX-Method: POST\r\n", "first", "keep-alive")
+        + reply("200 OK", "X-Method: PUT\r\n", "second", "keep-alive")
+        + plain("200 OK", "hello", "close")
+    t_eq_str("pipelined", await send(s, three, 10000), want)
+    t_eq_str("pipelined in pieces of 1", await send(s, three, 1), want)
+    t_eq_str("pipelined in pieces of 7", await send(s, three, 7), want)
 
     // A large body with another request right behind it
     let chunk: string = "0123456789abcdef"
@@ -229,47 +231,47 @@ async func ths_bodies(s: HttpServer)
         chunk = chunk + chunk
         i = i + 1
     }
-    let large: string = await ths_send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: " + string(chunk.length()) + "\r\n\r\n" + chunk
+    let large: string = await send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: " + string(chunk.length()) + "\r\n\r\n" + chunk
         + "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 100000)
-    t_true("a large body comes back whole", large == ths_reply("200 OK", "X-Method: POST\r\n", chunk, "keep-alive") + ths_plain("200 OK", "hello", "close"))
+    t_true("a large body comes back whole", large == reply("200 OK", "X-Method: POST\r\n", chunk, "keep-alive") + plain("200 OK", "hello", "close"))
 }
 
-async func ths_continue(s: HttpServer)
+async func continues(s: http::Server)
 {
-    let conn: TcpStream = await tcp_connect("127.0.0.1", s->port(), 5000)
+    let conn: net::TcpStream = await net::tcp_connect("127.0.0.1", s->port(), 5000)
     conn.read_timeout_ms = 2000
     let buf: mut [uint8] = slice_alloc<uint8>(1000)
-    await conn->write(ths_bytes("POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n"))
+    await conn->write(bytes("POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n"))
     let n: int = await conn->read(buf)
-    t_eq_str("100 Continue", http_text(buf, 0, n), "HTTP/1.1 100 Continue\r\n\r\n")
-    await conn->write(ths_bytes("ok"))
-    t_eq_str("then the reply", ths_undated(await ths_read_all(conn)), ths_reply("200 OK", "X-Method: POST\r\n", "ok", "close"))
+    t_eq_str("100 Continue", http::text(buf, 0, n), "HTTP/1.1 100 Continue\r\n\r\n")
+    await conn->write(bytes("ok"))
+    t_eq_str("then the reply", undated(await read_all(conn)), reply("200 OK", "X-Method: POST\r\n", "ok", "close"))
     conn->close()
 
     // A body that will be refused is not asked for
-    ths_starts("no 100 for a body too large", await ths_send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 3000001\r\n\r\n", 1000), "HTTP/1.1 413 ")
+    starts("no 100 for a body too large", await send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 3000001\r\n\r\n", 1000), "HTTP/1.1 413 ")
 }
 
-async func ths_refusals(s: HttpServer)
+async func refusals(s: http::Server)
 {
-    t_eq_str("bad request", await ths_send(s, "nonsense\r\n\r\n", 1000), ths_plain("400 Bad Request", "400 Bad Request\n", "close"))
-    ths_starts("bare LF is refused at once", await ths_send(s, "GET /hello HTTP/1.1\n", 1000), "HTTP/1.1 400 ")
+    t_eq_str("bad request", await send(s, "nonsense\r\n\r\n", 1000), plain("400 Bad Request", "400 Bad Request\n", "close"))
+    starts("bare LF is refused at once", await send(s, "GET /hello HTTP/1.1\n", 1000), "HTTP/1.1 400 ")
 
     // What follows a refused request is not looked at
-    let smuggle: string = await ths_send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\n", 1000)
-    t_eq_str("one answer to an ambiguous request", smuggle, ths_plain("400 Bad Request", "400 Bad Request\n", "close"))
-    ths_starts("bad chunk", await ths_send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 1000), "HTTP/1.1 400 ")
+    let smuggle: string = await send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\n", 1000)
+    t_eq_str("one answer to an ambiguous request", smuggle, plain("400 Bad Request", "400 Bad Request\n", "close"))
+    starts("bad chunk", await send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 1000), "HTTP/1.1 400 ")
 
     let long: string = "aaaaaaaaaa"
     while (long.length() < 5000)
     {
         long = long + long
     }
-    ths_starts("target too long", await ths_send(s, "GET /" + long, 10000), "HTTP/1.1 414 ")
-    ths_starts("header too long", await ths_send(s, "GET / HTTP/1.1\r\nX: " + long + "\r\n\r\n", 10000), "HTTP/1.1 431 ")
+    starts("target too long", await send(s, "GET /" + long, 10000), "HTTP/1.1 414 ")
+    starts("header too long", await send(s, "GET / HTTP/1.1\r\nX: " + long + "\r\n\r\n", 10000), "HTTP/1.1 431 ")
     // A header that stays unfinished has an extension method here: the web filter of security
     // software on the computer may hold one with a usual method back until it is complete
-    ths_starts("header too long, slowly", await ths_send(s, "PROBE / HTTP/1.1\r\nX: " + long.substring(0, 1100), 50), "HTTP/1.1 431 ")
+    starts("header too long, slowly", await send(s, "PROBE / HTTP/1.1\r\nX: " + long.substring(0, 1100), 50), "HTTP/1.1 431 ")
 
     // The reply must get through although the client is still sending
     let body: string = long
@@ -277,31 +279,31 @@ async func ths_refusals(s: HttpServer)
     {
         body = body + body
     }
-    ths_starts("413 while the body is on its way", await ths_send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n7000000\r\n" + body, 100000), "HTTP/1.1 413 ")
+    starts("413 while the body is on its way", await send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n7000000\r\n" + body, 100000), "HTTP/1.1 413 ")
 }
 
-async func ths_timeouts(s: HttpServer)
+async func timeouts(s: http::Server)
 {
     s.head_timeout_ms = 60
     s.body_timeout_ms = 60
     s.idle_timeout_ms = 60
-    ths_starts("header never finished", await ths_send(s, "PROBE /hello HTTP/1.1\r\nHos", 1000), "HTTP/1.1 408 ")
-    ths_starts("body never finished", await ths_send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nabc", 1000), "HTTP/1.1 408 ")
-    t_eq_str("idle connection is closed without a word", await ths_send(s, "", 1000), "")
-    t_eq_str("idle after a request", await ths_send(s, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n", 1000), ths_plain("200 OK", "hello", "keep-alive"))
+    starts("header never finished", await send(s, "PROBE /hello HTTP/1.1\r\nHos", 1000), "HTTP/1.1 408 ")
+    starts("body never finished", await send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nabc", 1000), "HTTP/1.1 408 ")
+    t_eq_str("idle connection is closed without a word", await send(s, "", 1000), "")
+    t_eq_str("idle after a request", await send(s, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n", 1000), plain("200 OK", "hello", "keep-alive"))
     s.head_timeout_ms = 10000
     s.body_timeout_ms = 30000
     s.idle_timeout_ms = 60000
 }
 
-async func ths_concurrency(s: HttpServer)
+async func concurrency(s: http::Server)
 {
-    let t0: uint64 = aio_now_us()
+    let t0: uint64 = os::aio_now_us()
     let list: List<Task<string>> = List<Task<string>>->new()
     let i: int = 0
     while (i < 100)
     {
-        list->push(spawn(ths_send(s, "GET /slow?n=" + string(i) + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1000)))
+        list->push(spawn(send(s, "GET /slow?n=" + string(i) + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1000)))
         i = i + 1
     }
     let right: int = 0
@@ -309,53 +311,53 @@ async func ths_concurrency(s: HttpServer)
     while (i < 100)
     {
         if (i % 25 == 0) { gc_collect() }
-        if ((await list->get(i)) == ths_plain("200 OK", "slow " + string(i), "close")) { right = right + 1 }
+        if ((await list->get(i)) == plain("200 OK", "slow " + string(i), "close")) { right = right + 1 }
         i = i + 1
     }
-    let ms: int = ((aio_now_us() - t0) / 1000) as int
+    let ms: int = ((os::aio_now_us() - t0) / 1000) as int
     t_eq_int("100 slow requests at once", right, 100)
     t_true("they overlap (" + string(ms) + " ms)", ms < 3000)
 }
 
-async func ths_connection_limit(s: HttpServer)
+async func connection_limit(s: http::Server)
 {
     s.max_connections = 5
-    ths_most_active = 0
+    most_active = 0
     let list: List<Task<string>> = List<Task<string>>->new()
     let i: int = 0
     while (i < 20)
     {
-        list->push(spawn(ths_send(s, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1000)))
+        list->push(spawn(send(s, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1000)))
         i = i + 1
     }
     i = 0
     let right: int = 0
     while (i < 20)
     {
-        if ((await list->get(i)) == ths_plain("200 OK", "slow ", "close")) { right = right + 1 }
+        if ((await list->get(i)) == plain("200 OK", "slow ", "close")) { right = right + 1 }
         i = i + 1
     }
     t_eq_int("connections over the limit wait their turn", right, 20)
-    t_true("the limit holds (" + string(ths_most_active) + ")", ths_most_active <= 5 && ths_most_active > 0)
+    t_true("the limit holds (" + string(most_active) + ")", most_active <= 5 && most_active > 0)
     s.max_connections = 10000
 }
 
-async func ths_all()
+async func all()
 {
-    let s: HttpServer = ths_server()
+    let s: http::Server = server()
     let running: Task<void> = spawn(s->run())
-    await ths_requests(s)
-    await ths_bodies(s)
-    await ths_continue(s)
-    await ths_refusals(s)
-    await ths_timeouts(s)
-    await ths_concurrency(s)
-    await ths_connection_limit(s)
+    await requests(s)
+    await bodies(s)
+    await continues(s)
+    await refusals(s)
+    await timeouts(s)
+    await concurrency(s)
+    await connection_limit(s)
 
     // Stopping: a request in progress is answered, an idle connection ends, a new one is refused
-    let idle: Task<string> = spawn(ths_send(s, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n", 1000))
-    let busy: Task<string> = spawn(ths_send(s, "GET /slow?n=last HTTP/1.1\r\nHost: x\r\n\r\n", 1000))
-    while (ths_active == 0)
+    let idle: Task<string> = spawn(send(s, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\n", 1000))
+    let busy: Task<string> = spawn(send(s, "GET /slow?n=last HTTP/1.1\r\nHost: x\r\n\r\n", 1000))
+    while (active == 0)
     {
         await sleep_async(1)
     }
@@ -364,20 +366,20 @@ async func ths_all()
     s->stop()
     await running
     t_eq_int("run ends with the last connection", s.connections->len(), 0)
-    t_eq_str("a request in progress is answered", await busy, ths_plain("200 OK", "slow last", "close"))
-    ths_starts("an idle connection had its reply", await idle, "HTTP/1.1 200 OK\r\n")
-    t_eq_int("no operation is left behind", aio_pending_count, 0)
-    t_eq_int("no timer is left behind", aio_timer_count, 0)
+    t_eq_str("a request in progress is answered", await busy, plain("200 OK", "slow last", "close"))
+    starts("an idle connection had its reply", await idle, "HTTP/1.1 200 OK\r\n")
+    t_eq_int("no operation is left behind", os::aio_pending_count, 0)
+    t_eq_int("no timer is left behind", os::aio_timer_count, 0)
 
-    let again: HttpServer = HttpServer->new()
+    let again: http::Server = http::Server->new()
     t_true("the port is free again", again->listen("127.0.0.1", port))
-    let second: HttpServer = HttpServer->new()
+    let second: http::Server = http::Server->new()
     t_false("and taken", second->listen("127.0.0.1", port))
     t_true("which it says", second.error.length() > 0)
     again->stop()
 }
 
-func test_http_server()
+func run()
 {
-    block_on(ths_all())
+    block_on(all())
 }

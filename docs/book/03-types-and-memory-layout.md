@@ -4,11 +4,11 @@
 
 ---
 
-## 3.1 Complete Type System (`ScTypeKind`)
+## 3.1 Complete Type System (`TypeKind`)
 
-`compiler/ast.prl` defines 19 type kinds. Memory sizes come from `ScIrLower.type_byte_size` (`compiler/ir_lower.prl`), where `ptr_size` is **8 bytes on x86-64** and **4 bytes on MIPS32**.
+`compiler/ast.prl` defines 19 type kinds. Memory sizes come from `IrLower.type_byte_size` (`compiler/ir_lower.prl`), where `ptr_size` is **8 bytes on x86-64** and **4 bytes on MIPS32**.
 
-| `ScTypeKind` | Source Syntax | Size (x86-64) | Size (MIPS32) | IR Value Representation |
+| `TypeKind` | Source Syntax | Size (x86-64) | Size (MIPS32) | IR Value Representation |
 | --- | --- | --- | --- | --- |
 | `TY_VOID` (0) | `void` | — | — | No value |
 | `TY_INT8` (15) | `int8` | 1 | 1 | Signed integer in 1 vreg (`sx8`) |
@@ -36,7 +36,7 @@
 
 ## 3.2 Numeric Promotion Ranks & Conversions
 
-When a binary arithmetic or comparison operator mixes two numeric types, `ScIrLower.wider_numeric_type` promotes both operands using `numeric_rank`:
+When a binary arithmetic or comparison operator mixes two numeric types, `IrLower.wider_numeric_type` promotes both operands using `numeric_rank`:
 
 | Rank | Type(s) |
 | --- | --- |
@@ -137,7 +137,7 @@ Key observations from the real dump:
 - Because `--format obj` sets `is_exe = false`, `demo_arith` normalizes incoming 32-bit signed `a` (`ext v0 = v0 sx32`) in case an external C caller left junk in the upper 32 bits of `RCX`. In `MODE_PE_EXE`, callers are guaranteed to pass normalized values, so entry normalization is elided.
 - Signed 32-bit division `sum_i / a` guards against both `a == 0` (`L0: trap div_zero`) and `INT32_MIN / -1` (`L2: trap div_overflow`), then emits `divs v10 = v8, v0 (4)` (width 4 bytes).
 - Float instructions print `[aux, aux2]`: `fadd ... [2, 0]` means `aux = 2` (`f64`); `fcmp ... [4, 2]` means `aux = 4` (`CC_GT`) and `aux2 = 2` (`f64`).
-- `const64 v3 = #0 [1, 0]` loads `mod.const64s[1]` (`1.5f` = `0x3FC00000`) and `const64 v4 = #0 [2, 0]` loads `mod.const64s[2]` (`2.25` = `0x4002000000000000`), while `const64 v16 = #0` loads `mod.const64s[0]` (`10.0` = `0x4024000000000000`, where `[0, 0]` is omitted by `sc_ir_format_inst`).
+- `const64 v3 = #0 [1, 0]` loads `mod.const64s[1]` (`1.5f` = `0x3FC00000`) and `const64 v4 = #0 [2, 0]` loads `mod.const64s[2]` (`2.25` = `0x4002000000000000`), while `const64 v16 = #0` loads `mod.const64s[0]` (`10.0` = `0x4024000000000000`, where `[0, 0]` is omitted by `ir_format_inst`).
 
 ---
 
@@ -276,7 +276,7 @@ Trace every layout detail in that dump:
 
 ## 3.6 Managed Strings (`std/runtime/string.prl` & `x64_runtime.prl`)
 
-On x86-64 executables (`MODE_PE_EXE`), every `string` value (both literals in `.rdata` and heap-allocated strings from `__prl_rt_str_new`) shares one uniform memory layout (`ScX64StrLayout`):
+On x86-64 executables (`MODE_PE_EXE`), every `string` value (both literals in `.rdata` and heap-allocated strings from `__prl_rt_str_new`) shares one uniform memory layout (`X64StrLayout`):
 
 ```text
   [ptr - 8 .. ptr - 1]   : uint64 / int64 byte length L (excluding NUL)

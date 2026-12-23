@@ -19,7 +19,9 @@ import "debug/win32"
 import "debug/info"
 import "debug/target"
 
-class DbgFrame
+namespace debug
+
+class Frame
 {
     name: string;       // function name, or "[external code]"
     file: string;       // "" when the function has no source position
@@ -32,29 +34,29 @@ class DbgFrame
 }
 
 // The most frames one walk returns.
-func dbg_max_frames() : int
+func max_frames() : int
 {
     return 1000
 }
 
-func dbg_external_name() : string
+func external_name() : string
 {
     return "[external code]"
 }
 
 // ── Unwinding system libraries ───────────────────────────────────────────────
 
-class DbgUnwinder
+class Unwinder
 {
-    target: DbgTarget;
-    regs: mut [uint64];     // general registers, numbered as in `X64Reg`
+    target: Target;
+    regs: mut [uint64];     // general registers, numbered as in `x64::Reg`
     rip: uint64;
     codes: mut [uint8];
     entry_begin: int;       // the RUNTIME_FUNCTION last found
     entry_unwind: int;
 }
 
-func dbg_unwinder_new(target: DbgTarget, ctx: DbgContext) : DbgUnwinder
+func unwinder_new(target: Target, ctx: Context) : Unwinder
 {
     let regs: mut [uint64] = slice_alloc<uint64>(16)
     let i: int = 0
@@ -63,13 +65,13 @@ func dbg_unwinder_new(target: DbgTarget, ctx: DbgContext) : DbgUnwinder
         regs[i] = ctx->reg(i)
         i = i + 1
     }
-    return DbgUnwinder { target: target, regs: regs, rip: ctx->rip(), codes: slice_alloc<uint8>(528), entry_begin: 0, entry_unwind: 0 }
+    return Unwinder { target: target, regs: regs, rip: ctx->rip(), codes: slice_alloc<uint8>(528), entry_begin: 0, entry_unwind: 0 }
 }
 
-imp DbgUnwinder
+imp Unwinder
 {
     // Finds the RUNTIME_FUNCTION covering `rva` by binary search over the module's table.
-    func find_entry(self: DbgUnwinder, m: DbgModule, rva: int) : bool
+    func find_entry(self: Unwinder, m: Module, rva: int) : bool
     {
         let lo: int = 0
         let hi: int = m.unwind_count - 1
@@ -77,12 +79,12 @@ imp DbgUnwinder
         {
             let mid: int = (lo + hi) / 2
             if (!self.target->read(m.base + ((m.unwind_rva + mid * 12) as uint64), self.codes, 12)) { return false }
-            if (rva < win32_read_i32(self.codes, 0)) { hi = mid - 1 }
-            else if (rva >= win32_read_i32(self.codes, 4)) { lo = mid + 1 }
+            if (rva < win32::read_i32(self.codes, 0)) { hi = mid - 1 }
+            else if (rva >= win32::read_i32(self.codes, 4)) { lo = mid + 1 }
             else
             {
-                self.entry_begin = win32_read_i32(self.codes, 0)
-                self.entry_unwind = win32_read_i32(self.codes, 8)
+                self.entry_begin = win32::read_i32(self.codes, 0)
+                self.entry_unwind = win32::read_i32(self.codes, 8)
                 return true
             }
         }
@@ -90,14 +92,14 @@ imp DbgUnwinder
     }
 
     // Pops one word off the thread's stack; `target->word()` returns it.
-    func pop(self: DbgUnwinder) : bool
+    func pop(self: Unwinder) : bool
     {
-        if (!self.target->read_word(self.regs[X64Reg.RSP])) { return false }
-        self.regs[X64Reg.RSP] = self.regs[X64Reg.RSP] + 8
+        if (!self.target->read_word(self.regs[x64::Reg.RSP])) { return false }
+        self.regs[x64::Reg.RSP] = self.regs[x64::Reg.RSP] + 8
         return true
     }
 
-    func return_to_caller(self: DbgUnwinder) : bool
+    func return_to_caller(self: Unwinder) : bool
     {
         if (!self->pop()) { return false }
         self.rip = self.target->word()
@@ -106,7 +108,7 @@ imp DbgUnwinder
 
     // Undoes the unwind codes of one function. `done` is how far into the function it is: only
     // the prologue instructions already executed are undone.
-    func undo(self: DbgUnwinder, m: DbgModule, unwind_rva: int, done: int) : bool
+    func undo(self: Unwinder, m: Module, unwind_rva: int, done: int) : bool
     {
         let info_rva: int = unwind_rva
         let progress: int = done
@@ -123,7 +125,7 @@ imp DbgUnwinder
             if (!self.target->read(at + 4, self.codes, bytes)) { return false }
 
             // Saved registers are addressed from the frame as it is after the prologue
-            let frame: uint64 = self.regs[X64Reg.RSP]
+            let frame: uint64 = self.regs[x64::Reg.RSP]
             if (frame_reg != 0) { frame = self.regs[frame_reg] - frame_off }
             let i: int = 0
             while (i < count)
@@ -136,39 +138,43 @@ imp DbgUnwinder
                 if (op == 5 || op == 9 || (op == 1 && arg != 0)) { slots = 3 }
                 if (i + slots > count) { return false }
                 let extra: uint64 = 0
-                if (slots == 2) { extra = win32_read_u16(self.codes, i * 2 + 2) as uint64 }
-                if (slots == 3) { extra = win32_read_u32(self.codes, i * 2 + 2) as uint64 }
+                if (slots == 2) { extra = win32::read_u16(self.codes, i * 2 + 2) as uint64 }
+                if (slots == 3) { extra = win32::read_u32(self.codes, i * 2 + 2) as uint64 }
                 if (ran)
                 {
-                    if (op == 0)                    // push nonvolatile
+                    switch (op)
                     {
-                        if (!self->pop()) { return false }
-                        self.regs[arg] = self.target->word()
-                    }
-                    else if (op == 1)               // allocate a large area
-                    {
-                        if (arg == 0) { extra = extra * 8 }
-                        self.regs[X64Reg.RSP] = self.regs[X64Reg.RSP] + extra
-                    }
-                    else if (op == 2)               // allocate a small area
-                    {
-                        self.regs[X64Reg.RSP] = self.regs[X64Reg.RSP] + ((arg * 8 + 8) as uint64)
-                    }
-                    else if (op == 3) { self.regs[X64Reg.RSP] = frame }
-                    else if (op == 4 || op == 5)    // save nonvolatile
-                    {
-                        if (op == 4) { extra = extra * 8 }
-                        if (!self.target->read_word(frame + extra)) { return false }
-                        self.regs[arg] = self.target->word()
-                    }
-                    else if (op == 10) { return false }     // interrupt frame
+                        // push nonvolatile
+                        0 =>
+                        {
+                            if (!self->pop()) { return false }
+                            self.regs[arg] = self.target->word()
+                        }
+                        // allocate a large area
+                        1 =>
+                        {
+                            if (arg == 0) { extra = extra * 8 }
+                            self.regs[x64::Reg.RSP] = self.regs[x64::Reg.RSP] + extra
+                        }
+                        // allocate a small area
+                        2 => self.regs[x64::Reg.RSP] = self.regs[x64::Reg.RSP] + ((arg * 8 + 8) as uint64)
+                        3 => self.regs[x64::Reg.RSP] = frame
+                        // save nonvolatile
+                        4 | 5 =>
+                        {
+                            if (op == 4) { extra = extra * 8 }
+                            if (!self.target->read_word(frame + extra)) { return false }
+                            self.regs[arg] = self.target->word()
+                        }
+                        10 => return false
+                    }     // interrupt frame
                 }
                 i = i + slots
             }
             if ((flags & 4) == 0) { return true }
             // Chained: the parent's RUNTIME_FUNCTION follows the codes, and its prologue has run
             if (!self.target->read(at + ((4 + bytes) as uint64), self.codes, 12)) { return false }
-            info_rva = win32_read_i32(self.codes, 8)
+            info_rva = win32::read_i32(self.codes, 8)
             progress = 255
             chain = chain + 1
         }
@@ -176,13 +182,13 @@ imp DbgUnwinder
     }
 
     // Leaves system code: unwinds until the instruction pointer is back in the program.
-    func to_program(self: DbgUnwinder) : bool
+    func to_program(self: Unwinder) : bool
     {
         let steps: int = 0
         while (!self.target->is_code(self.rip))
         {
-            let before: uint64 = self.regs[X64Reg.RSP]
-            let m: DbgModule = self.target->module_at(self.rip)
+            let before: uint64 = self.regs[x64::Reg.RSP]
+            let m: Module = self.target->module_at(self.rip)
             if (m != null)
             {
                 let rva: int = (self.rip - m.base) as int
@@ -200,7 +206,7 @@ imp DbgUnwinder
             }
             if (!self->return_to_caller()) { return false }
             steps = steps + 1
-            if (steps > 200 || self.regs[X64Reg.RSP] <= before) { return false }
+            if (steps > 200 || self.regs[x64::Reg.RSP] <= before) { return false }
         }
         return true
     }
@@ -210,18 +216,18 @@ imp DbgUnwinder
 
 // Steps from a function of the program to its caller. `exact` is false when `rip` is a return
 // address, so the function has a complete frame. Returns false at the end of the chain.
-func dbg_unwind_program(u: DbgUnwinder, exact: bool) : bool
+func unwind_program(u: Unwinder, exact: bool) : bool
 {
-    let t: DbgTarget = u.target
+    let t: Target = u.target
     let rva: int = t->rva(u.rip)
     let idx: int = 0 - 1
     if (exact) { idx = t.info->func_at(rva) }
     else { idx = t.info->func_at(rva - 1) }
     if (idx < 0) { return false }
-    let fn: DbgFunc = t.info.funcs->get(idx)
+    let fn: Func = t.info.funcs->get(idx)
     if (fn.frame == "entry") { return false }
 
-    let before: uint64 = u.regs[X64Reg.RSP]
+    let before: uint64 = u.regs[x64::Reg.RSP]
     let bare: bool = fn.frame == "leaf" || (exact && rva == fn.start)
     if (exact && !bare)
     {
@@ -240,32 +246,32 @@ func dbg_unwind_program(u: DbgUnwinder, exact: bool) : bool
     else
     {
         // At the second instruction only `push rbp` has run
-        if (!exact || rva != fn.start + 1) { u.regs[X64Reg.RSP] = u.regs[X64Reg.RBP] }
+        if (!exact || rva != fn.start + 1) { u.regs[x64::Reg.RSP] = u.regs[x64::Reg.RBP] }
         if (!u->pop()) { return false }
-        u.regs[X64Reg.RBP] = t->word()
+        u.regs[x64::Reg.RBP] = t->word()
         if (!u->return_to_caller()) { return false }
     }
-    return u.regs[X64Reg.RSP] > before
+    return u.regs[x64::Reg.RSP] > before
 }
 
-func dbg_make_frame(u: DbgUnwinder, exact: bool) : DbgFrame
+func make_frame(u: Unwinder, exact: bool) : Frame
 {
-    let info: DbgInfo = u.target.info
+    let info: Info = u.target.info
     let rva: int = u.target->rva(u.rip)
     // A return address may already belong to the next statement, so look up the call itself
     if (!exact) { rva = rva - 1 }
     let idx: int = info->func_at(rva)
-    let frame: DbgFrame = DbgFrame {
-        name: "?", file: "", line: 0, base: 0, pc: u.rip, sp: u.regs[X64Reg.RSP], func_idx: idx, lookup_rva: rva
+    let frame: Frame = Frame {
+        name: "?", file: "", line: 0, base: 0, pc: u.rip, sp: u.regs[x64::Reg.RSP], func_idx: idx, lookup_rva: rva
     }
     if (idx < 0) { return frame }
-    let fn: DbgFunc = info.funcs->get(idx)
+    let fn: Func = info.funcs->get(idx)
     frame.name = fn.name
     if (fn.frame == "rbp" && (!exact || rva >= fn.start + 4))
     {
         // At the return itself rbp is the caller's again
         let returning: bool = exact && u.target->read(u.rip, u.codes, 1) && u.codes[0] == 0xC3
-        if (!returning) { frame.base = u.regs[X64Reg.RBP] }
+        if (!returning) { frame.base = u.regs[x64::Reg.RBP] }
     }
     let li: int = info->line_at(idx, rva)
     if (li >= 0)
@@ -283,28 +289,28 @@ func dbg_make_frame(u: DbgUnwinder, exact: bool) : DbgFrame
 }
 
 // The frames of the thread whose registers are in `ctx`, innermost first, at most `max`.
-func dbg_walk_stack(target: DbgTarget, ctx: DbgContext, max: int) : List<DbgFrame>
+func walk_stack(target: Target, ctx: Context, max: int) : List<Frame>
 {
-    let frames: List<DbgFrame> = List<DbgFrame>->new()
-    let u: DbgUnwinder = dbg_unwinder_new(target, ctx)
+    let frames: List<Frame> = List<Frame>->new()
+    let u: Unwinder = unwinder_new(target, ctx)
     let exact: bool = true
     if (!target->is_code(u.rip))
     {
-        frames->push(DbgFrame {
-            name: dbg_external_name(), file: "", line: 0, base: 0, pc: u.rip, sp: u.regs[X64Reg.RSP], func_idx: 0 - 1, lookup_rva: 0
+        frames->push(Frame {
+            name: external_name(), file: "", line: 0, base: 0, pc: u.rip, sp: u.regs[x64::Reg.RSP], func_idx: 0 - 1, lookup_rva: 0
         })
         if (!u->to_program()) { return frames }
         exact = false
     }
     while (frames->len() < max)
     {
-        let frame: DbgFrame = dbg_make_frame(u, exact)
+        let frame: Frame = make_frame(u, exact)
         if (frame.func_idx < 0) { return frames }
         // The program entry is only of interest to someone who has stepped into it
         let entry: bool = target.info.funcs->get(frame.func_idx).frame == "entry"
         if (!entry || frames->len() == 0) { frames->push(frame) }
         if (entry) { return frames }
-        if (!dbg_unwind_program(u, exact)) { return frames }
+        if (!unwind_program(u, exact)) { return frames }
         if (!target->is_code(u.rip)) { return frames }
         exact = false
     }

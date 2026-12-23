@@ -5,9 +5,9 @@
  *   - Built-in modules ("io", "fs", "test", "math", "time", "console", "memory", "string") -> handled natively
  *   - Extensioned ("token.prl", "ast.prl") -> relative to the importing file's directory
  *   - Extensionless ("collections/list", "mips", "x64") -> `<std_dir>/<mod>.prl`
- * Deduplicates files so every `.prl` file is parsed once into a single `ScProgram`.
+ * Deduplicates files so every `.prl` file is parsed once into a single `Program`.
  *
- * A package build (`sc_load_package`) starts from a resolved dependency graph (`pkg/graph`)
+ * A package build (`load_package`) starts from a resolved dependency graph (`pkg/graph`)
  * instead of a file, and every file then belongs to a package — the one whose import reached it:
  *   - An extensionless import whose first segment names a ProLang package the importing file's
  *     own package depends on goes into that package: "textkit/wrap" -> `<textkit source>/wrap.prl`,
@@ -21,7 +21,7 @@
  * The native runtime is part of the standard library (`runtime/gc`, `runtime/string`, and
  * `runtime/async` for a program that uses async). For an x86-64 executable the loader adds those
  * modules itself, and always parses `runtime/` modules after everything else so their globals
- * follow the program's (see `ScProgram.runtime_globals_from`).
+ * follow the program's (see `Program.runtime_globals_from`).
  */
 
 import "fs"
@@ -32,29 +32,36 @@ import "path"
 import "pkg/graph"
 import "ast.prl"
 import "parser.prl"
+import "names.prl"
 
-func sc_loader_is_builtin_mod(name: string) : bool
+namespace prolangc
+
+func loader_is_builtin_mod(name: string) : bool
 {
-    return name == "io" || name == "fs" || name == "test" || name == "math" || name == "time" || name == "console" || name == "memory" || name == "string"
+    return switch (name)
+    {
+        "io" | "fs" | "test" | "math" | "time" | "console" | "memory" | "string" => true
+        _ => false
+    }
 }
 
 // True when `path` ends in ".prl", in any case.
-func sc_loader_has_prl(path: string) : bool
+func loader_has_prl(path: string) : bool
 {
     let n: int = path.length()
     if (n < 4) { return false }
-    return path_ascii_lower(path.substring(n - 4, n)) == ".prl"
+    return path::ascii_lower(path.substring(n - 4, n)) == ".prl"
 }
 
 @[extern(lib = "kernel32.dll", symbol = "GetModuleFileNameA")]
-extern func sc_loader_os_module_file_name(module: uint64, buf: *mut uint8, size: uint32) : uint32
+extern func loader_os_module_file_name(module: uint64, buf: *mut uint8, size: uint32) : uint32
 
 // The directory holding the running compiler's executable, or "" when the system will not say.
-func sc_loader_exe_dir() : string
+func loader_exe_dir() : string
 {
     let cap: int = 2048
     let buf: mut [uint8] = slice_alloc<uint8>(cap)
-    let got: uint32 = sc_loader_os_module_file_name(0, &mut buf[0], 2048)
+    let got: uint32 = loader_os_module_file_name(0, &mut buf[0], 2048)
     let n: int = got
     // 0 is failure; a full buffer means the path was truncated and cannot be trusted
     if (n <= 0 || n >= cap) { return "" }
@@ -66,7 +73,7 @@ func sc_loader_exe_dir() : string
         chars[i] = zero + buf[i]
         i = i + 1
     }
-    return path_dir_of(path_normalize(string_from_chars(chars[0..n])))
+    return path::dir_of(path::normalize(string_from_chars(chars[0..n])))
 }
 
 // Where the standard library is. `--std` wins. Otherwise the library that ships with this
@@ -74,92 +81,93 @@ func sc_loader_exe_dir() : string
 // repository layout, `artifacts/prolangc/`) — because the `runtime/` modules must match the
 // compiler that calls into them. The working directory and the directories around the entry
 // file are the fallback.
-func sc_loader_find_std_dir(entry_path: string, explicit_std: string) : string
+func loader_find_std_dir(entry_path: string, explicit_std: string) : string
 {
-    if (explicit_std != "") { return path_normalize(explicit_std) }
-    let exe_dir: string = sc_loader_exe_dir()
+    if (explicit_std != "") { return path::normalize(explicit_std) }
+    let exe_dir: string = loader_exe_dir()
     if (exe_dir != "")
     {
-        if (fileExists(path_join(exe_dir, "std/collections/list.prl"))) { return path_join(exe_dir, "std") }
-        if (fileExists(path_join(exe_dir, "../std/collections/list.prl"))) { return path_join(exe_dir, "../std") }
-        if (fileExists(path_join(exe_dir, "../../std/collections/list.prl"))) { return path_join(exe_dir, "../../std") }
+        if (fileExists(path::join(exe_dir, "std/collections/list.prl"))) { return path::join(exe_dir, "std") }
+        if (fileExists(path::join(exe_dir, "../std/collections/list.prl"))) { return path::join(exe_dir, "../std") }
+        if (fileExists(path::join(exe_dir, "../../std/collections/list.prl"))) { return path::join(exe_dir, "../../std") }
     }
     if (fileExists("std/collections/list.prl")) { return "std" }
-    let d1: string = path_dir_of(entry_path)
-    if (fileExists(path_join(d1, "std/collections/list.prl"))) { return path_join(d1, "std") }
-    if (fileExists(path_join(d1, "../std/collections/list.prl"))) { return path_join(d1, "../std") }
-    if (fileExists(path_join(d1, "../../std/collections/list.prl"))) { return path_join(d1, "../../std") }
+    let d1: string = path::dir_of(entry_path)
+    if (fileExists(path::join(d1, "std/collections/list.prl"))) { return path::join(d1, "std") }
+    if (fileExists(path::join(d1, "../std/collections/list.prl"))) { return path::join(d1, "../std") }
+    if (fileExists(path::join(d1, "../../std/collections/list.prl"))) { return path::join(d1, "../../std") }
     return "std"
 }
 
 // True for the standard library's native runtime modules, `runtime/...`.
-func sc_loader_is_runtime_mod(name: string) : bool
+func loader_is_runtime_mod(name: string) : bool
 {
     if (name.length() < 8) { return false }
     return name.substring(0, 8) == "runtime/"
 }
 
-// True for the runtime modules that make up the memory manager (see `ScProgram.memory_funcs`).
-func sc_loader_is_memory_mod(path: string) : bool
+// True for the runtime modules that make up the memory manager (see `Program.memory_funcs`).
+func loader_is_memory_mod(path: string) : bool
 {
-    let name: string = path.substring(path_name_start(path), path.length())
+    let name: string = path.substring(path::name_start(path), path.length())
     return name == "gc.prl" || name == "string.prl" || name == "arena.prl"
 }
 
 // The name of the standard library as a package.
-func sc_loader_std_name() : string
+func loader_std_name() : string
 {
     return "std"
 }
 
 // What an extern function without a `lib` binds to, as `normalize_dll_name` in the x86-64
 // backend resolves it.
-func sc_loader_c_runtime() : string
+func loader_c_runtime() : string
 {
     return "ucrtbase.dll"
 }
 
 // One load: the program being assembled and what is known about where its files come from.
-class ScLoader
+class Loader
 {
-    prog: ScProgram;
-    graph: PkgGraph;                // the packages of a package build; empty for a single file
+    prog: Program;
+    graph: pkg::Graph;              // the packages of a package build; empty for a single file
     std_dir: string;
     std_pkg: int;                   // the standard library's package in `graph`, or -1
     visited: HashMap<string, int>;
     deferred: List<string>;         // `runtime/` modules waiting to be parsed last
     deferred_pkg: List<int>;        // and the package each belongs to
     func_pkg: List<int>;            // per `prog.funcs` entry, the package of its file, or -1
+    memory_mods: List<int>;         // indices into `prog.funcs` of the memory manager's functions
     found_path: string;             // result of `resolve`: the file an import names,
     found_pkg: int;                 //   the package that file belongs to,
     found_runtime: bool;            //   and whether it is a `runtime/` module
 }
 
-imp ScLoader
+imp Loader
 {
-    func new(graph: PkgGraph, std_dir: string) : ScLoader
+    func new(graph: pkg::Graph, std_dir: string) : Loader
     {
-        return ScLoader {
-            prog: ScProgram->new(), graph: graph, std_dir: std_dir, std_pkg: graph->find(sc_loader_std_name()),
+        return Loader {
+            prog: Program->new(), graph: graph, std_dir: std_dir, std_pkg: graph->find(loader_std_name()),
             visited: HashMap<string, int>->new(), deferred: List<string>->new(), deferred_pkg: List<int>->new(),
-            func_pkg: List<int>->new(), found_path: "", found_pkg: 0 - 1, found_runtime: false
+            func_pkg: List<int>->new(), memory_mods: List<int>->new(), found_path: "", found_pkg: 0 - 1, found_runtime: false
         }
     }
 
     // Works out the file `imp_name` refers to when `cur_file`, a file of package `pkg` in
     // directory `cur_dir`, imports it, leaving the answer in `found_path`, `found_pkg` and
     // `found_runtime`. False when the import is not allowed; the reason is recorded as an error.
-    func resolve(self: ScLoader, imp_name: string, cur_file: string, cur_dir: string, pkg: int) : bool
+    func resolve(self: Loader, imp_name: string, cur_file: string, cur_dir: string, pkg: int) : bool
     {
         self.found_runtime = false
-        if (sc_loader_has_prl(imp_name))
+        if (loader_has_prl(imp_name))
         {
-            self.found_path = path_join(cur_dir, imp_name)
+            self.found_path = path::join(cur_dir, imp_name)
             self.found_pkg = pkg
             if (pkg >= 0)
             {
-                let owner: PkgManifest = self.graph.packages->get(pkg)
-                if (!path_is_within(self.found_path, owner->source_dir()))
+                let owner: pkg::Manifest = self.graph.packages->get(pkg)
+                if (!path::is_within(self.found_path, owner->source_dir()))
                 {
                     self.prog.errors->push(cur_file + ": import '" + imp_name + "' leaves package '" + owner.name + "' (" + owner->source_dir() + "); a file of another package is reached through a dependency")
                     return false
@@ -189,7 +197,7 @@ imp ScLoader
         if (pkg >= 0) { dep = self.graph->dependency(pkg, head) }
         if (dep >= 0)
         {
-            let target: PkgManifest = self.graph.packages->get(dep)
+            let target: pkg::Manifest = self.graph.packages->get(dep)
             if (rest == "")
             {
                 if (target.entry == "")
@@ -201,11 +209,11 @@ imp ScLoader
             }
             else
             {
-                self.found_path = path_join(target->source_dir(), rest + ".prl")
+                self.found_path = path::join(target->source_dir(), rest + ".prl")
             }
             if (dep != self.std_pkg)
             {
-                if (fileExists(path_join(self.std_dir, imp_name + ".prl")))
+                if (fileExists(path::join(self.std_dir, imp_name + ".prl")))
                 {
                     self.prog.errors->push(cur_file + ": import '" + imp_name + "' is ambiguous: the dependency '" + head + "' and the standard library both provide it")
                     return false
@@ -213,15 +221,15 @@ imp ScLoader
             }
             else
             {
-                self.found_runtime = sc_loader_is_runtime_mod(rest)
+                self.found_runtime = loader_is_runtime_mod(rest)
             }
             self.found_pkg = dep
             return true
         }
 
-        self.found_path = path_join(self.std_dir, imp_name + ".prl")
+        self.found_path = path::join(self.std_dir, imp_name + ".prl")
         self.found_pkg = self.std_pkg
-        self.found_runtime = sc_loader_is_runtime_mod(imp_name)
+        self.found_runtime = loader_is_runtime_mod(imp_name)
         if (pkg >= 0)
         {
             // Not in the standard library either: if it names a package of this build, the
@@ -231,7 +239,7 @@ imp ScLoader
                 let other: int = self.graph->find(head)
                 if (other >= 0 && other != self.std_pkg)
                 {
-                    let owner: PkgManifest = self.graph.packages->get(pkg)
+                    let owner: pkg::Manifest = self.graph.packages->get(pkg)
                     self.prog.errors->push(cur_file + ": import '" + imp_name + "': package '" + owner.name + "' does not declare a dependency on '" + head + "' (" + owner.file + ")")
                     return false
                 }
@@ -243,11 +251,11 @@ imp ScLoader
     // Parses `file_path`, a file of package `pkg`, and everything it imports. A `runtime/` module
     // met while `runtime_phase` is false is not loaded yet: it is queued on `deferred`, so that
     // the runtime's globals always follow the program's however early it was imported.
-    func visit(self: ScLoader, file_path: string, pkg: int, runtime_phase: bool)
+    func visit(self: Loader, file_path: string, pkg: int, runtime_phase: bool)
     {
-        let prog: ScProgram = self.prog
-        let norm: string = path_normalize(file_path)
-        let visit_key: string = path_ascii_lower(norm)
+        let prog: Program = self.prog
+        let norm: string = path::normalize(file_path)
+        let visit_key: string = path::ascii_lower(norm)
         if (self.visited->contains(visit_key))
         {
             return
@@ -281,23 +289,29 @@ imp ScLoader
             prog.source_files->push(norm)
             prog.cur_file = prog.source_files->len()
         }
-        sc_parse_into(prog, source)
+        let ei: int = prog.errors->len()
+        parse_into(prog, source)
+        while (ei < prog.errors->len())
+        {
+            prog.errors->set(ei, norm + ": " + prog.errors->get(ei))
+            ei = ei + 1
+        }
         let new_imp_count: int = prog.imports->len()
         let fi: int = prev_func_count
-        let is_memory: bool = runtime_phase && sc_loader_is_memory_mod(norm)
+        let is_memory: bool = runtime_phase && loader_is_memory_mod(norm)
         while (fi < prog.funcs->len())
         {
             self.func_pkg->push(pkg)
-            if (is_memory) { prog.memory_funcs->set(prog.funcs->get(fi).name, 1) }
+            if (is_memory) { self.memory_mods->push(fi) }
             fi = fi + 1
         }
 
-        let cur_dir: string = path_dir_of(norm)
+        let cur_dir: string = path::dir_of(norm)
         let i: int = prev_imp_count
         while (i < new_imp_count)
         {
             let imp_name: string = prog.imports->get(i)
-            if (!sc_loader_is_builtin_mod(imp_name))
+            if (!loader_is_builtin_mod(imp_name))
             {
                 if (self->resolve(imp_name, norm, cur_dir, pkg))
                 {
@@ -324,15 +338,15 @@ imp ScLoader
     // executable needs it. With `with_async`, so is the scheduler (`runtime/async`) when the
     // program uses async: it depends on nothing but the allocator, so x86-64 objects carry it too.
     // Runtime modules, whether asked for here or imported by the program, are parsed last.
-    func load(self: ScLoader, entry_path: string, pkg: int, with_runtime: bool, with_async: bool)
+    func load(self: Loader, entry_path: string, pkg: int, with_runtime: bool, with_async: bool)
     {
-        let prog: ScProgram = self.prog
+        let prog: Program = self.prog
         self->visit(entry_path, pkg, false)
 
         if (with_runtime)
         {
-            let gc_path: string = path_join(self.std_dir, "runtime/gc.prl")
-            let str_path: string = path_join(self.std_dir, "runtime/string.prl")
+            let gc_path: string = path::join(self.std_dir, "runtime/gc.prl")
+            let str_path: string = path::join(self.std_dir, "runtime/string.prl")
             if (!fileExists(gc_path) || !fileExists(str_path))
             {
                 prog.errors->push("standard library not found: the runtime modules 'runtime/gc' and 'runtime/string' are not in '" + self.std_dir + "' (pass --std <dir>)")
@@ -344,9 +358,9 @@ imp ScLoader
             self.deferred_pkg->push(self.std_pkg)
         }
 
-        if (with_async && sc_program_uses_async(prog))
+        if (with_async && program_uses_async(prog))
         {
-            let async_path: string = path_join(self.std_dir, "runtime/async.prl")
+            let async_path: string = path::join(self.std_dir, "runtime/async.prl")
             if (!fileExists(async_path))
             {
                 prog.errors->push("standard library not found: the runtime module 'runtime/async', which async functions need, is not in '" + self.std_dir + "' (pass --std <dir>)")
@@ -366,20 +380,28 @@ imp ScLoader
                 di = di + 1
             }
         }
+
+        resolve_names(prog)
+        let mi: int = 0
+        while (mi < self.memory_mods->len())
+        {
+            prog.memory_funcs->set(prog.funcs->get(self.memory_mods->get(mi)).name, 1)
+            mi = mi + 1
+        }
     }
 
     // Holds one extern function to the manifest of the package it is in: the library it names
     // must be a native dependency `owner` declares, and the function is then bound to the file
     // name that declaration gives — so source can say `lib = "sqlite3"` and leave it to the
     // manifest which file that is.
-    func bind_native(self: ScLoader, fn: ScFuncDecl, owner: PkgManifest)
+    func bind_native(self: Loader, fn: FuncDecl, owner: pkg::Manifest)
     {
         let extern_at: int = 0 - 1
         let lib: string = ""
         let ai: int = 0
         while (ai < fn.attrs->len())
         {
-            let at: ScAttr = fn.attrs->get(ai)
+            let at: Attr = fn.attrs->get(ai)
             if (at.name == "psp_import")
             {
                 // a PSP system module, resolved by the firmware: not a native library
@@ -397,9 +419,9 @@ imp ScLoader
         let found: int = 0 - 1
         if (lib == "" || lib == "c")
         {
-            shown = sc_loader_c_runtime()
+            shown = loader_c_runtime()
             found = owner->find_native("c")
-            if (found < 0) { found = owner->find_native(sc_loader_c_runtime()) }
+            if (found < 0) { found = owner->find_native(loader_c_runtime()) }
         }
         else
         {
@@ -412,25 +434,25 @@ imp ScLoader
         }
 
         // `fn` is a copy of the declaration, but its attribute list is the declaration's own
-        let dep: PkgDep = owner.deps->get(found)
+        let dep: pkg::Dep = owner.deps->get(found)
         if (extern_at < 0)
         {
-            fn.attrs->push(ScAttr { name: "extern", str_arg1: dep.library, str_arg2: "", u32_arg: 0, args: List<ScAttrArg>->new(), line: 0 })
+            fn.attrs->push(Attr { name: "extern", str_arg1: dep.library, str_arg2: "", u32_arg: 0, args: List<AttrArg>->new(), line: 0 })
             return
         }
-        let old: ScAttr = fn.attrs->get(extern_at)
-        fn.attrs->set(extern_at, ScAttr { name: old.name, str_arg1: dep.library, str_arg2: old.str_arg2, u32_arg: old.u32_arg, args: old.args, line: old.line })
+        let old: Attr = fn.attrs->get(extern_at)
+        fn.attrs->set(extern_at, Attr { name: old.name, str_arg1: dep.library, str_arg2: old.str_arg2, u32_arg: old.u32_arg, args: old.args, line: old.line })
     }
 
     // Applies `bind_native` to every extern function that belongs to a package. Functions of
     // files outside any package are left as they are.
-    func bind_natives(self: ScLoader)
+    func bind_natives(self: Loader)
     {
-        let prog: ScProgram = self.prog
+        let prog: Program = self.prog
         let fi: int = 0
         while (fi < prog.funcs->len())
         {
-            let fn: ScFuncDecl = prog.funcs->get(fi)
+            let fn: FuncDecl = prog.funcs->get(fi)
             let pkg: int = self.func_pkg->get(fi)
             if (fn.is_extern && pkg >= 0)
             {
@@ -443,43 +465,43 @@ imp ScLoader
 
 // Loads the program rooted at the file `entry_path`. With `with_runtime`, the native runtime
 // is loaded as well, and with `with_async` the scheduler of a program that uses async (see
-// `ScLoader.load`). No manifest is consulted: every extensionless import
+// `Loader.load`). No manifest is consulted: every extensionless import
 // is the standard library's.
-func sc_load_program(entry_path: string, explicit_std: string, with_runtime: bool, with_async: bool) : ScProgram
+func load_program(entry_path: string, explicit_std: string, with_runtime: bool, with_async: bool) : Program
 {
-    let std_dir: string = sc_loader_find_std_dir(entry_path, explicit_std)
-    let ld: ScLoader = ScLoader->new(PkgGraph->new(""), std_dir)
+    let std_dir: string = loader_find_std_dir(entry_path, explicit_std)
+    let ld: Loader = Loader->new(pkg::Graph->new(""), std_dir)
     ld->load(entry_path, 0 - 1, with_runtime, with_async)
     return ld.prog
 }
 
 // Settles which standard library a package build uses and returns its directory. When a
 // manifest of `graph` lists "std" as a dependency, that is it. Otherwise it is the one the
-// compiler finds for itself (`sc_loader_find_std_dir`), and if that directory has a manifest it
+// compiler finds for itself (`loader_find_std_dir`), and if that directory has a manifest it
 // joins the graph, so the native libraries the standard library binds are declared like anyone
 // else's. Anything wrong with that manifest is added to the graph's errors.
-func sc_loader_attach_std(graph: PkgGraph, explicit_std: string) : string
+func loader_attach_std(graph: pkg::Graph, explicit_std: string) : string
 {
-    let std_pkg: int = graph->find(sc_loader_std_name())
+    let std_pkg: int = graph->find(loader_std_name())
     if (std_pkg < 0)
     {
-        let root: PkgManifest = graph.packages->get(0)
-        let found_dir: string = sc_loader_find_std_dir(root.file, explicit_std)
-        std_pkg = graph->attach(sc_loader_std_name(), found_dir)
+        let root: pkg::Manifest = graph.packages->get(0)
+        let found_dir: string = loader_find_std_dir(root.file, explicit_std)
+        std_pkg = graph->attach(loader_std_name(), found_dir)
         if (std_pkg < 0) { return found_dir }
     }
-    let std_manifest: PkgManifest = graph.packages->get(std_pkg)
+    let std_manifest: pkg::Manifest = graph.packages->get(std_pkg)
     return std_manifest->source_dir()
 }
 
 // Loads the program of a resolved package build: the entry module of `graph`'s root package and
-// everything it imports, across packages. `std_dir` is what `sc_loader_attach_std` returned.
+// everything it imports, across packages. `std_dir` is what `loader_attach_std` returned.
 // With `bind_natives`, as for an executable, extern functions are checked against and bound by
 // their packages' native dependencies.
-func sc_load_package(graph: PkgGraph, std_dir: string, with_runtime: bool, with_async: bool, bind_natives: bool) : ScProgram
+func load_package(graph: pkg::Graph, std_dir: string, with_runtime: bool, with_async: bool, bind_natives: bool) : Program
 {
-    let ld: ScLoader = ScLoader->new(graph, std_dir)
-    let root: PkgManifest = graph.packages->get(0)
+    let ld: Loader = Loader->new(graph, std_dir)
+    let root: pkg::Manifest = graph.packages->get(0)
     ld->load(root->entry_file(), 0, with_runtime, with_async)
     if (bind_natives && ld.prog.errors->len() == 0)
     {

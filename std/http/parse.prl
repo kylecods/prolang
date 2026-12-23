@@ -1,8 +1,8 @@
 /*
  * Reading HTTP/1.1 requests (`http/parse`)
  *
- * Native x86-64 only. Turns bytes into an `HttpRequest`, without knowing where they come from:
- * `http_find_head_end` finds the end of a request's header section and `http_parse_head` reads it.
+ * Native x86-64 only. Turns bytes into a `Request`, without knowing where they come from:
+ * `find_head_end` finds the end of a request's header section and `parse_head` reads it.
  * What follows it, the body, is the business of `http/transfer`.
  *
  * This is where a server meets input nobody vouches for, so it follows RFC 9112 to the letter and
@@ -15,11 +15,13 @@
 import "collections/bytebuf"
 import "http/message"
 
+namespace http
+
 // Where the header section that starts at `from` ends, just past its empty line, in the first `size`
 // bytes of `buf`: 0 when it is not all there yet, -1 when it has a line that does not end in CR LF.
 // `scanned` bytes are already known not to contain it, so that a request arriving a byte at a time
 // is not searched from its start each time.
-func http_find_head_end(buf: [uint8], from: int, scanned: int, size: int) : int
+func find_head_end(buf: [uint8], from: int, scanned: int, size: int) : int
 {
     let i: int = from
     if (scanned > from)
@@ -45,42 +47,45 @@ func http_find_head_end(buf: [uint8], from: int, scanned: int, size: int) : int
 }
 
 // What a request's header section says.
-class HttpHead
+class Head
 {
     status: int;            // 0, or the error status to refuse it with
-    request: HttpRequest;   // null when refused; its body is still to be read
+    request: Request;       // null when refused; its body is still to be read
     length: int64;          // of the body as announced, 0 when there is none, -1 for a chunked one
     keep_alive: bool;       // the client is prepared to send more on this connection
     expects_continue: bool; // it waits for "100 Continue" before it sends the body
 }
 
-func http_refused(status: int) : HttpHead
+func refused(status: int) : Head
 {
-    return HttpHead { status: status, request: null, length: 0, keep_alive: false, expects_continue: false }
+    return Head { status: status, request: null, length: 0, keep_alive: false, expects_continue: false }
 }
 
 // The usual methods without a new string each time.
-func http_method_text(raw: [uint8], to_end: int) : string
+func method_text(raw: [uint8], to_end: int) : string
 {
-    if (to_end == 3 && raw[0] == 'G' && raw[1] == 'E' && raw[2] == 'T') { return "GET" }
-    if (to_end == 4 && raw[0] == 'P' && raw[1] == 'O' && raw[2] == 'S' && raw[3] == 'T') { return "POST" }
-    if (to_end == 3 && raw[0] == 'P' && raw[1] == 'U' && raw[2] == 'T') { return "PUT" }
-    if (to_end == 6 && raw[0] == 'D' && raw[1] == 'E' && raw[2] == 'L' && raw[3] == 'E' && raw[4] == 'T' && raw[5] == 'E') { return "DELETE" }
-    if (to_end == 5 && raw[0] == 'P' && raw[1] == 'A' && raw[2] == 'T' && raw[3] == 'C' && raw[4] == 'H') { return "PATCH" }
-    if (to_end == 4 && raw[0] == 'H' && raw[1] == 'E' && raw[2] == 'A' && raw[3] == 'D') { return "HEAD" }
-    if (to_end == 7 && raw[0] == 'O' && raw[1] == 'P' && raw[2] == 'T' && raw[3] == 'I' && raw[4] == 'O' && raw[5] == 'N' && raw[6] == 'S') { return "OPTIONS" }
-    return http_text(raw, 0, to_end)
+    return switch (to_end)
+    {
+        3 if (raw[0] == 'G' && raw[1] == 'E' && raw[2] == 'T') => "GET"
+        4 if (raw[0] == 'P' && raw[1] == 'O' && raw[2] == 'S' && raw[3] == 'T') => "POST"
+        3 if (raw[0] == 'P' && raw[1] == 'U' && raw[2] == 'T') => "PUT"
+        6 if (raw[0] == 'D' && raw[1] == 'E' && raw[2] == 'L' && raw[3] == 'E' && raw[4] == 'T' && raw[5] == 'E') => "DELETE"
+        5 if (raw[0] == 'P' && raw[1] == 'A' && raw[2] == 'T' && raw[3] == 'C' && raw[4] == 'H') => "PATCH"
+        4 if (raw[0] == 'H' && raw[1] == 'E' && raw[2] == 'A' && raw[3] == 'D') => "HEAD"
+        7 if (raw[0] == 'O' && raw[1] == 'P' && raw[2] == 'T' && raw[3] == 'I' && raw[4] == 'O' && raw[5] == 'N' && raw[6] == 'S') => "OPTIONS"
+        _ => text(raw, 0, to_end)
+    }
 }
 
 // One element of a comma-separated list, without the space around it, and where the next starts.
-struct HttpListItem
+struct ListItem
 {
     from: int;
     to_end: int;
     next: int;
 }
 
-func http_list_item(raw: [uint8], at: int, to_end: int) : HttpListItem
+func list_item(raw: [uint8], at: int, to_end: int) : ListItem
 {
     let stop: int = at
     while (stop < to_end && raw[stop] != ',')
@@ -97,25 +102,25 @@ func http_list_item(raw: [uint8], at: int, to_end: int) : HttpListItem
     {
         stop = stop - 1
     }
-    return HttpListItem { from: from, to_end: stop, next: next }
+    return ListItem { from: from, to_end: stop, next: next }
 }
 
 // Reads a header section: `raw` starts with the request line and ends with the empty line, as
-// `http_find_head_end` determined. `raw` becomes part of the request. `max_fields` is
+// `find_head_end` determined. `raw` becomes part of the request. `max_fields` is
 // the most header fields to accept. How large a body may be is not decided here.
-func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
+func parse_head(raw: [uint8], max_fields: int) : Head
 {
     // Request line: method SP target SP HTTP/1.N
     let i: int = 0
-    while (http_is_token_char(raw[i] as int))
+    while (is_token_char(raw[i] as int))
     {
         i = i + 1
     }
     if (i == 0 || raw[i] != ' ')
     {
-        return http_refused(400)
+        return refused(400)
     }
-    let method: string = http_method_text(raw, i)
+    let method: string = method_text(raw, i)
     let target_from: int = i + 1
     i = target_from
     while (raw[i] > 32 && raw[i] < 127)
@@ -125,31 +130,31 @@ func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
     let target_to: int = i
     if (target_to == target_from || raw[i] != ' ')
     {
-        return http_refused(400)
+        return refused(400)
     }
     // Each comparison stops at the first CR, and the section ends in two of those
     if (raw[i + 1] != 'H' || raw[i + 2] != 'T' || raw[i + 3] != 'T' || raw[i + 4] != 'P' || raw[i + 5] != '/')
     {
-        return http_refused(400)
+        return refused(400)
     }
     let major: int = (raw[i + 6] as int) - '0'
     if (major < 0 || major > 9 || raw[i + 7] != '.')
     {
-        return http_refused(400)
+        return refused(400)
     }
     let minor: int = (raw[i + 8] as int) - '0'
     if (minor < 0 || minor > 9 || raw[i + 9] != '\r' || raw[i + 10] != '\n')
     {
-        return http_refused(400)
+        return refused(400)
     }
     if (major != 1)
     {
-        return http_refused(505)
+        return refused(505)
     }
     i = i + 11
 
-    let head: HttpHead = HttpHead { status: 0, request: null, length: 0, keep_alive: minor >= 1, expects_continue: false }
-    let headers: HttpHeaders = HttpHeaders->new(raw)
+    let head: Head = Head { status: 0, request: null, length: 0, keep_alive: minor >= 1, expects_continue: false }
+    let headers: Headers = Headers->new(raw)
     let hosts: int = 0
     let has_length: bool = false
     let closes: bool = false
@@ -160,14 +165,14 @@ func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
     while (raw[i] != '\r')
     {
         let name_from: int = i
-        while (http_is_token_char(raw[i] as int))
+        while (is_token_char(raw[i] as int))
         {
             i = i + 1
         }
         let name_to: int = i
         if (name_to == name_from || raw[i] != ':')
         {
-            return http_refused(400)
+            return refused(400)
         }
         i = i + 1
         while (raw[i] == ' ' || raw[i] == '\t')
@@ -181,7 +186,7 @@ func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
         }
         if (raw[i] != '\r' || raw[i + 1] != '\n')
         {
-            return http_refused(400)
+            return refused(400)
         }
         let value_to: int = i
         while (value_to > value_from && (raw[value_to - 1] == ' ' || raw[value_to - 1] == '\t'))
@@ -192,103 +197,103 @@ func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
 
         if (headers.count == max_fields)
         {
-            return http_refused(431)
+            return refused(431)
         }
         headers->add(name_from, name_to, value_from, value_to)
 
         // The fields that decide how the message is read, told apart by length first
         let name_len: int = name_to - name_from
-        if (name_len == 4 && http_same(raw, name_from, name_to, "Host"))
+        switch (name_len)
         {
-            hosts = hosts + 1
-        }
-        else if (name_len == 14 && http_same(raw, name_from, name_to, "Content-Length"))
-        {
-            if (has_length || value_to == value_from)
+            4 if (same(raw, name_from, name_to, "Host")) => hosts = hosts + 1
+            14 if (same(raw, name_from, name_to, "Content-Length")) =>
             {
-                return http_refused(400)
-            }
-            has_length = true
-            let k: int = value_from
-            let too_large: bool = false
-            while (k < value_to)
-            {
-                let d: int = (raw[k] as int) - '0'
-                if (d < 0 || d > 9)
+                if (has_length || value_to == value_from)
                 {
-                    return http_refused(400)
+                    return refused(400)
                 }
-                if (head.length > (http_NO_LIMIT - d as int64) / 10)
+                has_length = true
+                let k: int = value_from
+                let too_large: bool = false
+                while (k < value_to)
                 {
-                    too_large = true
+                    let d: int = (raw[k] as int) - '0'
+                    if (d < 0 || d > 9)
+                    {
+                        return refused(400)
+                    }
+                    if (head.length > (NO_LIMIT - d as int64) / 10)
+                    {
+                        too_large = true
+                    }
+                    if (!too_large)
+                    {
+                        head.length = head.length * 10 + d as int64
+                    }
+                    k = k + 1
                 }
-                if (!too_large)
+                if (too_large)
                 {
-                    head.length = head.length * 10 + d as int64
+                    head.status = 413
                 }
-                k = k + 1
             }
-            if (too_large)
+            17 if (same(raw, name_from, name_to, "Transfer-Encoding")) =>
             {
-                head.status = 413
-            }
-        }
-        else if (name_len == 17 && http_same(raw, name_from, name_to, "Transfer-Encoding"))
-        {
-            if (is_chunked || !http_same(raw, value_from, value_to, "chunked"))
-            {
-                unknown_coding = true
-            }
-            is_chunked = true
-        }
-        else if (name_len == 10 && http_same(raw, name_from, name_to, "Connection"))
-        {
-            let at: int = value_from
-            while (at < value_to)
-            {
-                let item: HttpListItem = http_list_item(raw, at, value_to)
-                if (http_same(raw, item.from, item.to_end, "close"))
+                if (is_chunked || !same(raw, value_from, value_to, "chunked"))
                 {
-                    closes = true
+                    unknown_coding = true
                 }
-                else if (http_same(raw, item.from, item.to_end, "keep-alive"))
-                {
-                    head.keep_alive = true
-                }
-                at = item.next
+                is_chunked = true
             }
-        }
-        else if (name_len == 6 && http_same(raw, name_from, name_to, "Expect"))
-        {
-            if (!http_same(raw, value_from, value_to, "100-continue"))
+            10 if (same(raw, name_from, name_to, "Connection")) =>
             {
-                return http_refused(417)
+                let at: int = value_from
+                while (at < value_to)
+                {
+                    let item: ListItem = list_item(raw, at, value_to)
+                    if (same(raw, item.from, item.to_end, "close"))
+                    {
+                        closes = true
+                    }
+                    else if (same(raw, item.from, item.to_end, "keep-alive"))
+                    {
+                        head.keep_alive = true
+                    }
+                    at = item.next
+                }
             }
-            // An HTTP/1.0 client cannot mean it
-            head.expects_continue = minor >= 1
+            6 if (same(raw, name_from, name_to, "Expect")) =>
+            {
+                if (!same(raw, value_from, value_to, "100-continue"))
+                {
+                    return refused(417)
+                }
+                // An HTTP/1.0 client cannot mean it
+                head.expects_continue = minor >= 1
+            }
         }
     }
 
     // A line that starts with a CR is the empty one, and the section ends there
     if (raw[i + 1] != '\n' || i + 2 != raw.len)
     {
-        return http_refused(400)
+        return refused(400)
     }
     if (hosts > 1 || (hosts == 0 && minor >= 1))
     {
-        return http_refused(400)
+        return refused(400)
     }
     if (is_chunked && (has_length || minor == 0))
     {
-        return http_refused(400)
+        return refused(400)
     }
     if (unknown_coding)
     {
-        return http_refused(501)
+        return refused(501)
     }
     if (head.status != 0)
     {
-        return http_refused(head.status)
+        return refused(head.status)
     }
     if (closes)
     {
@@ -303,7 +308,7 @@ func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
     let path_from: int = target_from
     if (raw[path_from] != '/')
     {
-        let scheme: int = http_scheme_length(raw, path_from, target_to)
+        let scheme: int = scheme_length(raw, path_from, target_to)
         if (scheme > 0)
         {
             path_from = path_from + scheme
@@ -314,11 +319,11 @@ func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
         }
         else if (method == "CONNECT")
         {
-            return http_refused(501)
+            return refused(501)
         }
         else if (!(method == "OPTIONS" && target_to - target_from == 1 && raw[target_from] == '*'))
         {
-            return http_refused(400)
+            return refused(400)
         }
     }
     let path_to: int = path_from
@@ -326,7 +331,7 @@ func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
     {
         path_to = path_to + 1
     }
-    let path: string = http_text(raw, path_from, path_to)
+    let path: string = text(raw, path_from, path_to)
     let target: string = path
     let query: string = ""
     if (path == "")
@@ -335,13 +340,13 @@ func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
     }
     if (path_from != target_from || path_to != target_to)
     {
-        target = http_text(raw, target_from, target_to)
+        target = text(raw, target_from, target_to)
         if (path_to < target_to)
         {
-            query = http_text(raw, path_to + 1, target_to)
+            query = text(raw, path_to + 1, target_to)
         }
     }
-    head.request = HttpRequest {
+    head.request = Request {
         method: method, target: target, path: path,
         query: query, minor: minor, headers: headers,
         length: head.length, body: raw[0..0], stream: null, source: null, read_to: 0
@@ -350,13 +355,13 @@ func http_parse_head(raw: [uint8], max_fields: int) : HttpHead
 }
 
 // The length of "http://" or "https://" at `from`, 0 when neither is there.
-func http_scheme_length(raw: [uint8], from: int, to_end: int) : int
+func scheme_length(raw: [uint8], from: int, to_end: int) : int
 {
-    if (to_end - from >= 7 && http_same(raw, from, from + 7, "http://"))
+    if (to_end - from >= 7 && same(raw, from, from + 7, "http://"))
     {
         return 7
     }
-    if (to_end - from >= 8 && http_same(raw, from, from + 8, "https://"))
+    if (to_end - from >= 8 && same(raw, from, from + 8, "https://"))
     {
         return 8
     }

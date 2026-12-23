@@ -1,0 +1,121 @@
+/*
+ * What the compiler says about a `switch` that is wrong.
+ */
+
+import "testing"
+import "string"
+import "collections/list"
+import "prolangc/parser"
+import "prolangc/x64_backend"
+
+namespace switch_tests
+
+// The errors of `source`, joined by " | ", or "" when it compiles.
+func compile(source: string) : string
+{
+    let prog: prolangc::Program = prolangc::parse(source)
+    let errors: List<string> = prog.errors
+    if (errors->len() == 0) { errors = prolangc::compile_to_x64(prog, prolangc::X64Abi.ABI_WIN64, prolangc::X64EmitMode.MODE_OBJ).errors }
+    let out: string = ""
+    let i: int = 0
+    while (i < errors->len())
+    {
+        if (i > 0) { out = out + " | " }
+        out = out + errors->get(i)
+        i = i + 1
+    }
+    return out
+}
+
+func says(name: string, arms: string, expected: string)
+{
+    let declared: string = "enum Color { RED = 1, GREEN = 2, BLUE = 3, GREY = 4, PINK = 5, TEAL = 6 }\nstruct Point { x: int; y: int; }\nclass Node { v: int; next: Node; }\nglobal limit: int = 4\n"
+    t_eq_str(name, compile(declared + "func f(n: int, s: string, b: bool, p: Point, o: Node, u: uint8, r: f64, a: [int]) {\n" + arms + "\n}"), expected)
+}
+
+func errors()
+{
+    t_begin_module()
+    says("nothing wrong", "let v = switch (n) { 1 => 2, _ => 3 }", "")
+
+    // Values without an arm
+    says("no arm for the rest", "let v = switch (n) {\n 1 => 2 }", "line 6: this 'switch' is used as a value, so it needs an arm for every 'int': add _ => ...")
+    says("no arm for other strings", "let v = switch (s) { \"a\" => 2 }", "line 6: this 'switch' is used as a value, so it needs an arm for every 'string': add _ => ...")
+    says("a missing member", "let v = switch (n) { Color.RED | Color.GREEN | Color.BLUE => 1, Color.GREY to Color.PINK => 2 }",
+        "line 6: this 'switch' is used as a value, but has no arm for Color.TEAL")
+    says("many missing members", "let v = switch (n) { Color.GREY => 1 }",
+        "line 6: this 'switch' is used as a value, but has no arm for Color.RED, Color.GREEN, Color.BLUE, Color.PINK and 1 more")
+    says("a guard takes nothing for certain", "let v = switch (b) { true => 1, false if (n > 1) => 2 }",
+        "line 6: this 'switch' is used as a value, but has no arm for false")
+    says("no arm for null", "let v = switch (o) { Node { v } => v }", "line 6: this 'switch' is used as a value, but has no arm for null")
+    says("no arm for other objects", "let v = switch (o) { null => 1, Node { v: 1 } => 2 }",
+        "line 6: this 'switch' is used as a value, so it needs an arm for every 'Node': add _ => ...")
+    says("a statement needs none", "switch (n) { 1 => print(s) }", "")
+
+    // Arms that are never reached
+    says("after an arm for all", "switch (n) { _ => print(s),\n 1 => print(s) }", "line 7: this arm is never reached: the arms above it take every value")
+    says("after a name", "switch (n) { v => print(s), _ => print(s) }", "line 6: this arm is never reached: the arms above it take every value")
+    says("after both bools", "switch (b) { true => print(s), false => print(s), _ => print(s) }", "line 6: this arm is never reached: the arms above it take every value")
+    says("after every byte", "switch (u) { 0 to 99 => print(s), 100 to 255 => print(s), _ => print(s) }", "line 6: this arm is never reached: the arms above it take every value")
+    says("after null and every object", "switch (o) { null => print(s), Node { v } => print(s), _ => print(s) }", "line 6: this arm is never reached: the arms above it take every value")
+    says("twice", "switch (n) { 1 => print(s)\n 2 | 1 => print(s) }", "line 7: an arm above already takes 1")
+    says("twice in one arm", "switch (n) { 1 | 1 => print(s) }", "line 6: an arm above already takes 1")
+    says("in a range", "switch (n) { 1 to 5 => print(s), 2 to 3 => print(s), 4 to 6 => print(s) }", "line 6: an arm above already takes 2 to 3")
+    says("a member and its number", "switch (n) { Color.GREEN => print(s), 2 => print(s) }", "line 6: an arm above already takes 2")
+    says("the same string", "switch (s) { \"a\" => print(s), \"a\" => print(s) }", "line 6: an arm above already takes \"a\"")
+    says("not after a guard", "switch (n) { 1 if (b) => print(s), 1 => print(s) }", "")
+
+    // Patterns that cannot fit
+    says("a string for a number", "switch (n) { \"a\" => print(s) }", "line 6: the pattern \"a\" cannot fit a value of type 'int'")
+    says("a number for a string", "switch (s) { 1 => print(s) }", "line 6: the pattern 1 cannot fit a value of type 'string'")
+    says("a number for a bool", "switch (b) { 1 => print(s) }", "line 6: the pattern 1 cannot fit a value of type 'bool'")
+    says("a whole number for a real one", "switch (r) { 1 => print(s) }", "line 6: the pattern 1 cannot fit a value of type 'float64'")
+    says("too large", "switch (u) { 256 => print(s) }", "line 6: 256 is not a value of type 'uint8'")
+    says("below zero", "switch (u) { -1 => print(s) }", "line 6: -1 is not a value of type 'uint8'")
+    says("null for a number", "switch (n) { null => print(s) }", "line 6: a value of type 'int' is never null")
+    says("a struct for a number", "switch (n) { Point { x: 1 } => print(s) }", "line 6: a pattern for 'Point' cannot fit a value of type 'int'")
+    says("another struct", "switch (o) { Point { x: 1 } => print(s) }", "line 6: a pattern for 'Point' cannot fit a value of type 'Node'")
+    says("no such type", "switch (p) { Pint { x: 1 } => print(s) }", "line 6: unknown struct/class 'Pint'")
+    says("no such field", "switch (p) { Point { z: 1 } => print(s) }", "line 6: unknown field 'z' on struct/class 'Point'")
+    says("a field twice", "switch (p) { Point { x: 1, x: 2 } => print(s) }", "line 6: this pattern names the field 'x' twice")
+    says("no such member", "switch (n) { Color.BLACK => print(s) }", "line 6: unknown enum variant 'Color.BLACK'")
+    says("an empty range", "switch (n) { 5 to 1 => print(s) }", "line 6: the range 5 to 1 is empty")
+    says("a range of reals", "switch (r) { 1.0 to 2.0 => print(s) }", "line 6: a range of values is one of whole numbers or characters, not 1.0 to 2.0")
+    says("a number for a slice", "switch (a) { 1 => print(s) }", "line 6: the pattern 1 cannot fit a value of type '[int]'")
+
+    // Names in patterns
+    says("a global", "switch (n) { limit => print(s) }",
+        "line 6: a pattern compares with a literal or the member of an enum: for 'limit', write value if (value == limit)")
+    says("a variable in one side", "switch (n) { 1 | v => print(s) }", "line 6: a pattern with '|' cannot have the variable 'v', which only one side would set")
+    says("a variable twice", "switch (p) { Point { x: v, y: v } => print(s) }", "line 6: this pattern has two variables 'v'")
+    says("a variable outside its arm", "switch (n) { v => print(s) } print(string(v))", "undefined identifier 'v'")
+
+    // What arms give
+    says("two types", "let v = switch (n) { 1 => \"a\"\n _ => 2 }", "line 7: type mismatch in arm of 'switch': expected 'string', got 'int'")
+    says("the wrong type", "let v: string = switch (n) { 1 => 1, _ => 2 }", "type mismatch in initializer: expected 'string', got 'int'")
+    says("null for a number", "let v: int = switch (n) { _ => null }", "type mismatch in initializer: expected 'int', got 'null'")
+    says("no value", "let v = switch (n) { 1 => 1\n _ => { let w: int = 1 } }",
+        "line 7: this arm gives no value: end it with one, or leave with 'return', 'break' or 'continue'")
+    says("a call that gives nothing", "let v = switch (n) { 1 => 1, _ => print(s) }", "line 6: type mismatch in arm of 'switch': expected 'int', got 'void'")
+    says("sometimes no value", "let v = switch (n) { 1 => 1, _ => { if (b) { return } } }",
+        "line 6: this arm gives no value: end it with one, or leave with 'return', 'break' or 'continue'")
+    says("nothing to look at", "switch (print(s)) { _ => print(s) }", "line 6: 'switch' needs a value to look at")
+    says("break without a loop", "switch (n) { 1 => break }", "'break' statement outside of loop")
+
+    // Values known while compiling
+    t_eq_str("a settled switch without an arm",
+        compile("func g<T>(v: T) : int { return switch (type_kind<T>()) { \"string\" => 1 } }\nfunc f() : int { return g(\"a\") + g(1) }"),
+        "line 1: no arm of this 'switch' fits \"int\" (in g<int>, called by f)")
+    t_eq_str("a settled switch that is right",
+        compile("func g<T>(v: T) : int { return switch (type_kind<T>()) { \"string\" => v.length(), \"int\" => v } }\nfunc f() : int { return g(\"a\") + g(1) }"), "")
+    t_eq_str("await in a guard",
+        compile("async func g() : Task<bool> { return true }\nasync func f(n: int) {\n switch (n) {\n 1 if (await g()) => print(\"\") } }"),
+        "line 4: the condition of an arm cannot 'await': do that before the 'switch', or in the arm")
+
+    // Syntax
+    says("no arms", "switch (n) { }", "line 6: this 'switch' has no arms: write pattern => result")
+    says("no parentheses", "switch n { 1 => print(s) }", "line 6: expected '(', got 'n' | line 6: expected ')', got '{'")
+    says("a statement without braces", "switch (n) { 1 => let v = 2 }", "line 6: put braces around the 'let' of this arm")
+    says("an operation as a pattern", "switch (n) { _ => print(s), + => print(s) }", "line 6: expected a pattern, got '+'")
+    t_end_module("errors")
+}

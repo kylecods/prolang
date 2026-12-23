@@ -11,7 +11,7 @@ Native `prolangc` implements **stackless cooperative `async` / `await`** (`compi
 - **`async func name(params...) : Task<T>`** (free functions, generic functions, and `imp` methods): declares an asynchronous function. If the return type is omitted (`async func foo()`), the parser synthesizes `Task<void>`. `async extern func` is a parse error.
 - **`await expr`** (`TokKind.KW_AWAIT = 36`, prefix precedence `10`): suspends the enclosing `async func` until the `Task<T>` produced by `expr` completes, then yields `T` (or `void` for `Task<void>`). Using `await` outside an `async func` or on a non-`Task<T>` value is a compile-time error.
 - **`async func main()` / `async func main(args: [string])`**: automatically renamed internally to `__prl_async_main` while the compiler synthesizes a synchronous `main` wrapper that calls `block_on(__prl_async_main(...))`.
-- **Cooperative task builtins** (`ScBuiltinKind.BI_BLOCK_ON = 47` .. `BI_TASK_IS_READY = 51`):
+- **Cooperative task builtins** (`BuiltinKind.BI_BLOCK_ON = 47` .. `BI_TASK_IS_READY = 51`):
   - `block_on(task: Task<T>) : T` — runs `task`, and every spawned task with it, until `task` has finished, and returns `T` (or `void`).
   - `spawn(task: Task<T>) : Task<T>` — enqueues `task` onto the FIFO cooperative task queue and returns the same handle so callers can `await` it later.
   - `yield_now() : Task<void>` — creates a 32-byte task that returns pending (`0`) once, yielding control to other queued tasks, then completes (`1`) on its next poll.
@@ -23,7 +23,7 @@ Native `prolangc` implements **stackless cooperative `async` / `await`** (`compi
 
 ## 7.2 Uniform `Task<T>` Heap Frame Layout
 
-Whenever a program references `Task` or declares an `async func`, `sc_ensure_task_decl(prog)` (`compiler/ast.prl`) injects a synthetic generic `class Task<T>`. Every `Task<T>` — whether created by an `async func`, `yield_now()`, or `task_ready<T>()` — begins with the **exact same 24-byte header**, followed by `__result` at offset `+24` and (for state machines) saved parameters, locals, loop state, and awaited child slots:
+Whenever a program references `Task` or declares an `async func`, `ensure_task_decl(prog)` (`compiler/ast.prl`) injects a synthetic generic `class Task<T>`. Every `Task<T>` — whether created by an `async func`, `yield_now()`, or `task_ready<T>()` — begins with the **exact same 24-byte header**, followed by `__result` at offset `+24` and (for state machines) saved parameters, locals, loop state, and awaited child slots:
 
 ```text
 Offset   Size     Field           Meaning
@@ -99,7 +99,7 @@ The constructor allocates `async_frame_size` bytes via `__prl_alloc`, stores `&f
 
 ## 7.4 Scheduler & GC-Rooted Run Queue (`std/runtime/async.prl`)
 
-The scheduler is ordinary ProLang. For every x86-64 program that uses async (`sc_program_uses_async`), objects included, the loader adds `std/runtime/async.prl`, and generated code calls it by name:
+The scheduler is ordinary ProLang. For every x86-64 program that uses async (`program_uses_async`), objects included, the loader adds `std/runtime/async.prl`, and generated code calls it by name:
 
 - **`__prl_async_block_on(root)`:** Schedules `root` and runs scheduled tasks, oldest first, until `root.__state < 0`. When none can run it calls the idle function, and if there is nothing to wait for either, fails with `async deadlock: every task is waiting and nothing can wake one`.
 - **`__prl_async_spawn(task)`:** Puts `task` in the run queue unless it is null, finished, or scheduled already.

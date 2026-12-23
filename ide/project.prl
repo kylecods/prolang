@@ -4,7 +4,7 @@
  * Resolves `prolang.json` manifests via `pkg/graph`, classifies packages as
  * `SINGLE_FILE`, `EXECUTABLE`, or `LIBRARY` (using `std/edit/syntax` to detect a
  * real `func main(` declaration outside comments and strings), locates
- * `prolangc-native.exe`, and scans workspace directory trees into `GuiTreeNode`s.
+ * `prolangc-native.exe`, and scans workspace directory trees into `gui::TreeNode`s.
  */
 
 import "fs"
@@ -18,26 +18,28 @@ import "os/fs"
 import "gui/widget"
 import "gui/icons"
 
-enum IdePackageKind
+namespace ide
+
+enum PackageKind
 {
     SINGLE_FILE = 0,
     EXECUTABLE = 1,
     LIBRARY = 2
 }
 
-func ide_package_kind_name(kind: int) : string
+func package_kind_name(kind: int) : string
 {
-    if (kind == IdePackageKind.EXECUTABLE) { return "Executable" }
-    if (kind == IdePackageKind.LIBRARY) { return "Library" }
+    if (kind == PackageKind.EXECUTABLE) { return "Executable" }
+    if (kind == PackageKind.LIBRARY) { return "Library" }
     return "Single File"
 }
 
 // Returns true iff `source` declares top-level `func main(` outside comments, strings, and braces.
-func ide_source_defines_main(source: string) : bool
+func source_defines_main(source: string) : bool
 {
-    let buf: EditBuffer = EditBuffer->from_text(source)
-    let syn: EditSyntax = EditSyntax->new()
-    let toks: List<EditTok> = List<EditTok>->new()
+    let buf: edit::Buffer = edit::Buffer->from_text(source)
+    let syn: edit::Syntax = edit::Syntax->new()
+    let toks: List<edit::Tok> = List<edit::Tok>->new()
     let stage: int = 0
     let brace_depth: int = 0
     let ln: int = 0
@@ -48,57 +50,60 @@ func ide_source_defines_main(source: string) : bool
         let ti: int = 0
         while (ti < toks->len())
         {
-            let tok: EditTok = toks->get(ti)
-            if (tok.kind != EditTokKind.WHITESPACE && tok.kind != EditTokKind.COMMENT)
+            let tok: edit::Tok = toks->get(ti)
+            if (tok.kind != edit::TokKind.WHITESPACE && tok.kind != edit::TokKind.COMMENT)
             {
                 let text: string = line.substring(tok.start, tok.start + tok.len)
-                if (tok.kind == EditTokKind.PUNCT && text == "{")
+                if (tok.kind == edit::TokKind.PUNCT && text == "{")
                 {
                     brace_depth = brace_depth + 1
                     stage = 0
                 }
-                elif (tok.kind == EditTokKind.PUNCT && text == "}")
+                elif (tok.kind == edit::TokKind.PUNCT && text == "}")
                 {
                     if (brace_depth > 0) { brace_depth = brace_depth - 1 }
                     stage = 0
                 }
                 elif (brace_depth == 0)
                 {
-                    if (stage == 0)
+                    switch (stage)
                     {
-                        if (tok.kind == EditTokKind.KEYWORD && text == "func")
+                        0 =>
                         {
-                            stage = 1
+                            if (tok.kind == edit::TokKind.KEYWORD && text == "func")
+                            {
+                                stage = 1
+                            }
                         }
-                    }
-                    elif (stage == 1)
-                    {
-                        if (tok.kind == EditTokKind.IDENT && text == "main")
+                        1 =>
                         {
-                            stage = 2
+                            if (tok.kind == edit::TokKind.IDENT && text == "main")
+                            {
+                                stage = 2
+                            }
+                            elif (tok.kind == edit::TokKind.KEYWORD && text == "func")
+                            {
+                                stage = 1
+                            }
+                            else
+                            {
+                                stage = 0
+                            }
                         }
-                        elif (tok.kind == EditTokKind.KEYWORD && text == "func")
+                        2 =>
                         {
-                            stage = 1
-                        }
-                        else
-                        {
-                            stage = 0
-                        }
-                    }
-                    elif (stage == 2)
-                    {
-                        if (tok.kind == EditTokKind.PUNCT && text == "(")
-                        {
-                            return true
-                        }
-                        elif (tok.kind == EditTokKind.KEYWORD && text == "func")
-                        {
-                            stage = 1
-                        }
-                        else
-                        {
-                            stage = 0
+                            if (tok.kind == edit::TokKind.PUNCT && text == "(")
+                            {
+                                return true
+                            }
+                            elif (tok.kind == edit::TokKind.KEYWORD && text == "func")
+                            {
+                                stage = 1
+                            }
+                            else
+                            {
+                                stage = 0
+                            }
                         }
                     }
                 }
@@ -110,7 +115,7 @@ func ide_source_defines_main(source: string) : bool
     return false
 }
 
-class IdeProject
+class Project
 {
     root_dir: string;
     manifest_path: string;
@@ -125,9 +130,9 @@ class IdeProject
     compiler_path: string;
 }
 
-func ide_find_upward_file(start_dir: string, rel_path: string, max_levels: int) : string
+func find_upward_file(start_dir: string, rel_path: string, max_levels: int) : string
 {
-    let cur: string = path_normalize(start_dir)
+    let cur: string = path::normalize(start_dir)
     if (cur.length() == 0)
     {
         return ""
@@ -135,12 +140,12 @@ func ide_find_upward_file(start_dir: string, rel_path: string, max_levels: int) 
     let level: int = 0
     while (level <= max_levels)
     {
-        let cand: string = path_join(cur, rel_path)
-        if (os_fs_exists(cand))
+        let cand: string = path::join(cur, rel_path)
+        if (os::exists(cand))
         {
-            return path_normalize(cand)
+            return path::normalize(cand)
         }
-        let parent: string = path_dir_of(cur)
+        let parent: string = path::dir_of(cur)
         if (parent.length() == 0 || parent == cur)
         {
             break
@@ -151,55 +156,55 @@ func ide_find_upward_file(start_dir: string, rel_path: string, max_levels: int) 
     return ""
 }
 
-func ide_find_std_dir(root_dir: string, exe_path: string) : string
+func find_std_dir(root_dir: string, exe_path: string) : string
 {
     if (exe_path.length() > 0)
     {
-        let exe_dir: string = path_dir_of(exe_path)
-        let direct: string = path_join(exe_dir, "std/prolang.json")
-        if (os_fs_exists(direct))
+        let exe_dir: string = path::dir_of(exe_path)
+        let direct: string = path::join(exe_dir, "std/prolang.json")
+        if (os::exists(direct))
         {
-            return path_dir_of(direct)
+            return path::dir_of(direct)
         }
-        let from_exe: string = ide_find_upward_file(exe_dir, "std/prolang.json", 6)
+        let from_exe: string = find_upward_file(exe_dir, "std/prolang.json", 6)
         if (from_exe.length() > 0)
         {
-            return path_dir_of(from_exe)
+            return path::dir_of(from_exe)
         }
     }
-    let from_root: string = ide_find_upward_file(root_dir, "std/prolang.json", 6)
+    let from_root: string = find_upward_file(root_dir, "std/prolang.json", 6)
     if (from_root.length() > 0)
     {
-        return path_dir_of(from_root)
+        return path::dir_of(from_root)
     }
     return ""
 }
 
-func ide_find_compiler(root_dir: string, exe_path: string) : string
+func find_compiler(root_dir: string, exe_path: string) : string
 {
     if (exe_path.length() > 0)
     {
-        let exe_dir: string = path_dir_of(exe_path)
-        let sib: string = path_join(exe_dir, "prolangc-native.exe")
-        if (os_fs_exists(sib))
+        let exe_dir: string = path::dir_of(exe_path)
+        let sib: string = path::join(exe_dir, "prolangc-native.exe")
+        if (os::exists(sib))
         {
-            return path_normalize(sib)
+            return path::normalize(sib)
         }
-        let par_sib: string = path_join(exe_dir, "../prolangc/prolangc-native.exe")
-        if (os_fs_exists(par_sib))
+        let par_sib: string = path::join(exe_dir, "../prolangc/prolangc-native.exe")
+        if (os::exists(par_sib))
         {
-            return path_normalize(par_sib)
+            return path::normalize(par_sib)
         }
-        let from_exe: string = ide_find_upward_file(exe_dir, "artifacts/prolangc/prolangc-native.exe", 6)
+        let from_exe: string = find_upward_file(exe_dir, "artifacts/prolangc/prolangc-native.exe", 6)
         if (from_exe.length() > 0)
         {
             return from_exe
         }
     }
-    return ide_find_upward_file(root_dir, "artifacts/prolangc/prolangc-native.exe", 6)
+    return find_upward_file(root_dir, "artifacts/prolangc/prolangc-native.exe", 6)
 }
 
-func ide_default_output_path(root_dir: string, compiler_path: string, base_name: string) : string
+func default_output_path(root_dir: string, compiler_path: string, base_name: string) : string
 {
     let stem: string = base_name
     if (stem.length() == 0)
@@ -208,22 +213,22 @@ func ide_default_output_path(root_dir: string, compiler_path: string, base_name:
     }
     if (compiler_path.length() > 0)
     {
-        let comp_dir: string = path_dir_of(compiler_path)
-        if (path_ascii_lower(path_file_name(comp_dir)) == "prolangc")
+        let comp_dir: string = path::dir_of(compiler_path)
+        if (path::ascii_lower(path::file_name(comp_dir)) == "prolangc")
         {
-            let art_dir: string = path_dir_of(comp_dir)
+            let art_dir: string = path::dir_of(comp_dir)
             if (art_dir.length() > 0)
             {
-                return path_join(art_dir, "ide-build/" + stem + ".exe")
+                return path::join(art_dir, "ide-build/" + stem + ".exe")
             }
         }
     }
-    return path_join(root_dir, "artifacts/ide-build/" + stem + ".exe")
+    return path::join(root_dir, "artifacts/ide-build/" + stem + ".exe")
 }
 
-func ide_strip_ext(name: string) : string
+func strip_ext(name: string) : string
 {
-    let ext: string = path_extension(name)
+    let ext: string = path::extension(name)
     if (ext.length() == 0 || ext.length() >= name.length())
     {
         return name
@@ -231,54 +236,54 @@ func ide_strip_ext(name: string) : string
     return name.substring(0, name.length() - ext.length())
 }
 
-func ide_project_open(target_path: string, exe_path: string) : IdeProject
+func project_open(target_path: string, exe_path: string) : Project
 {
     let norm: string = ""
     if (target_path.length() > 0)
     {
-        if (path_is_absolute(target_path))
+        if (path::is_absolute(target_path))
         {
-            norm = path_normalize(target_path)
+            norm = path::normalize(target_path)
         }
         else
         {
-            norm = path_join(os_fs_current_dir(), target_path)
+            norm = path::join(os::current_dir(), target_path)
         }
     }
     else
     {
-        norm = os_fs_current_dir()
+        norm = os::current_dir()
     }
 
     let root_dir: string = ""
     let manifest_path: string = ""
 
-    if (path_has_extension(norm, ".json"))
+    if (path::has_extension(norm, ".json"))
     {
         manifest_path = norm
-        root_dir = path_dir_of(norm)
+        root_dir = path::dir_of(norm)
     }
-    elif (os_fs_is_dir(norm))
+    elif (os::is_dir(norm))
     {
         root_dir = norm
-        let cand: string = path_join(norm, "prolang.json")
-        if (os_fs_exists(cand))
+        let cand: string = path::join(norm, "prolang.json")
+        if (os::exists(cand))
         {
             manifest_path = cand
         }
     }
     else
     {
-        let file_dir: string = path_dir_of(norm)
+        let file_dir: string = path::dir_of(norm)
         if (file_dir.length() == 0)
         {
-            file_dir = os_fs_current_dir()
+            file_dir = os::current_dir()
         }
-        let found_m: string = ide_find_upward_file(file_dir, "prolang.json", 6)
+        let found_m: string = find_upward_file(file_dir, "prolang.json", 6)
         if (found_m.length() > 0)
         {
             manifest_path = found_m
-            root_dir = path_dir_of(found_m)
+            root_dir = path::dir_of(found_m)
         }
         else
         {
@@ -286,26 +291,26 @@ func ide_project_open(target_path: string, exe_path: string) : IdeProject
         }
     }
 
-    let compiler_path: string = ide_find_compiler(root_dir, exe_path)
-    let proj: IdeProject = IdeProject {
+    let compiler_path: string = find_compiler(root_dir, exe_path)
+    let proj: Project = Project {
         root_dir: root_dir,
         manifest_path: manifest_path,
         has_manifest: false,
-        name: path_file_name(root_dir),
+        name: path::file_name(root_dir),
         version: "",
         entry_path: "",
         output_path: "",
-        kind: IdePackageKind.SINGLE_FILE,
+        kind: PackageKind.SINGLE_FILE,
         graph_errors: List<string>->new(),
         dep_summary: List<string>->new(),
         compiler_path: compiler_path
     }
 
-    if (manifest_path.length() > 0 && os_fs_exists(manifest_path))
+    if (manifest_path.length() > 0 && os::exists(manifest_path))
     {
         proj.has_manifest = true
-        let std_dir: string = ide_find_std_dir(root_dir, exe_path)
-        let graph: PkgGraph = pkg_graph_resolve(manifest_path, std_dir)
+        let std_dir: string = find_std_dir(root_dir, exe_path)
+        let graph: pkg::Graph = pkg::graph_resolve(manifest_path, std_dir)
         let ei: int = 0
         while (ei < graph.errors->len())
         {
@@ -314,14 +319,14 @@ func ide_project_open(target_path: string, exe_path: string) : IdeProject
         }
         if (graph.packages->len() > 0)
         {
-            let m: PkgManifest = graph.packages->get(0)
+            let m: pkg::Manifest = graph.packages->get(0)
             if (m.name.length() > 0) { proj.name = m.name }
             proj.version = m.version
 
             let di: int = 0
             while (di < m.deps->len())
             {
-                let dep: PkgDep = m.deps->get(di)
+                let dep: pkg::Dep = m.deps->get(di)
                 if (dep.is_native)
                 {
                     proj.dep_summary->push(dep.name + " (native " + dep.library + ")")
@@ -339,100 +344,100 @@ func ide_project_open(target_path: string, exe_path: string) : IdeProject
 
             if (m.entry.length() == 0)
             {
-                proj.kind = IdePackageKind.LIBRARY
+                proj.kind = PackageKind.LIBRARY
             }
             else
             {
                 proj.entry_path = m->entry_file()
-                if (fileExists(proj.entry_path) && ide_source_defines_main(readFile(proj.entry_path)))
+                if (fileExists(proj.entry_path) && source_defines_main(readFile(proj.entry_path)))
                 {
-                    proj.kind = IdePackageKind.EXECUTABLE
+                    proj.kind = PackageKind.EXECUTABLE
                 }
                 else
                 {
-                    proj.kind = IdePackageKind.LIBRARY
+                    proj.kind = PackageKind.LIBRARY
                 }
             }
 
             if (m.output.length() > 0)
             {
-                proj.output_path = path_join(m.dir, m.output)
+                proj.output_path = path::join(m.dir, m.output)
             }
             else
             {
-                proj.output_path = ide_default_output_path(root_dir, compiler_path, proj.name)
+                proj.output_path = default_output_path(root_dir, compiler_path, proj.name)
             }
         }
         return proj
     }
 
     // Single-file fallback (no prolang.json found)
-    proj.kind = IdePackageKind.SINGLE_FILE
-    if (!os_fs_is_dir(norm))
+    proj.kind = PackageKind.SINGLE_FILE
+    if (!os::is_dir(norm))
     {
         proj.entry_path = norm
-        proj.name = path_file_name(norm)
+        proj.name = path::file_name(norm)
     }
-    proj.output_path = ide_default_output_path(root_dir, compiler_path, ide_strip_ext(proj.name))
+    proj.output_path = default_output_path(root_dir, compiler_path, strip_ext(proj.name))
     return proj
 }
 
-func ide_project_should_skip_dir(name: string) : bool
+func project_should_skip_dir(name: string) : bool
 {
     if (name.length() == 0 || name.charCode(0) == '.')
     {
         return true
     }
-    let low: string = path_ascii_lower(name)
+    let low: string = path::ascii_lower(name)
     return low == "artifacts"
         || low == "bin"
         || low == "obj"
         || low == "node_modules"
 }
 
-func ide_project_scan_dir_rec(
+func project_scan_dir_rec(
     dir: string,
     parent_idx: int,
     depth: int,
-    out_nodes: List<GuiTreeNode>,
+    out_nodes: List<gui::TreeNode>,
     out_paths: List<string>)
 {
     if (depth > 8)
     {
         return
     }
-    let entries: List<OsDirEntry> = os_fs_list_dir(dir)
+    let entries: List<os::DirEntry> = os::list_dir(dir)
     let i: int = 0
     while (i < entries->len())
     {
-        let e: OsDirEntry = entries->get(i)
+        let e: os::DirEntry = entries->get(i)
         if (e.is_dir)
         {
-            if (!ide_project_should_skip_dir(e.name))
+            if (!project_should_skip_dir(e.name))
             {
                 let idx: int = out_nodes->len()
-                out_nodes->push(GuiTreeNode {
+                out_nodes->push(gui::TreeNode {
                     label: e.name,
                     parent: parent_idx,
                     is_dir: true,
                     expanded: false,
                     tag: idx,
-                    icon: GuiIcon.FOLDER_CLOSED
+                    icon: gui::Icon.FOLDER_CLOSED
                 })
                 out_paths->push(e.path)
-                ide_project_scan_dir_rec(e.path, idx, depth + 1, out_nodes, out_paths)
+                project_scan_dir_rec(e.path, idx, depth + 1, out_nodes, out_paths)
             }
         }
         else
         {
             let idx: int = out_nodes->len()
-            out_nodes->push(GuiTreeNode {
+            out_nodes->push(gui::TreeNode {
                 label: e.name,
                 parent: parent_idx,
                 is_dir: false,
                 expanded: false,
                 tag: idx,
-                icon: gui_icon_for_file(e.name)
+                icon: gui::icon_for_file(e.name)
             })
             out_paths->push(e.path)
         }
@@ -440,28 +445,28 @@ func ide_project_scan_dir_rec(
     }
 }
 
-func ide_project_scan_tree(root_dir: string, out_nodes: List<GuiTreeNode>, out_paths: List<string>)
+func project_scan_tree(root_dir: string, out_nodes: List<gui::TreeNode>, out_paths: List<string>)
 {
     out_nodes->clear()
     out_paths->clear()
-    if (root_dir.length() == 0 || !os_fs_is_dir(root_dir))
+    if (root_dir.length() == 0 || !os::is_dir(root_dir))
     {
         return
     }
-    let norm_root: string = path_normalize(root_dir)
-    let root_label: string = path_file_name(norm_root)
+    let norm_root: string = path::normalize(root_dir)
+    let root_label: string = path::file_name(norm_root)
     if (root_label.length() == 0)
     {
         root_label = norm_root
     }
-    out_nodes->push(GuiTreeNode {
+    out_nodes->push(gui::TreeNode {
         label: root_label,
         parent: 0 - 1,
         is_dir: true,
         expanded: true,
         tag: 0,
-        icon: GuiIcon.FOLDER_OPEN
+        icon: gui::Icon.FOLDER_OPEN
     })
     out_paths->push(norm_root)
-    ide_project_scan_dir_rec(norm_root, 0, 1, out_nodes, out_paths)
+    project_scan_dir_rec(norm_root, 0, 1, out_nodes, out_paths)
 }

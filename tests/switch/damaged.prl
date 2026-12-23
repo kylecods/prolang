@@ -1,0 +1,97 @@
+/*
+ * What the compiler does with damaged programs: whatever is wrong, it says so and ends.
+ */
+
+import "testing"
+import "string"
+import "text/builder"
+import "prolangc/parser"
+import "prolangc/x64_backend"
+
+namespace switch_tests
+
+global seed: uint32 = 1
+
+func random(n: int) : int
+{
+    seed = seed * 1664525 + 1013904223
+    return ((seed >> 8) % (n as uint32)) as int
+}
+
+// The program with up to three tokens left out, doubled, or mixed with others.
+func damage(tokens: List<prolangc::Token>, round: int) : string
+{
+    seed = round as uint32
+    let last: int = tokens->len() - 2
+    let count: int = 1 + random(3)
+    let places: [int; 3] = [random(last), random(last), random(last)]
+    let how: int = random(4)
+    let sb: StringBuilder = StringBuilder->new()
+    let line: int = 1
+    for (let i = 0 to last)
+    {
+        let t: prolangc::Token = tokens->get(i)
+        while (line < t.line)
+        {
+            sb->append("\n")
+            line = line + 1
+        }
+        let word: string = switch (t.kind)
+        {
+            prolangc::TokKind.STR_LIT => "\"s\""
+            prolangc::TokKind.CHAR_LIT => "'c'"
+            _ => t.text
+        }
+        for (let k = 0 to count - 1)
+        {
+            if (places[k] == i)
+            {
+                word = switch (how)
+                {
+                    0 => ""
+                    1 => word + " " + word
+                    2 => tokens->get(random(last)).text
+                    _ => word + " " + tokens->get(random(last)).text
+                }
+            }
+        }
+        sb->append(word)
+        sb->append(" ")
+    }
+    return sb->to_string()
+}
+
+func errors_of(source: string) : List<string>
+{
+    let prog: prolangc::Program = prolangc::parse(source)
+    if (prog.errors->len() > 0) { return prog.errors }
+    return prolangc::compile_to_x64(prog, prolangc::X64Abi.ABI_WIN64, prolangc::X64EmitMode.MODE_OBJ).errors
+}
+
+func damaged()
+{
+    t_begin_module()
+    let source: string = readFile("tests/switch/damaged.txt")
+    t_eq_int("nothing wrong before", errors_of(source)->len(), 0)
+    let tokens: List<prolangc::Token> = prolangc::lex(source)
+    let wrong: int = 0
+    for (let round = 1 to 1000)
+    {
+        if (errors_of(damage(tokens, round))->len() > 0) { wrong = wrong + 1 }
+    }
+    t_true("most are noticed", wrong > 800)
+
+    let third: List<string> = errors_of("struct Triple<X, Y, Z>\n{\n    a: X;\n    b: Z;\n}\nfunc f<A, B, C>(a: A) { }\n")
+    t_eq_int("three type parameters", third->len(), 2)
+    t_eq_str("and what is said", third->get(0), "line 1: there can be two type parameters, not more")
+    t_eq_int("a token is refused once", errors_of("struct S { + }\n")->len(), 1)
+
+    // Structs with themselves inside
+    let direct: string = "struct S { a: int; me: S; }\nfunc f(s: S) : int { return s.a }\n"
+    t_eq_str("a struct in itself", errors_of(direct)->get(0), "line 1: struct 'S' has a 'S' in its field 'me', so it would never end: use a pointer, or a class")
+    t_eq_int("by way of another", errors_of("struct S { t: T; }\nstruct T { s: [S; 2]; }\nfunc f(s: S) { }\n")->len(), 2)
+    t_eq_int("by a type argument", errors_of("struct Box<T> { v: T; }\nstruct S { b: Box<S>; }\nfunc f(s: S) { }\n")->len(), 1)
+    let fine: string = "struct Box<T> { v: *T; }\nclass C { s: S; }\nstruct S { p: *S; b: Box<S>; l: [S]; c: C; f: func(S) : S; }\nfunc f(s: S) { }\n"
+    t_eq_int("only by reference", errors_of(fine)->len(), 0)
+    t_end_module("damaged")
+}

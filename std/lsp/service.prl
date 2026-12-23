@@ -1,10 +1,11 @@
 /*
  * Pure-ProLang Language Server capabilities and Allman formatter (`lsp/service`)
  *
- * Pure ProLang (zero Win32, zero OpenGL). Implements document symbols, hover,
+ * Pure ProLang (zero Win32, zero OpenGL). Finds what a name stands for as the compiler
+ * does (own namespace outwards, outside any namespace, `using`), and implements document symbols, hover,
  * go to definition, find references, context-aware completion (identifiers, `.`
  * fields/enums, `->` methods, `import "` modules), signature help, and Allman-style
- * document formatting over `LspWorkspace`.
+ * document formatting over `Workspace`.
  */
 
 import "path"
@@ -17,12 +18,14 @@ import "edit/syntax"
 import "lsp/protocol"
 import "lsp/index"
 
-func lsp_is_ident_char(ch: int) : bool
+namespace lsp
+
+func is_ident_char(ch: int) : bool
 {
     return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_'
 }
 
-func lsp_prefix_matches_ci(candidate: string, prefix: string) : bool
+func prefix_matches_ci(candidate: string, prefix: string) : bool
 {
     if (prefix.length() == 0)
     {
@@ -32,20 +35,20 @@ func lsp_prefix_matches_ci(candidate: string, prefix: string) : bool
     {
         return false
     }
-    return path_ascii_lower(candidate.substring(0, prefix.length())) == path_ascii_lower(prefix)
+    return path::ascii_lower(candidate.substring(0, prefix.length())) == path::ascii_lower(prefix)
 }
 
-func lsp_collect_reachable_docs(ws: LspWorkspace, start_file: string) : List<LspDocIndex>
+func collect_reachable_docs(ws: Workspace, start_file: string) : List<DocIndex>
 {
-    let out: List<LspDocIndex> = List<LspDocIndex>->new()
+    let out: List<DocIndex> = List<DocIndex>->new()
     let seen: HashSet<string> = HashSet<string>->new()
     let queue: List<string> = List<string>->new()
     if (start_file.length() == 0)
     {
         return out
     }
-    let norm0: string = path_normalize(start_file)
-    seen->add(lsp_path_key(norm0))
+    let norm0: string = path::normalize(start_file)
+    seen->add(path_key(norm0))
     queue->push(norm0)
 
     let head: int = 0
@@ -53,7 +56,7 @@ func lsp_collect_reachable_docs(ws: LspWorkspace, start_file: string) : List<Lsp
     {
         let cur_path: string = queue->get(head)
         head = head + 1
-        let doc: LspDocIndex = ws->get_doc(cur_path)
+        let doc: DocIndex = ws->get_doc(cur_path)
         if (doc == null)
         {
             continue
@@ -65,7 +68,7 @@ func lsp_collect_reachable_docs(ws: LspWorkspace, start_file: string) : List<Lsp
             let target: string = ws->resolve_import(doc.file, doc.imports->get(i))
             if (target.length() > 0)
             {
-                let k: string = lsp_path_key(target)
+                let k: string = path_key(target)
                 if (!seen->contains(k))
                 {
                     seen->add(k)
@@ -79,10 +82,10 @@ func lsp_collect_reachable_docs(ws: LspWorkspace, start_file: string) : List<Lsp
 }
 
 // Returns top-level declarations, fields, methods, and enum members in document order.
-func lsp_document_symbols(ws: LspWorkspace, file_path: string) : List<LspSymbol>
+func document_symbols(ws: Workspace, file_path: string) : List<Symbol>
 {
-    let out: List<LspSymbol> = List<LspSymbol>->new()
-    let doc: LspDocIndex = ws->get_doc(file_path)
+    let out: List<Symbol> = List<Symbol>->new()
+    let doc: DocIndex = ws->get_doc(file_path)
     if (doc == null)
     {
         return out
@@ -90,8 +93,8 @@ func lsp_document_symbols(ws: LspWorkspace, file_path: string) : List<LspSymbol>
     let i: int = 0
     while (i < doc.symbols->len())
     {
-        let sym: LspSymbol = doc.symbols->get(i)
-        if (sym.kind != LspSymbolKind.LOCAL && sym.kind != LspSymbolKind.PARAM && sym.kind != LspSymbolKind.IMPORT)
+        let sym: Symbol = doc.symbols->get(i)
+        if (sym.kind != SymbolKind.LOCAL && sym.kind != SymbolKind.PARAM && sym.kind != SymbolKind.IMPORT)
         {
             out->push(sym)
         }
@@ -100,27 +103,166 @@ func lsp_document_symbols(ws: LspWorkspace, file_path: string) : List<LspSymbol>
     return out
 }
 
-func lsp_find_member_in_docs(docs: List<LspDocIndex>, owner: string, name: string, want_method: bool) : LspSymbol
+// ── What names stand for ──────────────────────────────────────────────────────
+
+// The function, type or global with this full name.
+func find_declared(docs: List<DocIndex>, full: string) : Symbol
 {
-    let base_owner: string = lsp_base_type_name(owner)
+    let i: int = 0
+    while (i < docs->len())
+    {
+        let at: int = docs->get(i).declared->get_or(full, 0 - 1)
+        if (at >= 0) { return docs->get(i).symbols->get(at) }
+        i = i + 1
+    }
+    return null
+}
+
+func find_space(docs: List<DocIndex>, full: string) : Symbol
+{
+    let i: int = 0
+    while (i < docs->len())
+    {
+        let at: int = docs->get(i).space_names->get_or(full, 0 - 1)
+        if (at >= 0) { return docs->get(i).symbols->get(at) }
+        i = i + 1
+    }
+    return null
+}
+
+// The full name of the namespace written as `name` at `line` of `doc`, or "".
+func resolve_space(doc: DocIndex, docs: List<DocIndex>, name: string, line: int) : string
+{
+    return resolve_space_by(doc, docs, name, line, doc.usings->len())
+}
+
+// Follows at most `aliases` aliases, which are fewer than there are when they name each other.
+func resolve_space_by(doc: DocIndex, docs: List<DocIndex>, name: string, line: int, aliases: int) : string
+{
+    let outer: string = name_outer(name)
+    if (outer.length() > 0)
+    {
+        let full: string = full_name(resolve_space_by(doc, docs, outer, line, aliases), name_last(name))
+        if (find_space(docs, full) == null) { return "" }
+        return full
+    }
+    let head: string = name_last(name)
+    let i: int = 0
+    while (aliases > 0 && i < doc.usings->len())
+    {
+        let u: Using = doc.usings->get(i)
+        if (u.alias == head && line >= u.first_line && line <= u.last_line) { return resolve_space_by(doc, docs, u.target, line, aliases - 1) }
+        i = i + 1
+    }
+    let ns: string = space_at(doc, line)
+    while (true)
+    {
+        let full: string = full_name(ns, head)
+        if (find_space(docs, full) != null) { return full }
+        if (ns.length() == 0) { break }
+        ns = name_outer(ns)
+    }
+    // The last part of a namespace in use, or one inside it
+    i = 0
+    while (i < doc.usings->len())
+    {
+        let u: Using = doc.usings->get(i)
+        if (u.alias.length() == 0 && line >= u.first_line && line <= u.last_line && find_space(docs, u.target) != null)
+        {
+            if (name_last(u.target) == head) { return u.target }
+            if (find_space(docs, u.target + "::" + head) != null) { return u.target + "::" + head }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// The function, type or global written as `name` at `line` of `doc`.
+func resolve_name(doc: DocIndex, docs: List<DocIndex>, name: string, line: int) : Symbol
+{
+    let cut: int = name_cut(name)
+    let last: string = name_last(name)
+    if (cut == 0) { return find_declared(docs, last) }
+    if (cut > 0)
+    {
+        let space: string = resolve_space(doc, docs, name.substring(0, cut), line)
+        if (space.length() == 0) { return null }
+        return find_declared(docs, space + "::" + last)
+    }
+    let ns: string = space_at(doc, line)
+    while (ns.length() > 0)
+    {
+        let own: Symbol = find_declared(docs, ns + "::" + name)
+        if (own != null) { return own }
+        ns = name_outer(ns)
+    }
+    let outside: Symbol = find_declared(docs, name)
+    if (outside != null) { return outside }
+    let i: int = 0
+    while (i < doc.usings->len())
+    {
+        let u: Using = doc.usings->get(i)
+        if (line >= u.first_line && line <= u.last_line)
+        {
+            let found: Symbol = null
+            if (u.alias == name || (u.alias.length() == 0 && name_last(u.target) == name)) { found = find_declared(docs, u.target) }
+            if (found == null && u.alias.length() == 0)
+            {
+                let space: string = resolve_space(doc, docs, u.target, line)
+                if (space.length() > 0) { found = find_declared(docs, space + "::" + name) }
+            }
+            if (found != null) { return found }
+        }
+        i = i + 1
+    }
+    return null
+}
+
+func is_type_symbol(sym: Symbol) : bool
+{
+    return sym.kind == SymbolKind.STRUCT || sym.kind == SymbolKind.CLASS || sym.kind == SymbolKind.ENUM
+}
+
+// The full name of the type written as `written` at `line` of the file `file`, without what is in
+// `<>`. A type that is declared nowhere keeps its name.
+func full_type_name(ws: Workspace, docs: List<DocIndex>, file: string, written: string, line: int) : string
+{
+    let base: string = base_type_name(written)
+    let doc: DocIndex = ws->get_doc(file)
+    if (base.length() == 0 || doc == null) { return base }
+    let sym: Symbol = resolve_name(doc, docs, base, line)
+    if (sym == null || !is_type_symbol(sym)) { return base }
+    return full_name(sym.ns, sym.name)
+}
+
+// True when the member `sym` belongs to the type with the full name `owner`.
+func is_member_of(ws: Workspace, docs: List<DocIndex>, sym: Symbol, owner: string) : bool
+{
+    // An alias may give the type another last name where its methods are
+    if (sym.owner == owner && sym.ns.length() == 0) { return true }
+    if (name_last(sym.owner) != name_last(owner)) { return false }
+    return full_type_name(ws, docs, sym.file, sym.owner, sym.line) == owner
+}
+
+func find_member_in_docs(ws: Workspace, docs: List<DocIndex>, owner: string, name: string, want_method: bool) : Symbol
+{
     let di: int = 0
     while (di < docs->len())
     {
-        let doc: LspDocIndex = docs->get(di)
+        let doc: DocIndex = docs->get(di)
         let si: int = 0
         while (si < doc.symbols->len())
         {
-            let sym: LspSymbol = doc.symbols->get(si)
-            if (sym.name == name && sym.owner == base_owner)
+            let sym: Symbol = doc.symbols->get(si)
+            if (sym.name == name)
             {
-                if (want_method && sym.kind == LspSymbolKind.METHOD)
+                let fits: bool = switch (sym.kind)
                 {
-                    return sym
+                    SymbolKind.METHOD => want_method
+                    SymbolKind.FIELD | SymbolKind.ENUM_MEMBER => !want_method
+                    _ => false
                 }
-                if (!want_method && (sym.kind == LspSymbolKind.FIELD || sym.kind == LspSymbolKind.ENUM_MEMBER))
-                {
-                    return sym
-                }
+                if (fits && is_member_of(ws, docs, sym, owner)) { return sym }
             }
             si = si + 1
         }
@@ -129,14 +271,15 @@ func lsp_find_member_in_docs(docs: List<LspDocIndex>, owner: string, name: strin
     return null
 }
 
-func lsp_find_ident_in_docs(doc: LspDocIndex, docs: List<LspDocIndex>, name: string, line: int) : LspSymbol
+// The variable, function, type or global written as `name` at `line` of `doc`.
+func find_ident_in_docs(doc: DocIndex, docs: List<DocIndex>, name: string, line: int) : Symbol
 {
-    // 1. Scoped locals & parameters in current document (innermost first)
+    // Variables and parameters come first, the innermost before the others
     let i: int = doc.symbols->len() - 1
     while (i >= 0)
     {
-        let sym: LspSymbol = doc.symbols->get(i)
-        if (sym.name == name && (sym.kind == LspSymbolKind.LOCAL || sym.kind == LspSymbolKind.PARAM))
+        let sym: Symbol = doc.symbols->get(i)
+        if (sym.name == name && (sym.kind == SymbolKind.LOCAL || sym.kind == SymbolKind.PARAM))
         {
             if (line >= sym.scope_start_line && line <= sym.scope_end_line)
             {
@@ -145,34 +288,30 @@ func lsp_find_ident_in_docs(doc: LspDocIndex, docs: List<LspDocIndex>, name: str
         }
         i = i - 1
     }
-
-    // 2. Top-level declarations in current and reachable imported documents
-    let di: int = 0
-    while (di < docs->len())
-    {
-        let d: LspDocIndex = docs->get(di)
-        let si: int = 0
-        while (si < d.symbols->len())
-        {
-            let sym: LspSymbol = d.symbols->get(si)
-            if (sym.name == name
-                && (sym.kind == LspSymbolKind.FUNC
-                    || sym.kind == LspSymbolKind.STRUCT
-                    || sym.kind == LspSymbolKind.CLASS
-                    || sym.kind == LspSymbolKind.ENUM
-                    || sym.kind == LspSymbolKind.GLOBAL))
-            {
-                return sym
-            }
-            si = si + 1
-        }
-        di = di + 1
-    }
-    return null
+    return resolve_name(doc, docs, name, line)
 }
 
-// Resolves a dotted receiver chain ending at `end_pos` (exclusive) on `line_s`, e.g. `self.editor` -> `EditEditor`.
-func lsp_resolve_receiver_type(doc: LspDocIndex, docs: List<LspDocIndex>, line_s: string, end_pos: int, line: int) : string
+// Where the name that ends at `end` starts, with the namespaces in front of it.
+func name_start(line_s: string, end: int) : int
+{
+    let p: int = end
+    while (p > 0 && is_ident_char(line_s.charCode(p - 1)))
+    {
+        p = p - 1
+    }
+    while (p < end && p >= 2 && line_s.charCode(p - 1) == ':' && line_s.charCode(p - 2) == ':')
+    {
+        p = p - 2
+        while (p > 0 && is_ident_char(line_s.charCode(p - 1)))
+        {
+            p = p - 1
+        }
+    }
+    return p
+}
+
+// Resolves a dotted receiver chain ending at `end_pos` (exclusive) on `line_s`, e.g. `self.editor` -> `edit::Editor`.
+func resolve_receiver_type(ws: Workspace, doc: DocIndex, docs: List<DocIndex>, line_s: string, end_pos: int, line: int) : string
 {
     let p: int = end_pos
     while (p > 0 && (line_s.charCode(p - 1) == 32 || line_s.charCode(p - 1) == 9))
@@ -184,10 +323,7 @@ func lsp_resolve_receiver_type(doc: LspDocIndex, docs: List<LspDocIndex>, line_s
     while (p > 0)
     {
         let seg_end: int = p
-        while (p > 0 && lsp_is_ident_char(line_s.charCode(p - 1)))
-        {
-            p = p - 1
-        }
+        p = name_start(line_s, seg_end)
         if (p == seg_end)
         {
             break
@@ -217,33 +353,23 @@ func lsp_resolve_receiver_type(doc: LspDocIndex, docs: List<LspDocIndex>, line_s
 
     // Start from leftmost segment
     let first: string = segs->get(segs->len() - 1)
-    let cur_type: string = lsp_doc_resolve_ident_type(doc, first, line)
-    if (cur_type.length() == 0)
+    let cur_type: string = ""
+    let sym0: Symbol = find_ident_in_docs(doc, docs, first, line)
+    if (sym0 != null)
     {
-        let sym0: LspSymbol = lsp_find_ident_in_docs(doc, docs, first, line)
-        if (sym0 != null)
-        {
-            if (sym0.kind == LspSymbolKind.STRUCT || sym0.kind == LspSymbolKind.CLASS || sym0.kind == LspSymbolKind.ENUM)
-            {
-                cur_type = sym0.name
-            }
-            elif (sym0.type_name.length() > 0)
-            {
-                cur_type = lsp_base_type_name(sym0.type_name)
-            }
-        }
+        if (is_type_symbol(sym0)) { cur_type = full_name(sym0.ns, sym0.name) }
+        else { cur_type = full_type_name(ws, docs, sym0.file, sym0.type_name, sym0.line) }
     }
 
     let idx: int = segs->len() - 2
     while (idx >= 0 && cur_type.length() > 0)
     {
-        let field_name: string = segs->get(idx)
-        let fsym: LspSymbol = lsp_find_member_in_docs(docs, cur_type, field_name, false)
+        let fsym: Symbol = find_member_in_docs(ws, docs, cur_type, segs->get(idx), false)
         if (fsym == null || fsym.type_name.length() == 0)
         {
             return ""
         }
-        cur_type = lsp_base_type_name(fsym.type_name)
+        cur_type = full_type_name(ws, docs, fsym.file, fsym.type_name, fsym.line)
         idx = idx - 1
     }
     return cur_type
@@ -251,7 +377,7 @@ func lsp_resolve_receiver_type(doc: LspDocIndex, docs: List<LspDocIndex>, line_s
 
 // Extracts identifier bounds `[out_span[0], out_span[1])` at `(line, col)` and checks for `.` or `->` before it.
 // `out_span[2]` = 0 (plain), 1 (after `.`), 2 (after `->`); `out_span[3]` = receiver end offset.
-func lsp_ident_context_at(line_s: string, col: int, out_span: mut [int]) : string
+func ident_context_at(line_s: string, col: int, out_span: mut [int]) : string
 {
     let n: int = line_s.length()
     out_span[0] = 0
@@ -266,9 +392,9 @@ func lsp_ident_context_at(line_s: string, col: int, out_span: mut [int]) : strin
     let c: int = col
     if (c > n) { c = n }
     if (c == n && c > 0) { c = c - 1 }
-    if (c < n && !lsp_is_ident_char(line_s.charCode(c)))
+    if (c < n && !is_ident_char(line_s.charCode(c)))
     {
-        if (c > 0 && lsp_is_ident_char(line_s.charCode(c - 1)))
+        if (c > 0 && is_ident_char(line_s.charCode(c - 1)))
         {
             c = c - 1
         }
@@ -279,12 +405,12 @@ func lsp_ident_context_at(line_s: string, col: int, out_span: mut [int]) : strin
     }
 
     let a: int = c
-    while (a > 0 && lsp_is_ident_char(line_s.charCode(a - 1)))
+    while (a > 0 && is_ident_char(line_s.charCode(a - 1)))
     {
         a = a - 1
     }
     let b: int = c
-    while (b < n && lsp_is_ident_char(line_s.charCode(b)))
+    while (b < n && is_ident_char(line_s.charCode(b)))
     {
         b = b + 1
     }
@@ -314,34 +440,38 @@ func lsp_ident_context_at(line_s: string, col: int, out_span: mut [int]) : strin
     return line_s.substring(a, b)
 }
 
-func lsp_resolve_symbol_at(ws: LspWorkspace, file_path: string, line: int, col: int) : LspSymbol
+func resolve_symbol_at(ws: Workspace, file_path: string, line: int, col: int) : Symbol
 {
-    let doc: LspDocIndex = ws->get_doc(file_path)
+    let doc: DocIndex = ws->get_doc(file_path)
     if (doc == null)
     {
         return null
     }
-    let buf: EditBuffer = EditBuffer->from_text(doc.source)
+    let buf: edit::Buffer = edit::Buffer->from_text(doc.source)
     if (line < 0 || line >= buf->line_count())
     {
         return null
     }
-    let line_s: string = buf->line(line)
+    return resolve_symbol_on(ws, doc, collect_reachable_docs(ws, doc.file), buf->line(line), line, col)
+}
+
+// What the name at `col` of `line_s`, the line `line` of `doc`, stands for.
+func resolve_symbol_on(ws: Workspace, doc: DocIndex, docs: List<DocIndex>, line_s: string, line: int, col: int) : Symbol
+{
     let span: mut [int] = slice_alloc<int>(4)
-    let name: string = lsp_ident_context_at(line_s, col, span)
+    let name: string = ident_context_at(line_s, col, span)
     if (name.length() == 0)
     {
         return null
     }
 
-    let docs: List<LspDocIndex> = lsp_collect_reachable_docs(ws, doc.file)
     let mode: int = span[2]
     if (mode == 1 || mode == 2)
     {
-        let recv_type: string = lsp_resolve_receiver_type(doc, docs, line_s, span[3], line)
+        let recv_type: string = resolve_receiver_type(ws, doc, docs, line_s, span[3], line)
         if (recv_type.length() > 0)
         {
-            let msym: LspSymbol = lsp_find_member_in_docs(docs, recv_type, name, mode == 2)
+            let msym: Symbol = find_member_in_docs(ws, docs, recv_type, name, mode == 2)
             if (msym != null)
             {
                 return msym
@@ -353,7 +483,7 @@ func lsp_resolve_symbol_at(ws: LspWorkspace, file_path: string, line: int, col: 
     let si: int = 0
     while (si < doc.symbols->len())
     {
-        let sym: LspSymbol = doc.symbols->get(si)
+        let sym: Symbol = doc.symbols->get(si)
         if (sym.line == line && col >= sym.col && col <= sym.end_col && sym.name == name)
         {
             return sym
@@ -361,36 +491,69 @@ func lsp_resolve_symbol_at(ws: LspWorkspace, file_path: string, line: int, col: 
         si = si + 1
     }
 
-    return lsp_find_ident_in_docs(doc, docs, name, line)
+    // With the namespaces in front of it; before `::` it is one itself
+    let written: string = line_s.substring(name_start(line_s, span[1]), span[1])
+    let after: int = span[1]
+    let is_space: bool = after + 1 < line_s.length() && line_s.charCode(after) == ':' && line_s.charCode(after + 1) == ':'
+    if (!is_space)
+    {
+        let sym: Symbol = find_ident_in_docs(doc, docs, written, line)
+        if (sym != null || (name_cut(written) < 0 && !starts_with_using(line_s))) { return sym }
+    }
+    return find_space(docs, resolve_space(doc, docs, written, line))
 }
 
-func lsp_builtin_hover(name: string) : LspHover
+func starts_with_using(line_s: string) : bool
 {
-    if (name == "print") { return LspHover { found: true, title: "builtin func print(value: string) : void", doc: "Writes text followed by a newline to stdout.", file: "", line: 0 } }
-    if (name == "assert") { return LspHover { found: true, title: "builtin func assert(cond: bool, message: string) : void", doc: "Aborts execution if cond is false.", file: "", line: 0 } }
-    if (name == "readFile") { return LspHover { found: true, title: "builtin func readFile(path: string) : string", doc: "Reads a UTF-8 file into a string.", file: "", line: 0 } }
-    if (name == "readFileBytes") { return LspHover { found: true, title: "builtin func readFileBytes(path: string) : mut [uint8]", doc: "Reads a binary file into a byte slice.", file: "", line: 0 } }
-    if (name == "writeFileBytes") { return LspHover { found: true, title: "builtin func writeFileBytes(path: string, bytes: [uint8]) : void", doc: "Writes a byte slice to disk.", file: "", line: 0 } }
-    if (name == "fileExists") { return LspHover { found: true, title: "builtin func fileExists(path: string) : bool", doc: "Returns true if path exists as a file.", file: "", line: 0 } }
-    if (name == "slice_alloc") { return LspHover { found: true, title: "builtin func slice_alloc<T>(len: int) : mut [T]", doc: "Allocates a zero-initialized mutable slice of length len.", file: "", line: 0 } }
-    if (name == "string") { return LspHover { found: true, title: "builtin type string / func string(x) : string", doc: "UTF-8 string type and value-to-string conversion.", file: "", line: 0 } }
-    if (name == "type_name") { return LspHover { found: true, title: "builtin func type_name<T>() : string", doc: "The name of a type, such as \"List<int>\". Also type_name(value).", file: "", line: 0 } }
-    if (name == "type_kind") { return LspHover { found: true, title: "builtin func type_kind<T>() : string", doc: "\"class\", \"struct\", \"slice\", \"array\", \"pointer\", \"func\", or the name of a basic type. Also type_kind(value).", file: "", line: 0 } }
-    if (name == "type_base") { return LspHover { found: true, title: "builtin func type_base<T>() : string", doc: "The name of a type without its type arguments: \"List\" for List<int>. Also type_base(value).", file: "", line: 0 } }
-    if (name == "has_method") { return LspHover { found: true, title: "builtin func has_method<T>(name: string) : bool", doc: "Returns true if the type has a method of that name.", file: "", line: 0 } }
-    if (name == "mul_high") { return LspHover { found: true, title: "builtin func mul_high(a: uint64, b: uint64) : uint64", doc: "The upper 64 bits of the 128-bit product; a * b gives the lower ones.", file: "", line: 0 } }
-    if (name == "fields") { return LspHover { found: true, title: "for (let f in fields<T>()) { ... }", doc: "Repeats the body for each field of T: value[f], f.name, f.key, f.index.", file: "", line: 0 } }
-    if (name == "compile_error") { return LspHover { found: true, title: "builtin func compile_error(message: string) : void", doc: "Stops compiling with this message if the call is reached for a type.", file: "", line: 0 } }
-    if (edit_syn_is_builtin_type(name)) { return LspHover { found: true, title: "builtin type " + name, doc: "ProLang primitive type.", file: "", line: 0 } }
-    return LspHover { found: false, title: "", doc: "", file: "", line: 0 }
+    let s: string = trim_ws(line_s)
+    return s.length() > 6 && s.substring(0, 6) == "using "
 }
 
-func lsp_hover(ws: LspWorkspace, file_path: string, line: int, col: int) : LspHover
+func builtin_hover(name: string) : Hover
 {
-    let sym: LspSymbol = lsp_resolve_symbol_at(ws, file_path, line, col)
+    switch (name)
+    {
+        "print" =>
+            return Hover { found: true, title: "builtin func print(value: string) : void", doc: "Writes text followed by a newline to stdout.", file: "", line: 0 }
+        "assert" =>
+            return Hover { found: true, title: "builtin func assert(cond: bool, message: string) : void", doc: "Aborts execution if cond is false.", file: "", line: 0 }
+        "readFile" =>
+            return Hover { found: true, title: "builtin func readFile(path: string) : string", doc: "Reads a UTF-8 file into a string.", file: "", line: 0 }
+        "readFileBytes" =>
+            return Hover { found: true, title: "builtin func readFileBytes(path: string) : mut [uint8]", doc: "Reads a binary file into a byte slice.", file: "", line: 0 }
+        "writeFileBytes" =>
+            return Hover { found: true, title: "builtin func writeFileBytes(path: string, bytes: [uint8]) : void", doc: "Writes a byte slice to disk.", file: "", line: 0 }
+        "fileExists" =>
+            return Hover { found: true, title: "builtin func fileExists(path: string) : bool", doc: "Returns true if path exists as a file.", file: "", line: 0 }
+        "slice_alloc" =>
+            return Hover { found: true, title: "builtin func slice_alloc<T>(len: int) : mut [T]", doc: "Allocates a zero-initialized mutable slice of length len.", file: "", line: 0 }
+        "string" =>
+            return Hover { found: true, title: "builtin type string / func string(x) : string", doc: "UTF-8 string type and value-to-string conversion.", file: "", line: 0 }
+        "type_name" =>
+            return Hover { found: true, title: "builtin func type_name<T>() : string", doc: "The name of a type, such as \"List<int>\". Also type_name(value).", file: "", line: 0 }
+        "type_kind" =>
+            return Hover { found: true, title: "builtin func type_kind<T>() : string", doc: "\"class\", \"struct\", \"slice\", \"array\", \"pointer\", \"func\", or the name of a basic type. Also type_kind(value).", file: "", line: 0 }
+        "type_base" =>
+            return Hover { found: true, title: "builtin func type_base<T>() : string", doc: "The name of a type without its type arguments: \"List\" for List<int>. Also type_base(value).", file: "", line: 0 }
+        "has_method" =>
+            return Hover { found: true, title: "builtin func has_method<T>(name: string) : bool", doc: "Returns true if the type has a method of that name.", file: "", line: 0 }
+        "mul_high" =>
+            return Hover { found: true, title: "builtin func mul_high(a: uint64, b: uint64) : uint64", doc: "The upper 64 bits of the 128-bit product; a * b gives the lower ones.", file: "", line: 0 }
+        "fields" =>
+            return Hover { found: true, title: "for (let f in fields<T>()) { ... }", doc: "Repeats the body for each field of T: value[f], f.name, f.key, f.index.", file: "", line: 0 }
+        "compile_error" =>
+            return Hover { found: true, title: "builtin func compile_error(message: string) : void", doc: "Stops compiling with this message if the call is reached for a type.", file: "", line: 0 }
+    }
+    if (edit::is_builtin_type(name)) { return Hover { found: true, title: "builtin type " + name, doc: "ProLang primitive type.", file: "", line: 0 } }
+    return Hover { found: false, title: "", doc: "", file: "", line: 0 }
+}
+
+func hover(ws: Workspace, file_path: string, line: int, col: int) : Hover
+{
+    let sym: Symbol = resolve_symbol_at(ws, file_path, line, col)
     if (sym != null)
     {
-        return LspHover {
+        return Hover {
             found: true,
             title: sym.signature,
             doc: sym.doc,
@@ -398,25 +561,25 @@ func lsp_hover(ws: LspWorkspace, file_path: string, line: int, col: int) : LspHo
             line: sym.line
         }
     }
-    let doc: LspDocIndex = ws->get_doc(file_path)
+    let doc: DocIndex = ws->get_doc(file_path)
     if (doc != null)
     {
-        let buf: EditBuffer = EditBuffer->from_text(doc.source)
+        let buf: edit::Buffer = edit::Buffer->from_text(doc.source)
         if (line >= 0 && line < buf->line_count())
         {
             let span: mut [int] = slice_alloc<int>(4)
-            let name: string = lsp_ident_context_at(buf->line(line), col, span)
+            let name: string = ident_context_at(buf->line(line), col, span)
             if (name.length() > 0)
             {
-                return lsp_builtin_hover(name)
+                return builtin_hover(name)
             }
         }
     }
-    return LspHover { found: false, title: "", doc: "", file: "", line: 0 }
+    return Hover { found: false, title: "", doc: "", file: "", line: 0 }
 }
 
 // Expands tabs to 4 spaces (hover-card source lines are drawn with a proportional offset).
-func lsp_expand_tabs(s: string) : string
+func expand_tabs(s: string) : string
 {
     let has_tab: bool = false
     let i: int = 0
@@ -460,7 +623,7 @@ func lsp_expand_tabs(s: string) : string
     return sb->to_string()
 }
 
-func lsp_leading_spaces(s: string) : int
+func leading_spaces(s: string) : int
 {
     let n: int = 0
     while (n < s.length() && s.charCode(n) == 32)
@@ -474,26 +637,26 @@ func lsp_leading_spaces(s: string) : int
 // end of its scope (struct/class/enum members, function body), with the common indentation of
 // the declaration removed and trailing blank lines dropped. Returns true when lines were cut.
 // Symbols without a body (locals, parameters, fields, globals, enum members) add nothing.
-func lsp_definition_excerpt(ws: LspWorkspace, sym: LspSymbol, max_lines: int, out: List<string>) : bool
+func definition_excerpt(ws: Workspace, sym: Symbol, max_lines: int, out: List<string>) : bool
 {
     let k: int = sym.kind
-    if (k != LspSymbolKind.FUNC && k != LspSymbolKind.METHOD && k != LspSymbolKind.STRUCT && k != LspSymbolKind.CLASS && k != LspSymbolKind.ENUM)
+    if (k != SymbolKind.FUNC && k != SymbolKind.METHOD && k != SymbolKind.STRUCT && k != SymbolKind.CLASS && k != SymbolKind.ENUM)
     {
         return false
     }
-    let doc: LspDocIndex = ws->get_doc(sym.file)
+    let doc: DocIndex = ws->get_doc(sym.file)
     if (doc == null)
     {
         return false
     }
-    let buf: EditBuffer = EditBuffer->from_text(doc.source)
+    let buf: edit::Buffer = edit::Buffer->from_text(doc.source)
     if (sym.line < 0 || sym.line >= buf->line_count())
     {
         return false
     }
     let last: int = sym.scope_end_line
     if (last >= buf->line_count()) { last = buf->line_count() - 1 }
-    let indent: int = lsp_leading_spaces(lsp_expand_tabs(buf->line(sym.line)))
+    let indent: int = leading_spaces(expand_tabs(buf->line(sym.line)))
     let ln: int = sym.line + 1
     let more: bool = false
     while (ln <= last)
@@ -503,24 +666,24 @@ func lsp_definition_excerpt(ws: LspWorkspace, sym: LspSymbol, max_lines: int, ou
             more = true
             break
         }
-        let s: string = lsp_expand_tabs(buf->line(ln))
-        let lead: int = lsp_leading_spaces(s)
+        let s: string = expand_tabs(buf->line(ln))
+        let lead: int = leading_spaces(s)
         if (lead > indent) { lead = indent }
         out->push(s.substring(lead, s.length()))
         ln = ln + 1
     }
-    while (out->len() > 0 && lsp_trim_ws(out->get(out->len() - 1)).length() == 0)
+    while (out->len() > 0 && trim_ws(out->get(out->len() - 1)).length() == 0)
     {
         out->pop()
     }
     return more
 }
 
-// Hover-card information for the identifier at `(line, col)` of `file_path` (see `LspHoverInfo`).
+// Hover-card information for the identifier at `(line, col)` of `file_path` (see `HoverInfo`).
 // `found` is false when the position is not on an identifier or nothing is known about it.
-func lsp_hover_info(ws: LspWorkspace, file_path: string, line: int, col: int, max_preview: int) : LspHoverInfo
+func hover_info(ws: Workspace, file_path: string, line: int, col: int, max_preview: int) : HoverInfo
 {
-    let info: LspHoverInfo = LspHoverInfo {
+    let info: HoverInfo = HoverInfo {
         found: false,
         name: "",
         kind: 0,
@@ -533,23 +696,23 @@ func lsp_hover_info(ws: LspWorkspace, file_path: string, line: int, col: int, ma
         preview: List<string>->new(),
         preview_more: false
     }
-    let doc: LspDocIndex = ws->get_doc(file_path)
+    let doc: DocIndex = ws->get_doc(file_path)
     if (doc == null)
     {
         return info
     }
-    let buf: EditBuffer = EditBuffer->from_text(doc.source)
+    let buf: edit::Buffer = edit::Buffer->from_text(doc.source)
     if (line < 0 || line >= buf->line_count())
     {
         return info
     }
     let line_s: string = buf->line(line)
-    if (col < 0 || col >= line_s.length() || !lsp_is_ident_char(line_s.charCode(col)))
+    if (col < 0 || col >= line_s.length() || !is_ident_char(line_s.charCode(col)))
     {
         return info
     }
     let span: mut [int] = slice_alloc<int>(4)
-    let name: string = lsp_ident_context_at(line_s, col, span)
+    let name: string = ident_context_at(line_s, col, span)
     if (name.length() == 0)
     {
         return info
@@ -558,7 +721,7 @@ func lsp_hover_info(ws: LspWorkspace, file_path: string, line: int, col: int, ma
     info.start_col = span[0]
     info.end_col = span[1]
 
-    let sym: LspSymbol = lsp_resolve_symbol_at(ws, file_path, line, col)
+    let sym: Symbol = resolve_symbol_at(ws, file_path, line, col)
     if (sym != null)
     {
         info.found = true
@@ -567,10 +730,10 @@ func lsp_hover_info(ws: LspWorkspace, file_path: string, line: int, col: int, ma
         info.doc = sym.doc
         info.file = sym.file
         info.line = sym.line
-        info.preview_more = lsp_definition_excerpt(ws, sym, max_preview, info.preview)
+        info.preview_more = definition_excerpt(ws, sym, max_preview, info.preview)
         return info
     }
-    let bh: LspHover = lsp_builtin_hover(name)
+    let bh: Hover = builtin_hover(name)
     if (bh.found)
     {
         info.found = true
@@ -579,37 +742,37 @@ func lsp_hover_info(ws: LspWorkspace, file_path: string, line: int, col: int, ma
     }
     return info
 }
-func lsp_definition(ws: LspWorkspace, file_path: string, line: int, col: int) : LspLocation
+func definition(ws: Workspace, file_path: string, line: int, col: int) : Location
 {
-    let doc: LspDocIndex = ws->get_doc(file_path)
+    let doc: DocIndex = ws->get_doc(file_path)
     if (doc == null)
     {
-        return LspLocation { file: "", line: 0, col: 0, end_col: 0 }
+        return Location { file: "", line: 0, col: 0, end_col: 0 }
     }
 
     // Check if cursor is on an `import "..."` string literal
     let si: int = 0
     while (si < doc.symbols->len())
     {
-        let sym: LspSymbol = doc.symbols->get(si)
-        if (sym.kind == LspSymbolKind.IMPORT && sym.line == line && col >= sym.col && col <= sym.end_col)
+        let sym: Symbol = doc.symbols->get(si)
+        if (sym.kind == SymbolKind.IMPORT && sym.line == line && col >= sym.col && col <= sym.end_col)
         {
             let target: string = ws->resolve_import(doc.file, sym.name)
             if (target.length() > 0)
             {
-                return LspLocation { file: target, line: 0, col: 0, end_col: 0 }
+                return Location { file: target, line: 0, col: 0, end_col: 0 }
             }
-            return LspLocation { file: "", line: 0, col: 0, end_col: 0 }
+            return Location { file: "", line: 0, col: 0, end_col: 0 }
         }
         si = si + 1
     }
 
-    let sym: LspSymbol = lsp_resolve_symbol_at(ws, file_path, line, col)
+    let sym: Symbol = resolve_symbol_at(ws, file_path, line, col)
     if (sym == null)
     {
-        return LspLocation { file: "", line: 0, col: 0, end_col: 0 }
+        return Location { file: "", line: 0, col: 0, end_col: 0 }
     }
-    return LspLocation {
+    return Location {
         file: sym.file,
         line: sym.line,
         col: sym.col,
@@ -617,62 +780,41 @@ func lsp_definition(ws: LspWorkspace, file_path: string, line: int, col: int) : 
     }
 }
 
-func lsp_references(ws: LspWorkspace, file_path: string, line: int, col: int) : List<LspLocation>
+func references(ws: Workspace, file_path: string, line: int, col: int) : List<Location>
 {
-    let out: List<LspLocation> = List<LspLocation>->new()
-    let sym: LspSymbol = lsp_resolve_symbol_at(ws, file_path, line, col)
+    let out: List<Location> = List<Location>->new()
+    let sym: Symbol = resolve_symbol_at(ws, file_path, line, col)
     if (sym == null)
     {
         return out
     }
 
-    // Locals & parameters: restricted to enclosing function scope in defining file
-    if (sym.kind == LspSymbolKind.LOCAL || sym.kind == LspSymbolKind.PARAM)
-    {
-        let doc: LspDocIndex = ws->get_doc(sym.file)
-        if (doc == null) { return out }
-        let oi: int = 0
-        while (oi < doc.occurrences->len())
-        {
-            let occ: LspOccurrence = doc.occurrences->get(oi)
-            if (occ.name == sym.name
-                && occ.line >= sym.scope_start_line
-                && occ.line <= sym.scope_end_line
-                && (occ.is_def || occ.owner.length() == 0))
-            {
-                out->push(LspLocation { file: occ.file, line: occ.line, col: occ.col, end_col: occ.end_col })
-            }
-            oi = oi + 1
-        }
-        return out
-    }
-
-    let is_member: bool = sym.kind == LspSymbolKind.FIELD || sym.kind == LspSymbolKind.METHOD || sym.kind == LspSymbolKind.ENUM_MEMBER
+    // Every use of the name that stands for the same declaration. A variable has no uses outside
+    // of its file.
+    let local: bool = sym.kind == SymbolKind.LOCAL || sym.kind == SymbolKind.PARAM
     let di: int = 0
     while (di < ws.doc_keys->len())
     {
-        let d: LspDocIndex = ws.docs->get_or(ws.doc_keys->get(di), null)
-        if (d != null)
+        let d: DocIndex = ws.docs->get_or(ws.doc_keys->get(di), null)
+        if (d != null && (!local || d.file == sym.file))
         {
+            let buf: edit::Buffer = null
+            let docs: List<DocIndex> = null
             let oi: int = 0
             while (oi < d.occurrences->len())
             {
-                let occ: LspOccurrence = d.occurrences->get(oi)
-                if (occ.name == sym.name)
+                let occ: Occurrence = d.occurrences->get(oi)
+                if (occ.name == sym.name && (!local || (occ.line >= sym.scope_start_line && occ.line <= sym.scope_end_line)))
                 {
-                    if (is_member)
+                    if (buf == null)
                     {
-                        if (occ.owner == sym.owner)
-                        {
-                            out->push(LspLocation { file: occ.file, line: occ.line, col: occ.col, end_col: occ.end_col })
-                        }
+                        buf = edit::Buffer->from_text(d.source)
+                        docs = collect_reachable_docs(ws, d.file)
                     }
-                    else
+                    let target: Symbol = resolve_symbol_on(ws, d, docs, buf->line(occ.line), occ.line, occ.col)
+                    if (target != null && is_same_symbol(target, sym))
                     {
-                        if (occ.owner.length() == 0)
-                        {
-                            out->push(LspLocation { file: occ.file, line: occ.line, col: occ.col, end_col: occ.end_col })
-                        }
+                        out->push(Location { file: occ.file, line: occ.line, col: occ.col, end_col: occ.end_col })
                     }
                 }
                 oi = oi + 1
@@ -683,14 +825,21 @@ func lsp_references(ws: LspWorkspace, file_path: string, line: int, col: int) : 
     return out
 }
 
-func lsp_add_completion(out: List<LspCompletionItem>, seen: HashSet<string>, label: string, kind: int, detail: string, doc: string)
+// A namespace is the same one wherever it is opened.
+func is_same_symbol(a: Symbol, b: Symbol) : bool
+{
+    if (a.kind == SymbolKind.NAMESPACE && b.kind == SymbolKind.NAMESPACE) { return a.ns == b.ns && a.name == b.name }
+    return a.line == b.line && a.col == b.col && a.file == b.file
+}
+
+func add_completion(out: List<CompletionItem>, seen: HashSet<string>, label: string, kind: int, detail: string, doc: string)
 {
     if (label.length() == 0 || seen->contains(label))
     {
         return
     }
     seen->add(label)
-    out->push(LspCompletionItem {
+    out->push(CompletionItem {
         label: label,
         kind: kind,
         detail: detail,
@@ -699,7 +848,7 @@ func lsp_add_completion(out: List<LspCompletionItem>, seen: HashSet<string>, lab
     })
 }
 
-func lsp_complete_import_modules(ws: LspWorkspace, prefix: string, out: List<LspCompletionItem>, seen: HashSet<string>)
+func complete_import_modules(ws: Workspace, prefix: string, out: List<CompletionItem>, seen: HashSet<string>)
 {
     let std_mods: List<string> = List<string>->new()
     std_mods->push("io")
@@ -771,24 +920,47 @@ func lsp_complete_import_modules(ws: LspWorkspace, prefix: string, out: List<Lsp
     while (i < std_mods->len())
     {
         let m: string = std_mods->get(i)
-        if (lsp_prefix_matches_ci(m, prefix))
+        if (prefix_matches_ci(m, prefix))
         {
-            lsp_add_completion(out, seen, m, LspSymbolKind.IMPORT, "module", "")
+            add_completion(out, seen, m, SymbolKind.IMPORT, "module", "")
         }
         i = i + 1
     }
 }
 
-func lsp_complete(ws: LspWorkspace, file_path: string, line: int, col: int) : List<LspCompletionItem>
+// Adds what the namespace `space` declares, and the namespaces in it.
+func complete_space(docs: List<DocIndex>, space: string, prefix: string, out: List<CompletionItem>, seen: HashSet<string>)
 {
-    let out: List<LspCompletionItem> = List<LspCompletionItem>->new()
+    let di: int = 0
+    while (di < docs->len())
+    {
+        let d: DocIndex = docs->get(di)
+        let si: int = 0
+        while (si < d.symbols->len())
+        {
+            let sym: Symbol = d.symbols->get(si)
+            let fits: bool = switch (sym.kind)
+            {
+                SymbolKind.FUNC | SymbolKind.STRUCT | SymbolKind.CLASS | SymbolKind.ENUM | SymbolKind.GLOBAL | SymbolKind.NAMESPACE => sym.ns == space
+                _ => false
+            }
+            if (fits && prefix_matches_ci(sym.name, prefix)) { add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc) }
+            si = si + 1
+        }
+        di = di + 1
+    }
+}
+
+func complete(ws: Workspace, file_path: string, line: int, col: int) : List<CompletionItem>
+{
+    let out: List<CompletionItem> = List<CompletionItem>->new()
     let seen: HashSet<string> = HashSet<string>->new()
-    let doc: LspDocIndex = ws->get_doc(file_path)
+    let doc: DocIndex = ws->get_doc(file_path)
     if (doc == null)
     {
         return out
     }
-    let buf: EditBuffer = EditBuffer->from_text(doc.source)
+    let buf: edit::Buffer = edit::Buffer->from_text(doc.source)
     if (line < 0 || line >= buf->line_count())
     {
         return out
@@ -800,17 +972,17 @@ func lsp_complete(ws: LspWorkspace, file_path: string, line: int, col: int) : Li
 
     // 1. Check `import "prefix`
     let before: string = line_s.substring(0, c)
-    let trimmed_before: string = lsp_trim_ws(before)
+    let trimmed_before: string = trim_ws(before)
     if (trimmed_before.length() >= 8 && trimmed_before.substring(0, 8) == "import \"")
     {
         let mod_prefix: string = trimmed_before.substring(8, trimmed_before.length())
-        lsp_complete_import_modules(ws, mod_prefix, out, seen)
+        complete_import_modules(ws, mod_prefix, out, seen)
         return out
     }
 
     // Extract typed identifier prefix before `c`
     let p_start: int = c
-    while (p_start > 0 && lsp_is_ident_char(line_s.charCode(p_start - 1)))
+    while (p_start > 0 && is_ident_char(line_s.charCode(p_start - 1)))
     {
         p_start = p_start - 1
     }
@@ -823,25 +995,25 @@ func lsp_complete(ws: LspWorkspace, file_path: string, line: int, col: int) : Li
         op_end = op_end - 1
     }
 
-    let docs: List<LspDocIndex> = lsp_collect_reachable_docs(ws, doc.file)
+    let docs: List<DocIndex> = collect_reachable_docs(ws, doc.file)
 
     // 2. Method completion after `recv->`
     if (op_end >= 2 && line_s.charCode(op_end - 2) == '-' && line_s.charCode(op_end - 1) == '>')
     {
-        let recv_type: string = lsp_resolve_receiver_type(doc, docs, line_s, op_end - 2, line)
+        let recv_type: string = resolve_receiver_type(ws, doc, docs, line_s, op_end - 2, line)
         if (recv_type.length() > 0)
         {
             let di: int = 0
             while (di < docs->len())
             {
-                let d: LspDocIndex = docs->get(di)
+                let d: DocIndex = docs->get(di)
                 let si: int = 0
                 while (si < d.symbols->len())
                 {
-                    let sym: LspSymbol = d.symbols->get(si)
-                    if (sym.kind == LspSymbolKind.METHOD && sym.owner == recv_type && lsp_prefix_matches_ci(sym.name, prefix))
+                    let sym: Symbol = d.symbols->get(si)
+                    if (sym.kind == SymbolKind.METHOD && prefix_matches_ci(sym.name, prefix) && is_member_of(ws, docs, sym, recv_type))
                     {
-                        lsp_add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
+                        add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
                     }
                     si = si + 1
                 }
@@ -854,12 +1026,12 @@ func lsp_complete(ws: LspWorkspace, file_path: string, line: int, col: int) : Li
     // 3. Field / Enum member completion after `recv.`
     if (op_end >= 1 && line_s.charCode(op_end - 1) == '.')
     {
-        let recv_type: string = lsp_resolve_receiver_type(doc, docs, line_s, op_end - 1, line)
-        if (recv_type == lsp_loop_field_type())
+        let recv_type: string = resolve_receiver_type(ws, doc, docs, line_s, op_end - 1, line)
+        if (recv_type == loop_field_type())
         {
-            if (lsp_prefix_matches_ci("name", prefix)) { lsp_add_completion(out, seen, "name", LspSymbolKind.FIELD, "name: string", "The field's name.") }
-            if (lsp_prefix_matches_ci("key", prefix)) { lsp_add_completion(out, seen, "key", LspSymbolKind.FIELD, "key: string", "Type and field, \"User.name\", as has_attr and attr_get expect it.") }
-            if (lsp_prefix_matches_ci("index", prefix)) { lsp_add_completion(out, seen, "index", LspSymbolKind.FIELD, "index: int", "The field's position, from 0.") }
+            if (prefix_matches_ci("name", prefix)) { add_completion(out, seen, "name", SymbolKind.FIELD, "name: string", "The field's name.") }
+            if (prefix_matches_ci("key", prefix)) { add_completion(out, seen, "key", SymbolKind.FIELD, "key: string", "Type and field, \"User.name\", as has_attr and attr_get expect it.") }
+            if (prefix_matches_ci("index", prefix)) { add_completion(out, seen, "index", SymbolKind.FIELD, "index: int", "The field's position, from 0.") }
             return out
         }
         if (recv_type.length() > 0)
@@ -867,16 +1039,16 @@ func lsp_complete(ws: LspWorkspace, file_path: string, line: int, col: int) : Li
             let di: int = 0
             while (di < docs->len())
             {
-                let d: LspDocIndex = docs->get(di)
+                let d: DocIndex = docs->get(di)
                 let si: int = 0
                 while (si < d.symbols->len())
                 {
-                    let sym: LspSymbol = d.symbols->get(si)
-                    if ((sym.kind == LspSymbolKind.FIELD || sym.kind == LspSymbolKind.ENUM_MEMBER)
-                        && sym.owner == recv_type
-                        && lsp_prefix_matches_ci(sym.name, prefix))
+                    let sym: Symbol = d.symbols->get(si)
+                    if ((sym.kind == SymbolKind.FIELD || sym.kind == SymbolKind.ENUM_MEMBER)
+                        && prefix_matches_ci(sym.name, prefix)
+                        && is_member_of(ws, docs, sym, recv_type))
                     {
-                        lsp_add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
+                        add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
                     }
                     si = si + 1
                 }
@@ -886,41 +1058,57 @@ func lsp_complete(ws: LspWorkspace, file_path: string, line: int, col: int) : Li
         return out
     }
 
-    // 4. General identifier completion: in-scope locals/params -> current file -> imported -> builtins -> keywords
+    // 4. What a namespace has, after `a::b::`
+    if (p_start >= 2 && line_s.charCode(p_start - 1) == ':' && line_s.charCode(p_start - 2) == ':')
+    {
+        let written: string = line_s.substring(name_start(line_s, p_start - 2), p_start - 2)
+        let space: string = ""
+        if (written.length() > 0)
+        {
+            space = resolve_space(doc, docs, written, line)
+            if (space.length() == 0) { return out }
+        }
+        complete_space(docs, space, prefix, out, seen)
+        return out
+    }
+
+    // 5. General identifier completion: in-scope locals/params -> current file -> imported -> builtins -> keywords
     let li: int = doc.symbols->len() - 1
     while (li >= 0)
     {
-        let sym: LspSymbol = doc.symbols->get(li)
-        if ((sym.kind == LspSymbolKind.LOCAL || sym.kind == LspSymbolKind.PARAM)
+        let sym: Symbol = doc.symbols->get(li)
+        if ((sym.kind == SymbolKind.LOCAL || sym.kind == SymbolKind.PARAM)
             && line >= sym.scope_start_line
             && line <= sym.scope_end_line
-            && lsp_prefix_matches_ci(sym.name, prefix))
+            && prefix_matches_ci(sym.name, prefix))
         {
-            lsp_add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
+            add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
         }
         li = li - 1
     }
 
-    let di: int = 0
-    while (di < docs->len())
+    let ns: string = space_at(doc, line)
+    while (ns.length() > 0)
     {
-        let d: LspDocIndex = docs->get(di)
-        let si: int = 0
-        while (si < d.symbols->len())
+        complete_space(docs, ns, prefix, out, seen)
+        ns = name_outer(ns)
+    }
+    complete_space(docs, "", prefix, out, seen)
+    let ui: int = 0
+    while (ui < doc.usings->len())
+    {
+        let u: Using = doc.usings->get(ui)
+        if (line >= u.first_line && line <= u.last_line)
         {
-            let sym: LspSymbol = d.symbols->get(si)
-            if ((sym.kind == LspSymbolKind.FUNC
-                    || sym.kind == LspSymbolKind.STRUCT
-                    || sym.kind == LspSymbolKind.CLASS
-                    || sym.kind == LspSymbolKind.ENUM
-                    || sym.kind == LspSymbolKind.GLOBAL)
-                && lsp_prefix_matches_ci(sym.name, prefix))
-            {
-                lsp_add_completion(out, seen, sym.name, sym.kind, sym.signature, sym.doc)
-            }
-            si = si + 1
+            let short: string = u.alias
+            if (short.length() == 0) { short = name_last(u.target) }
+            let target: Symbol = resolve_name(doc, docs, u.target, line)
+            let space: string = resolve_space(doc, docs, u.target, line)
+            if (target == null) { target = find_space(docs, space) }
+            if (target != null && prefix_matches_ci(short, prefix)) { add_completion(out, seen, short, target.kind, target.signature, target.doc) }
+            if (space.length() > 0 && u.alias.length() == 0) { complete_space(docs, space, prefix, out, seen) }
         }
-        di = di + 1
+        ui = ui + 1
     }
 
     let builtins: List<string> = List<string>->new()
@@ -977,6 +1165,9 @@ func lsp_complete(ws: LspWorkspace, file_path: string, line: int, col: int) : Li
     builtins->push("if")
     builtins->push("elif")
     builtins->push("else")
+    builtins->push("switch")
+    builtins->push("namespace")
+    builtins->push("using")
     builtins->push("true")
     builtins->push("false")
     builtins->push("null")
@@ -985,16 +1176,16 @@ func lsp_complete(ws: LspWorkspace, file_path: string, line: int, col: int) : Li
     while (bi < builtins->len())
     {
         let bw: string = builtins->get(bi)
-        if (lsp_prefix_matches_ci(bw, prefix))
+        if (prefix_matches_ci(bw, prefix))
         {
-            lsp_add_completion(out, seen, bw, LspSymbolKind.FUNC, "builtin", "")
+            add_completion(out, seen, bw, SymbolKind.FUNC, "builtin", "")
         }
         bi = bi + 1
     }
     return out
 }
 
-func lsp_count_sig_params(sig: string) : int
+func count_sig_params(sig: string) : int
 {
     let n: int = sig.length()
     let lp: int = 0 - 1
@@ -1026,12 +1217,12 @@ func lsp_count_sig_params(sig: string) : int
     return commas + 1
 }
 
-func lsp_signature_help(ws: LspWorkspace, file_path: string, line: int, col: int) : LspSignatureHelp
+func signature_help(ws: Workspace, file_path: string, line: int, col: int) : SignatureHelp
 {
-    let none: LspSignatureHelp = LspSignatureHelp { found: false, label: "", doc: "", active_param: 0, param_count: 0 }
-    let doc: LspDocIndex = ws->get_doc(file_path)
+    let none: SignatureHelp = SignatureHelp { found: false, label: "", doc: "", active_param: 0, param_count: 0 }
+    let doc: DocIndex = ws->get_doc(file_path)
     if (doc == null) { return none }
-    let buf: EditBuffer = EditBuffer->from_text(doc.source)
+    let buf: edit::Buffer = edit::Buffer->from_text(doc.source)
     if (line < 0 || line >= buf->line_count()) { return none }
     let line_s: string = buf->line(line)
     let c: int = col
@@ -1053,21 +1244,21 @@ func lsp_signature_help(ws: LspWorkspace, file_path: string, line: int, col: int
         }
         elif (!in_str)
         {
-            if (ch == ')') { depth_p = depth_p + 1 }
-            elif (ch == '(')
+            switch (ch)
             {
-                if (depth_p == 0 && depth_b == 0)
+                ')' => depth_p = depth_p + 1
+                '(' =>
                 {
-                    open_pos = i
-                    break
+                    if (depth_p == 0 && depth_b == 0)
+                    {
+                        open_pos = i
+                        break
+                    }
+                    if (depth_p > 0) { depth_p = depth_p - 1 }
                 }
-                if (depth_p > 0) { depth_p = depth_p - 1 }
-            }
-            elif (ch == ']') { depth_b = depth_b + 1 }
-            elif (ch == '[' && depth_b > 0) { depth_b = depth_b - 1 }
-            elif (ch == ',' && depth_p == 0 && depth_b == 0)
-            {
-                commas = commas + 1
+                ']' => depth_b = depth_b + 1
+                '[' if (depth_b > 0) => depth_b = depth_b - 1
+                ',' if (depth_p == 0 && depth_b == 0) => commas = commas + 1
             }
         }
         i = i - 1
@@ -1082,14 +1273,14 @@ func lsp_signature_help(ws: LspWorkspace, file_path: string, line: int, col: int
     }
     if (ce <= 0) { return none }
 
-    let sym: LspSymbol = lsp_resolve_symbol_at(ws, file_path, line, ce - 1)
-    if (sym == null || (sym.kind != LspSymbolKind.FUNC && sym.kind != LspSymbolKind.METHOD))
+    let sym: Symbol = resolve_symbol_at(ws, file_path, line, ce - 1)
+    if (sym == null || (sym.kind != SymbolKind.FUNC && sym.kind != SymbolKind.METHOD))
     {
         return none
     }
 
-    let pcount: int = lsp_count_sig_params(sym.signature)
-    return LspSignatureHelp {
+    let pcount: int = count_sig_params(sym.signature)
+    return SignatureHelp {
         found: true,
         label: sym.signature,
         doc: sym.doc,
@@ -1100,7 +1291,7 @@ func lsp_signature_help(ws: LspWorkspace, file_path: string, line: int, col: int
 
 // Formats ProLang source in Allman style, preserving line endings, trailing newline,
 // block comments, and raw triple-quoted strings verbatim.
-func lsp_format_document(source: string) : string
+func format_document(source: string) : string
 {
-    return format_prolang(source)
+    return format::prolang(source)
 }

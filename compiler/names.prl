@@ -1,0 +1,782 @@
+/*
+ * Self-hosted ProLang Compiler — Names and Namespaces (`compiler/names.prl`).
+ *
+ * Runs once every file is parsed. Declarations already carry their full names (`json::Value`); this
+ * step gives every place that uses a name the full name of what it means there, so that everything
+ * after it finds declarations by one exact name and knows nothing about namespaces.
+ *
+ * A name without `::` means, in this order:
+ *   1. a local variable, parameter, pattern variable or type parameter;
+ *   2. a declaration of the namespace the name is used in, then of the namespaces around it, and
+ *      last one outside any namespace;
+ *   3. a builtin function;
+ *   4. what `using` brings into the file or the namespace block.
+ * In `a::b::name`, `a` is the alias of a `using`; or a namespace, looked for from the namespace the
+ * name is used in outwards; or the last part of a namespace a `using` names, or one inside it.
+ * `::name` is the declaration outside any namespace.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "ast.prl"
+import "attr_check.prl"
+
+namespace prolangc
+
+// What a full name can stand for. One name may stand for several things of different kinds.
+enum NameKind
+{
+    NAME_GLOBAL = 1,
+    NAME_FUNC = 2,
+    NAME_TYPE = 4,
+    NAME_ENUM = 8,
+    NAME_ATTR = 16,
+    NAME_CALLED = 3,        // what a call can name
+    NAME_VALUE = 15         // what an expression can start with
+}
+
+class Names
+{
+    prog: Program;
+    table: HashMap<string, int>;        // full name -> kinds
+    found: HashMap<string, string>;     // names already looked up in the current scope
+    elsewhere: HashMap<string, string>; // the last part of a full name -> the first such full name
+    scope: int;
+    locals: List<string>;               // the variables in scope, innermost last
+    tp1: string;                        // the type parameters in scope, or ""
+    tp2: string;
+    work: List<int>;                    // expressions still to visit
+    line: int;                          // of the statement or declaration being visited
+}
+
+imp Names
+{
+    func new(prog: Program) : Names
+    {
+        return Names {
+            prog: prog, table: HashMap<string, int>->new(), found: HashMap<string, string>->new(),
+            elsewhere: HashMap<string, string>->new(), scope: 0 - 1,
+            locals: List<string>->new(), tp1: "", tp2: "", work: List<int>->new(), line: 0
+        }
+    }
+
+    func report(self: Names, message: string)
+    {
+        let file: int = self.prog.scopes->get(self.scope).file
+        let at: string = "line " + string(self.line) + ": "
+        if (file > 0) { at = self.prog.source_files->get(file - 1) + ": " + at }
+        self.prog.errors->push(at + message)
+    }
+
+    // ── Declarations ──────────────────────────────────────────────────────────
+
+    func declare(self: Names, name: string, kind: int)
+    {
+        self.table->set(name, self.table->get_or(name, 0) | kind)
+        let last: string = name_last(name)
+        if (last != name && !self.elsewhere->contains(last)) { self.elsewhere->set(last, name) }
+    }
+
+    func declare_all(self: Names)
+    {
+        let prog: Program = self.prog
+        self->declare("Task", NameKind.NAME_TYPE)
+        let i: int = 0
+        while (i < prog.globals->len())
+        {
+            self->declare(prog.globals->get(i).name, NameKind.NAME_GLOBAL)
+            i = i + 1
+        }
+        i = 0
+        while (i < prog.funcs->len())
+        {
+            if (prog.funcs->get(i).owner_type == "") { self->declare(prog.funcs->get(i).name, NameKind.NAME_FUNC) }
+            i = i + 1
+        }
+        i = 0
+        while (i < prog.structs->len())
+        {
+            self->declare(prog.structs->get(i).name, NameKind.NAME_TYPE)
+            i = i + 1
+        }
+        i = 0
+        while (i < prog.enums->len())
+        {
+            self->declare(prog.enums->get(i).name, NameKind.NAME_ENUM)
+            i = i + 1
+        }
+        i = 0
+        while (i < prog.attr_decls->len())
+        {
+            self->declare(prog.attr_decls->get(i).name, NameKind.NAME_ATTR)
+            i = i + 1
+        }
+    }
+
+    // ── Looking names up ──────────────────────────────────────────────────────
+
+    func names_one_of(self: Names, full: string, kinds: int) : bool
+    {
+        return (self.table->get_or(full, 0) & kinds) != 0
+    }
+
+    // The full name of `head`, a namespace or an alias in front of `::`, as seen from the current
+    // scope, or "" when there is none.
+    func find_namespace(self: Names, head: string) : string
+    {
+        let at: int = self.scope
+        while (at >= 0)
+        {
+            let usings: List<Using> = self.prog.scopes->get(at).usings
+            let i: int = 0
+            while (i < usings->len())
+            {
+                if (usings->get(i).alias == head && usings->get(i).is_namespace) { return usings->get(i).target }
+                i = i + 1
+            }
+            at = self.prog.scopes->get(at).parent
+        }
+        let ns: string = self.prog.scopes->get(self.scope).ns
+        while (ns != "")
+        {
+            if (self.prog.namespaces->contains(ns + "::" + head)) { return ns + "::" + head }
+            ns = name_outer(ns)
+        }
+        if (self.prog.namespaces->contains(head)) { return head }
+
+        // `using a::b` lets `b` stand for that namespace, and `using a` lets `b` do so too
+        let result: string = ""
+        at = self.scope
+        while (at >= 0)
+        {
+            let usings: List<Using> = self.prog.scopes->get(at).usings
+            let i: int = 0
+            while (i < usings->len())
+            {
+                let u: Using = usings->get(i)
+                if (u.is_namespace && u.alias == "")
+                {
+                    let full: string = u.target + "::" + head
+                    if (name_last(u.target) == head) { full = u.target }
+                    if (full != result && self.prog.namespaces->contains(full))
+                    {
+                        if (result != "")
+                        {
+                            self->report("'" + head + "' can be the namespace '" + result + "' or '" + full + "': write the one that is meant")
+                            return result
+                        }
+                        result = full
+                    }
+                }
+                i = i + 1
+            }
+            at = self.prog.scopes->get(at).parent
+        }
+        return result
+    }
+
+    // The full name that `name`, written with `::`, stands for.
+    func lookup_qualified(self: Names, name: string, kinds: int) : string
+    {
+        let cut: int = name_first_cut(name)
+        let head: string = name.substring(0, cut)
+        let rest: string = name.substring(cut + 2, name.length())
+        if (head == "")
+        {
+            if (self.table->get_or(rest, 0) == 0) { self->report("nothing is named '" + rest + "' outside of the namespaces") }
+            return rest
+        }
+        let ns: string = self->find_namespace(head)
+        if (ns == "")
+        {
+            self->report("there is no namespace '" + head + "' for '" + name + "' (is its module imported?)")
+            return name
+        }
+        let full: string = ns + "::" + rest
+        if (self->names_one_of(full, kinds)) { return full }
+        if (self.table->get_or(full, 0) == 0) { self->report("namespace '" + ns + "' has no '" + rest + "'") }
+        else { self->report("'" + full + "' is " + self->kinds_text(self.table->get_or(full, 0)) + ", but " + self->kinds_text(kinds) + " is needed here") }
+        return full
+    }
+
+    func kinds_text(self: Names, kinds: int) : string
+    {
+        switch (kinds)
+        {
+            NameKind.NAME_ATTR => return "an attribute"
+            NameKind.NAME_TYPE => return "a type"
+            NameKind.NAME_ENUM => return "an enum"
+            NameKind.NAME_GLOBAL => return "a global"
+        }
+        if ((kinds & NameKind.NAME_CALLED) != 0 && (kinds & NameKind.NAME_TYPE) == 0) { return "a function" }
+        return "a value"
+    }
+
+    // The full name of the declaration `name` stands for in the current scope. A name that stands
+    // for nothing declared is given back as it is.
+    func lookup(self: Names, name: string, kinds: int) : string
+    {
+        let key: string = string(kinds) + " " + name
+        let known: string = self.found->get_or(key, "")
+        if (known == "")
+        {
+            if (name_first_cut(name) >= 0) { known = self->lookup_qualified(name, kinds) }
+            else
+            {
+                known = self->lookup_plain(name, kinds)
+                if (known == name && self.table->get_or(name, 0) == 0) { self->suggest(name, kinds) }
+            }
+            self.found->set(key, known)
+        }
+        return known
+    }
+
+    // Reports a name that means nothing where it is used but is declared in some namespace.
+    func suggest(self: Names, name: string, kinds: int)
+    {
+        let other: string = self.elsewhere->get_or(name, "")
+        if (other == "" || !self->names_one_of(other, kinds)) { return }
+        if ((kinds & NameKind.NAME_FUNC) != 0 && is_builtin_func(name)) { return }
+        if (kinds == NameKind.NAME_ATTR && attr_is_known_builtin(name)) { return }
+        self->report("'" + name + "' is not declared here, but '" + other + "' is: write that, or add using " + name_outer(other))
+    }
+
+    func lookup_plain(self: Names, name: string, kinds: int) : string
+    {
+        let ns: string = self.prog.scopes->get(self.scope).ns
+        while (ns != "")
+        {
+            if (self->names_one_of(ns + "::" + name, kinds)) { return ns + "::" + name }
+            ns = name_outer(ns)
+        }
+        if (self->names_one_of(name, kinds)) { return name }
+        if ((kinds & NameKind.NAME_FUNC) != 0 && is_builtin_func(name)) { return name }
+
+        let result: string = ""
+        let at: int = self.scope
+        while (at >= 0)
+        {
+            let usings: List<Using> = self.prog.scopes->get(at).usings
+            let i: int = 0
+            while (i < usings->len())
+            {
+                let u: Using = usings->get(i)
+                let full: string = ""
+                if (u.is_namespace) { if (u.alias == "") { full = u.target + "::" + name } }
+                else if (u.alias == name || (u.alias == "" && name_last(u.target) == name)) { full = u.target }
+                if (full != "" && full != result && self->names_one_of(full, kinds))
+                {
+                    if (result != "")
+                    {
+                        self->report("'" + name + "' can be '" + result + "' or '" + full + "': write the one that is meant")
+                        return result
+                    }
+                    result = full
+                }
+                i = i + 1
+            }
+            at = self.prog.scopes->get(at).parent
+        }
+        if (result != "") { return result }
+        return name
+    }
+
+    // Settles what the `using`s of every scope name.
+    func resolve_usings(self: Names)
+    {
+        let i: int = 0
+        while (i < self.prog.scopes->len())
+        {
+            self->enter_scope(i)
+            let usings: List<Using> = self.prog.scopes->get(i).usings
+            let k: int = 0
+            while (k < usings->len())
+            {
+                let u: Using = usings->get(k)
+                self.line = u.line
+                let written: string = u.target
+                let rest: string = ""
+                let cut: int = name_first_cut(written)
+                if (cut >= 0)
+                {
+                    rest = written.substring(cut, written.length())
+                    written = written.substring(0, cut)
+                }
+                let head: string = self->find_namespace(written)
+                let full: string = head + rest
+                if (cut == 0) { full = rest.substring(2, rest.length()) }
+                if (head == "" && cut < 0) { full = self->lookup_plain(written, NameKind.NAME_VALUE | NameKind.NAME_ATTR) }
+                if (self.prog.namespaces->contains(full))
+                {
+                    u.is_namespace = true
+                    u.target = full
+                }
+                else if (full != "" && self.table->get_or(full, 0) != 0) { u.target = full }
+                else { self->report("there is no namespace or declaration '" + u.target + "' to use (is its module imported?)") }
+                usings->set(k, u)
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+
+    // ── Where names are used ──────────────────────────────────────────────────
+
+    func enter_scope(self: Names, scope: int)
+    {
+        if (scope == self.scope) { return }
+        self.scope = scope
+        self.found->clear()
+    }
+
+    func is_type_param(self: Names, name: string) : bool
+    {
+        return (self.tp1 != "" && name == self.tp1) || (self.tp2 != "" && name == self.tp2)
+    }
+
+    func is_local(self: Names, name: string) : bool
+    {
+        let i: int = self.locals->len() - 1
+        while (i >= 0)
+        {
+            if (self.locals->get(i) == name) { return true }
+            i = i - 1
+        }
+        return false
+    }
+
+    func leave_locals(self: Names, saved: int)
+    {
+        while (self.locals->len() > saved)
+        {
+            self.locals->pop()
+        }
+    }
+
+    func visit_type(self: Names, tid: int)
+    {
+        if (tid < 0) { return }
+        let tn: TypeNode = self.prog.types->get(tid)
+        if (tn.kind == TypeKind.TY_NAMED && !self->is_type_param(tn.name))
+        {
+            tn.name = self->lookup(tn.name, NameKind.NAME_TYPE)
+            self.prog.types->set(tid, tn)
+        }
+        self->visit_type(tn.elem_type)
+        self->visit_type(tn.type_arg)
+        self->visit_type(tn.type_arg2)
+        if (tn.kind == TypeKind.TY_FUNC && tn.fixed_len >= 0)
+        {
+            let params: List<int> = self.prog->get_expr_list(tn.fixed_len)
+            let i: int = 0
+            while (i < params->len())
+            {
+                self->visit_type(params->get(i))
+                i = i + 1
+            }
+        }
+    }
+
+    func visit_expr(self: Names, root: int)
+    {
+        if (root < 0) { return }
+        let base: int = self.work->len()
+        self.work->push(root)
+        while (self.work->len() > base)
+        {
+            self->visit_node(self.work->pop())
+        }
+    }
+
+    // Settles the names in one expression node and adds what it is made of to `work`.
+    func visit_node(self: Names, idx: int)
+    {
+        let e: ExprNode = self.prog.exprs->get(idx)
+        let k: int = e.kind
+        if (k == ExprKind.EX_IDENT || k == ExprKind.EX_ASSIGN)
+        {
+            if (!self->is_local(e.text) && !self->is_type_param(e.text))
+            {
+                e.text = self->lookup(e.text, NameKind.NAME_VALUE)
+                self.prog.exprs->set(idx, e)
+            }
+        }
+        else if (k == ExprKind.EX_CALL)
+        {
+            if (!self->is_local(e.text))
+            {
+                e.text = self->lookup(e.text, NameKind.NAME_CALLED)
+                self.prog.exprs->set(idx, e)
+            }
+        }
+        if (e.type_idx >= 0)
+        {
+            self->visit_type(e.type_idx)
+            // The second type argument
+            if (k == ExprKind.EX_IDENT || k == ExprKind.EX_CALL || k == ExprKind.EX_METHOD_CALL) { self->visit_type(e.extra) }
+            if (k == ExprKind.EX_STRUCT_LIT)
+            {
+                e.text = self.prog.types->get(e.type_idx).name
+                self.prog.exprs->set(idx, e)
+            }
+        }
+        if (k == ExprKind.EX_SWITCH)
+        {
+            self->visit_expr(e.lhs)
+            self->visit_arms(e.extra)
+            return
+        }
+        self.prog->push_operands(idx, self.work)
+    }
+
+    func visit_arms(self: Names, arms_idx: int)
+    {
+        let arms: List<int> = self.prog->get_expr_list(arms_idx)
+        let line: int = self.line
+        let i: int = 0
+        while (i < arms->len())
+        {
+            let arm: ArmNode = self.prog.arms->get(arms->get(i))
+            let saved: int = self.locals->len()
+            self.line = arm.line
+            self->visit_pattern(arm.pat, saved)
+            self->visit_expr(arm.guard)
+            if (arm.value >= 0 && arm.body >= 0)
+            {
+                // The variables of the block are there for the value at its end
+                self->visit_stmts(self.prog->get_stmt_list(self.prog.stmts->get(arm.body).list_idx))
+            }
+            else { self->visit_stmt(arm.body) }
+            self.line = arm.value_line
+            self->visit_expr(arm.value)
+            self->leave_locals(saved)
+            i = i + 1
+        }
+        self.line = line
+    }
+
+    // Settles the names in a pattern and declares the variables it binds; those from `first` on
+    // belong to the same arm.
+    func visit_pattern(self: Names, pat: int, first: int)
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        self.line = p.line
+        if (p.kind == PatKind.PT_BIND)
+        {
+            if (name_first_cut(p.text) >= 0 || self->names_one_of(self->lookup_plain(p.text, NameKind.NAME_GLOBAL), NameKind.NAME_GLOBAL))
+            {
+                self->report("a pattern compares with a literal or the member of an enum: for '" + p.text + "', write value if (value == " + p.text + ")")
+            }
+            let i: int = first
+            while (i < self.locals->len())
+            {
+                if (self.locals->get(i) == p.text) { self->report("this pattern has two variables '" + p.text + "'") }
+                i = i + 1
+            }
+            self.locals->push(p.text)
+            return
+        }
+        self->visit_expr(p.expr1)
+        self->visit_expr(p.expr2)
+        if (p.kind == PatKind.PT_FIELDS && !self->is_type_param(p.text))
+        {
+            p.text = self->lookup(p.text, NameKind.NAME_TYPE)
+            self.prog.pats->set(pat, p)
+        }
+        if (p.list_idx < 0) { return }
+        let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+        let k: int = 0
+        while (k < parts->len())
+        {
+            let before: int = self.locals->len()
+            self->visit_pattern(parts->get(k), first)
+            if (p.kind == PatKind.PT_EITHER && self.locals->len() > before)
+            {
+                self->report("a pattern with '|' cannot have the variable '" + self.locals->get(before) + "', which only one side would set")
+            }
+            k = k + 1
+        }
+    }
+
+    func visit_stmts(self: Names, stmts: List<int>)
+    {
+        let i: int = 0
+        while (i < stmts->len())
+        {
+            self->visit_stmt(stmts->get(i))
+            i = i + 1
+        }
+    }
+
+    func visit_stmt(self: Names, stmt_idx: int)
+    {
+        let at: int = stmt_idx
+        while (at >= 0)
+        {
+            let st: StmtNode = self.prog.stmts->get(at)
+            if (self.prog.stmt_lines->get(at) > 0) { self.line = self.prog.stmt_lines->get(at) }
+            at = 0 - 1
+            let saved: int = self.locals->len()
+            switch (st.kind)
+            {
+                StmtKind.ST_BLOCK =>
+                {
+                    self->visit_stmts(self.prog->get_stmt_list(st.list_idx))
+                    self->leave_locals(saved)
+                }
+                StmtKind.ST_LET =>
+                {
+                    self->visit_type(st.type_idx)
+                    self->visit_expr(st.expr1)
+                    self.locals->push(st.text)
+                }
+                StmtKind.ST_FOR =>
+                {
+                    // `fields` in a loop over fields is no function
+                    if (st.expr2 < 0) { self->visit_type(self.prog.exprs->get(st.expr1).type_idx) }
+                    else { self->visit_expr(st.expr1) }
+                    self->visit_expr(st.expr2)
+                    self.locals->push(st.text)
+                    self->visit_stmt(st.body1)
+                    self->leave_locals(saved)
+                }
+                StmtKind.ST_SWITCH =>
+                {
+                    self->visit_expr(st.expr1)
+                    self->visit_arms(st.list_idx)
+                }
+                _ =>
+                {
+                    self->visit_expr(st.expr1)
+                    self->visit_stmt(st.body1)
+                    // On along an `else if` chain, which can be long
+                    at = st.body2
+                }
+            }
+        }
+    }
+
+    func visit_attrs(self: Names, attrs: List<Attr>)
+    {
+        let i: int = 0
+        while (i < attrs->len())
+        {
+            let at: Attr = attrs->get(i)
+            self.line = at.line
+            at.name = self->lookup(at.name, NameKind.NAME_ATTR)
+            attrs->set(i, at)
+            let k: int = 0
+            while (k < at.args->len())
+            {
+                self->visit_expr(at.args->get(k).expr_idx)
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+
+    // ── Every declaration ─────────────────────────────────────────────────────
+
+    // Gives methods the full names of their types, and finds functions declared twice.
+    func resolve_owners(self: Names)
+    {
+        let prog: Program = self.prog
+        prog.func_ids->clear()
+        let i: int = 0
+        while (i < prog.funcs->len())
+        {
+            let fn: FuncDecl = prog.funcs->get(i)
+            self->enter_scope(fn.scope)
+            self.line = prog.func_lines->get(i)
+            if (fn.owner_type != "")
+            {
+                let method: string = fn.name.substring(fn.owner_type.length() + 2, fn.name.length())
+                fn.owner_type = self->lookup(fn.owner_type, NameKind.NAME_TYPE)
+                fn.name = fn.owner_type + "__" + method
+                prog.funcs->set(i, fn)
+            }
+            if (prog.func_ids->contains(fn.name)) { self->report("duplicate function '" + fn.name + "'") }
+            else { prog.func_ids->set(fn.name, i) }
+            i = i + 1
+        }
+    }
+
+    func visit_declarations(self: Names)
+    {
+        let prog: Program = self.prog
+        let i: int = 0
+        while (i < prog.attr_decls->len())
+        {
+            let ad: AttrDecl = prog.attr_decls->get(i)
+            self->enter_scope(ad.scope)
+            self->visit_attrs(ad.attrs)
+            let k: int = 0
+            while (k < ad.params->len())
+            {
+                self.line = ad.params->get(k).line
+                self->visit_type(ad.params->get(k).type_idx)
+                self->visit_expr(ad.params->get(k).default_expr)
+                k = k + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < prog.enums->len())
+        {
+            let en: EnumDecl = prog.enums->get(i)
+            self->enter_scope(en.scope)
+            self->visit_attrs(en.attrs)
+            let k: int = 0
+            while (k < en.items->len())
+            {
+                self->visit_attrs(en.items->get(k).attrs)
+                k = k + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < prog.structs->len())
+        {
+            let sd: StructDecl = prog.structs->get(i)
+            self->enter_scope(sd.scope)
+            self.tp1 = sd.type_param
+            self.tp2 = sd.type_param2
+            self->visit_attrs(sd.attrs)
+            let k: int = 0
+            while (k < sd.fields->len())
+            {
+                self->visit_attrs(sd.fields->get(k).attrs)
+                self.line = sd.line
+                self->visit_type(sd.fields->get(k).type_idx)
+                k = k + 1
+            }
+            i = i + 1
+        }
+        self.tp1 = ""
+        self.tp2 = ""
+        i = 0
+        while (i < prog.imp_attrs->len())
+        {
+            self->enter_scope(prog.imp_attrs->get(i).scope)
+            self->visit_attrs(prog.imp_attrs->get(i).attrs)
+            i = i + 1
+        }
+        i = 0
+        while (i < prog.globals->len())
+        {
+            let gd: GlobalDecl = prog.globals->get(i)
+            self->enter_scope(gd.scope)
+            self->visit_attrs(gd.attrs)
+            self.line = prog.global_lines->get(i)
+            self->visit_type(gd.type_idx)
+            self->visit_expr(gd.init_expr)
+            i = i + 1
+        }
+        i = 0
+        while (i < prog.funcs->len())
+        {
+            self->visit_func(i)
+            i = i + 1
+        }
+    }
+
+    // Finds structs that have a value of the same struct in them.
+    func check_structs(self: Names)
+    {
+        let i: int = 0
+        while (i < self.prog.structs->len())
+        {
+            let sd: StructDecl = self.prog.structs->get(i)
+            self->enter_scope(sd.scope)
+            self.line = sd.line
+            let k: int = 0
+            while (k < sd.fields->len() && !sd.is_class)
+            {
+                if (type_holds(self.prog, sd.fields->get(k).type_idx, i, List<int>->new()))
+                {
+                    self->report("struct '" + sd.name + "' has a '" + sd.name + "' in its field '" + sd.fields->get(k).name + "', so it would never end: use a pointer, or a class")
+                }
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+
+    func visit_func(self: Names, idx: int)
+    {
+        let fn: FuncDecl = self.prog.funcs->get(idx)
+        self->enter_scope(fn.scope)
+        self.tp1 = fn.type_param
+        self.tp2 = fn.type_param2
+        self->visit_attrs(fn.attrs)
+        self.line = self.prog.func_lines->get(idx)
+        let i: int = 0
+        while (i < fn.params->len())
+        {
+            let p: Param = fn.params->get(i)
+            self->visit_attrs(p.attrs)
+            self->visit_type(p.type_idx)
+            self.locals->push(p.name)
+            i = i + 1
+        }
+        self->visit_type(fn.ret_type)
+        self->visit_stmt(fn.body_stmt)
+        self->leave_locals(0)
+    }
+}
+
+// ── Parts of full names ───────────────────────────────────────────────────────
+
+// Where the first `::` in `name` is, or -1.
+func name_first_cut(name: string) : int
+{
+    let n: int = name.length()
+    let i: int = 0
+    while (i + 1 < n)
+    {
+        if (name.charCode(i) == ':' && name.charCode(i + 1) == ':') { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Where the last `::` in `name` is, or -1.
+func name_last_cut(name: string) : int
+{
+    let i: int = name.length() - 2
+    while (i >= 0)
+    {
+        if (name.charCode(i) == ':' && name.charCode(i + 1) == ':') { return i }
+        i = i - 1
+    }
+    return 0 - 1
+}
+
+// `a::b` for `a::b::c`, and "" for a name in no namespace.
+func name_outer(name: string) : string
+{
+    let cut: int = name_last_cut(name)
+    if (cut < 0) { return "" }
+    return name.substring(0, cut)
+}
+
+// `c` for `a::b::c`.
+func name_last(name: string) : string
+{
+    let cut: int = name_last_cut(name)
+    if (cut < 0) { return name }
+    return name.substring(cut + 2, name.length())
+}
+
+// Gives every use of a name in `prog` the full name of what it stands for. Comes after the last file
+// is parsed. A program with syntax errors is left alone.
+func resolve_names(prog: Program)
+{
+    if (prog.errors->len() > 0) { return }
+    let names: Names = Names->new(prog)
+    names->declare_all()
+    names->resolve_usings()
+    names->resolve_owners()
+    names->visit_declarations()
+    names->check_structs()
+}

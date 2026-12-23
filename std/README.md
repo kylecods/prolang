@@ -22,83 +22,83 @@ so an application's own modules and the library's never collide.
 | `text` | umbrella module for `text/builder`, `text/reader` and `text/utf8` |
 | `text/builder` | growable `StringBuilder` class: `append`, `append_char`, `append_int`, `append_line`, `append_repeat`, `truncate`, `to_string` — O(n) string assembly where repeated `+` is O(n²) |
 | `text/reader` | sequential `TextReader` class over a string or a file: `peek`, `read`, `read_line` (`\n`, `\r\n` or `\r`), `read_chars`, `read_to_end`, `skip_whitespace`, `line_number` |
-| `text/utf8` | code points in and out of a string's UTF-8 bytes: `utf8_decode`, `utf8_step`, `utf8_count`, `utf8_offset`, `utf8_is_valid`, `utf8_encode`, `utf8_append`, `utf8_sanitize` — strict (no overlong forms, no surrogates), byte offsets throughout |
-| `json` | strict RFC 8259 parser: `json_parse` returns a `JsonDoc`, a node tree walked with `kind`, `text`, `member`, `at`, `first`/`next`, with the line and column of every node and of the first error; `json_quote` writes a string literal |
-| `json/convert` | **native x86-64 only.** Whole classes to JSON and back, with code the compiler writes from their fields: `json_text`, `json_write`, `json_read<T>`, `json_read_bytes<T>`, `json_read_into`, `JsonResult<T>`, `JsonRaw`; `@[JsonName]`, `@[JsonRequired]`, `@[JsonIgnore]`; a type's own `to_json` and `from_json`; see [docs/architecture/json.md](../docs/architecture/json.md) |
-| `json/reader` | **native x86-64 only.** JSON piece by piece without a tree: `JsonReader` (`begin_object`, `next_member`, `name_is`, `begin_list`, `next_item`, `read_text`, `read_int`, `read_float`, `skip_value`, …), strict, errors with path, line and column |
-| `json/writer` | **native x86-64 only.** `JsonWriter` into a `ByteBuffer`: `begin_object`, `name`, `write_text`, `write_int`, `write_float`, … |
-| `text/float` | **native x86-64 only.** The shortest text that gives the same `f64` or `f32` again (`float_text`, `float_put`), and the nearest number for a text (`float_parse`, `float_value`) |
-| `text/digits` | **native x86-64 only.** Decimal digits written straight into a buffer: `digits_count`, `digits_put` |
-| `text/base64` | **native x86-64 only.** Bytes as base64 text and back (RFC 4648, strict): `base64_text`, `base64_append`, `base64_read` |
-| `path` | file paths as text: `path_normalize`, `path_join`, `path_dir_of`, `path_file_name`, `path_extension`, `path_is_absolute`, `path_is_within` — both separators in, `/` out |
-| `semver` | semantic versions: `semver_parse`, `semver_compare`, and constraints (`^1.2.0`, `~1.2.0`, `>=1.0.0 <2.0.0`, `*`) with `semver_satisfies` and `semver_constraint_error` |
-| `pkg/manifest` | reads and validates a package's `prolang.json`: `pkg_manifest_load`, `pkg_manifest_parse`, `PkgManifest`, `PkgDep` |
-| `pkg/graph` | resolves a package and everything it depends on: `pkg_graph_resolve`, `PkgGraph` — missing packages, name and version mismatches, cycles, conflicting native libraries |
+| `text/utf8` | code points in and out of a string's UTF-8 bytes: `utf8::decode`, `utf8::step`, `utf8::count`, `utf8::offset`, `utf8::is_valid`, `utf8::encode`, `utf8::append`, `utf8::sanitize` — strict (no overlong forms, no surrogates), byte offsets throughout |
+| `json` | strict RFC 8259 parser: `json::parse` returns a `json::Doc`, a node tree walked with `kind`, `text`, `member`, `at`, `first`/`next`, with the line and column of every node and of the first error; `json::quote` writes a string literal |
+| `json/convert` | **native x86-64 only.** Whole classes to JSON and back, with code the compiler writes from their fields: `json::text`, `json::write`, `json::read<T>`, `json::read_bytes<T>`, `json::read_into`, `json::Result<T>`, `json::Raw`; `@[json::Name]`, `@[json::Required]`, `@[json::Ignore]`; a type's own `to_json` and `from_json`; see [docs/architecture/json.md](../docs/architecture/json.md) |
+| `json/reader` | **native x86-64 only.** JSON piece by piece without a tree: `json::Reader` (`begin_object`, `next_member`, `name_is`, `begin_list`, `next_item`, `read_text`, `read_int`, `read_float`, `skip_value`, …), strict, errors with path, line and column |
+| `json/writer` | **native x86-64 only.** `json::Writer` into a `ByteBuffer`: `begin_object`, `name`, `write_text`, `write_int`, `write_float`, … |
+| `text/float` | **native x86-64 only.** The shortest text that gives the same `f64` or `f32` again (`float::text`, `float::put`), and the nearest number for a text (`float::parse`, `float::value`) |
+| `text/digits` | **native x86-64 only.** Decimal digits written straight into a buffer: `digits::count`, `digits::put` |
+| `text/base64` | **native x86-64 only.** Bytes as base64 text and back (RFC 4648, strict): `base64::text`, `base64::append`, `base64::read` |
+| `path` | file paths as text: `path::normalize`, `path::join`, `path::dir_of`, `path::file_name`, `path::extension`, `path::is_absolute`, `path::is_within` — both separators in, `/` out |
+| `semver` | semantic versions: `semver::parse`, `semver::compare`, and constraints (`^1.2.0`, `~1.2.0`, `>=1.0.0 <2.0.0`, `*`) with `semver::satisfies` and `semver::constraint_error` |
+| `pkg/manifest` | reads and validates a package's `prolang.json`: `pkg::manifest_load`, `pkg::manifest_parse`, `pkg::Manifest`, `pkg::Dep` |
+| `pkg/graph` | resolves a package and everything it depends on: `pkg::graph_resolve`, `pkg::Graph` — missing packages, name and version mismatches, cycles, conflicting native libraries |
 | `runtime/gc` | **native x86-64 only.** The allocator, conservative garbage collector and scoped regions every `prolangc` executable is built with (`__prl_alloc`, `__prl_region_begin`, …); loaded automatically, importable to call directly |
 | `runtime/arena` | **native x86-64 only.** The memory of one request: `__prl_arena_begin`, `__prl_arena_end` take back at once what was allocated in between, unless something else has got hold of it; what `http/server` does around each request. See `docs/architecture/memory.md` |
 | `runtime/arena_check` | **native x86-64 only.** Looks through all memory for whatever still refers to a request's before that is taken back, for tests: `arena_check_on`, `arena_check_misses` |
 | `runtime/string` | **native x86-64 only.** The string runtime behind `==`, `+`, `substring`, `indexOf`, `prolang_hash` and `string(x)` (`__prl_str_eq`, `__prl_str_concat`, `__prl_str_hash`, …); loaded automatically, importable to call directly |
 | `runtime/async` | **native x86-64 only.** The wake-driven task scheduler behind `async` / `await` (`__prl_async_wake`, `__prl_async_suspend`, `__prl_async_set_idle`, …); loaded automatically into programs that use async, importable to make something new awaitable |
 | `async` | **native x86-64 only.** Waiting in tasks: `sleep_async`, `AsyncEvent` (`set`, `reset`, `wait`), `async_join_sum`, `async_all_int` |
-| `os/aio` | **native x86-64 only.** Timers (`AioTimer`), overlapped operations on an I/O completion port (`AioOp`), system calls made on another thread (`AioOp.run`), waiting for processes and events (`AioOp.watch`) and a monotonic clock (`aio_now_us`): what `async`, `net/tcp` and `os/file` wait with |
-| `os/file` | **native x86-64 only.** Files for async tasks: `FileStream` (`read`, `write`, `position`, `size`, `set_size`, `close`) reads and writes files of any size in pieces, opened with `file_open`, `file_create`, `file_create_new`, `file_update` or `file_append`; `file_move` replaces a file in one step, also while others read it, and `file_remove` deletes one. Failure is a result, and `code` its Win32 error code |
+| `os/aio` | **native x86-64 only.** Timers (`os::AioTimer`), overlapped operations on an I/O completion port (`os::AioOp`), system calls made on another thread (`os::AioOp.run`), waiting for processes and events (`os::AioOp.watch`) and a monotonic clock (`os::aio_now_us`): what `async`, `net/tcp` and `os/file` wait with |
+| `os/file` | **native x86-64 only.** Files for async tasks: `os::FileStream` (`read`, `write`, `position`, `size`, `set_size`, `close`) reads and writes files of any size in pieces, opened with `os::file_open`, `os::file_create`, `os::file_create_new`, `os::file_update` or `os::file_append`; `os::file_move` replaces a file in one step, also while others read it, and `os::file_remove` deletes one. Failure is a result, and `code` its Win32 error code |
 | `net/winsock` | **native x86-64 only.** Winsock 2 externs, constants and error codes (`ws2_*`) |
-| `net/addr` | **native x86-64 only.** IPv4 and IPv6 addresses (`NetAddr`, `net_addr_parse`), blocking name lookup (`net_resolve`), error texts (`net_error_text`) |
-| `net/tcp` | **native x86-64 only.** Awaitable TCP: `tcp_listen`, `TcpListener.accept`, `tcp_connect`, `TcpStream` (`read`, `write`, `write_both`, `write_parts`, `finish_writing`, `close`, `close_gently`), timeouts, errors as results; see `docs/architecture/networking.md` |
-| `net/workers` | **native x86-64 only.** A server in several processes that accept on one port: `WorkerGroup` (`run`, `stop`, `on_end`) starts the program again for each and replaces those that crash; `workers_index`, `workers_listener`, `workers_ready`, `workers_stopped` are for the workers |
-| `net/share` | **native x86-64 only.** How processes that accept on one socket share its connections evenly (`NetShare`) |
-| `http/transfer` | **native x86-64 only.** Bodies on a connection, for `http/server`: `HttpBody`, `HttpChunks` (the chunked coding), `HttpOutput`, `HttpBudget` |
-| `http/message` | **native x86-64 only.** `HttpRequest` (`read`, `read_all`, `limit_body`), `HttpResponse` (`send`, `flush`), `HttpHeaders`, percent-decoding, values with parameters (`http_parameter`), status texts |
-| `http/parse` | **native x86-64 only.** Strict RFC 9112 request parsing without I/O: `http_find_head_end`, `http_parse_head` |
-| `http/server` | **native x86-64 only.** HTTP/1.1 server with async handlers: `HttpServer` (`route`, `route_stream`, `listen`, `run`, `stop`), keep-alive, pipelining, chunked bodies, requests and replies in pieces, `100-continue`, size and time limits |
-| `http/workers` | **native x86-64 only.** `HttpServer.run_workers`: the server in as many processes as there are processors |
-| `http/conditional` | **native x86-64 only.** Conditional and partial requests without I/O: `http_precondition` (ETag, `If-None-Match`, `If-Match`, dates), `http_range`, `http_date_of`, `http_date_read` |
-| `xml/chars` | **native x86-64 only.** What the two below share: character classes, names (`xml_is_name`), the namespace of `xml:` (`xml_XML_URI`), strings as bytes without a copy (`xml_bytes`) and back (`xml_string`), text of unknown origin made writable (`xml_clean`) |
-| `xml/reader` | **native x86-64 only.** Namespace-aware XML pull parser over bytes without a tree: `XmlReader` (`next`, `next_child`, `read_text`, `skip`, `is`, `attr`, `namespace_of`), errors with line and column, no document type declarations, limits on nesting and attributes |
-| `xml/writer` | **native x86-64 only.** Namespace-aware XML writer into a `ByteBuffer`: `XmlWriter` (`declaration`, `declare`, `start`, `attr`, `text`, `end`, `element`, `qualified`, `finish`), escaping, prefixes declared as needed, one error check at the end |
-| `soap/message` | **native x86-64 only.** `SoapRequest` (`body`, `header`) and `SoapResponse` (`body`, `header`, `fault`, `fault_as`, `detail`), the same for SOAP 1.1 and 1.2 |
-| `soap/envelope` | **native x86-64 only.** Reads and checks SOAP envelopes without I/O: `soap_read` |
-| `soap/wsdl` | **native x86-64 only.** WSDL 1.1 without I/O: `WsdlDescription` (`type`, `element`, `text_element`, `operation`, `one_way`, `document`) makes a document/literal description for SOAP 1.1 and 1.2; `wsdl_read` checks one written by hand |
-| `soap/service` | **native x86-64 only.** SOAP 1.1 and 1.2 over HTTP with async operations: `SoapService` (`on`, `on_action`, `understand`, `describe`, `use_wsdl`, `answer`), dispatch, `mustUnderstand`, faults and their status codes, the WSDL at `?wsdl`; see `docs/architecture/networking.md` |
-| `web/app` | **native x86-64 only.** REST API and web application framework (`WebApp`, `WebGroup`): typed sync/async routes (`get`, `post`, `post_json`, `put_json`, `patch_json`, `delete`, `stream`), route groups, middleware, CORS, static files, compression, entity tags, OpenAPI, several processes (`run_workers`), and zero-Task synchronous dispatch; see [docs/architecture/web.md](../docs/architecture/web.md) |
-| `web/router` | **native x86-64 only.** Zero-allocation segment-tree HTTP router (`WebRouter`, `WebMatch`): static paths, named and constrained parameters (`{id:int}`, `{id:uint}`, `{id:int64}`, `{flag:bool}`, `{slug:alpha}`), catch-alls (`{*path}`), `HEAD` -> `GET` fallback, and `405 Allow` |
-| `web/context` | **native x86-64 only.** `WebContext` (`param`, `param_int`, `query`, `query_int`, `header`, `set_header`, `cookie`, `set_cookie`, `bearer_token`, `read_json`, `expect_json`, `read_form`, `json`, `created`, `no_content`, `check_version`, `html_writer`, `file`) and RFC 9457 `application/problem+json` error helpers (`problem`, `bad_request`, `unauthorized`, `not_found`, …) |
-| `web/middleware` | **native x86-64 only.** Middleware pipeline (`WebNext`, `WebMiddleware`), `WebCors` (`web_apply_cors`), `web_security_headers`, and `web_access_log` |
-| `web/static` | **native x86-64 only.** Async static file serving (`WebStaticMount`, `web_send_file`, `web_mime_type`, `web_safe_subpath`) over `std/os/file`, with ETag, 304, ranges and compression, streaming files larger than 64 KB in chunks |
-| `web/html` | **native x86-64 only.** XSS-safe HTML escaping (`web_html_escape`, `web_html_append`) and `WebHtml`, a zero-copy HTML builder over a `ByteBuffer` |
-| `web/encoding` | **native x86-64 only.** `WebCompression` for `WebApp.use_compression`: gzip for replies and files where it helps, large ones on another thread, files kept compressed; entity tags for replies (`WebApp.use_etags`) |
-| `web/openapi` | **native x86-64 only.** An OpenAPI 3.1 description of an application, made from its routes and the types of their handlers: `WebApp.use_openapi`, `WebRoute` (`summary`, `query<T>`, `replies`, …), `WebOpenApi`, `web_schema<T>` |
-| `compress/gzip` | **native x86-64 only.** `gzip_bytes`, `gunzip_bytes` with a limit, `crc32_of` |
-| `compress/deflate` | **native x86-64 only.** The compressor behind it: `Deflater`, which allocates nothing while it works, `deflate_FAST` and `deflate_SMALL` |
-| `compress/inflate` | **native x86-64 only.** The decompressor (`Inflater`): the data or an error, whatever the bytes are |
-| `os/win32` | **native x86-64 only.** `kernel32`/`user32`/`gdi32` externs and constants, C-string helpers, and little-endian structure buffer readers/writers (`win32_*`) |
-| `os/clipboard` | **native x86-64 only.** Windows `CF_UNICODETEXT` clipboard read/write helpers (`clipboard_get_text`, `clipboard_set_text`) |
-| `os/fs` | **native x86-64 only.** Wide-string Win32 directory listing, path existence, directory creation, current working directory, executable path helpers, and calls that report failure instead of ending the process: `os_fs_write_file`, `os_fs_create_new_file` and `os_fs_create_new_dir` (Win32 error code, `os_fs_error_text`). All of them block the thread; async programs have `os/file` (`os_fs_*`, `OsDirEntry`) |
-| `os/process` | **native x86-64 only.** Exact Windows `CommandLineToArgvW` quoting, the blocking deadlock-free stdout/stderr runner (`os_proc_run`, `OsProcessResult`), and the non-blocking `OsChildProcess` (`os_proc_start`, `poll` with a 64 KB per-pipe budget per call, Job Object process-tree `kill`, and `os_proc_start_with` for extra creation flags) |
-| `gfx/gl11` | **native x86-64 only.** Integer/pointer-only OpenGL 1.1 and WGL bindings exported by `opengl32.dll` (`gl11_*`) |
+| `net/addr` | **native x86-64 only.** IPv4 and IPv6 addresses (`net::Addr`, `net::addr_parse`), blocking name lookup (`net::resolve`), error texts (`net::error_text`) |
+| `net/tcp` | **native x86-64 only.** Awaitable TCP: `net::tcp_listen`, `net::TcpListener.accept`, `net::tcp_connect`, `net::TcpStream` (`read`, `write`, `write_both`, `write_parts`, `finish_writing`, `close`, `close_gently`), timeouts, errors as results; see `docs/architecture/networking.md` |
+| `net/workers` | **native x86-64 only.** A server in several processes that accept on one port: `net::WorkerGroup` (`run`, `stop`, `on_end`) starts the program again for each and replaces those that crash; `net::workers_index`, `net::workers_listener`, `net::workers_ready`, `net::workers_stopped` are for the workers |
+| `net/share` | **native x86-64 only.** How processes that accept on one socket share its connections evenly (`net::Share`) |
+| `http/transfer` | **native x86-64 only.** Bodies on a connection, for `http/server`: `http::Body`, `http::Chunks` (the chunked coding), `http::Output`, `http::Budget` |
+| `http/message` | **native x86-64 only.** `http::Request` (`read`, `read_all`, `limit_body`), `http::Response` (`send`, `flush`), `http::Headers`, percent-decoding, values with parameters (`http::parameter`), status texts |
+| `http/parse` | **native x86-64 only.** Strict RFC 9112 request parsing without I/O: `http::find_head_end`, `http::parse_head` |
+| `http/server` | **native x86-64 only.** HTTP/1.1 server with async handlers: `http::Server` (`route`, `route_stream`, `listen`, `run`, `stop`), keep-alive, pipelining, chunked bodies, requests and replies in pieces, `100-continue`, size and time limits |
+| `http/workers` | **native x86-64 only.** `http::Server.run_workers`: the server in as many processes as there are processors |
+| `http/conditional` | **native x86-64 only.** Conditional and partial requests without I/O: `http::precondition` (ETag, `If-None-Match`, `If-Match`, dates), `http::range`, `http::date_of`, `http::date_read` |
+| `xml/chars` | **native x86-64 only.** What the two below share: character classes, names (`xml::is_name`), the namespace of `xml:` (`xml::XML_URI`), strings as bytes without a copy (`xml::bytes`) and back (`xml::text_of`), text of unknown origin made writable (`xml::clean`) |
+| `xml/reader` | **native x86-64 only.** Namespace-aware XML pull parser over bytes without a tree: `xml::Reader` (`next`, `next_child`, `read_text`, `skip`, `is`, `attr`, `namespace_of`), errors with line and column, no document type declarations, limits on nesting and attributes |
+| `xml/writer` | **native x86-64 only.** Namespace-aware XML writer into a `ByteBuffer`: `xml::Writer` (`declaration`, `declare`, `start`, `attr`, `text`, `end`, `element`, `qualified`, `finish`), escaping, prefixes declared as needed, one error check at the end |
+| `soap/message` | **native x86-64 only.** `soap::Request` (`body`, `header`) and `soap::Response` (`body`, `header`, `fault`, `fault_as`, `detail`), the same for SOAP 1.1 and 1.2 |
+| `soap/envelope` | **native x86-64 only.** Reads and checks SOAP envelopes without I/O: `soap::read` |
+| `soap/wsdl` | **native x86-64 only.** WSDL 1.1 without I/O: `soap::WsdlDescription` (`type`, `element`, `text_element`, `operation`, `one_way`, `document`) makes a document/literal description for SOAP 1.1 and 1.2; `soap::wsdl_read` checks one written by hand |
+| `soap/service` | **native x86-64 only.** SOAP 1.1 and 1.2 over HTTP with async operations: `soap::Service` (`on`, `on_action`, `understand`, `describe`, `use_wsdl`, `answer`), dispatch, `mustUnderstand`, faults and their status codes, the WSDL at `?wsdl`; see `docs/architecture/networking.md` |
+| `web/app` | **native x86-64 only.** REST API and web application framework (`web::App`, `web::Group`): typed sync/async routes (`get`, `post`, `post_json`, `put_json`, `patch_json`, `delete`, `stream`), route groups, middleware, CORS, static files, compression, entity tags, OpenAPI, several processes (`run_workers`), and zero-Task synchronous dispatch; see [docs/architecture/web.md](../docs/architecture/web.md) |
+| `web/router` | **native x86-64 only.** Zero-allocation segment-tree HTTP router (`web::Router`, `web::Match`): static paths, named and constrained parameters (`{id:int}`, `{id:uint}`, `{id:int64}`, `{flag:bool}`, `{slug:alpha}`), catch-alls (`{*path}`), `HEAD` -> `GET` fallback, and `405 Allow` |
+| `web/context` | **native x86-64 only.** `web::Context` (`param`, `param_int`, `query`, `query_int`, `header`, `set_header`, `cookie`, `set_cookie`, `bearer_token`, `read_json`, `expect_json`, `read_form`, `json`, `created`, `no_content`, `check_version`, `html_writer`, `file`) and RFC 9457 `application/problem+json` error helpers (`problem`, `bad_request`, `unauthorized`, `not_found`, …) |
+| `web/middleware` | **native x86-64 only.** Middleware pipeline (`web::Next`, `web::Middleware`), `web::Cors` (`web::apply_cors`), `web::security_headers`, and `web::access_log` |
+| `web/static` | **native x86-64 only.** Async static file serving (`web::StaticMount`, `web::send_file`, `web::mime_type`, `web::safe_subpath`) over `std/os/file`, with ETag, 304, ranges and compression, streaming files larger than 64 KB in chunks |
+| `web/html` | **native x86-64 only.** XSS-safe HTML escaping (`web::html_escape`, `web::html_append`) and `web::Html`, a zero-copy HTML builder over a `ByteBuffer` |
+| `web/encoding` | **native x86-64 only.** `web::Compression` for `web::App.use_compression`: gzip for replies and files where it helps, large ones on another thread, files kept compressed; entity tags for replies (`web::App.use_etags`) |
+| `web/openapi` | **native x86-64 only.** An OpenAPI 3.1 description of an application, made from its routes and the types of their handlers: `web::App.use_openapi`, `web::Route` (`summary`, `query<T>`, `replies`, …), `web::OpenApi`, `web::schema<T>` |
+| `compress/gzip` | **native x86-64 only.** `compress::gzip_bytes`, `compress::gunzip_bytes` with a limit, `compress::crc32_of` |
+| `compress/deflate` | **native x86-64 only.** The compressor behind it: `compress::Deflater`, which allocates nothing while it works, `compress::FAST` and `compress::SMALL` |
+| `compress/inflate` | **native x86-64 only.** The decompressor (`compress::Inflater`): the data or an error, whatever the bytes are |
+| `os/win32` | **native x86-64 only.** `kernel32`/`user32`/`gdi32` externs and constants, C-string helpers, and little-endian structure buffer readers/writers (`win32::*`) |
+| `os/clipboard` | **native x86-64 only.** Windows `CF_UNICODETEXT` clipboard read/write helpers (`os::clipboard_get_text`, `os::clipboard_set_text`) |
+| `os/fs` | **native x86-64 only.** Wide-string Win32 directory listing, path existence, directory creation, current working directory, executable path helpers, and calls that report failure instead of ending the process: `os::write_file`, `os::create_new_file` and `os::create_new_dir` (Win32 error code, `os::error_text`). All of them block the thread; async programs have `os/file` (`os_fs_*`, `os::DirEntry`) |
+| `os/process` | **native x86-64 only.** Exact Windows `CommandLineToArgvW` quoting, the blocking deadlock-free stdout/stderr runner (`os::run`, `os::ProcessResult`), and the non-blocking `os::ChildProcess` (`os::start`, `poll` with a 64 KB per-pipe budget per call, Job Object process-tree `kill`, and `os::start_with` for extra creation flags) |
+| `gfx/gl11` | **native x86-64 only.** Integer/pointer-only OpenGL 1.1 and WGL bindings exported by `opengl32.dll` (`gl::*`) |
 | `gfx/f32` | pure-integer IEEE-754 single-precision bit-pattern encoder (`f32_from_ratio`, `f32_from_int`) with round-to-nearest-even |
-| `gfx/window` | **native x86-64 only.** Native Win32 + OpenGL 1.1 window and event stream, keyboard focus changes included (`GfxWindow`, `GfxEvent`, `GfxEventKind`, `gfx_scale`) |
-| `gfx/font` | **native x86-64 only.** GDI-rasterised font metrics and glyph bitmaps (`GfxFont`) |
+| `gfx/window` | **native x86-64 only.** Native Win32 + OpenGL 1.1 window and event stream, keyboard focus changes included (`gfx::Window`, `gfx::Event`, `gfx::EventKind`, `gfx::scale`) |
+| `gfx/font` | **native x86-64 only.** GDI-rasterised font metrics and glyph bitmaps (`gfx::Font`) |
 | `gfx/vector` | **native x86-64 only** (uses `f32`). Pure-ProLang anti-aliased vector rasteriser (`gfx_vec_*`): absolute M/L/C/Z path flattening (`tools/lucide` converts other SVG commands), stroke and non-zero fill coverage masks, rounded-corner and soft-shadow masks |
-| `gfx/canvas` | **native x86-64 only.** Batched 2D GPU canvas on OpenGL 1.1 (`GfxCanvas`: `clear`, `fill_rect`, `stroke_rect`, `draw_text`, nested clips, `read_pixel`, cached coverage masks, anti-aliased `fill_round_rect`/`stroke_round_rect`, alpha fills, `draw_shadow`, hairlines) |
-| `gui/theme` | **native x86-64 only.** `GuiTheme` surface tiers (chrome, panel, editor, elevated), translucent state/selection colours, radii, DPI-scaled metrics, debugger marks (`breakpoint`, `exec_*`), and UI (Segoe UI) / code (Cascadia Code, Cascadia Mono, Consolas) fonts; 6 built-in themes: Catppuccin Mocha, Light, Nord, Monokai, Gruvbox, Tokyo Night |
-| `gui/lucide` | Generated by `tools/lucide/generate.ps1`: pinned Lucide icon outlines (`GuiIcon`, `gui_lucide_path`, `gui_lucide_version`); ISC licence in `gui/LUCIDE-LICENSE.txt` |
-| `gui/icons` | **native x86-64 only.** Anti-aliased Lucide icons rasterised once per (icon, size) and tinted from the canvas mask cache (`gui_draw_icon`, `gui_icon_for_file`), the vector ProLang logo, and 32-bit BGRA Win32 `HICON`s (`gui_create_logo_hicon`, `gui_set_window_icons`, `gui_window_icon_size`) |
-| `gui/widget` | **native x86-64 only.** `GuiWidget`, `GuiKind`, `GuiDock`, `GuiEvent`, WinForms-style docking layout (with `gap` between docked siblings, and `shrink` children that give up width down to `min_w` so later siblings keep theirs), `gui_button_pad_x` button padding, per-widget/tab/list-item/tree-node `GuiIcon`s, dimmed labels and tree nodes (`dim`), a clickable mark column for `CODE` (`gutter_marks`, `GuiEventKind.GUTTER`) with a current line (`exec_line`, `GuiExecKind`), and scrollbar thumb geometry |
-| `gui/paint` | **native x86-64 only.** Built-in widget rendering (`PANEL`, `LABEL`, `BUTTON`, `CHECKBOX`, `SCROLLBAR`, `LISTBOX`, `SPLITTER`, `CODE`, `TEXTBOX`, `TABS`, `TREE`) over `GfxCanvas` |
-| `gui/menu` | **native x86-64 only.** Reusable menu bar model with labels that can change (`set_label`), mouse/keyboard routing (Alt, F10 unless the application registered it as a shortcut, mnemonics, one submenu level), title highlight state (`title_state`: only the open title while a menu is open), popup painting (`GuiMenuBar`), and context menus opened at a point with the same look and keys, flipped or shifted to stay inside the window (`add_context_menu`, `GuiForm.show_context_menu`) |
-| `gui/input` | **native x86-64 only.** Per-event and per-widget input routing for `GuiForm` (menus first, tooltips, code hover dwell, Ctrl links, right click / Menu key / Shift+F10 on a `TREE` as `GuiEventKind.CONTEXT`) |
-| `gui/treeedit` | **native x86-64 only.** Inline edit row in a `TREE` for naming something new: `gui_tree_begin_edit`, `gui_tree_edit_error` (message at the box), `gui_tree_end_edit`; reports `SUBMIT`, `CHANGE` and `EDIT_CANCEL` |
+| `gfx/canvas` | **native x86-64 only.** Batched 2D GPU canvas on OpenGL 1.1 (`gfx::Canvas`: `clear`, `fill_rect`, `stroke_rect`, `draw_text`, nested clips, `read_pixel`, cached coverage masks, anti-aliased `fill_round_rect`/`stroke_round_rect`, alpha fills, `draw_shadow`, hairlines) |
+| `gui/theme` | **native x86-64 only.** `gui::Theme` surface tiers (chrome, panel, editor, elevated), translucent state/selection colours, radii, DPI-scaled metrics, debugger marks (`breakpoint`, `exec_*`), and UI (Segoe UI) / code (Cascadia Code, Cascadia Mono, Consolas) fonts; 6 built-in themes: Catppuccin Mocha, Light, Nord, Monokai, Gruvbox, Tokyo Night |
+| `gui/lucide` | Generated by `tools/lucide/generate.ps1`: pinned Lucide icon outlines (`gui::Icon`, `gui::lucide_path`, `gui::lucide_version`); ISC licence in `gui/LUCIDE-LICENSE.txt` |
+| `gui/icons` | **native x86-64 only.** Anti-aliased Lucide icons rasterised once per (icon, size) and tinted from the canvas mask cache (`gui::draw_icon`, `gui::icon_for_file`), the vector ProLang logo, and 32-bit BGRA Win32 `HICON`s (`gui::create_logo_hicon`, `gui::set_window_icons`, `gui::window_icon_size`) |
+| `gui/widget` | **native x86-64 only.** `gui::Widget`, `gui::Kind`, `gui::Dock`, `gui::Event`, WinForms-style docking layout (with `gap` between docked siblings, and `shrink` children that give up width down to `min_w` so later siblings keep theirs), `gui::button_pad_x` button padding, per-widget/tab/list-item/tree-node `gui::Icon`s, dimmed labels and tree nodes (`dim`), a clickable mark column for `CODE` (`gutter_marks`, `gui::EventKind.GUTTER`) with a current line (`exec_line`, `gui::ExecKind`), and scrollbar thumb geometry |
+| `gui/paint` | **native x86-64 only.** Built-in widget rendering (`PANEL`, `LABEL`, `BUTTON`, `CHECKBOX`, `SCROLLBAR`, `LISTBOX`, `SPLITTER`, `CODE`, `TEXTBOX`, `TABS`, `TREE`) over `gfx::Canvas` |
+| `gui/menu` | **native x86-64 only.** Reusable menu bar model with labels that can change (`set_label`), mouse/keyboard routing (Alt, F10 unless the application registered it as a shortcut, mnemonics, one submenu level), title highlight state (`title_state`: only the open title while a menu is open), popup painting (`gui::MenuBar`), and context menus opened at a point with the same look and keys, flipped or shifted to stay inside the window (`add_context_menu`, `gui::Form.show_context_menu`) |
+| `gui/input` | **native x86-64 only.** Per-event and per-widget input routing for `gui::Form` (menus first, tooltips, code hover dwell, Ctrl links, right click / Menu key / Shift+F10 on a `TREE` as `gui::EventKind.CONTEXT`) |
+| `gui/treeedit` | **native x86-64 only.** Inline edit row in a `TREE` for naming something new: `gui::tree_begin_edit`, `gui::tree_edit_error` (message at the box), `gui::tree_end_edit`; reports `SUBMIT`, `CHANGE` and `EDIT_CANCEL` |
 | `gui/codeview` | **native x86-64 only.** Syntax-highlighted `CODE` editor widget, its breakpoint column and current line, and proportional `TEXTBOX` widget over `std/edit` |
-| `gui/form` | **native x86-64 only.** `GuiForm` window/canvas host, O(1) id map, shortcuts, focus/capture, idle-blocking `update()`, custom-paint iterator, menu bar, tooltips, and the code hover card |
-| `edit/buffer` | pure-ProLang UTF-8 line buffer (`EditBuffer`, `EditPos`, `EditLineEnding`) with CRLF/LF preservation and tab-stop cell layout |
-| `edit/history` | pure-ProLang undo/redo history (`EditHistory`) with single-character typing coalescing and saved-state tracking |
-| `edit/marks` | pure-ProLang line marks (`EditMark`) that move with the text they are on, through edits, undo and redo |
-| `edit/syntax` | pure-ProLang incremental ProLang syntax tokenizer (`EditSyntax`) with multi-line block comments and `"""` raw strings; `EditSyntax->for_lang` colours assembly and IR listings instead |
-| `edit/editor` | pure-ProLang editor controller (`EditEditor`) with caret, selection, indentation, comments, search, line `marks`, a `revision` that goes up with every change of the text, and single-line mode |
+| `gui/form` | **native x86-64 only.** `gui::Form` window/canvas host, O(1) id map, shortcuts, focus/capture, idle-blocking `update()`, custom-paint iterator, menu bar, tooltips, and the code hover card |
+| `edit/buffer` | pure-ProLang UTF-8 line buffer (`edit::Buffer`, `edit::Pos`, `edit::LineEnding`) with CRLF/LF preservation and tab-stop cell layout |
+| `edit/history` | pure-ProLang undo/redo history (`edit::History`) with single-character typing coalescing and saved-state tracking |
+| `edit/marks` | pure-ProLang line marks (`edit::Mark`) that move with the text they are on, through edits, undo and redo |
+| `edit/syntax` | pure-ProLang incremental ProLang syntax tokenizer (`edit::Syntax`) with multi-line block comments and `"""` raw strings; `edit::Syntax->for_lang` colours assembly and IR listings instead |
+| `edit/editor` | pure-ProLang editor controller (`edit::Editor`) with caret, selection, indentation, comments, search, line `marks`, a `revision` that goes up with every change of the text, and single-line mode |
 | `lsp/protocol` | pure-ProLang LSP data types, `file:///` URI conversion, and `Content-Length` JSON-RPC framing (`lsp_uri_*`, `lsp_rpc_*`) |
-| `lsp/index` | pure-ProLang workspace and per-file ProLang symbol, scope, doc comment, import, occurrence, and live diagnostic analyzer (`LspWorkspace`, `LspDocIndex`) |
-| `lsp/service` | pure-ProLang language intelligence (`lsp_document_symbols`, `lsp_hover`, `lsp_definition`, `lsp_references`, `lsp_complete`, `lsp_signature_help`, `lsp_format_document`) |
+| `lsp/index` | pure-ProLang workspace and per-file ProLang symbol, scope, doc comment, import, occurrence, and live diagnostic analyzer (`lsp::Workspace`, `lsp::DocIndex`) |
+| `lsp/service` | pure-ProLang language intelligence (`lsp::document_symbols`, `lsp::hover`, `lsp::definition`, `lsp::references`, `lsp::complete`, `lsp::signature_help`, `lsp::format_document`) |
 | `collections` | umbrella module for generic collections (`List<T>`, `Stack<T>`, `Deque<T>`, `HashMap<K, V>`, `HashSet<T>`, `ByteBuffer`, `slice_*` helpers) |
 | `collections/slice` | generic slice helpers (`slice_copy`, `slice_fill`, `slice_reverse`, `slice_equal`, `slice_index_of`, `slice_contains`, `slice_clone`) |
 | `collections/list` | growable generic `List<T>` class backed by `mut [T]` |
@@ -108,20 +108,20 @@ so an application's own modules and the library's never collide.
 | `collections/hashset` | open-addressing `HashSet<T>` using `prolang_hash` / `prolang_equals` |
 | `collections/bytebuf` | growable little-endian `ByteBuffer` for binary encoding/decoding |
 | `mips` | umbrella module for the pure-ProLang MIPS32r1 + PSP Allegrex + COP1 encoder, disassembler, and validator |
-| `mips/inst` | `MipsInst`, `MipsOpKind`, `MipsFormat`, ABI register names, and hex formatting helpers |
+| `mips/inst` | `mips::Inst`, `mips::OpKind`, `mips::Format`, ABI register names, and hex formatting helpers |
 | `mips/enc` | bit-exact MIPS32r1, PSP Allegrex (`ext`/`ins`/`rotr`/`seb`/`seh`/`wsbh`/`wsbw`/`bitrev`/`min`/`max`/`clz`/`clo`/`madd`/`msub`), and COP1 FPU encoder |
-| `mips/disasm` | two-layer MIPS/Allegrex disassembler (`mips_decode`, `mips_format_inst`, `mips_format_line`, `mips_disasm_bytes`, `mips_validate_stream`) |
+| `mips/disasm` | two-layer MIPS/Allegrex disassembler (`mips::decode`, `mips::format_inst`, `mips::format_line`, `mips::disasm_bytes`, `mips::validate_stream`) |
 | `x64` | umbrella module for the pure-ProLang x86-64 encoder, disassembler, and validator |
-| `x64/inst` | `X64Reg`, `X64Cc`, `X64OpKind`, `X64Inst`, Intel register & hex formatters |
+| `x64/inst` | `x64::Reg`, `x64::Cc`, `x64::OpKind`, `x64::Inst`, Intel register & hex formatters |
 | `x64/enc` | byte-exact x86-64 machine-code encoder (REX, ModR/M, SIB, RIP-relative, IAT calls) |
 | `x64/disasm` | variable-length x86-64 decoder, Intel-syntax formatter, and stream validator |
-| `debug/engine` | **native x86-64 only.** Source-level debugger for programs built with `prolangc build --debug`: `DbgSession` with `start`, a bounded non-blocking `poll`, breakpoints by file and line, `step_into`/`step_over`/`step_out`, `pause`, `stop`, and stops at crashes, failed checks and failed asserts; see `docs/architecture/debugger.md` |
-| `debug/machine` | **native x86-64 only.** The part of `DbgSession` below the source: `step_inst_*` and `step_ir_*`, breakpoints at addresses, `pc_rva`, `registers` (`DbgRegisters`), and the live IR registers (`ir_values`) |
-| `debug/listing` | IR and assembly listings of an executable built with `prolangc build --listing`, with source lines, labels and names (`dbg_listing_load`, `DbgListing`); one function per `advance` |
-| `debug/inspect` | **native x86-64 only.** A stopped program's parameters, locals and globals as text (`DbgValue`), expanded one level per request with checked reads (`DbgInspector`) |
-| `debug/stack` | **native x86-64 only.** Call stack of a stopped thread (`dbg_walk_stack`, `DbgFrame`), unwinding out of system libraries |
-| `debug/target` | **native x86-64 only.** The debugged process: memory reads that hide breakpoints, code patches, thread registers, modules (`DbgTarget`, `DbgContext`) |
-| `debug/info` | reads and searches the `.prldbg` file `--debug` and `--listing` write (`dbg_info_load`, `dbg_info_parse`, `DbgInfo`) |
+| `debug/engine` | **native x86-64 only.** Source-level debugger for programs built with `prolangc build --debug`: `debug::Session` with `start`, a bounded non-blocking `poll`, breakpoints by file and line, `step_into`/`step_over`/`step_out`, `pause`, `stop`, and stops at crashes, failed checks and failed asserts; see `docs/architecture/debugger.md` |
+| `debug/machine` | **native x86-64 only.** The part of `debug::Session` below the source: `step_inst_*` and `step_ir_*`, breakpoints at addresses, `pc_rva`, `registers` (`debug::Registers`), and the live IR registers (`ir_values`) |
+| `debug/listing` | IR and assembly listings of an executable built with `prolangc build --listing`, with source lines, labels and names (`debug::listing_load`, `debug::Listing`); one function per `advance` |
+| `debug/inspect` | **native x86-64 only.** A stopped program's parameters, locals and globals as text (`debug::Value`), expanded one level per request with checked reads (`debug::Inspector`) |
+| `debug/stack` | **native x86-64 only.** Call stack of a stopped thread (`debug::walk_stack`, `debug::Frame`), unwinding out of system libraries |
+| `debug/target` | **native x86-64 only.** The debugged process: memory reads that hide breakpoints, code patches, thread registers, modules (`debug::Target`, `debug::Context`) |
+| `debug/info` | reads and searches the `.prldbg` file `--debug` and `--listing` write (`debug::info_load`, `debug::info_parse`, `debug::Info`) |
 | `debug/win32` | **native x86-64 only.** Win32 debug API externs, constants and structure offsets (`dbg_os_*`) |
 | `dynarray` | legacy growable array on `array<T>` (superseded by `collections/list`) |
 | `testing` | the test harness: a `TestRun` tally threaded through checks, failed by the `assert` builtin |
@@ -285,23 +285,34 @@ prolang app.prl --target=console --apphost -o bin/app.dll
 files — `tools.prl`, `render.prl`, `app.prl`, `main.prl` — and everything else it needs comes from
 here.
 
-## The one flat namespace
+## Namespaces
 
-ProLang has a single global namespace across every imported file, so every function and struct in a
-program must have a unique name. The per-module prefix is not a style choice: `doc_`, `raster_`,
-`shape_`, `theme_`, `icon_`, `layout_`, `chrome_` are what keep the library from colliding with the
-application using it.
+A native module declares the namespace of the folder or file it is in, and its names carry no prefix:
+`json::parse`, `web::App`, `path::join`, `gui::Form`, `debug::Session`. A program writes the full name,
+or `using web` to have the names of one as they are. Two follow what they bind instead of their folder:
+`win32` (`os/win32`) and `gl` (`gfx/gl11`), as well as `winsock` (`net/winsock`).
 
-It also matters more than it looks. An unqualified call that matches nothing falls back to
-searching the loaded .NET assemblies, so a name clash or a typo can bind to an arbitrary BCL method
-instead of reporting that the function does not exist.
+```prolang
+import "json"
+import "path"
+
+let doc: json::Doc = json::parse(text)
+let full: string = path::join(folder, "a.json")
+```
+
+Outside any namespace is what nearly every program uses: `List`, `HashMap` and the other collections,
+`slice_*`, `StringBuilder`, `TextReader`, `ByteBuffer`, the runtime, `async` and `testing` (`t_*`).
+
+The modules the frozen .NET compiler still builds know no namespaces and keep their prefixes: `util_`,
+`char_`, and all of `ui/` (`doc_`, `raster_`, `shape_`, `theme_`, `icon_`, `layout_`, `chrome_`). There an
+unqualified call that matches nothing falls back to searching the loaded .NET assemblies, so a name
+clash or a typo can bind to an arbitrary BCL method instead of reporting that the function does not
+exist.
 
 ## Adding a module
 
-1. Put it under `std/` (or `std/ui/`) with a prefix nothing else uses.
+1. Put it under `std/` in the folder it belongs to, with `namespace` and the folder's name after the
+   imports. A module on its own gets a namespace of its own name.
 2. Import library modules by name, applications' modules never.
-3. Add tests to `tests/std/`, import them from `tests/std/run_tests.prl`, and classify both files
-   in `src/ProLang.Tests/Infrastructure/TestCorpus.cs` — the corpus integrity test fails the whole
-   suite otherwise. Files under `std/` itself are not scanned.
-4. If it touches Windows Forms it belongs in `ui/chrome` or `ui/host_winforms`, or the test suite
-   stops being runnable.
+3. Add tests to the package under `tests/` that covers the folder, or to `tests/std` (`native.prl`), and
+   run them with `compiler/verify.ps1`.

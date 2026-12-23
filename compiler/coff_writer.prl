@@ -1,7 +1,7 @@
 /*
  * Windows x86-64 COFF Relocatable Object Emitter (`compiler/coff_writer.prl`).
  *
- * Emits standard AMD64 COFF `.obj` files (`Machine = 0x8664`) directly from `ScX64Output`
+ * Emits standard AMD64 COFF `.obj` files (`Machine = 0x8664`) directly from `X64Output`
  * so ProLang modules link cleanly with C/C++ objects via `lld-link`, `link.exe`, or `zig cc`:
  *   - 20-byte COFF File Header
  *   - 2 Section Headers (`.text`, `.rdata`)
@@ -16,14 +16,16 @@ import "collections/hashmap"
 import "collections/bytebuf"
 import "x64_runtime.prl"
 
-struct ScCoffReloc
+namespace prolangc
+
+struct CoffReloc
 {
     vaddr: uint32;
     sym_idx: uint32;
     rel_type: uint16;
 }
 
-func sc_coff_push_name8(buf: ByteBuffer, name: string)
+func coff_push_name8(buf: ByteBuffer, name: string)
 {
     let n: int = name.length()
     let i: int = 0
@@ -42,7 +44,7 @@ func sc_coff_push_name8(buf: ByteBuffer, name: string)
     }
 }
 
-func sc_coff_push_sym(
+func coff_push_sym(
     symtab: ByteBuffer,
     strtab: ByteBuffer,
     name: string,
@@ -53,7 +55,7 @@ func sc_coff_push_sym(
 {
     if (name.length() <= 8)
     {
-        sc_coff_push_name8(symtab, name)
+        coff_push_name8(symtab, name)
     }
     else
     {
@@ -71,7 +73,7 @@ func sc_coff_push_sym(
     symtab->push_u8(0) // NumberOfAuxSymbols
 }
 
-func sc_emit_coff64_obj(x64_out: ScX64Output) : ByteBuffer
+func emit_coff64_obj(x64_out: X64Output) : ByteBuffer
 {
     // Copy .text so we can patch in-place COFF addends without mutating caller's buffer destructively
     let text_buf: ByteBuffer = ByteBuffer->with_capacity(x64_out.code->len() + 16)
@@ -91,12 +93,12 @@ func sc_emit_coff64_obj(x64_out: ScX64Output) : ByteBuffer
 
     let sym_count: int = 0
     // Symbol 0: .text section symbol (section 1, STATIC = 3)
-    sc_coff_push_sym(symtab, strtab, ".text", 0, 1, 0, 3)
+    coff_push_sym(symtab, strtab, ".text", 0, 1, 0, 3)
     let sym_text_idx: int = sym_count
     sym_count = sym_count + 1
 
     // Symbol 1: .rdata section symbol (section 2, STATIC = 3)
-    sc_coff_push_sym(symtab, strtab, ".rdata", 0, 2, 0, 3)
+    coff_push_sym(symtab, strtab, ".rdata", 0, 2, 0, 3)
     let sym_rdata_idx: int = sym_count
     sym_count = sym_count + 1
 
@@ -105,10 +107,10 @@ func sc_emit_coff64_obj(x64_out: ScX64Output) : ByteBuffer
     let fi: int = 0
     while (fi < x64_out.defined_funcs->len())
     {
-        let fn: ScX64FuncSym = x64_out.defined_funcs->get(fi)
+        let fn: X64FuncSym = x64_out.defined_funcs->get(fi)
         let sclass: uint8 = 2 // IMAGE_SYM_CLASS_EXTERNAL
         if (!fn.is_global) { sclass = 3 } // IMAGE_SYM_CLASS_STATIC
-        sc_coff_push_sym(symtab, strtab, fn.name, fn.offset, 1, 0x20, sclass)
+        coff_push_sym(symtab, strtab, ir_symbol_name(fn.name), fn.offset, 1, 0x20, sclass)
         defined_names->set(fn.name, sym_count)
         sym_count = sym_count + 1
         fi = fi + 1
@@ -119,10 +121,10 @@ func sc_emit_coff64_obj(x64_out: ScX64Output) : ByteBuffer
     let ii: int = 0
     while (ii < x64_out.imports->len())
     {
-        let imp_entry: ScX64Import = x64_out.imports->get(ii)
+        let imp_entry: X64Import = x64_out.imports->get(ii)
         if (!ext_sym_idx->contains(imp_entry.symbol_name) && !defined_names->contains(imp_entry.symbol_name))
         {
-            sc_coff_push_sym(symtab, strtab, imp_entry.symbol_name, 0, 0, 0x20, 2)
+            coff_push_sym(symtab, strtab, imp_entry.symbol_name, 0, 0, 0x20, 2)
             ext_sym_idx->set(imp_entry.symbol_name, sym_count)
             sym_count = sym_count + 1
         }
@@ -133,23 +135,23 @@ func sc_emit_coff64_obj(x64_out: ScX64Output) : ByteBuffer
     strtab->patch_u32_le(0, strtab->len())
 
     // 2. Build .text relocations (IMAGE_REL_AMD64_REL32 = 4)
-    let relocs: List<ScCoffReloc> = List<ScCoffReloc>->new()
+    let relocs: List<CoffReloc> = List<CoffReloc>->new()
     let pi: int = 0
     while (pi < x64_out.patches->len())
     {
-        let p: ScX64Patch = x64_out.patches->get(pi)
-        if (p.kind == ScX64PatchKind.PATCH_EXT_CALL)
+        let p: X64Patch = x64_out.patches->get(pi)
+        if (p.kind == X64PatchKind.PATCH_EXT_CALL)
         {
             let sidx: int = ext_sym_idx->get_or(p.target_name, 0)
             text_buf->patch_u32_le(p.code_offset, 0) // REL32 addend = 0
-            relocs->push(ScCoffReloc { vaddr: p.code_offset, sym_idx: sidx, rel_type: 4 })
+            relocs->push(CoffReloc { vaddr: p.code_offset, sym_idx: sidx, rel_type: 4 })
         }
-        else if (p.kind == ScX64PatchKind.PATCH_RDATA)
+        else if (p.kind == X64PatchKind.PATCH_RDATA)
         {
             // COFF REL32 uses in-place addend inside .text for offset within .rdata!
             let addend: uint32 = p.index
             text_buf->patch_u32_le(p.code_offset, addend)
-            relocs->push(ScCoffReloc { vaddr: p.code_offset, sym_idx: sym_rdata_idx, rel_type: 4 })
+            relocs->push(CoffReloc { vaddr: p.code_offset, sym_idx: sym_rdata_idx, rel_type: 4 })
         }
         pi = pi + 1
     }
@@ -188,7 +190,7 @@ func sc_emit_coff64_obj(x64_out: ScX64Output) : ByteBuffer
     // 3b. Section Header 1: .text (40 bytes)
     let text_reloc_ptr_hdr: uint32 = 0
     if (relocs->len() > 0) { text_reloc_ptr_hdr = reloc_ptr }
-    sc_coff_push_name8(coff, ".text")
+    coff_push_name8(coff, ".text")
     coff->push_u32_le(0)                 // VirtualSize (0 in .obj)
     coff->push_u32_le(0)                 // VirtualAddress
     coff->push_u32_le(text_raw_size)
@@ -200,7 +202,7 @@ func sc_emit_coff64_obj(x64_out: ScX64Output) : ByteBuffer
     coff->push_u32_le(0x60500020)        // CNT_CODE | ALIGN_16BYTES | MEM_EXECUTE | MEM_READ
 
     // 3c. Section Header 2: .rdata (40 bytes)
-    sc_coff_push_name8(coff, ".rdata")
+    coff_push_name8(coff, ".rdata")
     coff->push_u32_le(0)
     coff->push_u32_le(0)
     coff->push_u32_le(rdata_raw_size)
@@ -218,7 +220,7 @@ func sc_emit_coff64_obj(x64_out: ScX64Output) : ByteBuffer
     let ri: int = 0
     while (ri < relocs->len())
     {
-        let r: ScCoffReloc = relocs->get(ri)
+        let r: CoffReloc = relocs->get(ri)
         coff->push_u32_le(r.vaddr)
         coff->push_u32_le(r.sym_idx)
         coff->push_u16_le(r.rel_type)

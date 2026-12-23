@@ -1,16 +1,16 @@
 /*
  * HTTP requests and responses (`http/message`)
  *
- * Native x86-64 only. What a handler of `http/server` is given: an `HttpRequest` to read and an
- * `HttpResponse` to fill in. A body is bytes. `text` and `write` convert from and to UTF-8
+ * Native x86-64 only. What a handler of `http/server` is given: a `Request` to read and an
+ * `Response` to fill in. A body is bytes. `text` and `write` convert from and to UTF-8
  * strings; nothing else interprets it.
  *
- * Neither body has to be in memory whole. On a route for that (`HttpServer.route_stream`) a handler
+ * Neither body has to be in memory whole. On a route for that (`Server.route_stream`) a handler
  * reads the request's body in pieces, and on any route it can send the reply's in pieces:
  *
- *   async func upper(req: HttpRequest, res: HttpResponse)
+ *   async func upper(req: Request, res: Response)
  *   {
- *       req->limit_body(http_NO_LIMIT)
+ *       req->limit_body(NO_LIMIT)
  *       let buf: mut [uint8] = slice_alloc<uint8>(65536)
  *       let n: int = await req->read(buf)
  *       while (n > 0)
@@ -36,14 +36,16 @@ import "net/addr"
 import "net/tcp"
 import "http/transfer"
 
+namespace http
+
 @[extern(lib = "kernel32.dll", symbol = "GetSystemTime")]
-extern func http_os_system_time(time: *mut uint16) : void
+extern func os_system_time(time: *mut uint16) : void
 
 // ── Bytes and text ────────────────────────────────────────────────────────────
 
 // The bytes [from, to) of `bytes` as a string, whatever they are: a zero byte does not end it, as
 // it would in `address as string`.
-func http_text(bytes: [uint8], from: int, to_end: int) : string
+func text(bytes: [uint8], from: int, to_end: int) : string
 {
     if (to_end <= from)
     {
@@ -54,7 +56,7 @@ func http_text(bytes: [uint8], from: int, to_end: int) : string
     return string_from_chars(chars[0..part.len])
 }
 
-func http_append_bytes(out: ByteBuffer, bytes: [uint8])
+func append_bytes(out: ByteBuffer, bytes: [uint8])
 {
     if (bytes.len == 0)
     {
@@ -66,7 +68,7 @@ func http_append_bytes(out: ByteBuffer, bytes: [uint8])
     out.size = out.size + bytes.len
 }
 
-func http_append(out: ByteBuffer, text: string)
+func append(out: ByteBuffer, text: string)
 {
     let n: int = text.length()
     if (n == 0)
@@ -79,7 +81,7 @@ func http_append(out: ByteBuffer, text: string)
     out.size = out.size + n
 }
 
-func http_lower(c: int) : int
+func lower(c: int) : int
 {
     if (c >= 'A' && c <= 'Z')
     {
@@ -89,7 +91,7 @@ func http_lower(c: int) : int
 }
 
 // True when the bytes [from, to) of `bytes` are `text`, letters compared without regard to case.
-func http_same(bytes: [uint8], from: int, to_end: int, text: string) : bool
+func same(bytes: [uint8], from: int, to_end: int, text: string) : bool
 {
     let n: int = to_end - from
     if (n != text.length())
@@ -99,7 +101,7 @@ func http_same(bytes: [uint8], from: int, to_end: int, text: string) : bool
     let i: int = 0
     while (i < n)
     {
-        if (http_lower(bytes[from + i] as int) != http_lower(text.charCode(i)))
+        if (lower(bytes[from + i] as int) != lower(text.charCode(i)))
         {
             return false
         }
@@ -108,7 +110,7 @@ func http_same(bytes: [uint8], from: int, to_end: int, text: string) : bool
     return true
 }
 
-func http_same_text(a: string, b: string) : bool
+func same_text(a: string, b: string) : bool
 {
     let n: int = a.length()
     if (n != b.length())
@@ -118,7 +120,7 @@ func http_same_text(a: string, b: string) : bool
     let i: int = 0
     while (i < n)
     {
-        if (http_lower(a.charCode(i)) != http_lower(b.charCode(i)))
+        if (lower(a.charCode(i)) != lower(b.charCode(i)))
         {
             return false
         }
@@ -128,19 +130,22 @@ func http_same_text(a: string, b: string) : bool
 }
 
 // The characters a method or a field name is made of (`token` in RFC 9110).
-func http_is_token_char(c: int) : bool
+func is_token_char(c: int) : bool
 {
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
     {
         return true
     }
-    return c == '-' || c == '_' || c == '.' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&'
-        || c == '\'' || c == '*' || c == '+' || c == '^' || c == '`' || c == '|' || c == '~'
+    return switch (c)
+    {
+        '-' | '_' | '.' | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '^' | '`' | '|' | '~' => true
+        _ => false
+    }
 }
 
 // Undoes %XX escapes, and with `plus` also "+" for a space, as in form data and query strings. A
 // "%" that no two hexadecimal digits follow is left as it is.
-func http_percent_decode(text: string, plus: bool) : string
+func percent_decode(text: string, plus: bool) : string
 {
     let n: int = text.length()
     let out: mut [uint8] = slice_alloc<uint8>(n)
@@ -155,8 +160,8 @@ func http_percent_decode(text: string, plus: bool) : string
         }
         else if (c == '%' && i + 2 < n)
         {
-            let hi: int = net_hex_digit(text.charCode(i + 1))
-            let lo: int = net_hex_digit(text.charCode(i + 2))
+            let hi: int = net::hex_digit(text.charCode(i + 1))
+            let lo: int = net::hex_digit(text.charCode(i + 2))
             if (hi >= 0 && lo >= 0)
             {
                 c = hi * 16 + lo
@@ -167,30 +172,24 @@ func http_percent_decode(text: string, plus: bool) : string
         size = size + 1
         i = i + 1
     }
-    return http_text(out, 0, size)
+    return http::text(out, 0, size)
 }
 
 // ── Values with parameters: text/xml; charset="utf-8" ─────────────────────────
 
 // The index of the first ";" outside quotes in `value` from `at` on, its length when there is none.
-func http_parameter_end(value: string, at: int) : int
+func parameter_end(value: string, at: int) : int
 {
     let quoted: bool = false
     let i: int = at
     while (i < value.length())
     {
         let c: int = value.charCode(i)
-        if (c == '"')
+        switch (c)
         {
-            quoted = !quoted
-        }
-        else if (c == '\\' && quoted)
-        {
-            i = i + 1
-        }
-        else if (c == ';' && !quoted)
-        {
-            return i
+            '"' => quoted = !quoted
+            '\\' if (quoted) => i = i + 1
+            ';' if (!quoted) => return i
         }
         i = i + 1
     }
@@ -198,7 +197,7 @@ func http_parameter_end(value: string, at: int) : int
 }
 
 // The part [from, to_end) of `text` without the blanks around it.
-func http_trimmed(text: string, from: int, to_end: int) : string
+func trimmed(text: string, from: int, to_end: int) : string
 {
     let a: int = from
     let b: int = to_end
@@ -214,7 +213,7 @@ func http_trimmed(text: string, from: int, to_end: int) : string
 }
 
 // What the quoted string `text` stands for; `text` itself when it is not one.
-func http_unquoted(text: string) : string
+func unquoted(text: string) : string
 {
     let n: int = text.length()
     if (n < 2 || text.charCode(0) != '"' || text.charCode(n - 1) != '"')
@@ -238,31 +237,31 @@ func http_unquoted(text: string) : string
         size = size + 1
         i = i + 1
     }
-    return http_text(out, 0, size)
+    return http::text(out, 0, size)
 }
 
 // `value` without its parameters: "text/xml" of a Content-Type `text/xml; charset="utf-8"`. Case is
-// kept, but does not matter in media types: compare with `http_same_text`.
-func http_without_parameters(value: string) : string
+// kept, but does not matter in media types: compare with `same_text`.
+func without_parameters(value: string) : string
 {
-    return http_trimmed(value, 0, http_parameter_end(value, 0))
+    return trimmed(value, 0, parameter_end(value, 0))
 }
 
 // The parameter `name` (in any case) of `value`, "" when it has none: the "utf-8" above.
-func http_parameter(value: string, name: string) : string
+func parameter(value: string, name: string) : string
 {
-    let from: int = http_parameter_end(value, 0) + 1
+    let from: int = parameter_end(value, 0) + 1
     while (from < value.length())
     {
-        let to_end: int = http_parameter_end(value, from)
+        let to_end: int = parameter_end(value, from)
         let equals: int = from
         while (equals < to_end && value.charCode(equals) != '=')
         {
             equals = equals + 1
         }
-        if (equals < to_end && http_same_text(http_trimmed(value, from, equals), name))
+        if (equals < to_end && same_text(trimmed(value, from, equals), name))
         {
-            return http_unquoted(http_trimmed(value, equals + 1, to_end))
+            return unquoted(trimmed(value, equals + 1, to_end))
         }
         from = to_end + 1
     }
@@ -272,21 +271,21 @@ func http_parameter(value: string, name: string) : string
 // ── Header fields ─────────────────────────────────────────────────────────────
 
 // The fields of a message, as positions in its bytes: only those asked for become strings.
-class HttpHeaders
+class Headers
 {
     raw: [uint8];
     spans: mut [int];       // per field: name start, name end, value start, value end
     count: int;
 }
 
-imp HttpHeaders
+imp Headers
 {
-    func new(raw: [uint8]) : HttpHeaders
+    func new(raw: [uint8]) : Headers
     {
-        return HttpHeaders { raw: raw, spans: slice_alloc<int>(32), count: 0 }
+        return Headers { raw: raw, spans: slice_alloc<int>(32), count: 0 }
     }
 
-    func add(self: HttpHeaders, name_from: int, name_to: int, value_from: int, value_to: int)
+    func add(self: Headers, name_from: int, name_to: int, value_from: int, value_to: int)
     {
         let at: int = self.count * 4
         if (at == self.spans.len)
@@ -308,12 +307,12 @@ imp HttpHeaders
     }
 
     // The index of the first field called `name`, in any case, at or after index `from`, or -1.
-    func find(self: HttpHeaders, name: string, from: int) : int
+    func find(self: Headers, name: string, from: int) : int
     {
         let i: int = from
         while (i < self.count)
         {
-            if (http_same(self.raw, self.spans[i * 4], self.spans[i * 4 + 1], name))
+            if (same(self.raw, self.spans[i * 4], self.spans[i * 4 + 1], name))
             {
                 return i
             }
@@ -322,24 +321,24 @@ imp HttpHeaders
         return 0 - 1
     }
 
-    func name(self: HttpHeaders, index: int) : string
+    func name(self: Headers, index: int) : string
     {
-        return http_text(self.raw, self.spans[index * 4], self.spans[index * 4 + 1])
+        return text(self.raw, self.spans[index * 4], self.spans[index * 4 + 1])
     }
 
-    func value(self: HttpHeaders, index: int) : string
+    func value(self: Headers, index: int) : string
     {
-        return http_text(self.raw, self.spans[index * 4 + 2], self.spans[index * 4 + 3])
+        return text(self.raw, self.spans[index * 4 + 2], self.spans[index * 4 + 3])
     }
 
-    func has(self: HttpHeaders, name: string) : bool
+    func has(self: Headers, name: string) : bool
     {
         return self->find(name, 0) >= 0
     }
 
     // The value of the field `name`, "" when there is none. A field that occurs several times is
     // one list, so its values are joined with ", ".
-    func get(self: HttpHeaders, name: string) : string
+    func get(self: Headers, name: string) : string
     {
         let i: int = self->find(name, 0)
         if (i < 0)
@@ -357,38 +356,38 @@ imp HttpHeaders
     }
 }
 
-// ── HttpRequest ───────────────────────────────────────────────────────────────
+// ── Request ───────────────────────────────────────────────────────────────
 
-class HttpRequest
+class Request
 {
-    method: string;         // "GET", "POST", ...: case matters
-    target: string;         // as sent: "/search?q=a%20b"
-    path: string;           // the target up to "?", still escaped: "/search"
-    query: string;          // the target after "?", still escaped: "q=a%20b"
-    minor: int;             // the N of HTTP/1.N
-    headers: HttpHeaders;
-    length: int64;          // of the body as announced, -1 for one that did not say
-    body: [uint8];          // empty on a route that streams, until `read_all`
-    stream: TcpStream;      // the connection it came on, null for one parsed from memory
+    method: string;          // "GET", "POST", ...: case matters
+    target: string;          // as sent: "/search?q=a%20b"
+    path: string;            // the target up to "?", still escaped: "/search"
+    query: string;           // the target after "?", still escaped: "q=a%20b"
+    minor: int;              // the N of HTTP/1.N
+    headers: Headers;
+    length: int64;           // of the body as announced, -1 for one that did not say
+    body: [uint8];           // empty on a route that streams, until `read_all`
+    stream: net::TcpStream;  // the connection it came on, null for one parsed from memory
 
-    source: HttpBody;       // where the rest of the body comes from, null when `body` is all of it
+    source: Body;           // where the rest of the body comes from, null when `body` is all of it
     read_to: int;           // how much of `body` `read` has given out
 }
 
-imp HttpRequest
+imp Request
 {
     // The value of the header field `name` (in any case), "" when it was not sent.
-    func header(self: HttpRequest, name: string) : string
+    func header(self: Request, name: string) : string
     {
         return self.headers->get(name)
     }
 
     // ── The body in pieces ──
 
-    // Sets how large the body may be, in place of the server's `max_body_bytes`, `http_NO_LIMIT` for
+    // Sets how large the body may be, in place of the server's `max_body_bytes`, `NO_LIMIT` for
     // any size. To be called before anything of it is read, and only of use on a route that streams:
     // on others the body has been read, and refused if need be.
-    func limit_body(self: HttpRequest, most: int64)
+    func limit_body(self: Request, most: int64)
     {
         if (self.source != null)
         {
@@ -400,7 +399,7 @@ imp HttpRequest
     // its end, or -1 when the rest cannot be had: it is too large or malformed, the client is too
     // slow or gone. `body_status` says which. The handler has to return then: what it has is not the
     // body. If it has not set an error status itself, the server replies with the one for the reason.
-    async func read(self: HttpRequest, buf: mut [uint8]) : Task<int>
+    async func read(self: Request, buf: mut [uint8]) : Task<int>
     {
         if (self.source != null)
         {
@@ -411,14 +410,14 @@ imp HttpRequest
         {
             n = buf.len
         }
-        http_copy(buf, self.body[self.read_to..self.body.len], n)
+        copy(buf, self.body[self.read_to..self.body.len], n)
         self.read_to = self.read_to + n
         return n
     }
 
     // Makes `body` what is left of the body, all of it unless `read` has given out some. False when
     // that cannot be had, as for `read`. Costs nothing when it is there already.
-    async func read_all(self: HttpRequest) : Task<bool>
+    async func read_all(self: Request) : Task<bool>
     {
         if (self.source == null)
         {
@@ -438,7 +437,7 @@ imp HttpRequest
 
     // Synchronous fast path for `read_all`: returns true when the full body is already buffered
     // without awaiting I/O, false when `read_all` is needed.
-    func try_take_ready(self: HttpRequest) : bool
+    func try_take_ready(self: Request) : bool
     {
         if (self.source == null)
         {
@@ -460,14 +459,14 @@ imp HttpRequest
     }
 
     // True when nothing of the body is still to be received: it is in `body`.
-    func is_complete(self: HttpRequest) : bool
+    func is_complete(self: Request) : bool
     {
         return self.source == null
     }
 
     // Why `read` or `read_all` failed: the status that tells the client, such as 413, or -1 when the
     // connection is over. 0 when neither did.
-    func body_status(self: HttpRequest) : int
+    func body_status(self: Request) : int
     {
         if (self.source == null)
         {
@@ -477,13 +476,13 @@ imp HttpRequest
     }
 
     // The body as a string, byte for byte.
-    func text(self: HttpRequest) : string
+    func text(self: Request) : string
     {
-        return http_text(self.body, 0, self.body.len)
+        return text(self.body, 0, self.body.len)
     }
 
     // The unescaped value of the query parameter `name`, "" when it was not given.
-    func query_value(self: HttpRequest, name: string) : string
+    func query_value(self: Request, name: string) : string
     {
         let q: string = self.query
         let n: int = q.length()
@@ -505,13 +504,13 @@ imp HttpRequest
             {
                 name_to = eq
             }
-            if (http_percent_decode(q.substring(start, name_to), true) == name)
+            if (percent_decode(q.substring(start, name_to), true) == name)
             {
                 if (eq < 0)
                 {
                     return ""
                 }
-                return http_percent_decode(q.substring(eq + 1, stop), true)
+                return percent_decode(q.substring(eq + 1, stop), true)
             }
             start = stop + 1
         }
@@ -519,13 +518,13 @@ imp HttpRequest
     }
 
     // Who sent it, "" when the connection is gone.
-    func remote_host(self: HttpRequest) : string
+    func remote_host(self: Request) : string
     {
         if (self.stream == null)
         {
             return ""
         }
-        let addr: NetAddr = self.stream->peer()
+        let addr: net::Addr = self.stream->peer()
         if (addr == null)
         {
             return ""
@@ -534,53 +533,56 @@ imp HttpRequest
     }
 }
 
-// ── HttpResponse ──────────────────────────────────────────────────────────────
+// ── Response ──────────────────────────────────────────────────────────────
 
-func http_reason(status: int) : string
+func reason(status: int) : string
 {
-    if (status == 200) { return "OK" }
-    if (status == 100) { return "Continue" }
-    if (status == 201) { return "Created" }
-    if (status == 202) { return "Accepted" }
-    if (status == 204) { return "No Content" }
-    if (status == 206) { return "Partial Content" }
-    if (status == 301) { return "Moved Permanently" }
-    if (status == 302) { return "Found" }
-    if (status == 303) { return "See Other" }
-    if (status == 304) { return "Not Modified" }
-    if (status == 307) { return "Temporary Redirect" }
-    if (status == 308) { return "Permanent Redirect" }
-    if (status == 400) { return "Bad Request" }
-    if (status == 401) { return "Unauthorized" }
-    if (status == 403) { return "Forbidden" }
-    if (status == 404) { return "Not Found" }
-    if (status == 405) { return "Method Not Allowed" }
-    if (status == 406) { return "Not Acceptable" }
-    if (status == 408) { return "Request Timeout" }
-    if (status == 409) { return "Conflict" }
-    if (status == 410) { return "Gone" }
-    if (status == 411) { return "Length Required" }
-    if (status == 413) { return "Content Too Large" }
-    if (status == 414) { return "URI Too Long" }
-    if (status == 412) { return "Precondition Failed" }
-    if (status == 415) { return "Unsupported Media Type" }
-    if (status == 416) { return "Range Not Satisfiable" }
-    if (status == 417) { return "Expectation Failed" }
-    if (status == 422) { return "Unprocessable Content" }
-    if (status == 429) { return "Too Many Requests" }
-    if (status == 431) { return "Request Header Fields Too Large" }
-    if (status == 500) { return "Internal Server Error" }
-    if (status == 501) { return "Not Implemented" }
-    if (status == 502) { return "Bad Gateway" }
-    if (status == 503) { return "Service Unavailable" }
-    if (status == 504) { return "Gateway Timeout" }
-    if (status == 505) { return "HTTP Version Not Supported" }
-    if (status == 507) { return "Insufficient Storage" }
-    return "Status"
+    return switch (status)
+    {
+        200 => "OK"
+        100 => "Continue"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        206 => "Partial Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        413 => "Content Too Large"
+        414 => "URI Too Long"
+        412 => "Precondition Failed"
+        415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
+        417 => "Expectation Failed"
+        422 => "Unprocessable Content"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        507 => "Insufficient Storage"
+        _ => "Status"
+    }
 }
 
 // Where the line after the one that has `at` in it begins.
-func http_line_end(raw: [uint8], at: int) : int
+func line_end(raw: [uint8], at: int) : int
 {
     let i: int = at
     while (i < raw.len && raw[i] != '\n') { i = i + 1 }
@@ -588,10 +590,10 @@ func http_line_end(raw: [uint8], at: int) : int
     return i
 }
 
-global http_date_text: string = ""
-global http_date_at: uint64 = 0
+global date_text: string = ""
+global date_at: uint64 = 0
 
-func http_two_digits(n: int) : string
+func two_digits(n: int) : string
 {
     if (n < 10)
     {
@@ -601,30 +603,30 @@ func http_two_digits(n: int) : string
 }
 
 // The time as a Date field gives it, "Tue, 22 Dec 2026 09:30:00 GMT". Made at most once a second.
-func http_date() : string
+func date() : string
 {
-    let now: uint64 = aio_now_us()
-    if (http_date_text != "" && now - http_date_at < 1000000)
+    let now: uint64 = os::aio_now_us()
+    if (date_text != "" && now - date_at < 1000000)
     {
-        return http_date_text
+        return date_text
     }
     // SYSTEMTIME: year, month, day of week, day, hour, minute, second, milliseconds
     let t: [uint16; 8] = [0; 8]
-    http_os_system_time(&mut t[0])
+    os_system_time(&mut t[0])
     let days: string = "SunMonTueWedThuFriSat"
     let months: string = "JanFebMarAprMayJunJulAugSepOctNovDec"
     let day: int = (t[2] as int) * 3
     let month: int = (t[1] as int) * 3 - 3
-    http_date_text = days.substring(day, day + 3) + ", " + http_two_digits(t[3] as int) + " "
-        + months.substring(month, month + 3) + " " + string(t[0] as int) + " " + http_two_digits(t[4] as int) + ":"
-        + http_two_digits(t[5] as int) + ":" + http_two_digits(t[6] as int) + " GMT"
+    date_text = days.substring(day, day + 3) + ", " + two_digits(t[3] as int) + " "
+        + months.substring(month, month + 3) + " " + string(t[0] as int) + " " + two_digits(t[4] as int) + ":"
+        + two_digits(t[5] as int) + ":" + two_digits(t[6] as int) + " GMT"
     // Aligned to the clock's second, so that the text is right until the next one begins
-    http_date_at = now - (t[7] as uint64) * 1000
-    return http_date_text
+    date_at = now - (t[7] as uint64) * 1000
+    return date_text
 }
 
 // Not to be used after the handler has finished: nothing is sent any more then.
-class HttpResponse
+class Response
 {
     status: int;            // 200 unless changed
     content_type: string;   // "" sends none
@@ -632,16 +634,16 @@ class HttpResponse
     body: ByteBuffer;       // what has not been sent of it
     length: int64;          // of a body that is sent in pieces, -1 when it is not known beforehand
     close: bool;            // close the connection after this response
-    unfinished: bool;       // see `HttpServer.raw_finish`
+    unfinished: bool;       // see `Server.raw_finish`
 
-    output: HttpOutput;     // null when it is not for a connection
+    output: Output;     // null when it is not for a connection
 }
 
-imp HttpResponse
+imp Response
 {
-    func new() : HttpResponse
+    func new() : Response
     {
-        return HttpResponse {
+        return Response {
             status: 200, content_type: "", fields: ByteBuffer->with_capacity(128),
             body: ByteBuffer->with_capacity(256), length: 0 - 1, close: false, unfinished: false, output: null
         }
@@ -649,9 +651,9 @@ imp HttpResponse
 
     // One that starts out with memory an earlier one has been done with. The buffers themselves are new
     // each time: whoever still holds those of an earlier response cannot write into this one.
-    func with_storage(fields: mut [uint8], body: mut [uint8]) : HttpResponse
+    func with_storage(fields: mut [uint8], body: mut [uint8]) : Response
     {
-        return HttpResponse {
+        return Response {
             status: 200, content_type: "", fields: ByteBuffer { data: fields, size: 0 },
             body: ByteBuffer { data: body, size: 0 }, length: 0 - 1, close: false, unfinished: false, output: null
         }
@@ -659,7 +661,7 @@ imp HttpResponse
 
     // Takes the memory away from the response, for the next one. What is written to it from now on goes
     // into memory of its own, and nowhere.
-    func detach(self: HttpResponse)
+    func detach(self: Response)
     {
         let none: mut [uint8] = self.body.data[0..0]
         self.fields.data = none
@@ -668,7 +670,7 @@ imp HttpResponse
         self.body.size = 0
     }
 
-    func reset(self: HttpResponse)
+    func reset(self: Response)
     {
         if (self.output != null && self.output.ended) { return }
         self.status = 200
@@ -683,65 +685,65 @@ imp HttpResponse
     // fields the server itself is responsible for: Content-Length, Transfer-Encoding, Connection
     // (see `close`) and Date. Control characters in the value become spaces, so a value taken
     // from a request cannot add fields or end the header.
-    func header(self: HttpResponse, name: string, value: string) : bool
+    func header(self: Response, name: string, value: string) : bool
     {
         if (self.output != null && self.output.ended) { return false }
         let n: int = name.length()
         let i: int = 0
         while (i < n)
         {
-            if (!http_is_token_char(name.charCode(i)))
+            if (!is_token_char(name.charCode(i)))
             {
                 return false
             }
             i = i + 1
         }
-        if (n == 0 || http_same_text(name, "Content-Length") || http_same_text(name, "Transfer-Encoding")
-            || http_same_text(name, "Connection") || http_same_text(name, "Date"))
+        if (n == 0 || same_text(name, "Content-Length") || same_text(name, "Transfer-Encoding")
+            || same_text(name, "Connection") || same_text(name, "Date"))
         {
             return false
         }
-        if (http_same_text(name, "Content-Type"))
+        if (same_text(name, "Content-Type"))
         {
             self.content_type = value
             return true
         }
-        http_append_field(self.fields, name, value)
+        append_field(self.fields, name, value)
         return true
     }
 
     // Where the line of the field `name` starts in `fields`, or -1.
-    func find_field(self: HttpResponse, name: string) : int
+    func find_field(self: Response, name: string) : int
     {
         let raw: [uint8] = self.fields->as_slice()
         let n: int = name.length()
         let at: int = 0
         while (at < raw.len)
         {
-            if (at + n < raw.len && raw[at + n] == ':' && http_same(raw, at, at + n, name)) { return at }
-            at = http_line_end(raw, at)
+            if (at + n < raw.len && raw[at + n] == ':' && same(raw, at, at + n, name)) { return at }
+            at = line_end(raw, at)
         }
         return 0 - 1
     }
 
     // The value that has been given to the field `name` with `header`, "" when none has.
-    func field(self: HttpResponse, name: string) : string
+    func field(self: Response, name: string) : string
     {
         let at: int = self->find_field(name)
         if (at < 0) { return "" }
         let raw: [uint8] = self.fields->as_slice()
-        return http_text(raw, at + name.length() + 2, http_line_end(raw, at) - 2)
+        return text(raw, at + name.length() + 2, line_end(raw, at) - 2)
     }
 
     // Takes back every field called `name`.
-    func drop_field(self: HttpResponse, name: string)
+    func drop_field(self: Response, name: string)
     {
         if (self.output != null && self.output.ended) { return }
         let at: int = self->find_field(name)
         while (at >= 0)
         {
             let raw: mut [uint8] = self.fields->as_mut_slice()
-            let next: int = http_line_end(raw, at)
+            let next: int = line_end(raw, at)
             self.fields.size = raw.len - (next - at)
             while (next < raw.len)
             {
@@ -754,44 +756,44 @@ imp HttpResponse
     }
 
     // Appends to the body.
-    func write(self: HttpResponse, text: string)
+    func write(self: Response, text: string)
     {
         if (self.output != null && self.output.ended) { return }
-        http_append(self.body, text)
+        append(self.body, text)
     }
 
-    func write_bytes(self: HttpResponse, bytes: [uint8])
+    func write_bytes(self: Response, bytes: [uint8])
     {
         if (self.output != null && self.output.ended) { return }
-        http_append_bytes(self.body, bytes)
+        append_bytes(self.body, bytes)
     }
 
     // Appends to the body and says what kind of text it is.
-    func text(self: HttpResponse, text: string)
+    func text(self: Response, text: string)
     {
         if (self.output != null && self.output.ended) { return }
         self.content_type = "text/plain; charset=utf-8"
-        http_append(self.body, text)
+        append(self.body, text)
     }
 
-    func html(self: HttpResponse, text: string)
+    func html(self: Response, text: string)
     {
         if (self.output != null && self.output.ended) { return }
         self.content_type = "text/html; charset=utf-8"
-        http_append(self.body, text)
+        append(self.body, text)
     }
 
-    func json(self: HttpResponse, text: string)
+    func json(self: Response, text: string)
     {
         if (self.output != null && self.output.ended) { return }
         self.content_type = "application/json"
-        http_append(self.body, text)
+        append(self.body, text)
     }
 
     // Replaces whatever was filled in with a plain reply that says no more than its status. When the
     // reply has begun it is too late for that: the connection is cut instead, once the handler has
     // finished, for the client to see that what it got is not all.
-    func fail(self: HttpResponse, status: int)
+    func fail(self: Response, status: int)
     {
         if (self.output != null && self.output.ended) { return }
         if (self->has_begun())
@@ -802,13 +804,13 @@ imp HttpResponse
         }
         self->reset()
         self.status = status
-        self->text(string(status) + " " + http_reason(status) + "\n")
+        self->text(string(status) + " " + reason(status) + "\n")
     }
 
     // ── The body in pieces ──
 
     // True once something has been sent. The status and the header fields are settled then.
-    func has_begun(self: HttpResponse) : bool
+    func has_begun(self: Response) : bool
     {
         return self.output != null && self.output.begun
     }
@@ -817,11 +819,11 @@ imp HttpResponse
     // too much of the reply still to take. The first call sends the header too: set `length` before
     // when the size of the body is known, for the client to know it as well. Returns false when there
     // is no use in sending more. The client is gone, or it only asked for the header.
-    async func send(self: HttpResponse, data: [uint8]) : Task<bool>
+    async func send(self: Response, data: [uint8]) : Task<bool>
     {
         if (self.output == null)
         {
-            http_append_bytes(self.body, data)
+            append_bytes(self.body, data)
             return true
         }
         if (self.output.ended || self.output.failed)
@@ -837,7 +839,7 @@ imp HttpResponse
         if (self.body.size > 0)
         {
             // Small pieces are sent as one
-            http_append_bytes(self.body, data)
+            append_bytes(self.body, data)
             ok = await self->put(self.body->as_slice(), false)
             self.body->clear()
         }
@@ -849,7 +851,7 @@ imp HttpResponse
     }
 
     // Sends what has been written to the body since the last time; see `send`.
-    func flush(self: HttpResponse) : Task<bool>
+    func flush(self: Response) : Task<bool>
     {
         return self->send(self.body.data[0..0])
     }
@@ -858,9 +860,9 @@ imp HttpResponse
 
     // Sends `data`, and the header before it when that has not been sent. With `is_last` this ends the
     // reply; a reply that ends before it began has a known length.
-    async func put(self: HttpResponse, data: [uint8], is_last: bool) : Task<bool>
+    async func put(self: Response, data: [uint8], is_last: bool) : Task<bool>
     {
-        let out: HttpOutput = self.output
+        let out: Output = self.output
         if (out.ended || out.failed || (out.begun && !out.has_body))
         {
             return false
@@ -882,8 +884,8 @@ imp HttpResponse
         {
             if (piece.len > 0)
             {
-                http_append_hex(frame, piece.len)
-                http_append(frame, "\r\n")
+                append_hex(frame, piece.len)
+                append(frame, "\r\n")
                 after = "\r\n"
             }
             if (is_last)
@@ -904,7 +906,7 @@ imp HttpResponse
         }
         if (frame.size + piece.len + after.length() > 0)
         {
-            let sent: bool = await out.stream->write_parts(frame->as_slice(), piece, http_bytes(after))
+            let sent: bool = await out.stream->write_parts(frame->as_slice(), piece, bytes(after))
             if (!sent)
             {
                 out.failed = true
@@ -922,16 +924,16 @@ imp HttpResponse
 
     // Writes the header into `target`, and settles how the client is to find the end of the body.
     // `size` is that of the first piece, or of all of it when it `is_last`.
-    func begin_into(self: HttpResponse, target: ByteBuffer, size: int, is_last: bool)
+    func begin_into(self: Response, target: ByteBuffer, size: int, is_last: bool)
     {
-        let out: HttpOutput = self.output
+        let out: Output = self.output
         out.begun = true
         let length: int64 = self.length
         if (length < 0 && is_last)
         {
             length = size as int64
         }
-        let has_none: bool = http_has_no_body(self.status)
+        let has_none: bool = has_no_body(self.status)
         out.has_body = !has_none && !out.is_head
         out.left = length
         out.chunked = length < 0 && !has_none && out.minor >= 1
@@ -941,81 +943,69 @@ imp HttpResponse
             out.keep = false
         }
 
-        if (self.status == 200)
+        switch (self.status)
         {
-            http_append(target, "HTTP/1.1 200 OK\r\nDate: ")
+            200 => append(target, "HTTP/1.1 200 OK\r\nDate: ")
+            201 => append(target, "HTTP/1.1 201 Created\r\nDate: ")
+            204 => append(target, "HTTP/1.1 204 No Content\r\nDate: ")
+            400 => append(target, "HTTP/1.1 400 Bad Request\r\nDate: ")
+            404 => append(target, "HTTP/1.1 404 Not Found\r\nDate: ")
+            _ =>
+            {
+                append(target, "HTTP/1.1 ")
+                append_u64(target, self.status as uint64)
+                append(target, " ")
+                append(target, reason(self.status))
+                append(target, "\r\nDate: ")
+            }
         }
-        else if (self.status == 201)
-        {
-            http_append(target, "HTTP/1.1 201 Created\r\nDate: ")
-        }
-        else if (self.status == 204)
-        {
-            http_append(target, "HTTP/1.1 204 No Content\r\nDate: ")
-        }
-        else if (self.status == 400)
-        {
-            http_append(target, "HTTP/1.1 400 Bad Request\r\nDate: ")
-        }
-        else if (self.status == 404)
-        {
-            http_append(target, "HTTP/1.1 404 Not Found\r\nDate: ")
-        }
-        else
-        {
-            http_append(target, "HTTP/1.1 ")
-            http_append_u64(target, self.status as uint64)
-            http_append(target, " ")
-            http_append(target, http_reason(self.status))
-            http_append(target, "\r\nDate: ")
-        }
-        http_append(target, http_date())
-        http_append(target, "\r\n")
+        append(target, date())
+        append(target, "\r\n")
         if (out.chunked)
         {
-            http_append(target, "Transfer-Encoding: chunked\r\n")
+            append(target, "Transfer-Encoding: chunked\r\n")
         }
         else if (!has_none && !out.to_end)
         {
-            http_append(target, "Content-Length: ")
-            http_append_u64(target, length as uint64)
-            http_append(target, "\r\n")
+            append(target, "Content-Length: ")
+            append_u64(target, length as uint64)
+            append(target, "\r\n")
         }
         if (self.content_type != "")
         {
-            http_append_field(target, "Content-Type", self.content_type)
+            append_field(target, "Content-Type", self.content_type)
         }
         if (self.fields.size > 0)
         {
-            http_append_bytes(target, self.fields->as_slice())
+            append_bytes(target, self.fields->as_slice())
         }
         if (out.keep)
         {
             // What HTTP/1.1 means without saying, but an HTTP/1.0 client needs to be told
-            http_append(target, "Connection: keep-alive\r\n\r\n")
+            append(target, "Connection: keep-alive\r\n\r\n")
         }
         else
         {
-            http_append(target, "Connection: close\r\n\r\n")
+            append(target, "Connection: close\r\n\r\n")
         }
     }
 
-    func begin(self: HttpResponse, size: int, is_last: bool)
+    func begin(self: Response, size: int, is_last: bool)
     {
         self->begin_into(self.output.frame, size, is_last)
     }
 }
 
-func http_append_u64(out: ByteBuffer, value: uint64)
+func append_u64(out: ByteBuffer, value: uint64)
 {
-    let len: int = digits_count(value)
+    let len: int = digits::count(value)
     out->reserve(out.size + len)
     let end_addr: uint64 = (&out.data[0]) as uint64 + (out.size + len) as uint64
-    digits_put(end_addr, value)
+    digits::put(end_addr, value)
     out.size = out.size + len
 }
 
-func http_append_hex(out: ByteBuffer, n: int)
+func append_hex(out: ByteBuffer, n: int)
 {
     let digits: string = "0123456789ABCDEF"
     let shift: int = 28
@@ -1030,12 +1020,12 @@ func http_append_hex(out: ByteBuffer, n: int)
     }
 }
 
-func http_append_field(out: ByteBuffer, name: string, value: string)
+func append_field(out: ByteBuffer, name: string, value: string)
 {
-    http_append(out, name)
-    http_append(out, ": ")
+    append(out, name)
+    append(out, ": ")
     let from: int = out.size
-    http_append(out, value)
+    append(out, value)
     let i: int = from
     while (i < out.size)
     {
@@ -1046,11 +1036,11 @@ func http_append_field(out: ByteBuffer, name: string, value: string)
         }
         i = i + 1
     }
-    http_append(out, "\r\n")
+    append(out, "\r\n")
 }
 
 // True for statuses whose response never has a body.
-func http_has_no_body(status: int) : bool
+func has_no_body(status: int) : bool
 {
     return status < 200 || status == 204 || status == 304
 }

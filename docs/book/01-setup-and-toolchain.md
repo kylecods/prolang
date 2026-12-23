@@ -51,7 +51,7 @@ What each step in `compiler/build.ps1` does:
 Why Stage-A and Stage-B are bit-for-bit identical:
 - `compiler/pe_writer.prl` sets `TimeDateStamp = 0` and deterministic section/import layouts.
 - `compiler/token.prl` implements pure-integer base-$2^{30}$ IEEE-754 decimal float parsing so float bit patterns are deterministic across hosts and stages.
-- `compiler/ir.prl` encodes string literals deterministically to UTF-8 bytes (`sc_push_literal_bytes`).
+- `compiler/ir.prl` encodes string literals deterministically to UTF-8 bytes (`push_literal_bytes`).
 
 ---
 
@@ -71,32 +71,32 @@ Defined in `compiler/cli.prl`, `prolangc` reports version `0.2.0` (`prolangc 0.2
 
 ### 1.3.1 `prolangc build` Options
 
-| Flag | Default | Exact Behavior in `cli_cmd_build` |
+| Flag | Default | Exact Behavior in `cli::cmd_build` |
 | --- | --- | --- |
-| `-o <output>` | None (or manifest `output` / `<name><ext>` for packages) | Output binary path. For packages, missing parent directories are created via `cli_make_dirs` (`CreateDirectoryA`). |
-| `--target <name>` | `mips` for single `.prl`; `x86_64` for packages and for single-file `--debug`/`--listing` | Accepted values in `sc_parse_target`: MIPS (`mips`, `mips32`, `mipsel`, `allegrex`, `psp`) or x86-64 (`x86_64`, `x64`, `amd64`, `x86-64`, `x86_64-windows`, `x86_64-linux`, `x86_64-elf`). |
+| `-o <output>` | None (or manifest `output` / `<name><ext>` for packages) | Output binary path. For packages, missing parent directories are created via `cli::make_dirs` (`CreateDirectoryA`). |
+| `--target <name>` | `mips` for single `.prl`; `x86_64` for packages and for single-file `--debug`/`--listing` | Accepted values in `parse_target`: MIPS (`mips`, `mips32`, `mipsel`, `allegrex`, `psp`) or x86-64 (`x86_64`, `x64`, `amd64`, `x86-64`, `x86_64-windows`, `x86_64-linux`, `x86_64-elf`). |
 | `--format <fmt>` | Inferred from target & output extension | x86-64: `pe` (`.exe`), `coff`/`obj` (`.obj`), `elf`/`elf64` (`.o`), `bin` (flat `.text`). MIPS: `elf` (`.o`, default), `bin` (flat `.text`). |
-| `--abi <abi>` | `win64` (or `sysv` when format is `elf`/`elf64` or target is `x86_64-linux`/`x86_64-elf`) | Selects `ScX64Abi.ABI_WIN64` or `ScX64Abi.ABI_SYSV`. |
-| `--std <dir>` | Auto-discovered (`sc_loader_find_std_dir`) | Overrides standard library directory. |
+| `--abi <abi>` | `win64` (or `sysv` when format is `elf`/`elf64` or target is `x86_64-linux`/`x86_64-elf`) | Selects `X64Abi.ABI_WIN64` or `X64Abi.ABI_SYSV`. |
+| `--std <dir>` | Auto-discovered (`loader_find_std_dir`) | Overrides standard library directory. |
 | `--base <HEX>` | `0x08900000` (MIPS PSP user base) | Base PC for MIPS codegen, disassembly, and VM execution. |
-| `--emit-ir` | `false` | Lowers the program to target-independent IR and prints `sc_ir_dump_module` to stdout, then exits without emitting machine code. |
+| `--emit-ir` | `false` | Lowers the program to target-independent IR and prints `ir_dump_module` to stdout, then exits without emitting machine code. |
 | `--disasm` / `--emit-asm` | `false` | Prints disassembled instructions of the emitted `.text` stream to stdout. |
-| `--run` | `false` | MIPS target only: runs emitted machine code in the built-in MIPS VM (`sc_vm_run`, 200,000-step cap) and prints `vm result: $v0=... (<steps> steps)`. |
+| `--run` | `false` | MIPS target only: runs emitted machine code in the built-in MIPS VM (`vm_run`, 200,000-step cap) and prints `vm result: $v0=... (<steps> steps)`. |
 | `--debug` | `false` | x86-64 PE only (requires `-o`). Keeps all locals/params in frame slots, emits `IR_DBG` markers, computes backward-DFS vreg liveness, and writes `<output>.prldbg`. |
 | `--listing` | `false` | x86-64 PE only (requires `-o`). Emits byte-identical machine code to a plain build (unless combined with `--debug`), writes `<output>.prldbg` and `<output>.prlir`. |
 
-#### Format Auto-Detection Rules (`cli_x64_format`)
+#### Format Auto-Detection Rules (`cli::x64_format`)
 
 When `--format` is omitted on an x86-64 build:
 1. If `--target` is `x86_64-linux` or `x86_64-elf`, or `-o` ends with `.o` → `elf` (`ELF64-LE`, SysV ABI, `MODE_OBJ`).
 2. Else if `-o` ends with `.obj` → `coff` (`AMD64 COFF`, Win64 ABI, `MODE_OBJ`).
 3. Otherwise → `pe` (`PE32+ .exe`, Win64 ABI, `MODE_PE_EXE`).
 
-Notice an important interaction: **only `MODE_PE_EXE` loads `std/runtime/gc.prl` and `std/runtime/string.prl`**. Passing `--format obj` or `--format elf` omits the native runtime and switches `ScIrTarget.managed_strings` and `ScIrTarget.is_exe` to `false`. That is why `--emit-ir` with `--format obj` shows only your functions (and the task scheduler, `std/runtime/async.prl`, which every x86-64 program that uses `async` carries, objects included), while `--emit-ir` with `--format pe` includes the lowered runtime helpers too.
+Notice an important interaction: **only `MODE_PE_EXE` loads `std/runtime/gc.prl` and `std/runtime/string.prl`**. Passing `--format obj` or `--format elf` omits the native runtime and switches `IrTarget.managed_strings` and `IrTarget.is_exe` to `false`. That is why `--emit-ir` with `--format obj` shows only your functions (and the task scheduler, `std/runtime/async.prl`, which every x86-64 program that uses `async` carries, objects included), while `--emit-ir` with `--format pe` includes the lowered runtime helpers too.
 
 ### 1.3.2 `prolangc format` Options
 
-Implemented in `cli_cmd_format` using `std/format.prl`:
+Implemented in `cli::cmd_format` using `std/format.prl`:
 - Accepts one or more `.prl` files or directories (walked recursively in deterministic case-insensitive sorted order).
 - Automatically skips directories named `.git`, `.prolang`, `.vs`, `artifacts`, `bin`, `node_modules`, `obj`, `out`.
 - Preserves UTF-8 BOM (`EF BB BF`) when formatting files in place.
@@ -121,13 +121,13 @@ For example, the compiler's own manifest (`compiler/prolang.json`):
   "entry": "cli.prl",
   "target": "x86_64",
   "dependencies": {
-    "std": { "path": "../std", "version": "^0.2.0" },
+    "std": { "path": "../std", "version": "^0.3.0" },
     "kernel32": { "native": "kernel32.dll" }
   }
 }
 ```
 
-### Manifest Fields Consumed by `cli_cmd_build`
+### Manifest Fields Consumed by `cli::cmd_build`
 
 - `name`, `version`, `description`: package identity and SemVer version.
 - `entry`: entry `.prl` file relative to the package's source directory (required for `build`; optional for library-only packages).
@@ -138,10 +138,10 @@ For example, the compiler's own manifest (`compiler/prolang.json`):
 
 ### Native Library Verification & Shipping
 
-For x86-64 executable package builds (`bind_natives = true` in `sc_load_package`):
-1. Every `extern func` inside a package (except `@[psp_import]`) is checked by `ScLoader.bind_native`: the library named in `@[extern(lib = "...")]` (or `"ucrtbase.dll"` when `lib` is omitted or `"c"`) **must** be declared in that package's `dependencies`.
-2. The compiler rewrites `ScAttr.str_arg1` to the exact `dep.library` filename from the manifest, allowing source code to write `@[extern(lib = "sqlite3")]` while the manifest maps `"sqlite3"` to `"sqlite3.dll"`.
-3. If a native dependency specifies `"path"`, `cli_ship_natives` copies that DLL alongside the built `.exe` after compilation.
+For x86-64 executable package builds (`bind_natives = true` in `load_package`):
+1. Every `extern func` inside a package (except `@[psp_import]`) is checked by `Loader.bind_native`: the library named in `@[extern(lib = "...")]` (or `"ucrtbase.dll"` when `lib` is omitted or `"c"`) **must** be declared in that package's `dependencies`.
+2. The compiler rewrites `Attr.str_arg1` to the exact `dep.library` filename from the manifest, allowing source code to write `@[extern(lib = "sqlite3")]` while the manifest maps `"sqlite3"` to `"sqlite3.dll"`.
+3. If a native dependency specifies `"path"`, `cli::ship_natives` copies that DLL alongside the built `.exe` after compilation.
 
 Inspecting a package graph:
 
@@ -153,18 +153,18 @@ artifacts\prolangc\prolangc-native.exe deps compiler
 
 ## 1.5 Multi-File Import Loader & Deferred Runtime Phase
 
-`compiler/loader.prl` merges all reachable `.prl` files into **one flat `ScProgram`** (one global namespace for functions, structs/classes, enums, globals, and attributes). Every file is deduplicated by case-insensitive normalized path (`path_ascii_lower(path_normalize(file_path))`). Files containing a raw NUL byte (`0x00`) are rejected before lexing.
+`compiler/loader.prl` merges all reachable `.prl` files into **one flat `Program`**. Namespaces keep the declarations of different files apart ([Chapter 2](02-lexical-and-syntax-structure.md), section 2.4). Every file is deduplicated by case-insensitive normalized path (`path::ascii_lower(path::normalize(file_path))`). Files containing a raw NUL byte (`0x00`) are rejected before lexing.
 
-### Import Resolution Rules (`ScLoader.resolve`)
+### Import Resolution Rules (`Loader.resolve`)
 
 | Import Syntax | Resolution Rule |
 | --- | --- |
-| Built-in module name (`"io"`, `"fs"`, `"test"`, `"math"`, `"time"`, `"console"`, `"memory"`, `"string"`) | Handled natively by compiler builtins; no `.prl` file is opened (`sc_loader_is_builtin_mod`). |
+| Built-in module name (`"io"`, `"fs"`, `"test"`, `"math"`, `"time"`, `"console"`, `"memory"`, `"string"`) | Handled natively by compiler builtins; no `.prl` file is opened (`loader_is_builtin_mod`). |
 | Ends with `.prl` (case-insensitive) | Resolved relative to the importing file's directory. In a package build, escaping the owning package's source directory is an error. |
 | Extensionless `"pkg"` or `"pkg/sub"` (in a package build) | If `pkg` matches a **direct** dependency of the importing file's package, `"pkg"` resolves to that dependency's `entry` file and `"pkg/sub"` to `<dep source_dir>/sub.prl`. Transitive dependencies are not visible. Ambiguity with `std/` is an error. |
 | Extensionless `"mod"` (otherwise) | Resolved to `<std_dir>/<mod>.prl`. |
 
-### Standard Library Discovery (`sc_loader_find_std_dir`)
+### Standard Library Discovery (`loader_find_std_dir`)
 
 1. Explicit `--std <dir>` wins.
 2. Directory of the running compiler executable (`GetModuleFileNameA`), checking `std/collections/list.prl`, `../std/...`, and `../../std/...` (covers `artifacts/prolangc/`).

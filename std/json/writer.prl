@@ -1,7 +1,7 @@
 /*
  * Writing JSON piece by piece into a buffer (`json/writer`, RFC 8259).
  *
- *     let w: JsonWriter = JsonWriter->new()
+ *     let w: Writer = Writer->new()
  *     w->begin_object()
  *     w->name("id")
  *     w->write_int(7)
@@ -26,41 +26,43 @@ import "text/base64"
 import "text/digits"
 import "text/float"
 
+namespace json
+
 // The deepest that objects and lists may stand in each other, in writing and in reading. A value
 // that contains itself would go on for ever.
-func json_depth_limit() : int { return 64 }
+func depth_limit() : int { return 64 }
 
-class JsonWriter
+class Writer
 {
     out: ByteBuffer;
     depth: int;
     error: string;      // why what was written is no use, or ""
 }
 
-global jsw_ones: uint64 = (0x01010101 as uint64 << 32) | 0x01010101
-global jsw_highs: uint64 = (0x80808080 as uint64 << 32) | 0x80808080
-global jsw_spaces: uint64 = (0x20202020 as uint64 << 32) | 0x20202020
-global jsw_quotes: uint64 = (0x22222222 as uint64 << 32) | 0x22222222
-global jsw_slashes: uint64 = (0x5C5C5C5C as uint64 << 32) | 0x5C5C5C5C
+global ones: uint64 = (0x01010101 as uint64 << 32) | 0x01010101
+global highs: uint64 = (0x80808080 as uint64 << 32) | 0x80808080
+global spaces: uint64 = (0x20202020 as uint64 << 32) | 0x20202020
+global quotes: uint64 = (0x22222222 as uint64 << 32) | 0x22222222
+global slashes: uint64 = (0x5C5C5C5C as uint64 << 32) | 0x5C5C5C5C
 
 // True when a word of text holds a byte that cannot be written as it is or is not ASCII. Such a
 // byte ends up with its highest bit set: a control character by taking 32 away, a quote and a
 // backslash by taking 1 away from their difference 0, and one beyond ASCII has it set already and
 // keeps it in one of the two differences.
-func jsw_word_special(w: uint64) : bool
+func word_special(w: uint64) : bool
 {
-    return (((w - jsw_spaces) | ((w ^ jsw_quotes) - jsw_ones) | ((w ^ jsw_slashes) - jsw_ones)) & jsw_highs) != 0
+    return (((w - spaces) | ((w ^ quotes) - ones) | ((w ^ slashes) - ones)) & highs) != 0
 }
 
-imp JsonWriter
+imp Writer
 {
-    func new() : JsonWriter { return JsonWriter->into(ByteBuffer->with_capacity(256)) }
+    func new() : Writer { return Writer->into(ByteBuffer->with_capacity(256)) }
 
     // A writer that appends to `out`.
-    func into(out: ByteBuffer) : JsonWriter { return JsonWriter { out: out, depth: 0, error: "" } }
+    func into(out: ByteBuffer) : Writer { return Writer { out: out, depth: 0, error: "" } }
 
     // Room for `more` bytes, and the address where they go.
-    func room(self: JsonWriter, more: int) : uint64
+    func room(self: Writer, more: int) : uint64
     {
         let out: ByteBuffer = self.out
         if (out.size + more > out.data.len) { out->reserve(out.size + more) }
@@ -68,7 +70,7 @@ imp JsonWriter
     }
 
     // Appends text that is already JSON, such as `"name":`.
-    func put(self: JsonWriter, text: string)
+    func put(self: Writer, text: string)
     {
         let out: ByteBuffer = self.out
         let n: int = text.length()
@@ -89,11 +91,11 @@ imp JsonWriter
 
     // ── Objects and lists ─────────────────────────────────────────────────────
 
-    func open(self: JsonWriter, bracket: int) : bool
+    func open(self: Writer, bracket: int) : bool
     {
-        if (self.depth >= json_depth_limit())
+        if (self.depth >= depth_limit())
         {
-            self->fail("more than " + string(json_depth_limit()) + " objects and lists stand in each other")
+            self->fail("more than " + string(depth_limit()) + " objects and lists stand in each other")
         }
         if (self.error != "") { return false }
         let at: *mut uint8 = self->room(1) as *mut uint8
@@ -103,7 +105,7 @@ imp JsonWriter
         return true
     }
 
-    func close(self: JsonWriter, bracket: int)
+    func close(self: Writer, bracket: int)
     {
         let at: *mut uint8 = self->room(2) as *mut uint8
         self.depth = self.depth - 1
@@ -121,14 +123,14 @@ imp JsonWriter
 
     // These two answer false when something went wrong, now or earlier. What follows is then of no
     // use, and a value that contains itself would never end.
-    func begin_object(self: JsonWriter) : bool { return self->open('{') }
-    func begin_list(self: JsonWriter) : bool { return self->open('[') }
+    func begin_object(self: Writer) : bool { return self->open('{') }
+    func begin_list(self: Writer) : bool { return self->open('[') }
 
-    func end_object(self: JsonWriter) { self->close('}') }
-    func end_list(self: JsonWriter) { self->close(']') }
+    func end_object(self: Writer) { self->close('}') }
+    func end_list(self: Writer) { self->close(']') }
 
     // The name of the member whose value is written next.
-    func name(self: JsonWriter, name: string)
+    func name(self: Writer, name: string)
     {
         self->write_text(name)
         self.out.data[self.out.size - 1] = ':'
@@ -137,7 +139,7 @@ imp JsonWriter
     // ── Values ────────────────────────────────────────────────────────────────
 
     // Text that is not valid UTF-8 has each wrong byte replaced by U+FFFD, as JSON has no place for it.
-    func write_text(self: JsonWriter, text: string)
+    func write_text(self: Writer, text: string)
     {
         let out: ByteBuffer = self.out
         let n: int = text.length()
@@ -155,7 +157,7 @@ imp JsonWriter
         while (i < words)
         {
             let w: uint64 = src[i]
-            if (jsw_word_special(w)) { break }
+            if (word_special(w)) { break }
             dst[i] = w
             i = i + 1
         }
@@ -164,8 +166,8 @@ imp JsonWriter
         {
             let ones: uint64 = 0 - 1 as uint64
             let beyond: uint64 = ones << (rest * 8)
-            let w: uint64 = (src[i] & (ones ^ beyond)) | (jsw_spaces & beyond)
-            if (!jsw_word_special(w))
+            let w: uint64 = (src[i] & (ones ^ beyond)) | (spaces & beyond)
+            if (!word_special(w))
             {
                 dst[i] = w
                 i = i + 1
@@ -183,7 +185,7 @@ imp JsonWriter
     }
 
     // Writes the text from `from` on, one character at a time; what comes before is in place.
-    func write_text_rest(self: JsonWriter, text: string, from: int)
+    func write_text_rest(self: Writer, text: string, from: int)
     {
         let n: int = text.length()
         let src: *uint8 = (text as uint64) as *uint8
@@ -198,7 +200,7 @@ imp JsonWriter
             let c: int = src[i] as int
             if (c >= 128)
             {
-                let size: int = json_utf8_size(src, i, n)
+                let size: int = utf8_size(src, i, n)
                 if (size == 0)
                 {
                     dst[at] = 0xEF
@@ -225,13 +227,16 @@ imp JsonWriter
                 i = i + 1
                 continue
             }
-            let short: int = 0
-            if (c == '"' || c == '\\') { short = c }
-            else if (c == 10) { short = 'n' }
-            else if (c == 13) { short = 'r' }
-            else if (c == 9) { short = 't' }
-            else if (c == 8) { short = 'b' }
-            else if (c == 12) { short = 'f' }
+            let short: int = switch (c)
+            {
+                '"' | '\\' => c
+                10 => 'n'
+                13 => 'r'
+                9 => 't'
+                8 => 'b'
+                12 => 'f'
+                _ => 0
+            }
             dst[at] = '\\'
             if (short != 0)
             {
@@ -254,7 +259,7 @@ imp JsonWriter
         self.out.size = self.out.size + at + 2
     }
 
-    func write_int(self: JsonWriter, value: int64)
+    func write_int(self: Writer, value: int64)
     {
         if (value >= 0)
         {
@@ -267,7 +272,7 @@ imp JsonWriter
         self->write_uint((0 - value) as uint64)
     }
 
-    func write_uint(self: JsonWriter, value: uint64)
+    func write_uint(self: Writer, value: uint64)
     {
         if (value < 10)
         {
@@ -277,29 +282,29 @@ imp JsonWriter
             self.out.size = self.out.size + 2
             return
         }
-        let n: int = digits_count(value)
+        let n: int = digits::count(value)
         let end: *mut uint8 = (self->room(24) + n as uint64) as *mut uint8
-        digits_put(end as uint64, value)
+        digits::put(end as uint64, value)
         end.* = ','
         self.out.size = self.out.size + n + 1
     }
 
     // The shortest text that gives the same number again. JSON has no text for what is no number
     // or infinite: that becomes null, as in JavaScript.
-    func write_float(self: JsonWriter, value: f64)
+    func write_float(self: Writer, value: f64)
     {
         if (value - value != 0.0)
         {
             self->write_null()
             return
         }
-        self->room(float_max_text())
-        self.out.size = float_put(self.out.data, self.out.size, value)
+        self->room(float::max_text())
+        self.out.size = float::put(self.out.data, self.out.size, value)
         self->put(",")
     }
 
     // As short as the 32 bits allow: 0.1 is 0.1, not 0.10000000149011612.
-    func write_float32(self: JsonWriter, value: f32)
+    func write_float32(self: Writer, value: f32)
     {
         let wide: f64 = value as f64
         if (wide - wide != 0.0)
@@ -307,36 +312,36 @@ imp JsonWriter
             self->write_null()
             return
         }
-        self->room(float_max_text())
-        self.out.size = float32_put(self.out.data, self.out.size, value)
+        self->room(float::max_text())
+        self.out.size = float::float32_put(self.out.data, self.out.size, value)
         self->put(",")
     }
 
-    func write_bool(self: JsonWriter, value: bool)
+    func write_bool(self: Writer, value: bool)
     {
         if (value) { self->put("true,") }
         else { self->put("false,") }
     }
 
-    func write_null(self: JsonWriter) { self->put("null,") }
+    func write_null(self: Writer) { self->put("null,") }
 
     // Text of one character. Those beyond ASCII are half a character in UTF-8 and become U+FFFD.
-    func write_char(self: JsonWriter, value: char)
+    func write_char(self: Writer, value: char)
     {
         let one: [char; 1] = [value]
         self->write_text(string_from_chars(one[0..1]))
     }
 
     // Bytes as base64 text.
-    func write_bytes(self: JsonWriter, bytes: [uint8])
+    func write_bytes(self: Writer, bytes: [uint8])
     {
         self->put("\"")
-        base64_append(self.out, bytes)
+        base64::append(self.out, bytes)
         self->put("\",")
     }
 
     // A value that is JSON already. It is not checked.
-    func write_raw(self: JsonWriter, text: string)
+    func write_raw(self: Writer, text: string)
     {
         self->put(text)
         self->put(",")
@@ -345,13 +350,13 @@ imp JsonWriter
     // ── The result ────────────────────────────────────────────────────────────
 
     // Remembers the first thing that went wrong.
-    func fail(self: JsonWriter, message: string)
+    func fail(self: Writer, message: string)
     {
         if (self.error == "") { self.error = message }
     }
 
     // Takes back the comma behind the last value: what was written is complete.
-    func end(self: JsonWriter)
+    func end(self: Writer)
     {
         let out: ByteBuffer = self.out
         if (out.size > 0)
@@ -361,7 +366,7 @@ imp JsonWriter
     }
 
     // Completes what was written and answers it as text.
-    func finish(self: JsonWriter) : string
+    func finish(self: Writer) : string
     {
         self->end()
         if (self.out.size == 0) { return "" }
@@ -372,7 +377,7 @@ imp JsonWriter
 
 // The number of bytes of the character at `i`, or 0 when they are not valid UTF-8: cut short,
 // written longer than needed, a surrogate, or above U+10FFFF.
-func json_utf8_size(s: *uint8, i: int, n: int) : int
+func utf8_size(s: *uint8, i: int, n: int) : int
 {
     let a: int = s[i] as int
     if (a < 0xC2 || a > 0xF4 || i + 1 >= n) { return 0 }

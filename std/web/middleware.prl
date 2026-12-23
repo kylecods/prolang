@@ -5,11 +5,11 @@
  * handler (`use_before`: zero Task frame allocation, returns `false` to short-circuit) or as a
  * full async wrapper (`use`: can act before and after `await next->run(ctx)`):
  *
- *   async func timing(ctx: WebContext, next: WebNext)
+ *   async func timing(ctx: Context, next: Next)
  *   {
- *       let t0: uint64 = aio_now_us()
+ *       let t0: uint64 = os::aio_now_us()
  *       await next->run(ctx)
- *       let ms: int = ((aio_now_us() - t0) / 1000) as int
+ *       let ms: int = ((os::aio_now_us() - t0) / 1000) as int
  *       print(ctx->method() + " " + ctx->path() + " " + string(ctx.res.status) + " " + string(ms) + "ms")
  *   }
  */
@@ -18,35 +18,37 @@ import "io"
 import "os/aio"
 import "web/context"
 
+namespace web
+
 // Continuation passed to async middleware; call `await next->run(ctx)` to continue the pipeline.
-class WebNext
+class Next
 {
-    runner: func(uint64, int, WebContext) : Task<void>;
+    runner: func(uint64, int, Context) : Task<void>;
     state: uint64;
     index: int;
 }
 
-imp WebNext
+imp Next
 {
-    async func run(self: WebNext, ctx: WebContext)
+    async func run(self: Next, ctx: Context)
     {
         if (self.runner != null)
         {
-            let fn: func(uint64, int, WebContext) : Task<void> = self.runner
+            let fn: func(uint64, int, Context) : Task<void> = self.runner
             await fn(self.state, self.index, ctx)
         }
     }
 }
 
-class WebMiddleware
+class Middleware
 {
-    before_fn: func(WebContext) : bool;
-    around_fn: func(WebContext, WebNext) : Task<void>;
+    before_fn: func(Context) : bool;
+    around_fn: func(Context, Next) : Task<void>;
 }
 
 // ── CORS configuration ────────────────────────────────────────────────────────
 
-class WebCors
+class Cors
 {
     allow_origin: string;       // "*", or an exact allowed origin
     allow_methods: string;      // e.g. "GET, POST, PUT, PATCH, DELETE, OPTIONS"
@@ -56,11 +58,11 @@ class WebCors
     max_age: int;               // preflight cache seconds, 0 to omit
 }
 
-imp WebCors
+imp Cors
 {
-    func permissive() : WebCors
+    func permissive() : Cors
     {
-        return WebCors {
+        return Cors {
             allow_origin: "*",
             allow_methods: "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
             allow_headers: "Content-Type, Authorization, X-Requested-With",
@@ -70,9 +72,9 @@ imp WebCors
         }
     }
 
-    func for_origin(origin: string) : WebCors
+    func for_origin(origin: string) : Cors
     {
-        return WebCors {
+        return Cors {
             allow_origin: origin,
             allow_methods: "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS",
             allow_headers: "Content-Type, Authorization",
@@ -85,7 +87,7 @@ imp WebCors
 
 // Applies CORS headers. Returns false (short-circuiting with 204) for CORS preflight OPTIONS
 // requests, and true for normal requests to continue through the pipeline.
-func web_apply_cors(ctx: WebContext, cors: WebCors) : bool
+func apply_cors(ctx: Context, cors: Cors) : bool
 {
     let origin: string = ctx->header("Origin")
     let any: bool = cors.allow_origin == "*"
@@ -130,7 +132,7 @@ func web_apply_cors(ctx: WebContext, cors: WebCors) : bool
 // ── Built-in reusable middleware ──────────────────────────────────────────────
 
 // Sets standard defensive HTTP security headers (`use_before` middleware).
-func web_security_headers(ctx: WebContext) : bool
+func security_headers(ctx: Context) : bool
 {
     ctx->set_header("X-Content-Type-Options", "nosniff")
     ctx->set_header("X-Frame-Options", "DENY")
@@ -139,11 +141,11 @@ func web_security_headers(ctx: WebContext) : bool
 }
 
 // Logs each request's method, path, status, and duration to stdout (`use` middleware).
-async func web_access_log(ctx: WebContext, next: WebNext)
+async func access_log(ctx: Context, next: Next)
 {
-    let start: uint64 = aio_now_us()
+    let start: uint64 = os::aio_now_us()
     await next->run(ctx)
-    let elapsed_us: uint64 = aio_now_us() - start
+    let elapsed_us: uint64 = os::aio_now_us() - start
     let ms: uint64 = elapsed_us / 1000
     let tenths: uint64 = (elapsed_us % 1000) / 100
     print(ctx->method() + " " + ctx->path() + " -> " + string(ctx.res.status) + " (" + string(ms) + "." + string(tenths) + " ms)")

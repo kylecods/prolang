@@ -7,18 +7,18 @@ import "json/convert"
 import "web/app"
 
 class Ping { status: string; }
-class CreateUser { @[JsonRequired] name: string; @[JsonRequired] email: string; }
+class CreateUser { @[json::Required] name: string; @[json::Required] email: string; }
 class User { id: int; name: string; email: string; }
 
-func ping(ctx: WebContext) : Ping { return Ping { status: "ok" } }
-func get_user(ctx: WebContext) : User { ... }
-func create_user(ctx: WebContext, body: CreateUser) : User { ... }
+func ping(ctx: web::Context) : Ping { return Ping { status: "ok" } }
+func get_user(ctx: web::Context) : User { ... }
+func create_user(ctx: web::Context, body: CreateUser) : User { ... }
 
 async func main()
 {
-    let app: WebApp = WebApp->new()
-    app->use_cors(WebCors->permissive())
-    app->use_before(web_security_headers)
+    let app: web::App = web::App->new()
+    app->use_cors(web::Cors->permissive())
+    app->use_before(web::security_headers)
     app->get("/ping", ping)
     app->get("/users/{id:int}", get_user)
     app->post_json("/users", create_user)
@@ -32,23 +32,23 @@ async func main()
 | Module | Part |
 | --- | --- |
 | [`web/router`](../../std/web/router.prl) | Pure segment-tree router without I/O: static paths, `{name}`, typed constraints (`:int`, `:uint`, `:int64`, `:bool`, `:alpha`), catch-alls (`{*path}`), priority & backtracking, `HEAD` -> `GET` fallback, and `405 Allow` |
-| [`web/html`](../../std/web/html.prl) | XSS-safe HTML escaping (`web_html_escape`, `web_html_append`) and `WebHtml`, a zero-copy builder writing straight into a `ByteBuffer` |
-| [`web/static`](../../std/web/static.prl) | MIME detection, strict path sanitization (blocking `..`, encoded traversal, backslashes, NUL, Windows device names), files with a leading dot left out, async `FileStream` serving (buffered `<= 64 KB`, streamed in 64 KB chunks above), `ETag`, `Last-Modified`, 304, 412, and byte ranges |
-| [`web/context`](../../std/web/context.prl) | `WebContext` (route/query/header/cookie/bearer/form/JSON binding, inline parameter spans for up to 8 params, direct `ByteBuffer` JSON writing, `WebHtml` writer, RFC 9457 `application/problem+json` errors) |
-| [`web/middleware`](../../std/web/middleware.prl) | `WebNext` async around-middleware, zero-Task synchronous `use_before` pre-middleware, `WebCors`, `web_security_headers`, `web_access_log` |
-| [`web/app`](../../std/web/app.prl) | `WebApp`, `WebGroup`, compile-time handler adapters, sync fast-path dispatch, in-memory `handle()` for socket-free unit tests |
-| [`web/encoding`](../../std/web/encoding.prl) | gzip for replies and files (`WebCompression`), entity tags for replies |
-| [`web/openapi`](../../std/web/openapi.prl) | an OpenAPI 3.1 description made from the routes and the types of their handlers (`WebRoute`, `WebOpenApi`, `web_schema<T>`) |
+| [`web/html`](../../std/web/html.prl) | XSS-safe HTML escaping (`web::html_escape`, `web::html_append`) and `web::Html`, a zero-copy builder writing straight into a `ByteBuffer` |
+| [`web/static`](../../std/web/static.prl) | MIME detection, strict path sanitization (blocking `..`, encoded traversal, backslashes, NUL, Windows device names), files with a leading dot left out, async `os::FileStream` serving (buffered `<= 64 KB`, streamed in 64 KB chunks above), `ETag`, `Last-Modified`, 304, 412, and byte ranges |
+| [`web/context`](../../std/web/context.prl) | `web::Context` (route/query/header/cookie/bearer/form/JSON binding, inline parameter spans for up to 8 params, direct `ByteBuffer` JSON writing, `web::Html` writer, RFC 9457 `application/problem+json` errors) |
+| [`web/middleware`](../../std/web/middleware.prl) | `web::Next` async around-middleware, zero-Task synchronous `use_before` pre-middleware, `web::Cors`, `web::security_headers`, `web::access_log` |
+| [`web/app`](../../std/web/app.prl) | `web::App`, `web::Group`, compile-time handler adapters, sync fast-path dispatch, in-memory `handle()` for socket-free unit tests |
+| [`web/encoding`](../../std/web/encoding.prl) | gzip for replies and files (`web::Compression`), entity tags for replies |
+| [`web/openapi`](../../std/web/openapi.prl) | an OpenAPI 3.1 description made from the routes and the types of their handlers (`web::Route`, `web::OpenApi`, `web::schema<T>`) |
 | [`compress/gzip`](../../std/compress/gzip.prl) | the compressor and decompressor themselves; no I/O |
 
 ## Zero-Reflection Handler Inference
 
-`WebApp` and `WebGroup` route registration methods (`get`, `post`, `put`, `patch`, `delete`, `post_json`, `put_json`, `patch_json`, `stream`, `map`, `map_json`) are generic over the handler's return type `R` (and request body type `B` for `*_json`). The compiler infers `B` and `R` from the function pointer and specializes a tiny static adapter:
+`web::App` and `web::Group` route registration methods (`get`, `post`, `put`, `patch`, `delete`, `post_json`, `put_json`, `patch_json`, `stream`, `map`, `map_json`) are generic over the handler's return type `R` (and request body type `B` for `*_json`). The compiler infers `B` and `R` from the function pointer and specializes a tiny static adapter:
 
-- `func(WebContext)` and `func(WebContext) : R` register as **synchronous** handlers.
-- `async func(WebContext)` and `async func(WebContext) : Task<R>` register as **async** handlers.
+- `func(web::Context)` and `func(web::Context) : R` register as **synchronous** handlers.
+- `async func(web::Context)` and `async func(web::Context) : Task<R>` register as **async** handlers.
 - Returning a value writes `text/plain; charset=utf-8` for `string`, `404 application/problem+json` for a `null` class (when the handler hasn't already settled the reply), and `application/json; charset=utf-8` directly into `res.body` for any other JSON-serializable type.
-- `post_json` / `put_json` / `patch_json` enforce a JSON `Content-Type` (`415` Problem Details otherwise), decode `B` directly from `req.body` bytes (`400` Problem Details with field path, line, and column on invalid JSON or missing `@[JsonRequired]`), and invoke the handler.
+- `post_json` / `put_json` / `patch_json` enforce a JSON `Content-Type` (`415` Problem Details otherwise), decode `B` directly from `req.body` bytes (`400` Problem Details with field path, line, and column on invalid JSON or missing `@[json::Required]`), and invoke the handler.
 - `stream` starts before the request body is received so large uploads/downloads and SSE use constant memory (`ctx.req->limit_body`, `ctx.req->read`, `ctx->send`).
 
 ## Not sending what the client has
@@ -56,7 +56,7 @@ async func main()
 A file from `static_files` has an `ETag` and a `Last-Modified`, and a request that knows either gets a 304.
 By default it also says `Cache-Control: no-cache`, with which clients keep it but ask each time, so a new
 version is seen at once. For files whose name changes with their content, set
-`WebStaticMount.cache_control` to `public, max-age=31536000, immutable`. A `Range` gets a 206, which is how
+`web::StaticMount.cache_control` to `public, max-age=31536000, immutable`. A `Range` gets a 206, which is how
 players skip and downloads resume; several ranges in one request get the whole file.
 
 Replies of handlers have two ways:
@@ -64,14 +64,14 @@ Replies of handlers have two ways:
 ```prolang
 app->use_etags()        // for every GET: a tag made from the reply, 304 when the client has the same
 
-func get_doc(ctx: WebContext) : Doc
+func get_doc(ctx: web::Context) : Doc
 {
     // Without making the reply first
     if (!ctx->check_version(string(doc.revision))) { return null }
     return doc
 }
 
-func put_doc(ctx: WebContext, change: Doc)
+func put_doc(ctx: web::Context, change: Doc)
 {
     // 412 when the client's If-Match names another version: somebody else was faster
     if (!ctx->check_version(string(doc.revision))) { return }
@@ -85,7 +85,7 @@ func put_doc(ctx: WebContext, change: Doc)
 
 `app->use_compression()` compresses with gzip what gets smaller by it (text, JSON, XML, SVG, scripts, fonts
 without compression of their own) for clients that ask for it, from 1 KB to 8 MB; the fields of the
-`WebCompression` it returns change that. It leaves alone what is sent in pieces, what has a `Content-Encoding`, and
+`web::Compression` it returns change that. It leaves alone what is sent in pieces, what has a `Content-Encoding`, and
 `Cache-Control: no-transform`. Up to 64 KB is compressed on the spot and more on another thread, so that
 nobody has to wait for it. Files are compressed once, with more effort, and kept until they change or 64 MB
 are full. The tag of a compressed reply is a weak one, since its bytes are others.
@@ -103,9 +103,9 @@ app->use_openapi("/openapi.json", "Users", "1.0")
 ```
 
 The parameters come from the pattern, and the compiler makes the schemas of bodies and replies from the
-fields of the types, by the rules of `json/convert`: `@[JsonName]`, `@[JsonIgnore]`, `@[JsonRequired]`, null for objects
+fields of the types, by the rules of `json/convert`: `@[json::Name]`, `@[json::Ignore]`, `@[json::Required]`, null for objects
 that may be missing. A type with JSON of its own describes it with `json_schema`. What only a person knows
-is added to the `WebRoute` that each registration returns: `summary`, `describe`, `tag`, `named`, `query<T>`,
+is added to the `web::Route` that each registration returns: `summary`, `describe`, `tag`, `named`, `query<T>`,
 `needs_query<T>`, `replies`, `replies_with<T>`, `needs_bearer`, `hide`. None of it changes what the
 route does. Routes for any method (`any`) are left out, for which the format has no word. `api->json()` gives the text without a
 server, for a file in the repository or a test.
@@ -118,9 +118,9 @@ for a program, and how crashes and stopping work.
 
 ## Performance Design
 
-- **Zero-Task synchronous fast path:** `HttpServer` exposes an optional per-instance `raw_sync_handler` / `raw_handler` hook (so multiple `WebApp` instances run concurrently without global state). When a matched route and its middleware are synchronous and the fixed-length body (if any) has already arrived with the headers (`HttpRequest.try_take_ready`), the entire request executes synchronously with zero `Task` heap-frame allocations.
-- **Zero-allocation routing & inline params:** `WebRouter.match_into` matches path bytes directly against the segment tree into a reusable `WebMatch`, and `WebContext` stores up to 8 parameter spans inline (`[int; 8]`). `ctx->param_int` parses digits straight out of `req.path` bytes.
-- **Pipelined response coalescing & buffer reuse:** `http_serve` coalesces replies in `HttpConnection.pending` while additional pipelined requests are already buffered in `conn.input`, flushes before any socket read/async wait/yield, uses synchronous `WSASend` fast paths when Winsock completes immediately, formats status/lengths directly via `text/digits`, and recycles the memory of per-connection buffers. A response gives that memory up once it is sent (`HttpResponse.detach`), so a task the handler left behind cannot write into the next reply.
+- **Zero-Task synchronous fast path:** `http::Server` exposes an optional per-instance `raw_sync_handler` / `raw_handler` hook (so multiple `web::App` instances run concurrently without global state). When a matched route and its middleware are synchronous and the fixed-length body (if any) has already arrived with the headers (`http::Request.try_take_ready`), the entire request executes synchronously with zero `Task` heap-frame allocations.
+- **Zero-allocation routing & inline params:** `web::Router.match_into` matches path bytes directly against the segment tree into a reusable `web::Match`, and `web::Context` stores up to 8 parameter spans inline (`[int; 8]`). `ctx->param_int` parses digits straight out of `req.path` bytes.
+- **Pipelined response coalescing & buffer reuse:** `http::serve` coalesces replies in `http::Connection.pending` while additional pipelined requests are already buffered in `conn.input`, flushes before any socket read/async wait/yield, uses synchronous `WSASend` fast paths when Winsock completes immediately, formats status/lengths directly via `text/digits`, and recycles the memory of per-connection buffers. A response gives that memory up once it is sent (`http::Response.detach`), so a task the handler left behind cannot write into the next reply.
 - **No garbage from most requests:** what a handler allocates that does not wait for anything is taken back at once when the reply is sent, unless something was kept; see [memory.md](memory.md).
 
 ## Measured against ASP.NET Core 11
@@ -166,5 +166,5 @@ requests in flight at the same time none of this can be seen on this machine: se
 - **One thread per process:** a handler that computes for long stalls the other connections of its process. `run_workers` spreads connections over processes, not requests over threads.
 - **No TLS / HTTP/2 / WebSockets:** put a reverse proxy (Caddy, nginx, Envoy) in front for TLS termination and HTTP/2.
 - **gzip only:** no Brotli or Zstandard, and requests with a compressed body are not unpacked.
-- **No template engine:** HTML is written with `WebHtml` (safe escaping, zero runtime parsing).
+- **No template engine:** HTML is written with `web::Html` (safe escaping, zero runtime parsing).
 - **Static files are read from disk each time;** only their compressed form is kept in memory.

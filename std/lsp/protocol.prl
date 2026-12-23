@@ -11,19 +11,21 @@ import "collections/list"
 import "text/builder"
 import "text/utf8"
 
-struct LspPos
+namespace lsp
+
+struct Pos
 {
     line: int;
     col: int;
 }
 
-struct LspRange
+struct Range
 {
-    start: LspPos;
-    end: LspPos;
+    start: Pos;
+    end: Pos;
 }
 
-struct LspLocation
+struct Location
 {
     file: string;
     line: int;
@@ -31,7 +33,7 @@ struct LspLocation
     end_col: int;
 }
 
-enum LspSymbolKind
+enum SymbolKind
 {
     FUNC = 1,
     METHOD = 2,
@@ -43,15 +45,17 @@ enum LspSymbolKind
     GLOBAL = 8,
     PARAM = 9,
     LOCAL = 10,
-    IMPORT = 11
+    IMPORT = 11,
+    NAMESPACE = 12
 }
 
-class LspSymbol
+class Symbol
 {
     name: string;
     kind: int;
-    owner: string;
-    type_name: string;
+    ns: string;             // the namespace it is declared in, or ""
+    owner: string;          // of a member the type and of a variable the function, as written there
+    type_name: string;      // as written there
     signature: string;
     doc: string;
     file: string;
@@ -62,18 +66,17 @@ class LspSymbol
     scope_end_line: int;
 }
 
-struct LspOccurrence
+struct Occurrence
 {
     file: string;
     line: int;
     col: int;
     end_col: int;
     name: string;
-    owner: string;
     is_def: bool;
 }
 
-class LspHover
+class Hover
 {
     found: bool;
     title: string;
@@ -82,12 +85,12 @@ class LspHover
     line: int;
 }
 
-// Hover-card contents for the identifier at a position (`lsp_hover_info`).
+// Hover-card contents for the identifier at a position (`hover_info`).
 // `start_col..end_col` is the identifier's column range on the hovered line. `kind` is an
-// `LspSymbolKind`, or 0 for builtins. `preview` holds up to `max_lines` source lines that follow
+// `SymbolKind`, or 0 for builtins. `preview` holds up to `max_lines` source lines that follow
 // the declaration line (members of a struct/class/enum, the first lines of a function body),
 // with common indentation removed; `preview_more` is set when the definition is longer.
-class LspHoverInfo
+class HoverInfo
 {
     found: bool;
     name: string;
@@ -101,7 +104,7 @@ class LspHoverInfo
     preview: List<string>;
     preview_more: bool;
 }
-struct LspCompletionItem
+struct CompletionItem
 {
     label: string;
     kind: int;
@@ -110,7 +113,7 @@ struct LspCompletionItem
     insert_text: string;
 }
 
-class LspSignatureHelp
+class SignatureHelp
 {
     found: bool;
     label: string;
@@ -119,7 +122,7 @@ class LspSignatureHelp
     param_count: int;
 }
 
-struct LspDiag
+struct Diag
 {
     file: string;
     line: int;
@@ -128,40 +131,47 @@ struct LspDiag
     severity: string;
 }
 
-func lsp_symbol_kind_name(kind: int) : string
+func symbol_kind_name(kind: int) : string
 {
-    if (kind == LspSymbolKind.FUNC) { return "func" }
-    if (kind == LspSymbolKind.METHOD) { return "method" }
-    if (kind == LspSymbolKind.STRUCT) { return "struct" }
-    if (kind == LspSymbolKind.CLASS) { return "class" }
-    if (kind == LspSymbolKind.ENUM) { return "enum" }
-    if (kind == LspSymbolKind.ENUM_MEMBER) { return "member" }
-    if (kind == LspSymbolKind.FIELD) { return "field" }
-    if (kind == LspSymbolKind.GLOBAL) { return "global" }
-    if (kind == LspSymbolKind.PARAM) { return "param" }
-    if (kind == LspSymbolKind.LOCAL) { return "local" }
-    if (kind == LspSymbolKind.IMPORT) { return "import" }
-    return "symbol"
+    return switch (kind)
+    {
+        SymbolKind.FUNC => "func"
+        SymbolKind.METHOD => "method"
+        SymbolKind.STRUCT => "struct"
+        SymbolKind.CLASS => "class"
+        SymbolKind.ENUM => "enum"
+        SymbolKind.ENUM_MEMBER => "member"
+        SymbolKind.FIELD => "field"
+        SymbolKind.GLOBAL => "global"
+        SymbolKind.PARAM => "param"
+        SymbolKind.LOCAL => "local"
+        SymbolKind.IMPORT => "import"
+        SymbolKind.NAMESPACE => "namespace"
+        _ => "symbol"
+    }
 }
 
-func lsp_hex_digit(v: int) : char
+func hex_digit(v: int) : char
 {
     let digits: string = "0123456789ABCDEF"
     return digits.charAt(v & 15)
 }
 
-func lsp_hex_val(ch: int) : int
+func hex_val(ch: int) : int
 {
-    if (ch >= '0' && ch <= '9') { return ch - '0' }
-    if (ch >= 'a' && ch <= 'f') { return ch - 'a' + 10 }
-    if (ch >= 'A' && ch <= 'F') { return ch - 'A' + 10 }
-    return 0 - 1
+    return switch (ch)
+    {
+        '0' to '9' => ch - '0'
+        'a' to 'f' => ch - 'a' + 10
+        'A' to 'F' => ch - 'A' + 10
+        _ => 0 - 1
+    }
 }
 
 // Converts a filesystem path into a normalized `file:///` URI.
-func lsp_uri_from_path(file_path: string) : string
+func uri_from_path(file_path: string) : string
 {
-    let norm: string = path_normalize(file_path)
+    let norm: string = path::normalize(file_path)
     let sb: StringBuilder = StringBuilder->with_capacity(norm.length() + 16)
     if (norm.length() > 0 && norm.charCode(0) == '/')
     {
@@ -178,8 +188,8 @@ func lsp_uri_from_path(file_path: string) : string
         if (ch == ' ' || ch == '%' || ch == '#' || ch == '?')
         {
             sb->append_char('%')
-            sb->append_char(lsp_hex_digit(ch >> 4))
-            sb->append_char(lsp_hex_digit(ch & 15))
+            sb->append_char(hex_digit(ch >> 4))
+            sb->append_char(hex_digit(ch & 15))
         }
         else
         {
@@ -191,7 +201,7 @@ func lsp_uri_from_path(file_path: string) : string
 }
 
 // Converts a `file://` URI back into a normalized filesystem path.
-func lsp_path_from_uri(uri: string) : string
+func path_from_uri(uri: string) : string
 {
     let s: string = uri
     if (s.length() >= 7 && s.substring(0, 7) == "file://")
@@ -214,11 +224,11 @@ func lsp_path_from_uri(uri: string) : string
     {
         if (s.charCode(i) == '%' && i + 2 < s.length())
         {
-            let hi: int = lsp_hex_val(s.charCode(i + 1))
-            let lo: int = lsp_hex_val(s.charCode(i + 2))
+            let hi: int = hex_val(s.charCode(i + 1))
+            let lo: int = hex_val(s.charCode(i + 2))
             if (hi >= 0 && lo >= 0)
             {
-                sb->append_char(utf8_byte((hi << 4) | lo))
+                sb->append_char(utf8::as_char((hi << 4) | lo))
                 i = i + 3
                 continue
             }
@@ -226,16 +236,16 @@ func lsp_path_from_uri(uri: string) : string
         sb->append_char(s.charAt(i))
         i = i + 1
     }
-    return path_normalize(sb->to_string())
+    return path::normalize(sb->to_string())
 }
 
 // Encodes a UTF-8 JSON-RPC body with `Content-Length` header framing.
-func lsp_rpc_encode(json_body: string) : string
+func rpc_encode(json_body: string) : string
 {
     return "Content-Length: " + string(json_body.length()) + "\r\n\r\n" + json_body
 }
 
-func lsp_rpc_find_crlfcrlf(buf: string) : int
+func rpc_find_crlfcrlf(buf: string) : int
 {
     let n: int = buf.length()
     let i: int = 0
@@ -252,9 +262,9 @@ func lsp_rpc_find_crlfcrlf(buf: string) : int
 
 // Decodes one Content-Length framed JSON-RPC message from the start of `buf`.
 // Returns false if `buf` does not yet contain a complete frame.
-func lsp_rpc_try_decode(buf: string, out_body: mut [string], out_consumed: mut [int]) : bool
+func rpc_try_decode(buf: string, out_body: mut [string], out_consumed: mut [int]) : bool
 {
-    let sep: int = lsp_rpc_find_crlfcrlf(buf)
+    let sep: int = rpc_find_crlfcrlf(buf)
     if (sep < 0)
     {
         return false
@@ -282,7 +292,7 @@ func lsp_rpc_try_decode(buf: string, out_body: mut [string], out_consumed: mut [
             }
             if (colon > 0)
             {
-                let hname: string = path_ascii_lower(header_line.substring(0, colon))
+                let hname: string = path::ascii_lower(header_line.substring(0, colon))
                 if (hname == "content-length")
                 {
                     let p: int = colon + 1

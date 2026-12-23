@@ -14,12 +14,14 @@ import "token.prl"
 import "ast.prl"
 import "ir.prl"
 
-imp ScIrLower
+namespace prolangc
+
+imp IrLower
 {
     // ── Operand helpers ───────────────────────────────────────────────────────
 
     // True when evaluating `expr_idx` can assign a local variable.
-    func expr_may_assign(self: ScIrLower, expr_idx: int) : bool
+    func expr_may_assign(self: IrLower, expr_idx: int) : bool
     {
         if (expr_idx < 0) { return false }
         while (self.assign_flags->len() <= expr_idx)
@@ -28,9 +30,9 @@ imp ScIrLower
         }
         let flag: int = self.assign_flags->get(expr_idx)
         if (flag != 0) { return flag == 2 }
-        let root: ScExprNode = self.prog.exprs->get(expr_idx)
-        if (root.kind == ScExprKind.EX_INT || root.kind == ScExprKind.EX_FLOAT || root.kind == ScExprKind.EX_BOOL || root.kind == ScExprKind.EX_CHAR
-            || root.kind == ScExprKind.EX_NULL || root.kind == ScExprKind.EX_IDENT || root.kind == ScExprKind.EX_STR)
+        let root: ExprNode = self.prog.exprs->get(expr_idx)
+        if (root.kind == ExprKind.EX_INT || root.kind == ExprKind.EX_FLOAT || root.kind == ExprKind.EX_BOOL || root.kind == ExprKind.EX_CHAR
+            || root.kind == ExprKind.EX_NULL || root.kind == ExprKind.EX_IDENT || root.kind == ExprKind.EX_STR)
         {
             self.assign_flags->set(expr_idx, 1)
             return false
@@ -42,29 +44,14 @@ imp ScIrLower
         {
             let cur: int = work->pop()
             if (cur < 0) { continue }
-            let en: ScExprNode = self.prog.exprs->get(cur)
-            if (en.kind == ScExprKind.EX_ASSIGN)
+            let en: ExprNode = self.prog.exprs->get(cur)
+            if (en.kind == ExprKind.EX_ASSIGN)
             {
                 found = true
             }
             else
             {
-                if (en.lhs >= 0) { work->push(en.lhs) }
-                if (en.rhs >= 0) { work->push(en.rhs) }
-                if ((en.kind == ScExprKind.EX_INDEX_ASSIGN || en.kind == ScExprKind.EX_SLICE) && en.extra >= 0)
-                {
-                    work->push(en.extra)
-                }
-                if (en.list_idx >= 0 && en.kind != ScExprKind.EX_STR)
-                {
-                    let items: List<int> = self.prog->get_expr_list(en.list_idx)
-                    let i: int = 0
-                    while (i < items->len())
-                    {
-                        work->push(items->get(i))
-                        i = i + 1
-                    }
-                }
+                self.prog->push_operands(cur, work)
             }
         }
         if (found) { self.assign_flags->set(expr_idx, 2) }
@@ -74,7 +61,7 @@ imp ScIrLower
 
     // Keeps the value of `v` stable while `later_expr` is evaluated: a variable register is
     // copied when the later expression may assign a variable.
-    func hold(self: ScIrLower, v: int, later_expr: int) : int
+    func hold(self: IrLower, v: int, later_expr: int) : int
     {
         if (v < 0) { return v }
         if (self.vlocal->get(v) == 0) { return v }
@@ -85,16 +72,16 @@ imp ScIrLower
         return t
     }
 
-    func is_small_literal(self: ScIrLower, expr_idx: int) : bool
+    func is_small_literal(self: IrLower, expr_idx: int) : bool
     {
         if (expr_idx < 0) { return false }
-        let n: ScExprNode = self.prog.exprs->get(expr_idx)
-        return (n.kind == ScExprKind.EX_INT || n.kind == ScExprKind.EX_BOOL || n.kind == ScExprKind.EX_CHAR || n.kind == ScExprKind.EX_NULL)
+        let n: ExprNode = self.prog.exprs->get(expr_idx)
+        return (n.kind == ExprKind.EX_INT || n.kind == ExprKind.EX_BOOL || n.kind == ExprKind.EX_CHAR || n.kind == ExprKind.EX_NULL)
             && n.u32_val <= 0x7FFFFFFF
     }
 
     // True when `expr_idx` is a small literal whose value times `factor` fits an immediate.
-    func literal_fits_scaled(self: ScIrLower, expr_idx: int, factor: int) : bool
+    func literal_fits_scaled(self: IrLower, expr_idx: int, factor: int) : bool
     {
         if (factor < 1)
         {
@@ -107,13 +94,13 @@ imp ScIrLower
         return self->literal_value(expr_idx) < 0x7FFFFFFF / factor
     }
 
-    func literal_value(self: ScIrLower, expr_idx: int) : int
+    func literal_value(self: IrLower, expr_idx: int) : int
     {
         let iv: int = self.prog.exprs->get(expr_idx).u32_val
         return iv
     }
 
-    func str_literal(self: ScIrLower, text: string) : int
+    func str_literal(self: IrLower, text: string) : int
     {
         let id: int = self.str_ids->get_or(text, 0 - 1)
         if (id < 0)
@@ -123,168 +110,162 @@ imp ScIrLower
             self.str_ids->set(text, id)
         }
         let t: int = self->nv()
-        self.fn->emit(ScIrOp.IR_LEA_STR, t, 0 - 1, 0 - 1, 0, id, 0)
+        self.fn->emit(IrOp.IR_LEA_STR, t, 0 - 1, 0 - 1, 0, id, 0)
         return t
     }
 
     // ── Expressions ───────────────────────────────────────────────────────────
 
-    func lower_expr(self: ScIrLower, expr_idx: int) : int
+    func lower_expr(self: IrLower, expr_idx: int) : int
     {
-        let e: ScExprNode = self.prog.exprs->get(expr_idx)
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
 
-        if (e.kind == ScExprKind.EX_INT || e.kind == ScExprKind.EX_BOOL || e.kind == ScExprKind.EX_CHAR || e.kind == ScExprKind.EX_NULL)
+        switch (e.kind)
         {
-            return self->e_const_u32(e.u32_val)
-        }
-        if (e.kind == ScExprKind.EX_FLOAT)
-        {
-            let fidx: int = e.u32_val
-            return self->e_const64(self.prog.float_consts->get(fidx))
-        }
-        if (e.kind == ScExprKind.EX_STR) { return self->str_literal(e.text) }
-        if (e.kind == ScExprKind.EX_IDENT) { return self->lower_ident(e) }
-        if (e.kind == ScExprKind.EX_STRUCT_LIT) { return self->lower_struct_lit(e) }
-
-        if (e.kind == ScExprKind.EX_CAST)
-        {
-            let src_tid: int = self->infer_expr_type(e.lhs)
-            let dst_tid: int = self->resolve_type(e.type_idx)
-            let cv: int = self->lower_expr(e.lhs)
-            if (self->is_string_type(dst_tid) && !self->is_string_type(src_tid) && self.tgt.managed_strings)
+            ExprKind.EX_INT | ExprKind.EX_BOOL | ExprKind.EX_CHAR | ExprKind.EX_NULL => return self->e_const_u32(e.u32_val)
+            ExprKind.EX_FLOAT =>
             {
-                return self->rt_call1("__prl_str_from_cstr", cv)
+                let fidx: int = e.u32_val
+                return self->e_const64(self.prog.float_consts->get(fidx))
             }
-            let sk: int = self->type_kind(src_tid)
-            let dk: int = self->type_kind(dst_tid)
-            let src_flt: bool = (sk == ScTypeKind.TY_FLOAT32 || sk == ScTypeKind.TY_FLOAT64)
-            let dst_flt: bool = (dk == ScTypeKind.TY_FLOAT32 || dk == ScTypeKind.TY_FLOAT64)
-            if (src_flt && dst_flt)
+            ExprKind.EX_STR => return self->str_literal(e.text)
+            ExprKind.EX_IDENT => return self->lower_ident(e)
+            ExprKind.EX_STRUCT_LIT => return self->lower_struct_lit(e)
+            ExprKind.EX_CAST =>
             {
-                return self->coerce_typed(cv, src_tid, dst_tid)
-            }
-            if (!src_flt && dst_flt)
-            {
-                let fkind: int = self->float_abi_kind(dst_tid)
-                let t: int = self->nv()
-                if (sc_is_unsigned_kind(sk) || sk == ScTypeKind.TY_BOOL || sk == ScTypeKind.TY_CHAR)
+                let src_tid: int = self->infer_expr_type(e.lhs)
+                let dst_tid: int = self->resolve_type(e.type_idx)
+                let cv: int = self->lower_expr(e.lhs)
+                if (self->is_string_type(dst_tid) && !self->is_string_type(src_tid) && self.tgt.managed_strings)
                 {
-                    let uv: int = self->coerce(cv, src_tid)
-                    self.fn->emit(ScIrOp.IR_U2F, t, uv, 0 - 1, 0, fkind, 0)
+                    return self->rt_call1("__prl_str_from_cstr", cv)
                 }
-                else
+                let sk: int = self->type_kind(src_tid)
+                let dk: int = self->type_kind(dst_tid)
+                let src_flt: bool = (sk == TypeKind.TY_FLOAT32 || sk == TypeKind.TY_FLOAT64)
+                let dst_flt: bool = (dk == TypeKind.TY_FLOAT32 || dk == TypeKind.TY_FLOAT64)
+                if (src_flt && dst_flt)
                 {
-                    let sv: int = self->coerce(cv, src_tid)
-                    self.fn->emit(ScIrOp.IR_I2F, t, sv, 0 - 1, 0, fkind, 0)
+                    return self->coerce_typed(cv, src_tid, dst_tid)
                 }
-                return t
-            }
-            if (src_flt && !dst_flt)
-            {
-                let fkind: int = self->float_abi_kind(src_tid)
-                let t: int = self->nv()
-                self.fn->emit(ScIrOp.IR_F2I, t, cv, 0 - 1, 0, fkind, 0)
-                return self->coerce(t, dst_tid)
-            }
-            return self->coerce(cv, dst_tid)
-        }
-
-        if (e.kind == ScExprKind.EX_UNARY)
-        {
-            let uv: int = self->lower_expr(e.lhs)
-            if (e.op == TokKind.MINUS)
-            {
-                let uk: int = self->type_kind(self->infer_expr_type(e.lhs))
-                if (uk == ScTypeKind.TY_FLOAT32 || uk == ScTypeKind.TY_FLOAT64)
+                if (!src_flt && dst_flt)
                 {
-                    let fneg: int = self->nv()
-                    let fk: int = 2
-                    if (uk == ScTypeKind.TY_FLOAT32) { fk = 1 }
-                    self.fn->emit(ScIrOp.IR_FNEG, fneg, uv, 0 - 1, 0, fk, 0)
-                    return fneg
+                    let fkind: int = self->float_abi_kind(dst_tid)
+                    let t: int = self->nv()
+                    if (is_unsigned_kind(sk) || sk == TypeKind.TY_BOOL || sk == TypeKind.TY_CHAR)
+                    {
+                        let uv: int = self->coerce(cv, src_tid)
+                        self.fn->emit(IrOp.IR_U2F, t, uv, 0 - 1, 0, fkind, 0)
+                    }
+                    else
+                    {
+                        let sv: int = self->coerce(cv, src_tid)
+                        self.fn->emit(IrOp.IR_I2F, t, sv, 0 - 1, 0, fkind, 0)
+                    }
+                    return t
                 }
-                let neg: int = self->nv()
-                self.fn->emit(ScIrOp.IR_NEG, neg, uv, 0 - 1, 0, 0, 0)
-                if (uk == ScTypeKind.TY_INT64 || uk == ScTypeKind.TY_UINT64) { return neg }
-                if (uk == ScTypeKind.TY_UINT32) { return self->coerce(neg, self.ty_u32) }
-                return self->coerce(neg, self.ty_int)
+                if (src_flt && !dst_flt)
+                {
+                    let fkind: int = self->float_abi_kind(src_tid)
+                    let t: int = self->nv()
+                    self.fn->emit(IrOp.IR_F2I, t, cv, 0 - 1, 0, fkind, 0)
+                    return self->coerce(t, dst_tid)
+                }
+                return self->coerce(cv, dst_tid)
             }
-            if (e.op == TokKind.BANG)
+            ExprKind.EX_UNARY =>
             {
-                return self->e_setcc(ScIrCc.CC_EQ, uv, 0 - 1, 0)
+                let uv: int = self->lower_expr(e.lhs)
+                if (e.op == TokKind.MINUS)
+                {
+                    let uk: int = self->type_kind(self->infer_expr_type(e.lhs))
+                    if (uk == TypeKind.TY_FLOAT32 || uk == TypeKind.TY_FLOAT64)
+                    {
+                        let fneg: int = self->nv()
+                        let fk: int = 2
+                        if (uk == TypeKind.TY_FLOAT32) { fk = 1 }
+                        self.fn->emit(IrOp.IR_FNEG, fneg, uv, 0 - 1, 0, fk, 0)
+                        return fneg
+                    }
+                    let neg: int = self->nv()
+                    self.fn->emit(IrOp.IR_NEG, neg, uv, 0 - 1, 0, 0, 0)
+                    if (uk == TypeKind.TY_INT64 || uk == TypeKind.TY_UINT64) { return neg }
+                    if (uk == TypeKind.TY_UINT32) { return self->coerce(neg, self.ty_u32) }
+                    return self->coerce(neg, self.ty_int)
+                }
+                if (e.op == TokKind.BANG)
+                {
+                    return self->e_setcc(IrCc.CC_EQ, uv, 0 - 1, 0)
+                }
+                return uv
             }
-            return uv
-        }
-
-        if (e.kind == ScExprKind.EX_ADDR_OF) { return self->lower_address_of(e.lhs) }
-
-        if (e.kind == ScExprKind.EX_DEREF)
-        {
-            let etid: int = self->infer_expr_type(expr_idx)
-            let pv: int = self->lower_expr(e.lhs)
-            if (self->is_aggregate_type(etid)) { return pv }
-            if (self->is_slice_type(etid))
+            ExprKind.EX_ADDR_OF => return self->lower_address_of(e.lhs)
+            ExprKind.EX_DEREF =>
             {
-                let dpair: ScIrPair = self->load_slice(self->addr_vreg(pv, 0))
-                self.pair_b = dpair.b
-                return dpair.a
+                let etid: int = self->infer_expr_type(expr_idx)
+                let pv: int = self->lower_expr(e.lhs)
+                if (self->is_aggregate_type(etid)) { return pv }
+                if (self->is_slice_type(etid))
+                {
+                    let dpair: IrPair = self->load_slice(self->addr_vreg(pv, 0))
+                    self.pair_b = dpair.b
+                    return dpair.a
+                }
+                return self->load_typed(self->addr_vreg(pv, 0), etid)
             }
-            return self->load_typed(self->addr_vreg(pv, 0), etid)
-        }
-
-        if (e.kind == ScExprKind.EX_LEN) { return self->lower_len(e) }
-
-        if (e.kind == ScExprKind.EX_INDEX)
-        {
-            let ct: int = self->infer_expr_type(e.lhs)
-            let ctn: ScTypeNode = self.prog.types->get(ct)
-            if (ctn.elem_type < 0)
+            ExprKind.EX_LEN => return self->lower_len(e)
+            ExprKind.EX_INDEX =>
             {
-                self->report("cannot index value of type '" + self->type_display_name(ct) + "'")
-                return self->e_const(0)
+                let ct: int = self->infer_expr_type(e.lhs)
+                let ctn: TypeNode = self.prog.types->get(ct)
+                if (ctn.elem_type < 0)
+                {
+                    self->report("cannot index value of type '" + self->type_display_name(ct) + "'")
+                    return self->e_const(0)
+                }
+                let etid: int = self->resolve_type(ctn.elem_type)
+                let place: IrAddr = self->index_place(e.lhs, e.rhs, ctn, self->type_byte_size(etid))
+                if (self->is_aggregate_type(etid)) { return self->addr_value(place) }
+                if (self->is_slice_type(etid))
+                {
+                    let ipair: IrPair = self->load_slice(place)
+                    self.pair_b = ipair.b
+                    return ipair.a
+                }
+                return self->load_typed(place, etid)
             }
-            let etid: int = self->resolve_type(ctn.elem_type)
-            let place: ScIrAddr = self->index_place(e.lhs, e.rhs, ctn, self->type_byte_size(etid))
-            if (self->is_aggregate_type(etid)) { return self->addr_value(place) }
-            if (self->is_slice_type(etid))
+            ExprKind.EX_FIELD => return self->lower_field(e)
+            ExprKind.EX_ASSIGN => return self->lower_assign(e)
+            ExprKind.EX_INDEX_ASSIGN => return self->lower_index_assign(e)
+            ExprKind.EX_FIELD_ASSIGN => return self->lower_field_assign(e)
+            ExprKind.EX_DEREF_ASSIGN => return self->lower_deref_assign(e)
+            ExprKind.EX_BINARY =>
             {
-                let ipair: ScIrPair = self->load_slice(place)
-                self.pair_b = ipair.b
-                return ipair.a
+                if (self->is_compare_op(e.op) || e.op == TokKind.ANDAND || e.op == TokKind.OROR)
+                {
+                    let known: int = self->static_cond(expr_idx)
+                    if (known >= 0) { return self->e_const(known) }
+                }
+                return self->lower_binary(expr_idx)
             }
-            return self->load_typed(place, etid)
-        }
-
-        if (e.kind == ScExprKind.EX_FIELD) { return self->lower_field(e) }
-        if (e.kind == ScExprKind.EX_ASSIGN) { return self->lower_assign(e) }
-        if (e.kind == ScExprKind.EX_INDEX_ASSIGN) { return self->lower_index_assign(e) }
-        if (e.kind == ScExprKind.EX_FIELD_ASSIGN) { return self->lower_field_assign(e) }
-        if (e.kind == ScExprKind.EX_DEREF_ASSIGN) { return self->lower_deref_assign(e) }
-        if (e.kind == ScExprKind.EX_BINARY)
-        {
-            if (self->is_compare_op(e.op) || e.op == TokKind.ANDAND || e.op == TokKind.OROR)
+            ExprKind.EX_DOT_CALL => return self->lower_dot_call(e)
+            ExprKind.EX_STATIC_CALL => return self->lower_static_call(e)
+            ExprKind.EX_METHOD_CALL => return self->lower_method_call(e)
+            ExprKind.EX_CALL => return self->lower_call(e)
+            ExprKind.EX_CALL_EXPR => return self->lower_call_expr(e)
+            ExprKind.EX_AWAIT => return self->lower_await(e)
+            ExprKind.EX_SWITCH => return self->lower_switch_value(expr_idx)
+            ExprKind.EX_SLICE =>
             {
-                let known: int = self->static_cond(expr_idx)
-                if (known >= 0) { return self->e_const(known) }
+                let spair: IrPair = self->lower_slice_pair(expr_idx)
+                self.pair_b = spair.b
+                return spair.a
             }
-            return self->lower_binary(expr_idx)
-        }
-        if (e.kind == ScExprKind.EX_DOT_CALL) { return self->lower_dot_call(e) }
-        if (e.kind == ScExprKind.EX_STATIC_CALL) { return self->lower_static_call(e) }
-        if (e.kind == ScExprKind.EX_METHOD_CALL) { return self->lower_method_call(e) }
-        if (e.kind == ScExprKind.EX_CALL) { return self->lower_call(e) }
-        if (e.kind == ScExprKind.EX_CALL_EXPR) { return self->lower_call_expr(e) }
-        if (e.kind == ScExprKind.EX_AWAIT) { return self->lower_await(e) }
-        if (e.kind == ScExprKind.EX_SLICE)
-        {
-            let spair: ScIrPair = self->lower_slice_pair(expr_idx)
-            self.pair_b = spair.b
-            return spair.a
         }
         return self->e_const(0)
     }
 
-    func lower_ident(self: ScIrLower, e: ScExprNode) : int
+    func lower_ident(self: IrLower, e: ExprNode) : int
     {
         if (e.type_idx >= 0)
         {
@@ -305,14 +286,14 @@ imp ScIrLower
         let li: int = self->find_local(e.text)
         if (li >= 0)
         {
-            let lv: ScIrLocal = self.locals->get(li)
+            let lv: IrLocal = self.locals->get(li)
             if (self->local_in_mem(lv))
             {
-                let la: ScIrAddr = self->local_addr(lv)
+                let la: IrAddr = self->local_addr(lv)
                 if (self->is_aggregate_type(lv.type_idx)) { return self->addr_value(la) }
                 if (self->is_slice_type(lv.type_idx))
                 {
-                    let lpair: ScIrPair = self->load_slice(la)
+                    let lpair: IrPair = self->load_slice(la)
                     self.pair_b = lpair.b
                     return lpair.a
                 }
@@ -324,12 +305,12 @@ imp ScIrLower
         let gi: int = self->find_global_slot(e.text)
         if (gi >= 0)
         {
-            let gv: ScIrGlobal = self.globals->get(gi)
-            let ga: ScIrAddr = self->global_addr(gv)
+            let gv: IrGlobal = self.globals->get(gi)
+            let ga: IrAddr = self->global_addr(gv)
             if (self->is_aggregate_type(gv.type_idx)) { return self->addr_value(ga) }
             if (self->is_slice_type(gv.type_idx))
             {
-                let gpair: ScIrPair = self->load_slice(ga)
+                let gpair: IrPair = self->load_slice(ga)
                 self.pair_b = gpair.b
                 return gpair.a
             }
@@ -338,7 +319,7 @@ imp ScIrLower
         let fi: int = self.prog->find_func(e.text)
         if (fi >= 0)
         {
-            let fd: ScFuncDecl = self.prog.funcs->get(fi)
+            let fd: FuncDecl = self.prog.funcs->get(fi)
             if (!fd.is_extern && fd.type_param == "")
             {
                 return self->e_lea_func(fd.name)
@@ -353,11 +334,11 @@ imp ScIrLower
         return self->e_const(0)
     }
 
-    func lower_struct_lit(self: ScIrLower, e: ScExprNode) : int
+    func lower_struct_lit(self: IrLower, e: ExprNode) : int
     {
         let rtid: int = self->resolve_type(e.type_idx)
-        let rtn: ScTypeNode = self.prog.types->get(rtid)
-        if (rtn.kind != ScTypeKind.TY_NAMED) { return self->lower_zero_value(e, rtid) }
+        let rtn: TypeNode = self.prog.types->get(rtid)
+        if (rtn.kind != TypeKind.TY_NAMED) { return self->lower_zero_value(e, rtid) }
         let sidx: int = self.prog->find_struct(rtn.name)
         if (sidx < 0)
         {
@@ -368,7 +349,7 @@ imp ScIrLower
         if (self->is_value_struct_type(rtid))
         {
             // Value struct literals are built in a frame object: no heap allocation
-            let dest: ScIrAddr = self->addr_frame(self.fn->new_frame_object(obj_sz), 0)
+            let dest: IrAddr = self->addr_frame(self.fn->new_frame_object(obj_sz), 0)
             self->init_struct_at(e, sidx, rtn.type_arg, rtn.type_arg2, dest, obj_sz)
             return self->addr_value(dest)
         }
@@ -378,9 +359,9 @@ imp ScIrLower
     }
 
     // Builds the struct literal `init_node` in the fresh storage at `dest`.
-    func init_struct_at(self: ScIrLower, init_node: ScExprNode, sidx: int, targ1: int, targ2: int, dest: ScIrAddr, obj_sz: int)
+    func init_struct_at(self: IrLower, init_node: ExprNode, sidx: int, targ1: int, targ2: int, dest: IrAddr, obj_sz: int)
     {
-        let st_decl: ScStructDecl = self.prog.structs->get(sidx)
+        let st_decl: StructDecl = self.prog.structs->get(sidx)
         let vals: List<int> = self.prog->get_expr_list(init_node.list_idx)
         if (vals->len() < st_decl.fields->len())
         {
@@ -390,9 +371,9 @@ imp ScIrLower
     }
 
     // Initializes the fields named by a struct/class literal in the object at `base`.
-    func struct_fields_init(self: ScIrLower, init_node: ScExprNode, sidx: int, targ1: int, targ2: int, base: ScIrAddr)
+    func struct_fields_init(self: IrLower, init_node: ExprNode, sidx: int, targ1: int, targ2: int, base: IrAddr)
     {
-        let st_decl: ScStructDecl = self.prog.structs->get(sidx)
+        let st_decl: StructDecl = self.prog.structs->get(sidx)
         let vals: List<int> = self.prog->get_expr_list(init_node.list_idx)
         let has_names: bool = (init_node.extra >= 0)
         let i: int = 0
@@ -416,11 +397,11 @@ imp ScIrLower
             let foff: int = self->struct_field_offset(sidx, fname, targ1, targ2)
             let ftype: int = self->struct_field_type(sidx, fname, targ1, targ2)
             self->check_kind_compatible(ftype, vals->get(i), "field initializer")
-            let fplace: ScIrAddr = self->addr_add(base, foff)
+            let fplace: IrAddr = self->addr_add(base, foff)
 
             if (self->is_slice_type(ftype))
             {
-                let pair: ScIrPair = self->lower_slice_pair(vals->get(i))
+                let pair: IrPair = self->lower_slice_pair(vals->get(i))
                 self->store_slice(fplace, pair)
             }
             else if (self->is_aggregate_type(ftype))
@@ -439,16 +420,16 @@ imp ScIrLower
 
     // True when `expr_idx` is a direct call to a ProLang function that returns a value struct
     // through a hidden result pointer.
-    func is_sret_call(self: ScIrLower, expr_idx: int) : bool
+    func is_sret_call(self: IrLower, expr_idx: int) : bool
     {
-        let e: ScExprNode = self.prog.exprs->get(expr_idx)
-        if (e.kind == ScExprKind.EX_CALL)
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind == ExprKind.EX_CALL)
         {
-            if (self->builtin_called(e.text) != ScBuiltinKind.BI_NONE) { return false }
+            if (self->builtin_called(e.text) != BuiltinKind.BI_NONE) { return false }
             if (self.extern_idx->contains(e.text)) { return false }
             if (self.prog->find_func(e.text) < 0) { return false }
         }
-        else if (e.kind != ScExprKind.EX_METHOD_CALL && e.kind != ScExprKind.EX_STATIC_CALL)
+        else if (e.kind != ExprKind.EX_METHOD_CALL && e.kind != ExprKind.EX_STATIC_CALL)
         {
             return false
         }
@@ -457,14 +438,14 @@ imp ScIrLower
 
     // Evaluates the value struct / fixed array expression `expr_idx` into the storage at `dest`.
     // `fresh` says nothing else can observe `dest` yet, which allows building in place.
-    func lower_aggregate_into(self: ScIrLower, expr_idx: int, dest: ScIrAddr, tid: int, fresh: bool)
+    func lower_aggregate_into(self: IrLower, expr_idx: int, dest: IrAddr, tid: int, fresh: bool)
     {
-        let e: ScExprNode = self.prog.exprs->get(expr_idx)
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
         let rt: int = self->resolve_type(tid)
-        let tn: ScTypeNode = self.prog.types->get(rt)
+        let tn: TypeNode = self.prog.types->get(rt)
         let total: int = self->type_byte_size(rt)
 
-        if (tn.kind == ScTypeKind.TY_FIXED_ARRAY && e.kind == ScExprKind.EX_ARRAY_LIT)
+        if (tn.kind == TypeKind.TY_FIXED_ARRAY && e.kind == ExprKind.EX_ARRAY_LIT)
         {
             let etid: int = self->resolve_type(tn.elem_type)
             let esz: int = self->type_byte_size(etid)
@@ -477,10 +458,10 @@ imp ScIrLower
             let i: int = 0
             while (i < elems->len())
             {
-                let eplace: ScIrAddr = self->addr_add(dest, i * esz)
+                let eplace: IrAddr = self->addr_add(dest, i * esz)
                 if (self->is_slice_type(etid))
                 {
-                    let epair: ScIrPair = self->lower_slice_pair(elems->get(i))
+                    let epair: IrPair = self->lower_slice_pair(elems->get(i))
                     self->store_slice(eplace, epair)
                 }
                 else if (self->is_aggregate_type(etid))
@@ -498,7 +479,7 @@ imp ScIrLower
             return
         }
 
-        if (tn.kind == ScTypeKind.TY_FIXED_ARRAY && e.kind == ScExprKind.EX_ARRAY_REPEAT)
+        if (tn.kind == TypeKind.TY_FIXED_ARRAY && e.kind == ExprKind.EX_ARRAY_REPEAT)
         {
             let etid: int = self->resolve_type(tn.elem_type)
             let esz: int = self->type_byte_size(etid)
@@ -515,25 +496,31 @@ imp ScIrLower
                 let cursor: int = self->new_raw_var()
                 self->e_mov(cursor, self->addr_value(dest))
                 let remaining: int = self->new_raw_var()
-                self.fn->emit(ScIrOp.IR_CONST, remaining, 0 - 1, 0 - 1, tn.fixed_len, 0, 0)
+                self.fn->emit(IrOp.IR_CONST, remaining, 0 - 1, 0 - 1, tn.fixed_len, 0, 0)
                 let lbl_rep: int = self.fn->new_label()
                 self->e_label(lbl_rep)
                 if (self->is_aggregate_type(etid))
                 {
-                    self.fn->emit(ScIrOp.IR_COPY, 0 - 1, cursor, rv, esz, 0, 0)
+                    self.fn->emit(IrOp.IR_COPY, 0 - 1, cursor, rv, esz, 0, 0)
                 }
                 else
                 {
                     self->store_typed(self->addr_vreg(cursor, 0), rv, etid)
                 }
-                self.fn->emit(ScIrOp.IR_ADD, cursor, cursor, 0 - 1, esz, 0, 0)
-                self.fn->emit(ScIrOp.IR_SUB, remaining, remaining, 0 - 1, 1, 0, 0)
-                self->e_bri(ScIrCc.CC_NE, remaining, 0, lbl_rep)
+                self.fn->emit(IrOp.IR_ADD, cursor, cursor, 0 - 1, esz, 0, 0)
+                self.fn->emit(IrOp.IR_SUB, remaining, remaining, 0 - 1, 1, 0, 0)
+                self->e_bri(IrCc.CC_NE, remaining, 0, lbl_rep)
             }
             return
         }
 
-        if (fresh && e.kind == ScExprKind.EX_STRUCT_LIT && tn.kind == ScTypeKind.TY_NAMED)
+        if (e.kind == ExprKind.EX_SWITCH)
+        {
+            self->lower_switch(e.lhs, e.extra, e.u32_val, IrResult { tid: rt, a: 0 - 1, b: 0 - 1, dest: dest, fresh: fresh, untyped: false })
+            return
+        }
+
+        if (fresh && e.kind == ExprKind.EX_STRUCT_LIT && tn.kind == TypeKind.TY_NAMED)
         {
             let sidx: int = self.prog->find_struct(tn.name)
             if (sidx >= 0)
@@ -563,20 +550,20 @@ imp ScIrLower
         self->copy_bytes(dest, src, total)
     }
 
-    func lower_len(self: ScIrLower, e: ScExprNode) : int
+    func lower_len(self: IrLower, e: ExprNode) : int
     {
         let ct: int = self->infer_expr_type(e.lhs)
-        let ctn: ScTypeNode = self.prog.types->get(ct)
-        if (ctn.kind == ScTypeKind.TY_FIXED_ARRAY)
+        let ctn: TypeNode = self.prog.types->get(ct)
+        if (ctn.kind == TypeKind.TY_FIXED_ARRAY)
         {
             return self->e_const(ctn.fixed_len)
         }
-        if (ctn.kind == ScTypeKind.TY_SLICE)
+        if (ctn.kind == TypeKind.TY_SLICE)
         {
-            let pair: ScIrPair = self->lower_slice_pair(e.lhs)
+            let pair: IrPair = self->lower_slice_pair(e.lhs)
             return pair.b
         }
-        if (ctn.kind == ScTypeKind.TY_NAMED)
+        if (ctn.kind == TypeKind.TY_NAMED)
         {
             let sidx: int = self.prog->find_struct(ctn.name)
             if (sidx >= 0)
@@ -596,17 +583,17 @@ imp ScIrLower
     }
 
     // The storage of the struct/class object denoted by `expr_idx` (whose type is `tid`).
-    func object_base(self: ScIrLower, expr_idx: int, tid: int) : ScIrAddr
+    func object_base(self: IrLower, expr_idx: int, tid: int) : IrAddr
     {
         if (self->is_value_struct_type(tid)) { return self->lower_addr(expr_idx) }
         return self->addr_vreg(self->lower_expr(expr_idx), 0)
     }
 
-    func lower_field(self: ScIrLower, e: ScExprNode) : int
+    func lower_field(self: IrLower, e: ExprNode) : int
     {
         // Enum constant `EnumName.Variant`
-        let lhs_node: ScExprNode = self.prog.exprs->get(e.lhs)
-        if (lhs_node.kind == ScExprKind.EX_IDENT && self->find_local(lhs_node.text) < 0 && self.prog->find_enum(lhs_node.text) >= 0)
+        let lhs_node: ExprNode = self.prog.exprs->get(e.lhs)
+        if (lhs_node.kind == ExprKind.EX_IDENT && self->find_local(lhs_node.text) < 0 && self.prog->find_enum(lhs_node.text) >= 0)
         {
             if (!self.prog->has_enum_item(lhs_node.text, e.text))
             {
@@ -617,8 +604,8 @@ imp ScIrLower
         }
 
         let lt: int = self->infer_expr_type(e.lhs)
-        let ltn: ScTypeNode = self.prog.types->get(lt)
-        if (ltn.kind == ScTypeKind.TY_NAMED)
+        let ltn: TypeNode = self.prog.types->get(lt)
+        if (ltn.kind == TypeKind.TY_NAMED)
         {
             let sidx: int = self.prog->find_struct(ltn.name)
             if (sidx >= 0)
@@ -630,11 +617,11 @@ imp ScIrLower
                 }
                 let foff: int = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
                 let fty: int = self->struct_field_type(sidx, e.text, ltn.type_arg, ltn.type_arg2)
-                let place: ScIrAddr = self->addr_add(self->object_base(e.lhs, lt), foff)
+                let place: IrAddr = self->addr_add(self->object_base(e.lhs, lt), foff)
                 if (self->is_aggregate_type(fty)) { return self->addr_value(place) }
                 if (self->is_slice_type(fty))
                 {
-                    let pair: ScIrPair = self->load_slice(place)
+                    let pair: IrPair = self->load_slice(place)
                     self.pair_b = pair.b
                     return pair.a
                 }
@@ -648,66 +635,69 @@ imp ScIrLower
     // ── Places ────────────────────────────────────────────────────────────────
 
     // The storage of an aggregate-typed expression, folding frame objects and field offsets.
-    func lower_addr(self: ScIrLower, expr_idx: int) : ScIrAddr
+    func lower_addr(self: IrLower, expr_idx: int) : IrAddr
     {
-        let e: ScExprNode = self.prog.exprs->get(expr_idx)
-        if (e.kind == ScExprKind.EX_IDENT)
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        switch (e.kind)
         {
-            let li: int = self->find_local(e.text)
-            if (li >= 0)
+            ExprKind.EX_IDENT =>
             {
-                let lv: ScIrLocal = self.locals->get(li)
-                if (self->local_in_mem(lv) && self->is_aggregate_type(lv.type_idx)) { return self->local_addr(lv) }
-            }
-        }
-        else if (e.kind == ScExprKind.EX_FIELD)
-        {
-            let lt: int = self->infer_expr_type(e.lhs)
-            let ltn: ScTypeNode = self.prog.types->get(lt)
-            if (ltn.kind == ScTypeKind.TY_NAMED)
-            {
-                let sidx: int = self.prog->find_struct(ltn.name)
-                if (sidx >= 0)
+                let li: int = self->find_local(e.text)
+                if (li >= 0)
                 {
-                    if (self->has_struct_field(sidx, e.text))
+                    let lv: IrLocal = self.locals->get(li)
+                    if (self->local_in_mem(lv) && self->is_aggregate_type(lv.type_idx)) { return self->local_addr(lv) }
+                }
+            }
+            ExprKind.EX_FIELD =>
+            {
+                let lt: int = self->infer_expr_type(e.lhs)
+                let ltn: TypeNode = self.prog.types->get(lt)
+                if (ltn.kind == TypeKind.TY_NAMED)
+                {
+                    let sidx: int = self.prog->find_struct(ltn.name)
+                    if (sidx >= 0)
                     {
-                        let foff: int = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
-                        return self->addr_add(self->object_base(e.lhs, lt), foff)
+                        if (self->has_struct_field(sidx, e.text))
+                        {
+                            let foff: int = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
+                            return self->addr_add(self->object_base(e.lhs, lt), foff)
+                        }
                     }
                 }
             }
-        }
-        else if (e.kind == ScExprKind.EX_INDEX)
-        {
-            let ct: int = self->infer_expr_type(e.lhs)
-            let ctn: ScTypeNode = self.prog.types->get(ct)
-            return self->index_place(e.lhs, e.rhs, ctn, self->type_byte_size(ctn.elem_type))
+            ExprKind.EX_INDEX =>
+            {
+                let ct: int = self->infer_expr_type(e.lhs)
+                let ctn: TypeNode = self.prog.types->get(ct)
+                return self->index_place(e.lhs, e.rhs, ctn, self->type_byte_size(ctn.elem_type))
+            }
         }
         return self->addr_vreg(self->lower_expr(expr_idx), 0)
     }
 
     // The place of `container[index]`, bounds-checked for slices and fixed arrays.
     // Raw pointer indexing is unchecked.
-    func index_place(self: ScIrLower, container_expr: int, index_expr: int, ctn: ScTypeNode, esz: int) : ScIrAddr
+    func index_place(self: IrLower, container_expr: int, index_expr: int, ctn: TypeNode, esz: int) : IrAddr
     {
-        if (ctn.kind == ScTypeKind.TY_SLICE)
+        if (ctn.kind == TypeKind.TY_SLICE)
         {
-            let pair: ScIrPair = self->lower_slice_pair(container_expr)
+            let pair: IrPair = self->lower_slice_pair(container_expr)
             let base_p: int = self->hold(pair.a, index_expr)
             let base_l: int = self->hold(pair.b, index_expr)
             if (self->is_small_literal(index_expr))
             {
                 let ci: int = self->literal_value(index_expr)
-                self->e_bri(ScIrCc.CC_ULE, base_l, ci, self->get_bounds_fail_label())
+                self->e_bri(IrCc.CC_ULE, base_l, ci, self->get_bounds_fail_label())
                 return self->addr_vreg(base_p, ci * esz)
             }
             let idx: int = self->lower_expr(index_expr)
-            self->e_br(ScIrCc.CC_UGE, idx, base_l, self->get_bounds_fail_label())
-            return self->addr_vreg(self->e_bin(ScIrOp.IR_ADD, base_p, self->scale(idx, esz)), 0)
+            self->e_br(IrCc.CC_UGE, idx, base_l, self->get_bounds_fail_label())
+            return self->addr_vreg(self->e_bin(IrOp.IR_ADD, base_p, self->scale(idx, esz)), 0)
         }
-        if (ctn.kind == ScTypeKind.TY_FIXED_ARRAY)
+        if (ctn.kind == TypeKind.TY_FIXED_ARRAY)
         {
-            let abase: ScIrAddr = self->lower_addr(container_expr)
+            let abase: IrAddr = self->lower_addr(container_expr)
             if (self->is_small_literal(index_expr))
             {
                 let ci: int = self->literal_value(index_expr)
@@ -720,8 +710,8 @@ imp ScIrLower
             }
             let abase_v: int = self->hold(self->addr_value(abase), index_expr)
             let idx: int = self->lower_expr(index_expr)
-            self->e_bri(ScIrCc.CC_UGE, idx, ctn.fixed_len, self->get_bounds_fail_label())
-            return self->addr_vreg(self->e_bin(ScIrOp.IR_ADD, abase_v, self->scale(idx, esz)), 0)
+            self->e_bri(IrCc.CC_UGE, idx, ctn.fixed_len, self->get_bounds_fail_label())
+            return self->addr_vreg(self->e_bin(IrOp.IR_ADD, abase_v, self->scale(idx, esz)), 0)
         }
         let pbase: int = self->hold(self->lower_expr(container_expr), index_expr)
         if (self->is_small_literal(index_expr))
@@ -729,18 +719,18 @@ imp ScIrLower
             return self->addr_vreg(pbase, self->literal_value(index_expr) * esz)
         }
         let pidx: int = self->lower_expr(index_expr)
-        return self->addr_vreg(self->e_bin(ScIrOp.IR_ADD, pbase, self->scale(pidx, esz)), 0)
+        return self->addr_vreg(self->e_bin(IrOp.IR_ADD, pbase, self->scale(pidx, esz)), 0)
     }
 
-    func lower_address_of(self: ScIrLower, expr_idx: int) : int
+    func lower_address_of(self: IrLower, expr_idx: int) : int
     {
-        let e: ScExprNode = self.prog.exprs->get(expr_idx)
-        if (e.kind == ScExprKind.EX_IDENT)
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind == ExprKind.EX_IDENT)
         {
             let li: int = self->find_local(e.text)
             if (li >= 0)
             {
-                let lv: ScIrLocal = self.locals->get(li)
+                let lv: IrLocal = self.locals->get(li)
                 if (self->local_in_mem(lv)) { return self->addr_value(self->local_addr(lv)) }
                 self->report("internal error: address of register local '" + e.text + "'")
                 return self->e_const(0)
@@ -751,47 +741,47 @@ imp ScIrLower
                 return self->addr_value(self->global_addr(self.globals->get(gi)))
             }
         }
-        if (e.kind == ScExprKind.EX_DEREF)
+        switch (e.kind)
         {
-            return self->lower_expr(e.lhs)
-        }
-        if (e.kind == ScExprKind.EX_INDEX)
-        {
-            let ct: int = self->infer_expr_type(e.lhs)
-            let ctn: ScTypeNode = self.prog.types->get(ct)
-            return self->addr_value(self->index_place(e.lhs, e.rhs, ctn, self->type_byte_size(ctn.elem_type)))
-        }
-        if (e.kind == ScExprKind.EX_FIELD)
-        {
-            let lt: int = self->infer_expr_type(e.lhs)
-            let ltn: ScTypeNode = self.prog.types->get(lt)
-            let foff: int = 0
-            if (ltn.kind == ScTypeKind.TY_NAMED)
+            ExprKind.EX_DEREF => return self->lower_expr(e.lhs)
+            ExprKind.EX_INDEX =>
             {
-                let sidx: int = self.prog->find_struct(ltn.name)
-                if (sidx >= 0)
-                {
-                    if (!self->has_struct_field(sidx, e.text))
-                    {
-                        self->report("unknown field '" + e.text + "' on struct/class '" + ltn.name + "'")
-                        return self->e_const(0)
-                    }
-                    foff = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
-                }
+                let ct: int = self->infer_expr_type(e.lhs)
+                let ctn: TypeNode = self.prog.types->get(ct)
+                return self->addr_value(self->index_place(e.lhs, e.rhs, ctn, self->type_byte_size(ctn.elem_type)))
             }
-            return self->addr_value(self->addr_add(self->object_base(e.lhs, lt), foff))
+            ExprKind.EX_FIELD =>
+            {
+                let lt: int = self->infer_expr_type(e.lhs)
+                let ltn: TypeNode = self.prog.types->get(lt)
+                let foff: int = 0
+                if (ltn.kind == TypeKind.TY_NAMED)
+                {
+                    let sidx: int = self.prog->find_struct(ltn.name)
+                    if (sidx >= 0)
+                    {
+                        if (!self->has_struct_field(sidx, e.text))
+                        {
+                            self->report("unknown field '" + e.text + "' on struct/class '" + ltn.name + "'")
+                            return self->e_const(0)
+                        }
+                        foff = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
+                    }
+                }
+                return self->addr_value(self->addr_add(self->object_base(e.lhs, lt), foff))
+            }
         }
         return self->lower_expr(expr_idx)
     }
 
     // The length of a managed string: it sits in the word before the payload; null is empty.
-    func managed_length(self: ScIrLower, sv: int) : int
+    func managed_length(self: IrLower, sv: int) : int
     {
         let len_res: int = self->new_raw_var()
         let lbl_len_done: int = self.fn->new_label()
-        self.fn->emit(ScIrOp.IR_CONST, len_res, 0 - 1, 0 - 1, 0, 0, 0)
-        self->e_bri(ScIrCc.CC_EQ, sv, 0, lbl_len_done)
-        self.fn->emit(ScIrOp.IR_LOAD, len_res, sv, 0 - 1, 0 - 8, 8, 0)
+        self.fn->emit(IrOp.IR_CONST, len_res, 0 - 1, 0 - 1, 0, 0, 0)
+        self->e_bri(IrCc.CC_EQ, sv, 0, lbl_len_done)
+        self.fn->emit(IrOp.IR_LOAD, len_res, sv, 0 - 1, 0 - 8, 8, 0)
         self->e_label(lbl_len_done)
         self.vnorm->set(len_res, 36)
         return len_res
@@ -799,16 +789,16 @@ imp ScIrLower
 
     // ── Slices (pointer, length) ──────────────────────────────────────────────
 
-    func lower_slice_pair(self: ScIrLower, expr_idx: int) : ScIrPair
+    func lower_slice_pair(self: IrLower, expr_idx: int) : IrPair
     {
-        let e: ScExprNode = self.prog.exprs->get(expr_idx)
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
 
-        if (e.kind == ScExprKind.EX_SLICE)
+        if (e.kind == ExprKind.EX_SLICE)
         {
             let ct: int = self->infer_expr_type(e.lhs)
-            let ctn: ScTypeNode = self.prog.types->get(ct)
+            let ctn: TypeNode = self.prog.types->get(ct)
             let esz: int = self->type_byte_size(ctn.elem_type)
-            let base: ScIrPair = self->lower_slice_pair(e.lhs)
+            let base: IrPair = self->lower_slice_pair(e.lhs)
             let bp: int = self->hold(self->hold(base.a, e.rhs), e.extra)
             let bl: int = self->hold(self->hold(base.b, e.rhs), e.extra)
 
@@ -818,36 +808,36 @@ imp ScIrLower
             let end_v: int = bl
             if (e.extra >= 0) { end_v = self->lower_expr(e.extra) }
 
-            if (ctn.kind != ScTypeKind.TY_POINTER)
+            if (ctn.kind != TypeKind.TY_POINTER)
             {
                 // Unsigned range check `end > len || start > end` (also rejects negative values)
                 let fail_lbl: int = self->get_slice_fail_label()
-                self->e_br(ScIrCc.CC_UGT, end_v, bl, fail_lbl)
-                self->e_br(ScIrCc.CC_UGT, start, end_v, fail_lbl)
+                self->e_br(IrCc.CC_UGT, end_v, bl, fail_lbl)
+                self->e_br(IrCc.CC_UGT, start, end_v, fail_lbl)
             }
-            let np: int = self->e_bin(ScIrOp.IR_ADD, bp, self->scale(start, esz))
-            let nl: int = self->e_bin(ScIrOp.IR_SUB, end_v, start)
-            return ScIrPair { a: np, b: nl }
+            let np: int = self->e_bin(IrOp.IR_ADD, bp, self->scale(start, esz))
+            let nl: int = self->e_bin(IrOp.IR_SUB, end_v, start)
+            return IrPair { a: np, b: nl }
         }
 
         let ety: int = self->infer_expr_type(expr_idx)
-        let etn: ScTypeNode = self.prog.types->get(ety)
+        let etn: TypeNode = self.prog.types->get(ety)
 
-        if (e.kind == ScExprKind.EX_IDENT)
+        if (e.kind == ExprKind.EX_IDENT)
         {
             let li: int = self->find_local(e.text)
             if (li >= 0)
             {
-                let lv: ScIrLocal = self.locals->get(li)
-                let tn: ScTypeNode = self.prog.types->get(lv.type_idx)
-                if (tn.kind == ScTypeKind.TY_FIXED_ARRAY)
+                let lv: IrLocal = self.locals->get(li)
+                let tn: TypeNode = self.prog.types->get(lv.type_idx)
+                if (tn.kind == TypeKind.TY_FIXED_ARRAY)
                 {
-                    return ScIrPair { a: self->addr_value(self->local_addr(lv)), b: self->e_const(tn.fixed_len) }
+                    return IrPair { a: self->addr_value(self->local_addr(lv)), b: self->e_const(tn.fixed_len) }
                 }
-                if (tn.kind == ScTypeKind.TY_SLICE)
+                if (tn.kind == TypeKind.TY_SLICE)
                 {
                     if (self->local_in_mem(lv)) { return self->load_slice(self->local_addr(lv)) }
-                    return ScIrPair { a: lv.vreg, b: lv.vreg2 }
+                    return IrPair { a: lv.vreg, b: lv.vreg2 }
                 }
             }
             else
@@ -855,23 +845,23 @@ imp ScIrLower
                 let gi: int = self->find_global_slot(e.text)
                 if (gi >= 0)
                 {
-                    let gv: ScIrGlobal = self.globals->get(gi)
+                    let gv: IrGlobal = self.globals->get(gi)
                     let gk: int = self->type_kind(gv.type_idx)
-                    if (gk == ScTypeKind.TY_SLICE) { return self->load_slice(self->global_addr(gv)) }
-                    if (gk == ScTypeKind.TY_FIXED_ARRAY)
+                    if (gk == TypeKind.TY_SLICE) { return self->load_slice(self->global_addr(gv)) }
+                    if (gk == TypeKind.TY_FIXED_ARRAY)
                     {
-                        let gtn: ScTypeNode = self.prog.types->get(self->resolve_type(gv.type_idx))
-                        return ScIrPair { a: self->addr_value(self->global_addr(gv)), b: self->e_const(gtn.fixed_len) }
+                        let gtn: TypeNode = self.prog.types->get(self->resolve_type(gv.type_idx))
+                        return IrPair { a: self->addr_value(self->global_addr(gv)), b: self->e_const(gtn.fixed_len) }
                     }
                 }
             }
         }
 
-        if (e.kind == ScExprKind.EX_FIELD)
+        if (e.kind == ExprKind.EX_FIELD)
         {
             let lt: int = self->infer_expr_type(e.lhs)
-            let ltn: ScTypeNode = self.prog.types->get(lt)
-            if (ltn.kind == ScTypeKind.TY_NAMED)
+            let ltn: TypeNode = self.prog.types->get(lt)
+            if (ltn.kind == TypeKind.TY_NAMED)
             {
                 let sidx: int = self.prog->find_struct(ltn.name)
                 if (sidx >= 0)
@@ -879,13 +869,13 @@ imp ScIrLower
                     if (!self->has_struct_field(sidx, e.text))
                     {
                         self->report("unknown field '" + e.text + "' on struct/class '" + ltn.name + "'")
-                        return ScIrPair { a: self->e_const(0), b: self->e_const(0) }
+                        return IrPair { a: self->e_const(0), b: self->e_const(0) }
                     }
                     let foff: int = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
-                    let place: ScIrAddr = self->addr_add(self->object_base(e.lhs, lt), foff)
-                    if (etn.kind == ScTypeKind.TY_FIXED_ARRAY)
+                    let place: IrAddr = self->addr_add(self->object_base(e.lhs, lt), foff)
+                    if (etn.kind == TypeKind.TY_FIXED_ARRAY)
                     {
-                        return ScIrPair { a: self->addr_value(place), b: self->e_const(etn.fixed_len) }
+                        return IrPair { a: self->addr_value(place), b: self->e_const(etn.fixed_len) }
                     }
                     return self->load_slice(place)
                 }
@@ -894,23 +884,23 @@ imp ScIrLower
 
         // Anything else: a fixed array value is (address, constant length); a slice-typed
         // expression leaves its length in `pair_b` (calls returning slices, loads of slices).
-        if (etn.kind == ScTypeKind.TY_FIXED_ARRAY)
+        if (etn.kind == TypeKind.TY_FIXED_ARRAY)
         {
             let av: int = self->lower_expr(expr_idx)
-            return ScIrPair { a: av, b: self->e_const(etn.fixed_len) }
+            return IrPair { a: av, b: self->e_const(etn.fixed_len) }
         }
         self.pair_b = 0 - 1
         let pv: int = self->lower_expr(expr_idx)
         let lv2: int = self.pair_b
         if (lv2 < 0) { lv2 = self->e_const(0) }
-        return ScIrPair { a: pv, b: lv2 }
+        return IrPair { a: pv, b: lv2 }
     }
 
     // ── Assignments ───────────────────────────────────────────────────────────
 
     // Validates `target <op>= rhs` for a target of type `tid`. Returns -1 when an error was
     // reported (nothing must be emitted), 1 for string `+=`, 0 otherwise.
-    func assign_check(self: ScIrLower, tid: int, op: int, rhs: int, context: string) : int
+    func assign_check(self: IrLower, tid: int, op: int, rhs: int, context: string) : int
     {
         if (op == TokKind.MINUSEQ && self->is_string_type(tid))
         {
@@ -928,7 +918,7 @@ imp ScIrLower
             }
             return 1
         }
-        if (op == TokKind.EQ || self->type_kind(tid) != ScTypeKind.TY_POINTER)
+        if (op == TokKind.EQ || self->type_kind(tid) != TypeKind.TY_POINTER)
         {
             self->check_kind_compatible(tid, rhs, context)
         }
@@ -938,7 +928,7 @@ imp ScIrLower
     // Computes the new scalar value of `current <op>= rhs` (not yet normalized for `tid`).
     // `cur_v` is the current value when `op` is compound and it is already in a register,
     // or -1 to load it from `place` after the right-hand side has been evaluated.
-    func assign_value(self: ScIrLower, tid: int, op: int, rhs: int, mode: int, cur_v: int, place: ScIrAddr) : int
+    func assign_value(self: IrLower, tid: int, op: int, rhs: int, mode: int, cur_v: int, place: IrAddr) : int
     {
         if (op == TokKind.EQ)
         {
@@ -956,8 +946,8 @@ imp ScIrLower
         if (self->is_float_type(tid))
         {
             let fk: int = self->float_abi_kind(tid)
-            let fop: int = ScIrOp.IR_FADD
-            if (op == TokKind.MINUSEQ) { fop = ScIrOp.IR_FSUB }
+            let fop: int = IrOp.IR_FADD
+            if (op == TokKind.MINUSEQ) { fop = IrOp.IR_FSUB }
             let rty: int = self->infer_expr_type(rhs)
             let rv: int = self->coerce_typed(self->lower_expr(rhs), rty, tid)
             let cur_f: int = cur_v
@@ -966,11 +956,11 @@ imp ScIrLower
             self.fn->emit(fop, ft, cur_f, rv, 0, fk, 0)
             return ft
         }
-        let ir_op: int = ScIrOp.IR_ADD
-        if (op == TokKind.MINUSEQ) { ir_op = ScIrOp.IR_SUB }
+        let ir_op: int = IrOp.IR_ADD
+        if (op == TokKind.MINUSEQ) { ir_op = IrOp.IR_SUB }
         let pscale: int = 1
-        let rtn: ScTypeNode = self.prog.types->get(self->resolve_type(tid))
-        if (rtn.kind == ScTypeKind.TY_POINTER) { pscale = self->type_byte_size(rtn.elem_type) }
+        let rtn: TypeNode = self.prog.types->get(self->resolve_type(tid))
+        if (rtn.kind == TypeKind.TY_POINTER) { pscale = self->type_byte_size(rtn.elem_type) }
         if (self->literal_fits_scaled(rhs, pscale))
         {
             let cur_i: int = cur_v
@@ -984,11 +974,11 @@ imp ScIrLower
     }
 
     // Assignment to a place in memory. The place is computed before the right-hand side.
-    func assign_place(self: ScIrLower, tid: int, place: ScIrAddr, op: int, rhs: int, mode: int) : int
+    func assign_place(self: IrLower, tid: int, place: IrAddr, op: int, rhs: int, mode: int) : int
     {
         if (self->is_slice_type(tid))
         {
-            let pair: ScIrPair = self->lower_slice_pair(rhs)
+            let pair: IrPair = self->lower_slice_pair(rhs)
             self->store_slice(place, pair)
             return pair.a
         }
@@ -1004,13 +994,13 @@ imp ScIrLower
     }
 
     // A place whose base register stays valid while `rhs` is evaluated.
-    func stable_place(self: ScIrLower, place: ScIrAddr, rhs: int) : ScIrAddr
+    func stable_place(self: IrLower, place: IrAddr, rhs: int) : IrAddr
     {
         if (place.kind == 1) { return place }
         return self->addr_vreg(self->hold(place.base, rhs), place.off)
     }
 
-    func lower_assign(self: ScIrLower, e: ScExprNode) : int
+    func lower_assign(self: IrLower, e: ExprNode) : int
     {
         let li: int = self->find_local(e.text)
         if (li < 0)
@@ -1021,13 +1011,13 @@ imp ScIrLower
                 self->report("cannot assign to undefined variable '" + e.text + "'")
                 return self->e_const(0)
             }
-            let gv: ScIrGlobal = self.globals->get(gi)
+            let gv: IrGlobal = self.globals->get(gi)
             let gmode: int = self->assign_check(gv.type_idx, e.op, e.rhs, "assignment")
             if (gmode < 0) { return self->e_const(0) }
             // The right-hand side is evaluated before the global is addressed
             if (self->is_slice_type(gv.type_idx))
             {
-                let gpair: ScIrPair = self->lower_slice_pair(e.rhs)
+                let gpair: IrPair = self->lower_slice_pair(e.rhs)
                 self->store_slice(self->global_addr(gv), gpair)
                 return gpair.a
             }
@@ -1052,7 +1042,7 @@ imp ScIrLower
             return gnew
         }
 
-        let lv: ScIrLocal = self.locals->get(li)
+        let lv: IrLocal = self.locals->get(li)
         let mode: int = self->assign_check(lv.type_idx, e.op, e.rhs, "assignment")
         if (mode < 0) { return self->e_const(0) }
 
@@ -1062,7 +1052,7 @@ imp ScIrLower
         }
         if (self->is_slice_type(lv.type_idx))
         {
-            let pair: ScIrPair = self->lower_slice_pair(e.rhs)
+            let pair: IrPair = self->lower_slice_pair(e.rhs)
             // Both halves are read before either is written (`s = s[1..]`)
             let np: int = pair.a
             if (np == lv.vreg2)
@@ -1079,10 +1069,10 @@ imp ScIrLower
         return lv.vreg
     }
 
-    func lower_index_assign(self: ScIrLower, e: ScExprNode) : int
+    func lower_index_assign(self: IrLower, e: ExprNode) : int
     {
         let ct: int = self->infer_expr_type(e.lhs)
-        let ctn: ScTypeNode = self.prog.types->get(ct)
+        let ctn: TypeNode = self.prog.types->get(ct)
         if (ctn.elem_type < 0)
         {
             self->report("cannot index value of type '" + self->type_display_name(ct) + "'")
@@ -1091,16 +1081,16 @@ imp ScIrLower
         let etid: int = self->resolve_type(ctn.elem_type)
         let mode: int = self->assign_check(etid, e.op, e.extra, "index assignment")
         if (mode < 0) { return self->e_const(0) }
-        let place: ScIrAddr = self->stable_place(self->index_place(e.lhs, e.rhs, ctn, self->type_byte_size(etid)), e.extra)
+        let place: IrAddr = self->stable_place(self->index_place(e.lhs, e.rhs, ctn, self->type_byte_size(etid)), e.extra)
         return self->assign_place(etid, place, e.op, e.extra, mode)
     }
 
-    func lower_field_assign(self: ScIrLower, e: ScExprNode) : int
+    func lower_field_assign(self: IrLower, e: ExprNode) : int
     {
         let lt: int = self->infer_expr_type(e.lhs)
-        let ltn: ScTypeNode = self.prog.types->get(lt)
+        let ltn: TypeNode = self.prog.types->get(lt)
         let sidx: int = 0 - 1
-        if (ltn.kind == ScTypeKind.TY_NAMED)
+        if (ltn.kind == TypeKind.TY_NAMED)
         {
             sidx = self.prog->find_struct(ltn.name)
         }
@@ -1118,14 +1108,14 @@ imp ScIrLower
         let fty: int = self->struct_field_type(sidx, e.text, ltn.type_arg, ltn.type_arg2)
         let mode: int = self->assign_check(fty, e.op, e.rhs, "field assignment")
         if (mode < 0) { return self->e_const(0) }
-        let place: ScIrAddr = self->stable_place(self->addr_add(self->object_base(e.lhs, lt), foff), e.rhs)
+        let place: IrAddr = self->stable_place(self->addr_add(self->object_base(e.lhs, lt), foff), e.rhs)
         return self->assign_place(fty, place, e.op, e.rhs, mode)
     }
 
-    func lower_deref_assign(self: ScIrLower, e: ScExprNode) : int
+    func lower_deref_assign(self: IrLower, e: ExprNode) : int
     {
         let pt: int = self->infer_expr_type(e.lhs)
-        let ptn: ScTypeNode = self.prog.types->get(pt)
+        let ptn: TypeNode = self.prog.types->get(pt)
         if (ptn.elem_type < 0)
         {
             self->report("cannot dereference value of type '" + self->type_display_name(pt) + "'")
@@ -1134,35 +1124,35 @@ imp ScIrLower
         let etid: int = self->resolve_type(ptn.elem_type)
         let mode: int = self->assign_check(etid, e.op, e.rhs, "dereference assignment")
         if (mode < 0) { return self->e_const(0) }
-        let place: ScIrAddr = self->addr_vreg(self->hold(self->lower_expr(e.lhs), e.rhs), 0)
+        let place: IrAddr = self->addr_vreg(self->hold(self->lower_expr(e.lhs), e.rhs), 0)
         return self->assign_place(etid, place, e.op, e.rhs, mode)
     }
 
     // ── Strings ───────────────────────────────────────────────────────────────
 
     // Converts a value of type `tid` that takes part in string concatenation to a string.
-    func to_string_value(self: ScIrLower, v: int, tid: int) : int
+    func to_string_value(self: IrLower, v: int, tid: int) : int
     {
         let k: int = self->type_kind(tid)
-        if (k < 0 || k == ScTypeKind.TY_STRING) { return v }
-        if (k == ScTypeKind.TY_BOOL) { return self->rt_call1("__prl_bool_to_str", v) }
-        if (k == ScTypeKind.TY_CHAR) { return self->rt_call1("__prl_char_to_str", v) }
-        return self->rt_call1("__prl_int_to_str", self->ext_to(v, ScIrExt.EXT_SX32))
+        if (k < 0 || k == TypeKind.TY_STRING) { return v }
+        if (k == TypeKind.TY_BOOL) { return self->rt_call1("__prl_bool_to_str", v) }
+        if (k == TypeKind.TY_CHAR) { return self->rt_call1("__prl_char_to_str", v) }
+        return self->rt_call1("__prl_int_to_str", self->ext_to(v, IrExt.EXT_SX32))
     }
 
     // String methods: `.length()`, `.charCode(i)`, `.charAt(i)`, `.substring(a, b)`, `.indexOf(s)`
-    func lower_dot_call(self: ScIrLower, e: ScExprNode) : int
+    func lower_dot_call(self: IrLower, e: ExprNode) : int
     {
         let args: List<int> = self.prog->get_expr_list(e.list_idx)
         let dlt: int = self->infer_expr_type(e.lhs)
-        let dltn: ScTypeNode = self.prog.types->get(dlt)
-        if (dltn.kind == ScTypeKind.TY_NAMED)
+        let dltn: TypeNode = self.prog.types->get(dlt)
+        if (dltn.kind == TypeKind.TY_NAMED)
         {
             let dsidx: int = self.prog->find_struct(dltn.name)
             if (dsidx >= 0 && self->has_struct_field(dsidx, e.text))
             {
                 let dfty: int = self->resolve_type(self->struct_field_type(dsidx, e.text, dltn.type_arg, dltn.type_arg2))
-                if (self->type_kind(dfty) == ScTypeKind.TY_FUNC)
+                if (self->type_kind(dfty) == TypeKind.TY_FUNC)
                 {
                     let dfoff: int = self->struct_field_offset(dsidx, e.text, dltn.type_arg, dltn.type_arg2)
                     let fcallee: int = self->load_typed(self->addr_add(self->object_base(e.lhs, dlt), dfoff), dfty)
@@ -1172,61 +1162,64 @@ imp ScIrLower
         }
         let sv: int = self->lower_expr(e.lhs)
 
-        if (e.text == "length")
+        switch (e.text)
         {
-            if (args->len() != 0)
+            "length" =>
             {
-                self->report("method '.length()' expects 0 argument(s), got " + string(args->len()))
-                return self->e_const(0)
+                if (args->len() != 0)
+                {
+                    self->report("method '.length()' expects 0 argument(s), got " + string(args->len()))
+                    return self->e_const(0)
+                }
+                if (!self.tgt.managed_strings) { return self->rt_call1("__prl_strlen", sv) }
+                return self->managed_length(sv)
             }
-            if (!self.tgt.managed_strings) { return self->rt_call1("__prl_strlen", sv) }
-            return self->managed_length(sv)
-        }
-        if (e.text == "charCode" || e.text == "charAt")
-        {
-            if (args->len() != 1)
+            "charCode" | "charAt" =>
             {
-                self->report("method '." + e.text + "()' expects 1 argument(s), got " + string(args->len()))
-                return self->e_const(0)
+                if (args->len() != 1)
+                {
+                    self->report("method '." + e.text + "()' expects 1 argument(s), got " + string(args->len()))
+                    return self->e_const(0)
+                }
+                let s1: int = self->hold(sv, args->get(0))
+                let iv: int = self->lower_expr(args->get(0))
+                if (!self.tgt.managed_strings) { return self->rt_call2("__prl_str_charcode", s1, iv) }
+                // Managed string: check the index against the length header, then load the byte.
+                // A negative index is a huge unsigned one, and a null string has no valid index.
+                let lbl_oob: int = self->get_str_index_fail_label()
+                self->e_bri(IrCc.CC_EQ, s1, 0, lbl_oob)
+                let slen: int = self->nv()
+                self.fn->emit(IrOp.IR_LOAD, slen, s1, 0 - 1, 0 - 8, 8, 0)
+                self->e_br(IrCc.CC_UGE, iv, slen, lbl_oob)
+                let byte_at: int = self->nv()
+                self.fn->emit(IrOp.IR_LOAD, byte_at, self->e_bin(IrOp.IR_ADD, s1, iv), 0 - 1, 0, 1, 0)
+                self.vnorm->set(byte_at, 62)
+                return byte_at
             }
-            let s1: int = self->hold(sv, args->get(0))
-            let iv: int = self->lower_expr(args->get(0))
-            if (!self.tgt.managed_strings) { return self->rt_call2("__prl_str_charcode", s1, iv) }
-            // Managed string: check the index against the length header, then load the byte.
-            // A negative index is a huge unsigned one, and a null string has no valid index.
-            let lbl_oob: int = self->get_str_index_fail_label()
-            self->e_bri(ScIrCc.CC_EQ, s1, 0, lbl_oob)
-            let slen: int = self->nv()
-            self.fn->emit(ScIrOp.IR_LOAD, slen, s1, 0 - 1, 0 - 8, 8, 0)
-            self->e_br(ScIrCc.CC_UGE, iv, slen, lbl_oob)
-            let byte_at: int = self->nv()
-            self.fn->emit(ScIrOp.IR_LOAD, byte_at, self->e_bin(ScIrOp.IR_ADD, s1, iv), 0 - 1, 0, 1, 0)
-            self.vnorm->set(byte_at, 62)
-            return byte_at
-        }
-        if (e.text == "substring")
-        {
-            if (args->len() != 2)
+            "substring" =>
             {
-                self->report("method '.substring()' expects 2 argument(s), got " + string(args->len()))
-                return self->e_const(0)
+                if (args->len() != 2)
+                {
+                    self->report("method '.substring()' expects 2 argument(s), got " + string(args->len()))
+                    return self->e_const(0)
+                }
+                let s2: int = self->hold(self->hold(sv, args->get(0)), args->get(1))
+                let a0: int = self->hold(self->lower_expr(args->get(0)), args->get(1))
+                let a1: int = self->lower_expr(args->get(1))
+                return self->rt_call3("__prl_str_substring", s2, a0, a1)
             }
-            let s2: int = self->hold(self->hold(sv, args->get(0)), args->get(1))
-            let a0: int = self->hold(self->lower_expr(args->get(0)), args->get(1))
-            let a1: int = self->lower_expr(args->get(1))
-            return self->rt_call3("__prl_str_substring", s2, a0, a1)
-        }
-        if (e.text == "indexOf")
-        {
-            if (args->len() != 1)
+            "indexOf" =>
             {
-                self->report("method '.indexOf()' expects 1 argument(s), got " + string(args->len()))
-                return self->e_const(0)
+                if (args->len() != 1)
+                {
+                    self->report("method '.indexOf()' expects 1 argument(s), got " + string(args->len()))
+                    return self->e_const(0)
+                }
+                let s3: int = self->hold(sv, args->get(0))
+                let needle: int = self->lower_expr(args->get(0))
+                // The helper answers in a full word, all bits set for "not found": -1 as an int
+                return self->ext_to(self->rt_call2("__prl_str_index_of", s3, needle), IrExt.EXT_SX32)
             }
-            let s3: int = self->hold(sv, args->get(0))
-            let needle: int = self->lower_expr(args->get(0))
-            // The helper answers in a full word, all bits set for "not found": -1 as an int
-            return self->ext_to(self->rt_call2("__prl_str_index_of", s3, needle), ScIrExt.EXT_SX32)
         }
         self->report("unsupported dot method '." + e.text + "()'")
         return self->e_const(0)
@@ -1235,21 +1228,21 @@ imp ScIrLower
     // ── Binary operators ──────────────────────────────────────────────────────
 
     // The text of an expression that is known while compiling: a literal, or an attribute's value.
-    func literal_text(self: ScIrLower, expr_idx: int) : ScAttrConst
+    func literal_text(self: IrLower, expr_idx: int) : AttrConst
     {
-        let known: ScAttrConst = ScAttrConst { ok: false, kind: ScAttrValKind.AV_STR, int_val: 0, u32_val: 0, str_val: "" }
-        let e: ScExprNode = self.prog.exprs->get(expr_idx)
-        if (e.kind == ScExprKind.EX_STR) { known.str_val = e.text }
-        else if (e.kind == ScExprKind.EX_CALL && e.list_idx >= 0)
+        let known: AttrConst = AttrConst { ok: false, kind: AttrValKind.AV_STR, int_val: 0, u32_val: 0, str_val: "" }
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind == ExprKind.EX_STR) { known.str_val = e.text }
+        else if (e.kind == ExprKind.EX_CALL && e.list_idx >= 0)
         {
             let args: List<int> = self.prog->get_expr_list(e.list_idx)
             let bi: int = self->builtin_called(e.text)
-            if ((bi != ScBuiltinKind.BI_ATTR_GET && bi != ScBuiltinKind.BI_ATTR_GET_STRING) || args->len() != 3) { return known }
-            let target: ScExprNode = self.prog.exprs->get(args->get(0))
-            let attr: ScExprNode = self.prog.exprs->get(args->get(1))
-            let field: ScExprNode = self.prog.exprs->get(args->get(2))
-            if (target.kind != ScExprKind.EX_STR || attr.kind != ScExprKind.EX_STR || field.kind != ScExprKind.EX_STR) { return known }
-            let found: int = sc_attr_meta_find(self.prog, target.text, attr.text, field.text, 0)
+            if ((bi != BuiltinKind.BI_ATTR_GET && bi != BuiltinKind.BI_ATTR_GET_STRING) || args->len() != 3) { return known }
+            let target: ExprNode = self.prog.exprs->get(args->get(0))
+            let attr: ExprNode = self.prog.exprs->get(args->get(1))
+            let field: ExprNode = self.prog.exprs->get(args->get(2))
+            if (target.kind != ExprKind.EX_STR || attr.kind != ExprKind.EX_STR || field.kind != ExprKind.EX_STR) { return known }
+            let found: int = attr_meta_find(self.prog, target.text, attr.text, field.text, 0)
             if (found < 0) { return known }
             known.str_val = self.prog.attr_meta->get(found).str_val
         }
@@ -1258,17 +1251,17 @@ imp ScIrLower
         return known
     }
 
-    func lower_binary(self: ScIrLower, expr_idx: int) : int
+    func lower_binary(self: IrLower, expr_idx: int) : int
     {
-        let root: ScExprNode = self.prog.exprs->get(expr_idx)
+        let root: ExprNode = self.prog.exprs->get(expr_idx)
         // A binary expression nested in an operand must not disturb the enclosing chain's type
         let outer_ty: int = self.bin_ty
-        let left: ScExprNode = self.prog.exprs->get(root.lhs)
-        if (left.kind != ScExprKind.EX_BINARY)
+        let left: ExprNode = self.prog.exprs->get(root.lhs)
+        if (left.kind != ExprKind.EX_BINARY)
         {
-            if (left.kind == ScExprKind.EX_STR && root.op == TokKind.PLUS)
+            if (left.kind == ExprKind.EX_STR && root.op == TokKind.PLUS)
             {
-                let added: ScAttrConst = self->literal_text(root.rhs)
+                let added: AttrConst = self->literal_text(root.rhs)
                 if (added.ok) { return self->str_literal(left.text + added.str_val) }
             }
             let lt: int = self->infer_expr_type(root.lhs)
@@ -1283,8 +1276,8 @@ imp ScIrLower
         let cur: int = expr_idx
         while (cur >= 0)
         {
-            let cn: ScExprNode = self.prog.exprs->get(cur)
-            if (cn.kind != ScExprKind.EX_BINARY) { break }
+            let cn: ExprNode = self.prog.exprs->get(cur)
+            if (cn.kind != ExprKind.EX_BINARY) { break }
             spine->push(cur)
             cur = cn.lhs
         }
@@ -1292,16 +1285,16 @@ imp ScIrLower
         let cur_ty: int = self->infer_expr_type(cur)
         let acc: int = 0
         let si: int = spine->len() - 1
-        let first: ScExprNode = self.prog.exprs->get(cur)
-        if (first.kind == ScExprKind.EX_STR)
+        let first: ExprNode = self.prog.exprs->get(cur)
+        if (first.kind == ExprKind.EX_STR)
         {
             // Literals that begin a chain are joined now; not without end, as each step copies them
             let text: string = first.text
             while (si >= 0 && text.length() < 4096)
             {
-                let next: ScExprNode = self.prog.exprs->get(spine->get(si))
+                let next: ExprNode = self.prog.exprs->get(spine->get(si))
                 if (next.op != TokKind.PLUS) { break }
-                let added: ScAttrConst = self->literal_text(next.rhs)
+                let added: AttrConst = self->literal_text(next.rhs)
                 if (!added.ok) { break }
                 text = text + added.str_val
                 si = si - 1
@@ -1311,7 +1304,7 @@ imp ScIrLower
         else { acc = self->lower_expr(cur) }
         while (si >= 0)
         {
-            let node: ScExprNode = self.prog.exprs->get(spine->get(si))
+            let node: ExprNode = self.prog.exprs->get(spine->get(si))
             acc = self->binary_step(node, cur_ty, acc)
             cur_ty = self.bin_ty
             si = si - 1
@@ -1320,62 +1313,71 @@ imp ScIrLower
         return acc
     }
 
-    func signed_cc(self: ScIrLower, op: int, is_unsigned: bool) : int
+    func signed_cc(self: IrLower, op: int, is_unsigned: bool) : int
     {
-        if (op == TokKind.EQEQ) { return ScIrCc.CC_EQ }
-        if (op == TokKind.NEQ) { return ScIrCc.CC_NE }
+        if (op == TokKind.EQEQ) { return IrCc.CC_EQ }
+        if (op == TokKind.NEQ) { return IrCc.CC_NE }
         if (is_unsigned)
         {
-            if (op == TokKind.LT) { return ScIrCc.CC_ULT }
-            if (op == TokKind.LE) { return ScIrCc.CC_ULE }
-            if (op == TokKind.GT) { return ScIrCc.CC_UGT }
-            return ScIrCc.CC_UGE
+            return switch (op)
+            {
+                TokKind.LT => IrCc.CC_ULT
+                TokKind.LE => IrCc.CC_ULE
+                TokKind.GT => IrCc.CC_UGT
+                _ => IrCc.CC_UGE
+            }
         }
-        if (op == TokKind.LT) { return ScIrCc.CC_LT }
-        if (op == TokKind.LE) { return ScIrCc.CC_LE }
-        if (op == TokKind.GT) { return ScIrCc.CC_GT }
-        return ScIrCc.CC_GE
+        return switch (op)
+        {
+            TokKind.LT => IrCc.CC_LT
+            TokKind.LE => IrCc.CC_LE
+            TokKind.GT => IrCc.CC_GT
+            _ => IrCc.CC_GE
+        }
     }
 
-    func invert_cc(self: ScIrLower, cc: int) : int
+    func invert_cc(self: IrLower, cc: int) : int
     {
-        if (cc == ScIrCc.CC_EQ) { return ScIrCc.CC_NE }
-        if (cc == ScIrCc.CC_NE) { return ScIrCc.CC_EQ }
-        if (cc == ScIrCc.CC_LT) { return ScIrCc.CC_GE }
-        if (cc == ScIrCc.CC_LE) { return ScIrCc.CC_GT }
-        if (cc == ScIrCc.CC_GT) { return ScIrCc.CC_LE }
-        if (cc == ScIrCc.CC_GE) { return ScIrCc.CC_LT }
-        if (cc == ScIrCc.CC_ULT) { return ScIrCc.CC_UGE }
-        if (cc == ScIrCc.CC_ULE) { return ScIrCc.CC_UGT }
-        if (cc == ScIrCc.CC_UGT) { return ScIrCc.CC_ULE }
-        return ScIrCc.CC_ULT
+        return switch (cc)
+        {
+            IrCc.CC_EQ => IrCc.CC_NE
+            IrCc.CC_NE => IrCc.CC_EQ
+            IrCc.CC_LT => IrCc.CC_GE
+            IrCc.CC_LE => IrCc.CC_GT
+            IrCc.CC_GT => IrCc.CC_LE
+            IrCc.CC_GE => IrCc.CC_LT
+            IrCc.CC_ULT => IrCc.CC_UGE
+            IrCc.CC_ULE => IrCc.CC_UGT
+            IrCc.CC_UGT => IrCc.CC_ULE
+            _ => IrCc.CC_ULT
+        }
     }
 
     // The extension both operands of a comparison or division need, given the operand types.
-    func operand_ext_kind(self: ScIrLower, lt: int, rt: int) : int
+    func operand_ext_kind(self: IrLower, lt: int, rt: int) : int
     {
         let lk: int = self->type_kind(lt)
         let rk: int = self->type_kind(rt)
         let op_kind: int = self->type_kind(self->wider_numeric_type(lt, rt))
-        if (op_kind == ScTypeKind.TY_UINT32) { return ScIrExt.EXT_ZX32 }
-        if (op_kind == ScTypeKind.TY_UINT64 || op_kind == ScTypeKind.TY_INT64 || op_kind == ScTypeKind.TY_POINTER) { return 0 }
-        if (lk == ScTypeKind.TY_UINT8 && rk == ScTypeKind.TY_UINT8) { return ScIrExt.EXT_ZX8 }
-        if (lk == ScTypeKind.TY_UINT16 && rk == ScTypeKind.TY_UINT16) { return ScIrExt.EXT_ZX16 }
-        return ScIrExt.EXT_SX32
+        if (op_kind == TypeKind.TY_UINT32) { return IrExt.EXT_ZX32 }
+        if (op_kind == TypeKind.TY_UINT64 || op_kind == TypeKind.TY_INT64 || op_kind == TypeKind.TY_POINTER) { return 0 }
+        if (lk == TypeKind.TY_UINT8 && rk == TypeKind.TY_UINT8) { return IrExt.EXT_ZX8 }
+        if (lk == TypeKind.TY_UINT16 && rk == TypeKind.TY_UINT16) { return IrExt.EXT_ZX16 }
+        return IrExt.EXT_SX32
     }
 
-    func is_unsigned_operation(self: ScIrLower, lt: int, rt: int) : bool
+    func is_unsigned_operation(self: IrLower, lt: int, rt: int) : bool
     {
         let lk: int = self->type_kind(lt)
         let rk: int = self->type_kind(rt)
         let op_kind: int = self->type_kind(self->wider_numeric_type(lt, rt))
-        return op_kind == ScTypeKind.TY_UINT32 || op_kind == ScTypeKind.TY_UINT64
-            || (lk == ScTypeKind.TY_UINT8 && rk == ScTypeKind.TY_UINT8)
-            || (lk == ScTypeKind.TY_UINT16 && rk == ScTypeKind.TY_UINT16)
+        return op_kind == TypeKind.TY_UINT32 || op_kind == TypeKind.TY_UINT64
+            || (lk == TypeKind.TY_UINT8 && rk == TypeKind.TY_UINT8)
+            || (lk == TypeKind.TY_UINT16 && rk == TypeKind.TY_UINT16)
     }
 
     // Evaluates `lhs (in lv, of type lt) <op> e.rhs`; the result type is left in `bin_ty`.
-    func binary_step(self: ScIrLower, e: ScExprNode, lt: int, lv_in: int) : int
+    func binary_step(self: IrLower, e: ExprNode, lt: int, lv_in: int) : int
     {
         let lv: int = lv_in
 
@@ -1387,14 +1389,14 @@ imp ScIrLower
             self.vnorm->set(res, 63)
             let lbl_short: int = self.fn->new_label()
             let lbl_end: int = self.fn->new_label()
-            if (e.op == TokKind.ANDAND) { self->e_bri(ScIrCc.CC_EQ, lv, 0, lbl_short) }
-            else { self->e_bri(ScIrCc.CC_NE, lv, 0, lbl_short) }
+            if (e.op == TokKind.ANDAND) { self->e_bri(IrCc.CC_EQ, lv, 0, lbl_short) }
+            else { self->e_bri(IrCc.CC_NE, lv, 0, lbl_short) }
             let rv: int = self->lower_expr(e.rhs)
-            self.fn->emit(ScIrOp.IR_SETCC, res, rv, 0 - 1, 0, ScIrCc.CC_NE, 0)
+            self.fn->emit(IrOp.IR_SETCC, res, rv, 0 - 1, 0, IrCc.CC_NE, 0)
             self->e_jmp(lbl_end)
             self->e_label(lbl_short)
-            if (e.op == TokKind.ANDAND) { self.fn->emit(ScIrOp.IR_CONST, res, 0 - 1, 0 - 1, 0, 0, 0) }
-            else { self.fn->emit(ScIrOp.IR_CONST, res, 0 - 1, 0 - 1, 1, 0, 0) }
+            if (e.op == TokKind.ANDAND) { self.fn->emit(IrOp.IR_CONST, res, 0 - 1, 0 - 1, 0, 0, 0) }
+            else { self.fn->emit(IrOp.IR_CONST, res, 0 - 1, 0 - 1, 1, 0, 0) }
             self->e_label(lbl_end)
             return res
         }
@@ -1428,18 +1430,18 @@ imp ScIrLower
                 if (self.tgt.managed_strings)
                 {
                     // Comparing with "" only takes the length
-                    let rn: ScExprNode = self.prog.exprs->get(e.rhs)
-                    if (rn.kind == ScExprKind.EX_STR && rn.text == "")
+                    let rn: ExprNode = self.prog.exprs->get(e.rhs)
+                    if (rn.kind == ExprKind.EX_STR && rn.text == "")
                     {
-                        let empty_cc: int = ScIrCc.CC_EQ
-                        if (e.op == TokKind.NEQ) { empty_cc = ScIrCc.CC_NE }
+                        let empty_cc: int = IrCc.CC_EQ
+                        if (e.op == TokKind.NEQ) { empty_cc = IrCc.CC_NE }
                         return self->e_setcc(empty_cc, self->managed_length(lv), 0 - 1, 0)
                     }
                 }
                 let le: int = self->hold(lv, e.rhs)
                 let re: int = self->lower_expr(e.rhs)
                 let eq: int = self->rt_call2("__prl_str_eq", le, re)
-                if (e.op == TokKind.NEQ) { return self->e_setcc(ScIrCc.CC_EQ, eq, 0 - 1, 0) }
+                if (e.op == TokKind.NEQ) { return self->e_setcc(IrCc.CC_EQ, eq, 0 - 1, 0) }
                 self.vnorm->set(eq, 63)
                 return eq
             }
@@ -1452,8 +1454,8 @@ imp ScIrLower
             && ((self->is_class_type(lt) && self->is_class_type(rt))
                 || (self->is_value_struct_type(lt) && self->is_value_struct_type(rt))))
         {
-            let ltn_eq: ScTypeNode = self.prog.types->get(self->resolve_type(lt))
-            let rtn_eq: ScTypeNode = self.prog.types->get(self->resolve_type(rt))
+            let ltn_eq: TypeNode = self.prog.types->get(self->resolve_type(lt))
+            let rtn_eq: TypeNode = self.prog.types->get(self->resolve_type(rt))
             let op_s: string = "=="
             if (e.op == TokKind.NEQ) { op_s = "!=" }
             self->report("Binary operator '" + op_s + "' is not defined for types " + ltn_eq.name + " and " + rtn_eq.name)
@@ -1465,7 +1467,7 @@ imp ScIrLower
         if (self->is_float_type(lt) || self->is_float_type(rt))
         {
             let f_tid: int = self.ty_f32
-            if (self->type_kind(lt) == ScTypeKind.TY_FLOAT64 || self->type_kind(rt) == ScTypeKind.TY_FLOAT64)
+            if (self->type_kind(lt) == TypeKind.TY_FLOAT64 || self->type_kind(rt) == TypeKind.TY_FLOAT64)
             {
                 f_tid = self.ty_f64
             }
@@ -1477,16 +1479,19 @@ imp ScIrLower
                 self.bin_ty = self.ty_bool
                 let fcc: int = self->signed_cc(e.op, false)
                 let cres: int = self->nv()
-                self.fn->emit(ScIrOp.IR_FCMP, cres, fl, fr, 0, fcc, fkind)
+                self.fn->emit(IrOp.IR_FCMP, cres, fl, fr, 0, fcc, fkind)
                 self.vnorm->set(cres, 63)
                 return cres
             }
             self.bin_ty = f_tid
-            let fop: int = 0 - 1
-            if (e.op == TokKind.PLUS) { fop = ScIrOp.IR_FADD }
-            else if (e.op == TokKind.MINUS) { fop = ScIrOp.IR_FSUB }
-            else if (e.op == TokKind.STAR) { fop = ScIrOp.IR_FMUL }
-            else if (e.op == TokKind.SLASH) { fop = ScIrOp.IR_FDIV }
+            let fop: int = switch (e.op)
+            {
+                TokKind.PLUS => IrOp.IR_FADD
+                TokKind.MINUS => IrOp.IR_FSUB
+                TokKind.STAR => IrOp.IR_FMUL
+                TokKind.SLASH => IrOp.IR_FDIV
+                _ => 0 - 1
+            }
             if (fop >= 0)
             {
                 let fres: int = self->nv()
@@ -1499,17 +1504,17 @@ imp ScIrLower
 
         // 3. Numeric and pointer arithmetic
         let ptr_scale: int = 1
-        let ltn: ScTypeNode = self.prog.types->get(self->resolve_type(lt))
-        if ((e.op == TokKind.PLUS || e.op == TokKind.MINUS) && ltn.kind == ScTypeKind.TY_POINTER)
+        let ltn: TypeNode = self.prog.types->get(self->resolve_type(lt))
+        if ((e.op == TokKind.PLUS || e.op == TokKind.MINUS) && ltn.kind == TypeKind.TY_POINTER)
         {
             ptr_scale = self->type_byte_size(ltn.elem_type)
         }
         let op_tid: int = self->wider_numeric_type(lt, rt)
         let op_kind: int = self.prog.types->get(op_tid).kind
-        let is_64: bool = (op_kind == ScTypeKind.TY_INT64 || op_kind == ScTypeKind.TY_UINT64 || op_kind == ScTypeKind.TY_POINTER)
+        let is_64: bool = (op_kind == TypeKind.TY_INT64 || op_kind == TypeKind.TY_UINT64 || op_kind == TypeKind.TY_POINTER)
         let is_unsigned_op: bool = self->is_unsigned_operation(lt, rt)
         let ext_kind: int = self->operand_ext_kind(lt, rt)
-        let lhs_wide: bool = (ltn.kind == ScTypeKind.TY_INT64 || ltn.kind == ScTypeKind.TY_UINT64)
+        let lhs_wide: bool = (ltn.kind == TypeKind.TY_INT64 || ltn.kind == TypeKind.TY_UINT64)
         let rhs_lit: bool = self->is_small_literal(e.rhs)
         let rhs_imm: int = 0
         if (rhs_lit) { rhs_imm = self->literal_value(e.rhs) }
@@ -1525,119 +1530,122 @@ imp ScIrLower
             return self->e_setcc(cc, cl, cr, 0)
         }
 
-        if (e.op == TokKind.PLUS || e.op == TokKind.MINUS || e.op == TokKind.STAR
-            || e.op == TokKind.AMP || e.op == TokKind.PIPE || e.op == TokKind.CARET)
+        switch (e.op)
         {
-            let ir_op: int = ScIrOp.IR_ADD
-            if (e.op == TokKind.MINUS) { ir_op = ScIrOp.IR_SUB }
-            else if (e.op == TokKind.STAR) { ir_op = ScIrOp.IR_MUL }
-            else if (e.op == TokKind.AMP) { ir_op = ScIrOp.IR_AND }
-            else if (e.op == TokKind.PIPE) { ir_op = ScIrOp.IR_OR }
-            else if (e.op == TokKind.CARET) { ir_op = ScIrOp.IR_XOR }
-            let av: int = 0 - 1
-            if (self->literal_fits_scaled(e.rhs, ptr_scale))
+            TokKind.PLUS | TokKind.MINUS | TokKind.STAR | TokKind.AMP | TokKind.PIPE | TokKind.CARET =>
             {
-                av = self->e_bini(ir_op, lv, rhs_imm * ptr_scale)
-            }
-            else
-            {
-                let al: int = self->hold(lv, e.rhs)
-                let ar: int = self->scale(self->lower_expr(e.rhs), ptr_scale)
-                av = self->e_bin(ir_op, al, ar)
-            }
-            self.bin_ty = op_tid
-            if (is_64) { return av }
-            if (op_kind == ScTypeKind.TY_UINT32) { return self->coerce(av, self.ty_u32) }
-            return self->coerce(av, self.ty_int)
-        }
-
-        if (e.op == TokKind.SLASH || e.op == TokKind.PERCENT)
-        {
-            self.bin_ty = op_tid
-            if (rhs_lit && rhs_imm > 0)
-            {
-                // The backend sees the constant and need not divide
-                let div_op: int = ScIrOp.IR_DIVS
-                if (is_unsigned_op) { div_op = ScIrOp.IR_DIVU }
-                if (e.op == TokKind.PERCENT)
+                let ir_op: int = switch (e.op)
                 {
-                    div_op = ScIrOp.IR_REMS
-                    if (is_unsigned_op) { div_op = ScIrOp.IR_REMU }
+                    TokKind.MINUS => IrOp.IR_SUB
+                    TokKind.STAR => IrOp.IR_MUL
+                    TokKind.AMP => IrOp.IR_AND
+                    TokKind.PIPE => IrOp.IR_OR
+                    TokKind.CARET => IrOp.IR_XOR
+                    _ => IrOp.IR_ADD
                 }
-                let div_width: int = 4
-                if (is_64 || op_kind == ScTypeKind.TY_UINT64) { div_width = 8 }
-                return self->e_wide(div_op, self->ext_to(lv, ext_kind), 0 - 1, rhs_imm, div_width)
-            }
-            let dl: int = self->hold(lv, e.rhs)
-            let dr: int = self->lower_expr(e.rhs)
-            dl = self->ext_to(dl, ext_kind)
-            dr = self->ext_to(dr, ext_kind)
-            let known_nonzero: bool = (rhs_lit && rhs_imm != 0)
-            if (!known_nonzero)
-            {
-                self->e_bri(ScIrCc.CC_EQ, dr, 0, self->get_div_zero_label())
-            }
-            if (is_unsigned_op)
-            {
-                let uop: int = ScIrOp.IR_DIVU
-                if (e.op == TokKind.PERCENT) { uop = ScIrOp.IR_REMU }
-                let uwidth: int = 4
-                if (op_kind == ScTypeKind.TY_UINT64) { uwidth = 8 }
-                return self->e_wide(uop, dl, dr, 0, uwidth)
-            }
-            let sop: int = ScIrOp.IR_DIVS
-            if (e.op == TokKind.PERCENT) { sop = ScIrOp.IR_REMS }
-            if (!rhs_lit)
-            {
-                // INT_MIN / -1 overflows: report it instead of faulting
-                let lbl_ok: int = self.fn->new_label()
-                self->e_bri(ScIrCc.CC_NE, dr, 0 - 1, lbl_ok)
-                if (is_64)
+                let av: int = 0 - 1
+                if (self->literal_fits_scaled(e.rhs, ptr_scale))
                 {
-                    let one: int = self->e_const(1)
-                    let min64: int = self->e_wide(ScIrOp.IR_SHL, one, 0 - 1, 63, 8)
-                    self->e_br(ScIrCc.CC_NE, dl, min64, lbl_ok)
+                    av = self->e_bini(ir_op, lv, rhs_imm * ptr_scale)
                 }
                 else
                 {
-                    self->e_bri(ScIrCc.CC_NE, dl, 0 - 2147483647 - 1, lbl_ok)
+                    let al: int = self->hold(lv, e.rhs)
+                    let ar: int = self->scale(self->lower_expr(e.rhs), ptr_scale)
+                    av = self->e_bin(ir_op, al, ar)
                 }
-                self->e_jmp(self->get_div_ovf_label())
-                self->e_label(lbl_ok)
+                self.bin_ty = op_tid
+                if (is_64) { return av }
+                if (op_kind == TypeKind.TY_UINT32) { return self->coerce(av, self.ty_u32) }
+                return self->coerce(av, self.ty_int)
             }
-            if (is_64) { return self->e_wide(sop, dl, dr, 0, 8) }
-            return self->e_wide(sop, dl, dr, 0, 4)
-        }
-
-        if (e.op == TokKind.SHL || e.op == TokKind.SHR)
-        {
-            let sh_op: int = ScIrOp.IR_SHL
-            if (e.op == TokKind.SHR) { sh_op = ScIrOp.IR_SHR }
-            let width: int = 4
-            if (lhs_wide) { width = 8 }
-            let sv: int = 0 - 1
-            if (rhs_lit)
+            TokKind.SLASH | TokKind.PERCENT =>
             {
-                sv = self->e_wide(sh_op, lv, 0 - 1, rhs_imm, width)
+                self.bin_ty = op_tid
+                if (rhs_lit && rhs_imm > 0)
+                {
+                    // The backend sees the constant and need not divide
+                    let div_op: int = IrOp.IR_DIVS
+                    if (is_unsigned_op) { div_op = IrOp.IR_DIVU }
+                    if (e.op == TokKind.PERCENT)
+                    {
+                        div_op = IrOp.IR_REMS
+                        if (is_unsigned_op) { div_op = IrOp.IR_REMU }
+                    }
+                    let div_width: int = 4
+                    if (is_64 || op_kind == TypeKind.TY_UINT64) { div_width = 8 }
+                    return self->e_wide(div_op, self->ext_to(lv, ext_kind), 0 - 1, rhs_imm, div_width)
+                }
+                let dl: int = self->hold(lv, e.rhs)
+                let dr: int = self->lower_expr(e.rhs)
+                dl = self->ext_to(dl, ext_kind)
+                dr = self->ext_to(dr, ext_kind)
+                let known_nonzero: bool = (rhs_lit && rhs_imm != 0)
+                if (!known_nonzero)
+                {
+                    self->e_bri(IrCc.CC_EQ, dr, 0, self->get_div_zero_label())
+                }
+                if (is_unsigned_op)
+                {
+                    let uop: int = IrOp.IR_DIVU
+                    if (e.op == TokKind.PERCENT) { uop = IrOp.IR_REMU }
+                    let uwidth: int = 4
+                    if (op_kind == TypeKind.TY_UINT64) { uwidth = 8 }
+                    return self->e_wide(uop, dl, dr, 0, uwidth)
+                }
+                let sop: int = IrOp.IR_DIVS
+                if (e.op == TokKind.PERCENT) { sop = IrOp.IR_REMS }
+                if (!rhs_lit)
+                {
+                    // INT_MIN / -1 overflows: report it instead of faulting
+                    let lbl_ok: int = self.fn->new_label()
+                    self->e_bri(IrCc.CC_NE, dr, 0 - 1, lbl_ok)
+                    if (is_64)
+                    {
+                        let one: int = self->e_const(1)
+                        let min64: int = self->e_wide(IrOp.IR_SHL, one, 0 - 1, 63, 8)
+                        self->e_br(IrCc.CC_NE, dl, min64, lbl_ok)
+                    }
+                    else
+                    {
+                        self->e_bri(IrCc.CC_NE, dl, 0 - 2147483647 - 1, lbl_ok)
+                    }
+                    self->e_jmp(self->get_div_ovf_label())
+                    self->e_label(lbl_ok)
+                }
+                if (is_64) { return self->e_wide(sop, dl, dr, 0, 8) }
+                return self->e_wide(sop, dl, dr, 0, 4)
             }
-            else
+            TokKind.SHL | TokKind.SHR =>
             {
-                let sl: int = self->hold(lv, e.rhs)
-                let sr: int = self->lower_expr(e.rhs)
-                sv = self->e_wide(sh_op, sl, sr, 0, width)
+                let sh_op: int = IrOp.IR_SHL
+                if (e.op == TokKind.SHR) { sh_op = IrOp.IR_SHR }
+                let width: int = 4
+                if (lhs_wide) { width = 8 }
+                let sv: int = 0 - 1
+                if (rhs_lit)
+                {
+                    sv = self->e_wide(sh_op, lv, 0 - 1, rhs_imm, width)
+                }
+                else
+                {
+                    let sl: int = self->hold(lv, e.rhs)
+                    let sr: int = self->lower_expr(e.rhs)
+                    sv = self->e_wide(sh_op, sl, sr, 0, width)
+                }
+                if (lhs_wide)
+                {
+                    self.bin_ty = self->resolve_type(lt)
+                    return sv
+                }
+                if (ltn.kind == TypeKind.TY_UINT32)
+                {
+                    self.bin_ty = self.ty_u32
+                    return sv
+                }
+                self.bin_ty = self.ty_int
+                return self->coerce(sv, self.ty_int)
             }
-            if (lhs_wide)
-            {
-                self.bin_ty = self->resolve_type(lt)
-                return sv
-            }
-            if (ltn.kind == ScTypeKind.TY_UINT32)
-            {
-                self.bin_ty = self.ty_u32
-                return sv
-            }
-            self.bin_ty = self.ty_int
-            return self->coerce(sv, self.ty_int)
         }
 
         self.bin_ty = op_tid
@@ -1647,10 +1655,10 @@ imp ScIrLower
     // ── Conditions ────────────────────────────────────────────────────────────
 
     // Evaluates `expr_idx` and branches to `false_lbl` when it is false.
-    func lower_cond_false(self: ScIrLower, expr_idx: int, false_lbl: int)
+    func lower_cond_false(self: IrLower, expr_idx: int, false_lbl: int)
     {
-        let e: ScExprNode = self.prog.exprs->get(expr_idx)
-        if (e.kind != ScExprKind.EX_BINARY || e.op != TokKind.ANDAND)
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind != ExprKind.EX_BINARY || e.op != TokKind.ANDAND)
         {
             // The part of a condition a question about a type settles leaves nothing to test, and
             // what follows a part that is false is not compiled
@@ -1665,13 +1673,13 @@ imp ScIrLower
                 return
             }
         }
-        if (e.kind == ScExprKind.EX_UNARY && e.op == TokKind.BANG)
+        if (e.kind == ExprKind.EX_UNARY && e.op == TokKind.BANG)
         {
             let nvv: int = self->lower_expr(e.lhs)
-            self->e_bri(ScIrCc.CC_NE, nvv, 0, false_lbl)
+            self->e_bri(IrCc.CC_NE, nvv, 0, false_lbl)
             return
         }
-        if (e.kind == ScExprKind.EX_BINARY)
+        if (e.kind == ExprKind.EX_BINARY)
         {
             if (e.op == TokKind.ANDAND)
             {
@@ -1709,6 +1717,6 @@ imp ScIrLower
             }
         }
         let v: int = self->lower_expr(expr_idx)
-        self->e_bri(ScIrCc.CC_EQ, v, 0, false_lbl)
+        self->e_bri(IrCc.CC_EQ, v, 0, false_lbl)
     }
 }

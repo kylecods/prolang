@@ -8,17 +8,17 @@
 
 Before lowering a function body (`compiler/ir_lower.prl`), the compiler runs `analyze_addr_taken` across its AST to find every local variable whose address is taken via `&x` or `&mut x`:
 
-- **Ordinary scalar locals** live directly in one virtual register (`ScIrLocal.vreg`), or two virtual registers `(vreg, vreg2)` for a slice.
-- **Address-taken scalar/slice locals**, **all value structs**, **all fixed arrays**, and **every named local in `--debug` builds** (`in_memory(name)`) live in stack **frame objects** (`ScIrLocal.slot`), addressed by `IR_LOADF` / `IR_STOREF` / `IR_LEA_FRAME`.
-- **Async locals** (inside `async func`) live at fixed byte offsets inside the heap-allocated `Task<T>` state-machine frame (`ScIrLocal.async_off`), addressed via `[async_frame_vreg + offset]` (see [Chapter 7](07-async-and-state-machines.md)).
+- **Ordinary scalar locals** live directly in one virtual register (`IrLocal.vreg`), or two virtual registers `(vreg, vreg2)` for a slice.
+- **Address-taken scalar/slice locals**, **all value structs**, **all fixed arrays**, and **every named local in `--debug` builds** (`in_memory(name)`) live in stack **frame objects** (`IrLocal.slot`), addressed by `IR_LOADF` / `IR_STOREF` / `IR_LEA_FRAME`.
+- **Async locals** (inside `async func`) live at fixed byte offsets inside the heap-allocated `Task<T>` state-machine frame (`IrLocal.async_off`), addressed via `[async_frame_vreg + offset]` (see [Chapter 7](07-async-and-state-machines.md)).
 
-### Place Abstraction (`ScIrAddr`)
+### Place Abstraction (`IrAddr`)
 
-Every addressable memory location (`x`, `arr[i]`, `s.field`, `p.*`, `g_global`) lowers to an `ScIrAddr`:
+Every addressable memory location (`x`, `arr[i]`, `s.field`, `p.*`, `g_global`) lowers to an `IrAddr`:
 - `kind = 0`: `[vreg base + off]` → accessed with `IR_LOAD` / `IR_STORE`
 - `kind = 1`: `frame[base] + off` → accessed with `IR_LOADF` / `IR_STOREF`
 
-When lowering a struct literal or struct-returning call directly into a local variable or field, `ScIrLower` passes a destination hint (`hint_kind`, `hint_base`, `hint_off`) so the value is constructed **in place** without an intermediate stack copy.
+When lowering a struct literal or struct-returning call directly into a local variable or field, `IrLower` passes a destination hint (`hint_kind`, `hint_base`, `hint_off`) so the value is constructed **in place** without an intermediate stack copy.
 
 ---
 
@@ -193,13 +193,124 @@ Condition expressions inside `if`, `elif`, `while`, `&&`, `||`, and `!` do **not
 
 ### Cold Trap Blocks (`emit_traps`)
 
-In normal builds, each function allocates at most **one shared cold trap label per trap kind** (`bounds_fail_label`, `slice_fail_label`, `str_index_fail_label`, `div_zero_label`, `div_ovf_label`) and emits them after the final `ret` (under `; no source line`).
+In normal builds, each function allocates at most **one shared cold trap label per trap kind** (`bounds_fail_label`, `slice_fail_label`, `str_index_fail_label`, `div_zero_label`, `div_ovf_label`, `no_arm_label`) and emits them after the final `ret` (under `; no source line`).
 
 In `--debug` builds (`ir_lower_debug.prl`), `dbg_flush_traps()` flushes any trap labels created by a statement **immediately before the next statement's `DBG_LINE` marker** (jumping over them), so a runtime trap inside the debugger resolves to the exact failing source line and active local variable scope!
 
 ---
 
-## 4.5 String Operations: Managed PE Mode vs. Object/MIPS Mode
+## 4.5 Pattern Matching with `switch` (`compiler/ir_lower_switch.prl`)
+
+`switch` evaluates a value once and goes to the first arm that fits it. It is one construct with two uses. As a statement it does something:
+
+```prolang
+switch (event.kind)
+{
+    EventKind.CLOSE => return
+    EventKind.KEY if (event.key == 27) => return
+    EventKind.KEY => type_key(event.key)
+    EventKind.MOUSE | EventKind.WHEEL =>
+    {
+        hide_card()
+        move_to(event.x, event.y)
+    }
+}
+```
+
+As an expression it is a value:
+
+```prolang
+let name: string = switch (code)
+{
+    200 => "OK"
+    400 to 499 => "the client's fault"
+    500 to 599 => "the server's fault"
+    _ => "code " + string(code)
+}
+```
+
+An arm is `pattern => result`, or `pattern if (guard) => result`. The result is an expression, a block, or `return`, `break` or `continue`. Arms stand on lines of their own or have commas between them. Nothing falls through to the next arm, so `break` is not needed to leave one and means the loop around the `switch`.
+
+### Patterns
+
+| Pattern | Fits |
+| --- | --- |
+| `_` | everything |
+| `5`, `-1`, `'a'`, `"text"`, `true`, `null`, `Color.RED` | this value |
+| `'a' to 'z'` | the values from the first to the last, both included |
+| `1 \| 2 \| 3` | what one of them fits; none of them may name a variable |
+| `name` | everything, and `name` is the value in the guard and the result |
+| `Point { x: 0, y }` | a struct whose fields fit; for a class, an object that is not null. A field alone is a variable of its name, and fields that are not listed can be anything |
+
+Patterns can be put together: `Line { from: Point { x: 0, y: 0 }, to }`. A name that is a global is refused as a pattern, as it would look like a comparison with the global and be a new variable; write `x if (x == limit)`.
+
+### What the Compiler Checks
+
+- A pattern has to be of the type of the value, and an arm that can never be reached is an error, as after `_` or a second `5`.
+- A `switch` used as a value has to have an arm for every value: all members of an enum, `true` and `false`, or `_`. Otherwise the error names what is missing. As a statement, a value without an arm is passed over.
+- An enum is a number while the program runs. If a `switch` over all of its members, used as a value, meets a number that is none of them, the program ends with `no arm of the switch fits the value`.
+- In an expression, the last expression of a block is the value of the arm: `x => { let y: int = x * 2; y + 1 }`. An arm that has no value has to leave with `return`, `break` or `continue`.
+- A `switch` on a question about types (`switch (type_kind<T>())`) is settled while compiling. Only the arm that fits is compiled, as with an `if` on such a question.
+
+### Real IR Example: `04_switch.prl`
+
+```prolang
+func size_class(n: int) : int
+{
+    return switch (n)
+    {
+        0 => 0
+        1 to 9 => 1
+        10 | 20 | 30 => 2
+        _ => 3
+    }
+}
+```
+
+```text
+func size_class (params 1, vregs 7, frame objects 0)
+    param v0 = #0
+    ; 04_switch.prl:8
+    br v0 lt #10 -> L5
+    br v0 eq #10 -> L3
+    br v0 eq #20 -> L3
+    br v0 eq #30 -> L3
+    jmp L4
+L5:
+    br v0 eq #0 -> L1
+    sub v2 = v0, #1
+    br v2 ule #8 -> L2
+    jmp L4
+L1:
+    ; 04_switch.prl:10
+    const v1 = #0
+    jmp L0
+L2:
+    ; 04_switch.prl:11
+    const v1 = #1
+    jmp L0
+L3:
+    ; 04_switch.prl:12
+    const v1 = #2
+    jmp L0
+    ; 04_switch.prl:8
+L4:
+    ; 04_switch.prl:13
+    const v1 = #3
+L6:
+    ; 04_switch.prl:8
+L0:
+    ret v1
+    ret
+```
+
+- **Constants are searched for.** Leading arms that are plain numbers without a guard are not tested one after the other once they make five ranges or more: `br v0 lt #10` halves them. A range is one subtraction and one unsigned comparison. Strings are told apart by their length first, and only those of the right length are compared.
+- **Everything else is tested in order**, each test jumping to the next arm when it does not fit. A variable of a pattern gets its value once the whole pattern fits.
+- **All branches go forward**, as the register allocator needs it, and every arm of an expression leaves its value in the same register (`v1`).
+
+---
+
+## 4.6 String Operations: Managed PE Mode vs. Object/MIPS Mode
 
 ProLang strings support `+` concatenation (with `string`, `int`, `bool`, or `char` on either side), `==` / `!=`, and four built-in dot methods: `.length()`, `.charCode(i)`, `.substring(start, end)`, and `.indexOf(needle)`.
 

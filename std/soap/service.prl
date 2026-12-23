@@ -4,11 +4,11 @@
  * Native x86-64 only. Serves SOAP 1.1 and SOAP 1.2 over HTTP with operations, async functions that
  * are given the request and a response to fill in:
  *
- *   global shop: SoapService = SoapService->new()
+ *   global shop: Service = Service->new()
  *
- *   async func get_price(req: SoapRequest, res: SoapResponse)
+ *   async func get_price(req: Request, res: Response)
  *   {
- *       let x: XmlReader = req.body             // at <GetPrice>
+ *       let x: xml::Reader = req.body             // at <GetPrice>
  *       let sku: string = ""
  *       let operation: int = x.depth
  *       while (x->next_child(operation))
@@ -17,22 +17,22 @@
  *       }
  *       if (sku == "")
  *       {
- *           res->fault(SoapCode.SENDER, "the price of what?")
+ *           res->fault(Code.SENDER, "the price of what?")
  *           return
  *       }
- *       let w: XmlWriter = res->body()
+ *       let w: xml::Writer = res->body()
  *       w->start("urn:shop", "GetPriceResponse")
  *       w->element("urn:shop", "price", "12.50")
  *       w->end()
  *   }
  *
- *   async func answer(req: HttpRequest, res: HttpResponse) { await shop->answer(req, res) }
+ *   async func answer(req: http::Request, res: http::Response) { await shop->answer(req, res) }
  *
  *   shop->on("urn:shop", "GetPrice", get_price)
- *   server->route("", "/shop", answer)          // of an `HttpServer`
+ *   server->route("", "/shop", answer)          // of an `http::Server`
  *
  * An operation is found by the name of the first element in the body, as WS-I's Basic Profile wants
- * it. What reaches it has been checked, see `SoapRequest`; what does not is answered with the fault
+ * it. What reaches it has been checked, see `Request`; what does not is answered with the fault
  * the specifications have for it. Client generators find the service's description at its address
  * with "?wsdl" added, once it has been given one, see `soap/wsdl`.
  *
@@ -47,16 +47,18 @@ import "soap/message"
 import "soap/envelope"
 import "soap/wsdl"
 
-class SoapOperation
+namespace soap
+
+class Operation
 {
     uri: string;
     name: string;
     action: string;
     by_action: bool;
-    handler: func(SoapRequest, SoapResponse) : Task<void>;
+    handler: func(Request, Response) : Task<void>;
 }
 
-class SoapService
+class Service
 {
     roles: List<string>;        // URIs of roles it plays, besides that of the last receiver
     language: string;           // that the reasons of faults are in, "en"
@@ -65,38 +67,38 @@ class SoapService
     error: string;              // why `use_wsdl` or `describe` returned false
 
     wsdl: WsdlDocument;         // null when there is none
-    operations: List<SoapOperation>;
+    operations: List<Operation>;
     understood: List<string>;   // namespaces and names, in turn, of header blocks
 }
 
-imp SoapService
+imp Service
 {
-    func new() : SoapService
+    func new() : Service
     {
-        return SoapService {
+        return Service {
             roles: List<string>->new(), language: "en", sender_status: 400,
             address: "", error: "", wsdl: null,
-            operations: List<SoapOperation>->new(), understood: List<string>->new()
+            operations: List<Operation>->new(), understood: List<string>->new()
         }
     }
 
     // Has `handler` answer requests whose body has the element `name` in the namespace `uri`, or,
     // when both are "", nothing at all.
-    func on(self: SoapService, uri: string, name: string, handler: func(SoapRequest, SoapResponse) : Task<void>)
+    func on(self: Service, uri: string, name: string, handler: func(Request, Response) : Task<void>)
     {
-        self.operations->push(SoapOperation { uri: uri, name: name, action: "", by_action: false, handler: handler })
+        self.operations->push(Operation { uri: uri, name: name, action: "", by_action: false, handler: handler })
     }
 
     // Has `handler` answer requests with this action, unless their body has an element that `on` was
     // told of. Use it for operations that have no element of their own.
-    func on_action(self: SoapService, action: string, handler: func(SoapRequest, SoapResponse) : Task<void>)
+    func on_action(self: Service, action: string, handler: func(Request, Response) : Task<void>)
     {
-        self.operations->push(SoapOperation { uri: "", name: "", action: action, by_action: true, handler: handler })
+        self.operations->push(Operation { uri: "", name: "", action: action, by_action: true, handler: handler })
     }
 
     // Promises that the operations heed the header block `name` in the namespace `uri` when it is
     // there. A request with a mandatory block nobody promised to heed gets a fault.
-    func understand(self: SoapService, uri: string, name: string)
+    func understand(self: Service, uri: string, name: string)
     {
         self.understood->push(uri)
         self.understood->push(name)
@@ -105,7 +107,7 @@ imp SoapService
     // Serves the WSDL 1.1 document `document`, the bytes of a file written by hand, to those who ask for
     // the service's path with "?wsdl". Give its SOAP addresses an empty `location` to have them say
     // where the service is. False when it is not such a document, see `error`.
-    func use_wsdl(self: SoapService, document: [uint8]) : bool
+    func use_wsdl(self: Service, document: [uint8]) : bool
     {
         let read: WsdlDocument = wsdl_read(document)
         self.error = read.error
@@ -120,7 +122,7 @@ imp SoapService
     // The same with a document made from `d`. Also false when it promises what the service does not
     // keep: an operation that was not registered, or a header block that is not understood. So it
     // comes after those.
-    func describe(self: SoapService, d: WsdlDescription) : bool
+    func describe(self: Service, d: WsdlDescription) : bool
     {
         let document: [uint8] = d->document()
         self.error = d.error
@@ -146,12 +148,12 @@ imp SoapService
         return self.error == "" && self->use_wsdl(document)
     }
 
-    func has_operation(self: SoapService, uri: string, name: string, action: string) : bool
+    func has_operation(self: Service, uri: string, name: string, action: string) : bool
     {
         let i: int = 0
         while (i < self.operations->len())
         {
-            let o: SoapOperation = self.operations->get(i)
+            let o: Operation = self.operations->get(i)
             if ((o.by_action && o.action == action) || (!o.by_action && o.uri == uri && o.name == name))
             {
                 return true
@@ -161,7 +163,7 @@ imp SoapService
         return false
     }
 
-    func understands(self: SoapService, uri: string, name: string) : bool
+    func understands(self: Service, uri: string, name: string) : bool
     {
         let i: int = 0
         while (i < self.understood->len())
@@ -175,7 +177,7 @@ imp SoapService
         return false
     }
 
-    func answer_wsdl(self: SoapService, req: HttpRequest, res: HttpResponse)
+    func answer_wsdl(self: Service, req: http::Request, res: http::Response)
     {
         let address: string = self.address
         let host: string = req->header("Host")
@@ -187,13 +189,13 @@ imp SoapService
         self.wsdl->write(address, res.body)
     }
 
-    func find(self: SoapService, req: SoapRequest) : SoapOperation
+    func find(self: Service, req: Request) : Operation
     {
-        let is_empty: bool = req.body.kind != XmlKind.ELEMENT
+        let is_empty: bool = req.body.kind != xml::Kind.ELEMENT
         let i: int = 0
         while (i < self.operations->len())
         {
-            let o: SoapOperation = self.operations->get(i)
+            let o: Operation = self.operations->get(i)
             if (!o.by_action && ((is_empty && o.name == "") || (!is_empty && req.body->is(o.uri, o.name))))
             {
                 return o
@@ -203,7 +205,7 @@ imp SoapService
         i = 0
         while (i < self.operations->len())
         {
-            let o: SoapOperation = self.operations->get(i)
+            let o: Operation = self.operations->get(i)
             if (o.by_action && o.action == req.action)
             {
                 return o
@@ -213,11 +215,11 @@ imp SoapService
         return null
     }
 
-    // Answers a POST, and a GET for the WSDL. To be called by the handler of an `HttpServer`'s route,
+    // Answers a POST, and a GET for the WSDL. To be called by the handler of an `http::Server`'s route,
     // which has to be for any method, "", when there is a WSDL.
-    async func answer(self: SoapService, req: HttpRequest, res: HttpResponse)
+    async func answer(self: Service, req: http::Request, res: http::Response)
     {
-        if (self.wsdl != null && (req.method == "GET" || req.method == "HEAD") && http_same_text(req.query, "wsdl"))
+        if (self.wsdl != null && (req.method == "GET" || req.method == "HEAD") && http::same_text(req.query, "wsdl"))
         {
             self->answer_wsdl(req, res)
             return
@@ -229,24 +231,24 @@ imp SoapService
             return
         }
         let content_type: string = req->header("Content-Type")
-        let media_type: string = http_without_parameters(content_type)
-        let charset: string = http_parameter(content_type, "charset")
+        let media_type: string = http::without_parameters(content_type)
+        let charset: string = http::parameter(content_type, "charset")
         let coding: string = req->header("Content-Encoding")
-        let version: int = SoapVersion.SOAP_11
+        let version: int = Version.SOAP_11
         let action: string = ""
-        if (http_same_text(media_type, "application/soap+xml"))
+        if (http::same_text(media_type, "application/soap+xml"))
         {
-            version = SoapVersion.SOAP_12
-            action = http_parameter(content_type, "action")
+            version = Version.SOAP_12
+            action = http::parameter(content_type, "action")
         }
         else
         {
-            action = http_unquoted(req->header("SOAPAction"))
+            action = http::unquoted(req->header("SOAPAction"))
         }
-        if ((version == SoapVersion.SOAP_11 && !http_same_text(media_type, "text/xml"))
-            || !(charset == "" || http_same_text(charset, "utf-8") || http_same_text(charset, "utf8")
-                || http_same_text(charset, "utf-16") || http_same_text(charset, "us-ascii"))
-            || !(coding == "" || http_same_text(coding, "identity")))
+        if ((version == Version.SOAP_11 && !http::same_text(media_type, "text/xml"))
+            || !(charset == "" || http::same_text(charset, "utf-8") || http::same_text(charset, "utf8")
+                || http::same_text(charset, "utf-16") || http::same_text(charset, "us-ascii"))
+            || !(coding == "" || http::same_text(coding, "identity")))
         {
             res->fail(415)
             return
@@ -260,39 +262,39 @@ imp SoapService
                 return
             }
         }
-        let request: SoapRequest = soap_read(req.body, version, self.understood, self.roles)
+        let request: Request = read(req.body, version, self.understood, self.roles)
         request.action = action
         request.http = req
-        let response: SoapResponse = SoapResponse->new(res, request.version)
+        let response: Response = Response->new(res, request.version)
         response.language = self.language
         response.sender_status = self.sender_status
-        if (request.code != SoapCode.NONE)
+        if (request.code != Code.NONE)
         {
-            soap_refuse(request, response)
+            refuse(request, response)
             response->finish()
             return
         }
-        let operation: SoapOperation = self->find(request)
+        let operation: Operation = self->find(request)
         if (operation == null)
         {
-            if (request.body.kind != XmlKind.ELEMENT)
+            if (request.body.kind != xml::Kind.ELEMENT)
             {
-                response->fault(SoapCode.SENDER, "there is no operation for an empty body")
+                response->fault(Code.SENDER, "there is no operation for an empty body")
             }
             else
             {
-                response->fault(SoapCode.SENDER, "there is no operation "
-                    + soap_shown_name(request.body->namespace(), request.body->local_name()))
+                response->fault(Code.SENDER, "there is no operation "
+                    + shown_name(request.body->namespace(), request.body->local_name()))
             }
             response->finish()
             return
         }
-        let handler: func(SoapRequest, SoapResponse) : Task<void> = operation.handler
+        let handler: func(Request, Response) : Task<void> = operation.handler
         await handler(request, response)
-        if (request.body.error != "" && response.code == SoapCode.NONE)
+        if (request.body.error != "" && response.code == Code.NONE)
         {
             // The document is well-formed, so it does not have what the operation expected where
-            response->fault(SoapCode.SENDER, request.body.error)
+            response->fault(Code.SENDER, request.body.error)
         }
         response->finish()
     }

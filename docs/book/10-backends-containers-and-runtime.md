@@ -6,7 +6,7 @@
 
 ## 10.1 x86-64 Backend (`compiler/x64_backend.prl`)
 
-`ScX64Backend` consumes `ScIrModule` and emits raw x86-64 machine bytes into `ScX64Output.code` via `std/x64/enc.prl` without any external assembler.
+`X64Backend` consumes `IrModule` and emits raw x86-64 machine bytes into `X64Output.code` via `std/x64/enc.prl` without any external assembler.
 
 ### Calling Conventions Supported
 
@@ -37,7 +37,7 @@ In PE executables, whenever `frame_size >= 4096` bytes, the prologue loads `RAX 
 ### Instruction Selection Highlights
 
 - **Strength reduction:** `IR_ADD` with non-zero immediate into a different destination register emits `lea rd, [ra + imm]`; `IR_MUL` by $2^k$ emits `shl rd, k`; `IR_BR` against `#0` emits `test ra, ra`.
-- **Division by constants:** `IR_DIVS`/`IR_DIVU`/`IR_REMS`/`IR_REMU` with an immediate above 1 never divide (`emit_divide_const`). Powers of two become shifts and masks; for every other `d` the quotient is the upper part of a product with a number just above $2^p / d$ (Granlund and Montgomery), computed bit by bit in the compiler by `sc_x64_reciprocal`. `tests/runtime` compares the results with the processor's own division.
+- **Division by constants:** `IR_DIVS`/`IR_DIVU`/`IR_REMS`/`IR_REMU` with an immediate above 1 never divide (`emit_divide_const`). Powers of two become shifts and masks; for every other `d` the quotient is the upper part of a product with a number just above $2^p / d$ (Granlund and Montgomery), computed bit by bit in the compiler by `x64_reciprocal`. `tests/runtime` compares the results with the processor's own division.
 - **SSE2 floating-point:** Because vregs are general-purpose words, each float op moves operands into `XMM0`/`XMM1` via `movd`/`movq`, runs scalar SSE2 (`addss`/`addsd`, `subss`/`subsd`, `mulss`/`mulsd`, `divss`/`divsd`, `ucomiss`/`ucomisd`, `cvtsi2ss`/`cvtsi2sd`, `cvttss2si`/`cvttsd2si`, `cvtss2sd`/`cvtsd2ss`), and moves the result bit pattern back via `movd`/`movq`.
 - **Two-pass relocation patching:** Internal label jumps (`PATCH_LABEL`), internal calls (`PATCH_CALL`), and function pointers (`PATCH_FUNC_RIP`) are patched immediately at the end of `emit_module`. External IAT calls (`PATCH_IAT`), `.rdata` string references (`PATCH_RDATA`), and `.data` global references (`PATCH_DATA`) are patched by `pe_writer.prl` (or emitted as COFF/ELF64 relocations by `coff_writer.prl`/`elf64_writer.prl`).
 
@@ -47,7 +47,7 @@ In PE executables, whenever `frame_size >= 4096` bytes, the prologue loads `RAX 
 
 Every PE32+ executable emitted by `prolangc` is **100% self-contained** against `kernel32.dll` (17 baseline imports: `ExitProcess`, `GetStdHandle`, `WriteFile`, `VirtualAlloc`, `VirtualFree`, `CreateFileA`, `ReadFile`, `GetFileSizeEx`, `CloseHandle`, `GetFileAttributesA`, `GetCommandLineA`, `Sleep`, `SetConsoleCursorInfo`, `SetConsoleCursorPosition`, `SetConsoleTextAttribute`, `PeekConsoleInputA`, `ReadConsoleInputA`).
 
-### Reserved `.data[0..255]` Runtime Control Block (`ScX64RtDataOff`)
+### Reserved `.data[0..255]` Runtime Control Block (`X64RtDataOff`)
 
 ```text
 Offset   Field                   Used By
@@ -93,7 +93,7 @@ Almost the entire memory manager is written in ordinary ProLang inside `std/runt
 - **o32 ABI:** `$a0`–`$a3` + caller stack `[4*i($sp)]`, return in `$v0` (`$v1` for slice length), `$t0`–`$t7` temps, `$s0`–`$s7` callee-saved, `$ra` saved only when `has_call` is true.
 - Every branch/jump is followed by a `nop` delay slot except epilogue `jr $ra`, whose delay slot adjusts `$sp`.
 - Unaligned struct copies (`IR_COPY`/`IR_ZERO`) use `lwl`/`lwr` + `swl`/`swr`.
-- Runtime traps emit `break <code>`: `1` = bounds, `2` = slice, `3` = str_index, `6` = div_overflow, `7` = div_zero (`0` = inline `asm { "break" }`).
+- Runtime traps emit `break <code>`: `1` = bounds, `2` = slice, `3` = str_index, `4` = no_arm, `6` = div_overflow, `7` = div_zero (`0` = inline `asm { "break" }`).
 
 ### Explicit MIPS32 Backend Boundaries (Documented Strictly from Source)
 
@@ -104,7 +104,7 @@ Unlike the x86-64 backend, `mips_backend.prl` currently:
 
 ### Built-in MIPS/Allegrex VM (`compiler/mips_vm.prl`)
 
-`ScMipsVm` executes emitted MIPS32 + Allegrex machine code directly via `std/mips/disasm.prl`:
+`MipsVm` executes emitted MIPS32 + Allegrex machine code directly via `std/mips/disasm.prl`:
 - 32 GPRs (`$sp = $fp = 0x0000F000`, `$ra = 0xFFFFFFFC` halt sentinel), `HI`/`LO`, 64 KB simulated RAM, `.rodata` mapped at `base_pc + 0x00100000`, accurate branch delay-slot execution, and a 200,000-step safety limit.
 
 ---

@@ -41,7 +41,7 @@ func clamp (params 3, vregs 7, frame objects 0)
     ret v4
 ```
 
-It is the IR the backend consumes, not a copy made earlier: `sc_ir_dump_module` runs after the last pass over it, and code generation reads the same instruction lists. Names are the compiler's own, so the method `Cart->add` is `Cart__add` here. Quotes in a string literal are escaped.
+It is the IR the backend consumes, not a copy made earlier: `ir_dump_module` runs after the last pass over it, and code generation reads the same instruction lists. Names are the compiler's own, so the method `Cart->add` is `Cart__add` here. Quotes in a string literal are escaped.
 
 ## The `.prldbg` format, version 2
 
@@ -168,8 +168,8 @@ The records, in the order they appear:
 
 | Module | |
 |---|---|
-| `debug/engine` | `DbgSession`: starting and ending, `poll`, breakpoints, stepping, and the way to everything below |
-| `debug/machine` | the part of `DbgSession` below the source: steps and breakpoints by instruction, registers, IR registers |
+| `debug/engine` | `debug::Session`: starting and ending, `poll`, breakpoints, stepping, and the way to everything below |
+| `debug/machine` | the part of `debug::Session` below the source: steps and breakpoints by instruction, registers, IR registers |
 | `debug/listing` | IR and assembly listings of an executable; needs no session |
 | `debug/inspect` | variables as text, and their children |
 | `debug/stack` | the call stack |
@@ -178,15 +178,15 @@ The records, in the order they appear:
 | `debug/win32` | the parts of the Win32 debug API used |
 
 ```prolang
-let s: DbgSession = dbg_session_new("app.exe")
+let s: debug::Session = debug::session_new("app.exe")
 s->set_breakpoint("D:/work/app.prl", 12)
 s->start(List<string>->new(), "")
 while (s->poll())
 {
-    if (s.state == DbgState.STOPPED)
+    if (s.state == debug::State.STOPPED)
     {
-        let frames: List<DbgFrame> = s->stack()
-        let locals: List<DbgValue> = s->locals(frames->get(0))
+        let frames: List<debug::Frame> = s->stack()
+        let locals: List<debug::Value> = s->locals(frames->get(0))
         s->step_over()
     }
 }
@@ -206,7 +206,7 @@ There is one short wait. While a thread runs a single instruction for a step, or
 
 ### Breakpoints
 
-A breakpoint is an `int3` over the first byte of a statement. `set_breakpoint` works in any state and returns a `DbgBreakpoint` whose `bound_line` is the line it stops at: the one asked for, or else the next one with code in the same function. It is 0 when there is none, and the breakpoint is kept but never hit. The initialisers of globals only bind on their own lines.
+A breakpoint is an `int3` over the first byte of a statement. `set_breakpoint` works in any state and returns a `debug::Breakpoint` whose `bound_line` is the line it stops at: the one asked for, or else the next one with code in the same function. It is 0 when there is none, and the breakpoint is kept but never hit. The initialisers of globals only bind on their own lines.
 
 To run on from a breakpoint, the original byte is put back, the thread runs that one instruction with the trap flag set, and the `int3` returns. The library remembers every byte it replaced and puts it into whatever memory it returns, so no caller ever sees the patch.
 
@@ -214,13 +214,14 @@ To run on from a breakpoint, the original byte is put back, the thread runs that
 
 A failed check, a failed `assert` and running out of memory are not exceptions: the program calls a runtime routine that prints a message and exits with code 1. The library keeps an `int3` of its own at the start of each such routine, which no breakpoint list shows. When one is hit, `failure` says what happened and `failure_text` says it in words:
 
-| `DbgFailure` | Runtime routine | `failure_text` |
+| `debug::Failure` | Runtime routine | `failure_text` |
 |---|---|---|
 | `BOUNDS` | `__prl_bounds_fail` | `index out of range` |
 | `SLICE_BOUNDS` | `__prl_slice_fail` | `slice bounds out of range` |
 | `STRING_INDEX` | `__prl_str_index_fail` | `string index out of range` |
 | `DIVISION_BY_ZERO` | `__prl_div_zero` | `division by zero` |
 | `DIVISION_OVERFLOW` | `__prl_div_overflow` | `arithmetic overflow` |
+| `NO_ARM` | `__prl_no_arm` | `no arm of the switch fits the value` |
 | `ASSERTION` | `__prl_fail`, jumped to by `__prl_assert` | `assertion failed: <message>`, or `assertion failed` when it has none |
 | `RUNTIME` | `__prl_fail` and `__prl_fail2`, called by the runtime | the runtime's message, as in `memory allocation failed` or `failed to read file: a.txt` |
 
@@ -250,7 +251,7 @@ A step ends at the first `line` record with another line number, or on return to
 ### Listings
 
 ```prolang
-let l: DbgListing = dbg_listing_load("app.exe", DbgListingKind.ASSEMBLY)
+let l: debug::Listing = debug::listing_load("app.exe", debug::ListingKind.ASSEMBLY)
 l->begin("C:/work/app", "C:/prolang/std", false, true)
 while (l->advance()) { }
 ```
@@ -295,7 +296,7 @@ Frames are found through the `rbp` chain, from the innermost to `main` or `__prl
 
 ### The CONTEXT structure
 
-`GetThreadContext` fails unless its 1232-byte structure starts at a multiple of 16. `DbgContext` allocates 16 bytes more than that and begins at the first aligned address inside. The collector does not move objects, so it stays aligned.
+`GetThreadContext` fails unless its 1232-byte structure starts at a multiple of 16. `debug::Context` allocates 16 bytes more than that and begins at the first aligned address inside. The collector does not move objects, so it stays aligned.
 
 ## In the IDE
 
@@ -303,7 +304,7 @@ Frames are found through the `rbp` chain, from the innermost to `main` or `__prl
 
 * A debug build goes to `debug/<name>` under the usual output directory, so it never replaces what Build and Run produce.
 * The loop calls `poll` once per pass and waits for window messages in between: 1 ms while a step or a pause is on its way, 15 ms while the program runs, 250 ms while it is stopped. A step has 150 ms before the panels are cleared as for a running program, so stepping does not flicker.
-* Breakpoints are marks in the editor (`std/edit/marks`) and move with the text. The session keeps using the lines of the source it was built from. `ide_line_map` compares that text with the edited one, and gives the line to show for a stop and the line to set for a new breakpoint. A breakpoint on a line that is not in the program is drawn hollow. Breakpoints last as long as the IDE does; they are not saved.
+* Breakpoints are marks in the editor (`std/edit/marks`) and move with the text. The session keeps using the lines of the source it was built from. `ide::line_map` compares that text with the edited one, and gives the line to show for a stop and the line to set for a new breakpoint. A breakpoint on a line that is not in the program is drawn hollow. Breakpoints last as long as the IDE does; they are not saved.
 * The Locals panel reads a value's children when it is opened, 100 at a time. What was open stays open after a step. The hover card reads one value and at most five children.
 * View > IR and View > Assembly (`ide/listing.prl`, with `ide/listing_model.prl` for what needs no window) show listings in read-only tabs. A listing belongs to one build: the project's normal one, or during a session the debug build, which the IDE always makes with `--debug --listing`. An edit in one of its files marks it as out of date, and the next build replaces it, at the same place of the same function.
 * The active tab decides what a step is: a source line in a file, a machine instruction in Assembly, an IR instruction in IR. The status bar says so. `F9` or a click in the gutter of a listing sets an address breakpoint. In IR an address breakpoint in the middle of an instruction is drawn hollow. These breakpoints last as long as the session, because addresses belong to one build.

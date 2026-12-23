@@ -8,46 +8,50 @@
  *
  * Indentation depth counts distinct opening lines on the active delimiter stack
  * (`{`, `(`, `[`), so a struct literal opened inside a call on the same line indents
- * by one level rather than two. Continuation lines starting with `&&`, `||`, or `+`
- * outside parentheses/brackets receive one extra level of indentation.
+ * by one level rather than two. Continuation lines starting with `&&`, `||`, `|`, or `+`
+ * outside parentheses/brackets receive one extra level of indentation, and so does the
+ * result of a `switch` arm on the line after its `=>`.
  */
 
 import "collections/list"
 import "text/builder"
 
-struct FormatOptions
+namespace format
+
+struct Options
 {
     indent_size: int;
     use_tabs: bool;
 }
 
-enum FormatLineState
+enum LineState
 {
     NORMAL = 0,
     IN_BLOCK_COMMENT = 1,
     IN_RAW_STRING = 2
 }
 
-enum FormatTokKind
+enum TokKind
 {
     OTHER = 0,
     OPEN = 1,
     CLOSE = 2,
-    CONT = 3
+    CONT = 3,
+    ARROW = 4       // `=>`
 }
 
-struct FormatTok
+struct Tok
 {
     kind: int;
     ch: int;
 }
 
-func format_options_default() : FormatOptions
+func options_default() : Options
 {
-    return FormatOptions { indent_size: 4, use_tabs: false }
+    return Options { indent_size: 4, use_tabs: false }
 }
 
-func format_char_at(s: string, i: int) : int
+func char_at(s: string, i: int) : int
 {
     if (i < 0 || i >= s.length())
     {
@@ -56,66 +60,69 @@ func format_char_at(s: string, i: int) : int
     return s.charCode(i)
 }
 
-func format_is_ws(ch: int) : bool
+func is_ws(ch: int) : bool
 {
     return ch == 32 || ch == 9
 }
 
-func format_trim_ws(s: string) : string
+func trim_ws(s: string) : string
 {
     let n: int = s.length()
     let a: int = 0
     while (a < n)
     {
-        if (!format_is_ws(s.charCode(a))) { break }
+        if (!is_ws(s.charCode(a))) { break }
         a = a + 1
     }
     let b: int = n
     while (b > a)
     {
-        if (!format_is_ws(s.charCode(b - 1))) { break }
+        if (!is_ws(s.charCode(b - 1))) { break }
         b = b - 1
     }
     return s.substring(a, b)
 }
 
-func format_is_triple_quote(s: string, at: int) : bool
+func is_triple_quote(s: string, at: int) : bool
 {
     if (at + 2 >= s.length()) { return false }
     return s.charCode(at) == '"' && s.charCode(at + 1) == '"' && s.charCode(at + 2) == '"'
 }
 
-func format_only_ws_after(s: string, at: int) : bool
+func only_ws_after(s: string, at: int) : bool
 {
     let n: int = s.length()
     let i: int = at
     while (i < n)
     {
-        if (!format_is_ws(s.charCode(i))) { return false }
+        if (!is_ws(s.charCode(i))) { return false }
         i = i + 1
     }
     return true
 }
 
-func format_is_open_delim(ch: int) : bool
+func is_open_delim(ch: int) : bool
 {
     return ch == '{' || ch == '(' || ch == '['
 }
 
-func format_is_close_delim(ch: int) : bool
+func is_close_delim(ch: int) : bool
 {
     return ch == '}' || ch == ')' || ch == ']'
 }
 
-func format_matching_open(ch: int) : int
+func matching_open(ch: int) : int
 {
-    if (ch == '}') { return '{' }
-    if (ch == ')') { return '(' }
-    if (ch == ']') { return '[' }
-    return 0
+    return switch (ch)
+    {
+        '}' => '{'
+        ')' => '('
+        ']' => '['
+        _ => 0
+    }
 }
 
-func format_pop_matching(kinds: List<int>, lines: List<int>, expected: int)
+func pop_matching(kinds: List<int>, lines: List<int>, expected: int)
 {
     let i: int = kinds->len() - 1
     while (i >= 0)
@@ -139,7 +146,7 @@ func format_pop_matching(kinds: List<int>, lines: List<int>, expected: int)
     }
 }
 
-func format_distinct_lines(lines: List<int>) : int
+func distinct_lines(lines: List<int>) : int
 {
     let count: int = 0
     let last: int = 0 - 1
@@ -157,7 +164,7 @@ func format_distinct_lines(lines: List<int>) : int
     return count
 }
 
-func format_is_block_or_top(kinds: List<int>) : bool
+func is_block_or_top(kinds: List<int>) : bool
 {
     let n: int = kinds->len()
     if (n == 0) { return true }
@@ -165,38 +172,38 @@ func format_is_block_or_top(kinds: List<int>) : bool
 }
 
 // Scans one line given `start_state`, emitting non-whitespace/non-comment tokens into `out`.
-// Returns the carried `FormatLineState` at end of line.
-func format_scan_line(line: string, start_state: int, out: List<FormatTok>) : int
+// Returns the carried `LineState` at end of line.
+func scan_line(line: string, start_state: int, out: List<Tok>) : int
 {
     let n: int = line.length()
     let i: int = 0
     let state: int = start_state
 
-    if (state == FormatLineState.IN_RAW_STRING)
+    if (state == LineState.IN_RAW_STRING)
     {
         let ws: int = 0
         while (ws < n)
         {
-            if (!format_is_ws(line.charCode(ws))) { break }
+            if (!is_ws(line.charCode(ws))) { break }
             ws = ws + 1
         }
-        if (format_is_triple_quote(line, ws))
+        if (is_triple_quote(line, ws))
         {
             i = ws + 3
-            state = FormatLineState.NORMAL
+            state = LineState.NORMAL
         }
         else
         {
-            return FormatLineState.IN_RAW_STRING
+            return LineState.IN_RAW_STRING
         }
     }
 
-    if (state == FormatLineState.IN_BLOCK_COMMENT)
+    if (state == LineState.IN_BLOCK_COMMENT)
     {
         let closed: bool = false
         while (i < n)
         {
-            if (line.charCode(i) == '*' && format_char_at(line, i + 1) == '/')
+            if (line.charCode(i) == '*' && char_at(line, i + 1) == '/')
             {
                 i = i + 2
                 closed = true
@@ -206,29 +213,29 @@ func format_scan_line(line: string, start_state: int, out: List<FormatTok>) : in
         }
         if (!closed)
         {
-            return FormatLineState.IN_BLOCK_COMMENT
+            return LineState.IN_BLOCK_COMMENT
         }
-        state = FormatLineState.NORMAL
+        state = LineState.NORMAL
     }
 
     while (i < n)
     {
         let ch: int = line.charCode(i)
-        if (format_is_ws(ch))
+        if (is_ws(ch))
         {
             i = i + 1
         }
-        elif (ch == '/' && format_char_at(line, i + 1) == '/')
+        elif (ch == '/' && char_at(line, i + 1) == '/')
         {
-            return FormatLineState.NORMAL
+            return LineState.NORMAL
         }
-        elif (ch == '/' && format_char_at(line, i + 1) == '*')
+        elif (ch == '/' && char_at(line, i + 1) == '*')
         {
             i = i + 2
             let closed: bool = false
             while (i < n)
             {
-                if (line.charCode(i) == '*' && format_char_at(line, i + 1) == '/')
+                if (line.charCode(i) == '*' && char_at(line, i + 1) == '/')
                 {
                     i = i + 2
                     closed = true
@@ -238,17 +245,17 @@ func format_scan_line(line: string, start_state: int, out: List<FormatTok>) : in
             }
             if (!closed)
             {
-                return FormatLineState.IN_BLOCK_COMMENT
+                return LineState.IN_BLOCK_COMMENT
             }
         }
-        elif (format_is_triple_quote(line, i) && format_only_ws_after(line, i + 3))
+        elif (is_triple_quote(line, i) && only_ws_after(line, i + 3))
         {
-            out->push(FormatTok { kind: FormatTokKind.OTHER, ch: '"' })
-            return FormatLineState.IN_RAW_STRING
+            out->push(Tok { kind: TokKind.OTHER, ch: '"' })
+            return LineState.IN_RAW_STRING
         }
         elif (ch == '"')
         {
-            out->push(FormatTok { kind: FormatTokKind.OTHER, ch: '"' })
+            out->push(Tok { kind: TokKind.OTHER, ch: '"' })
             i = i + 1
             while (i < n)
             {
@@ -270,7 +277,7 @@ func format_scan_line(line: string, start_state: int, out: List<FormatTok>) : in
         }
         elif (ch == 39)
         {
-            out->push(FormatTok { kind: FormatTokKind.OTHER, ch: 39 })
+            out->push(Tok { kind: TokKind.OTHER, ch: 39 })
             i = i + 1
             while (i < n)
             {
@@ -290,47 +297,53 @@ func format_scan_line(line: string, start_state: int, out: List<FormatTok>) : in
                 }
             }
         }
-        elif (format_is_open_delim(ch))
+        elif (is_open_delim(ch))
         {
-            out->push(FormatTok { kind: FormatTokKind.OPEN, ch: ch })
+            out->push(Tok { kind: TokKind.OPEN, ch: ch })
             i = i + 1
         }
-        elif (format_is_close_delim(ch))
+        elif (is_close_delim(ch))
         {
-            out->push(FormatTok { kind: FormatTokKind.CLOSE, ch: ch })
+            out->push(Tok { kind: TokKind.CLOSE, ch: ch })
             i = i + 1
         }
-        elif (ch == '&' && format_char_at(line, i + 1) == '&')
+        elif (ch == '&' && char_at(line, i + 1) == '&')
         {
-            out->push(FormatTok { kind: FormatTokKind.CONT, ch: '&' })
+            out->push(Tok { kind: TokKind.CONT, ch: '&' })
             i = i + 2
         }
-        elif (ch == '|' && format_char_at(line, i + 1) == '|')
+        elif (ch == '|')
         {
-            out->push(FormatTok { kind: FormatTokKind.CONT, ch: '|' })
+            out->push(Tok { kind: TokKind.CONT, ch: '|' })
+            i = i + 1
+            if (char_at(line, i) == '|') { i = i + 1 }
+        }
+        elif (ch == '=' && char_at(line, i + 1) == '>')
+        {
+            out->push(Tok { kind: TokKind.ARROW, ch: '=' })
             i = i + 2
         }
         elif (ch == '+')
         {
-            if (format_char_at(line, i + 1) == '=')
+            if (char_at(line, i + 1) == '=')
             {
-                out->push(FormatTok { kind: FormatTokKind.OTHER, ch: '+' })
+                out->push(Tok { kind: TokKind.OTHER, ch: '+' })
                 i = i + 2
             }
             else
             {
-                out->push(FormatTok { kind: FormatTokKind.CONT, ch: '+' })
+                out->push(Tok { kind: TokKind.CONT, ch: '+' })
                 i = i + 1
             }
         }
         else
         {
-            out->push(FormatTok { kind: FormatTokKind.OTHER, ch: ch })
+            out->push(Tok { kind: TokKind.OTHER, ch: ch })
             i = i + 1
             while (i < n)
             {
                 let c2: int = line.charCode(i)
-                if (format_is_ws(c2) || format_is_open_delim(c2) || format_is_close_delim(c2)
+                if (is_ws(c2) || is_open_delim(c2) || is_close_delim(c2)
                     || c2 == '"' || c2 == 39 || c2 == '/' || c2 == '&' || c2 == '|' || c2 == '+')
                 {
                     break
@@ -340,12 +353,12 @@ func format_scan_line(line: string, start_state: int, out: List<FormatTok>) : in
         }
     }
 
-    return FormatLineState.NORMAL
+    return LineState.NORMAL
 }
 
 // Splits `source` into lines (without terminators), recording dominant line ending in `out_meta[0]`
 // (0 = LF, 1 = CRLF) and trailing newline presence in `out_meta[1]` (0 = no, 1 = yes).
-func format_split_lines(source: string, out_lines: List<string>, out_meta: mut [int])
+func split_lines(source: string, out_lines: List<string>, out_meta: mut [int])
 {
     let n: int = source.length()
     let crlf: int = 0
@@ -358,7 +371,7 @@ func format_split_lines(source: string, out_lines: List<string>, out_meta: mut [
     while (i < n)
     {
         let ch: int = source.charCode(i)
-        if (ch == 13 && format_char_at(source, i + 1) == 10)
+        if (ch == 13 && char_at(source, i + 1) == 10)
         {
             out_lines->push(source.substring(start, i))
             crlf = crlf + 1
@@ -414,13 +427,13 @@ func format_split_lines(source: string, out_lines: List<string>, out_meta: mut [
 }
 
 // Formats ProLang source with explicit indentation options.
-func format_prolang_with_options(source: string, opts: FormatOptions) : string
+func prolang_with_options(source: string, opts: Options) : string
 {
     let lines: List<string> = List<string>->new()
     let meta: mut [int] = slice_alloc<int>(2)
-    format_split_lines(source, lines, meta)
+    split_lines(source, lines, meta)
 
-    let toks: List<FormatTok> = List<FormatTok>->new()
+    let toks: List<Tok> = List<Tok>->new()
     let stack_kinds: List<int> = List<int>->new()
     let stack_lines: List<int> = List<int>->new()
     let sb: StringBuilder = StringBuilder->with_capacity(source.length() + 64)
@@ -434,7 +447,8 @@ func format_prolang_with_options(source: string, opts: FormatOptions) : string
         eol = "\r\n"
     }
 
-    let state: int = FormatLineState.NORMAL
+    let state: int = LineState.NORMAL
+    let after_arrow: bool = false       // whether the last line with code ended in `=>`
     let n: int = lines->len()
     let ln: int = 0
     while (ln < n)
@@ -444,8 +458,8 @@ func format_prolang_with_options(source: string, opts: FormatOptions) : string
             sb->append(eol)
         }
         let line_s: string = lines->get(ln)
-        let next_state: int = format_scan_line(line_s, state, toks)
-        let verbatim: bool = state == FormatLineState.IN_BLOCK_COMMENT || state == FormatLineState.IN_RAW_STRING
+        let next_state: int = scan_line(line_s, state, toks)
+        let verbatim: bool = state == LineState.IN_BLOCK_COMMENT || state == LineState.IN_RAW_STRING
 
         if (verbatim)
         {
@@ -454,15 +468,15 @@ func format_prolang_with_options(source: string, opts: FormatOptions) : string
             let ti: int = 0
             while (ti < toks->len())
             {
-                let tk: FormatTok = toks->get(ti)
-                if (tk.kind == FormatTokKind.OPEN)
+                let tk: Tok = toks->get(ti)
+                if (tk.kind == TokKind.OPEN)
                 {
                     stack_kinds->push(tk.ch)
                     stack_lines->push(ln)
                 }
-                elif (tk.kind == FormatTokKind.CLOSE)
+                elif (tk.kind == TokKind.CLOSE)
                 {
-                    format_pop_matching(stack_kinds, stack_lines, format_matching_open(tk.ch))
+                    pop_matching(stack_kinds, stack_lines, matching_open(tk.ch))
                 }
                 ti = ti + 1
             }
@@ -474,43 +488,44 @@ func format_prolang_with_options(source: string, opts: FormatOptions) : string
             let ti: int = 0
             while (ti < toks->len())
             {
-                let tk: FormatTok = toks->get(ti)
+                let tk: Tok = toks->get(ti)
 
-                if (!depth_recorded && tk.kind == FormatTokKind.CLOSE)
+                if (!depth_recorded && tk.kind == TokKind.CLOSE)
                 {
-                    format_pop_matching(stack_kinds, stack_lines, format_matching_open(tk.ch))
+                    pop_matching(stack_kinds, stack_lines, matching_open(tk.ch))
                     ti = ti + 1
                     continue
                 }
 
                 if (!depth_recorded)
                 {
-                    eff_depth = format_distinct_lines(stack_lines)
-                    if (tk.kind == FormatTokKind.CONT && format_is_block_or_top(stack_kinds))
+                    eff_depth = distinct_lines(stack_lines)
+                    if ((tk.kind == TokKind.CONT && is_block_or_top(stack_kinds)) || (after_arrow && tk.ch != '{'))
                     {
                         eff_depth = eff_depth + 1
                     }
                     depth_recorded = true
                 }
 
-                if (tk.kind == FormatTokKind.OPEN)
+                if (tk.kind == TokKind.OPEN)
                 {
                     stack_kinds->push(tk.ch)
                     stack_lines->push(ln)
                 }
-                elif (tk.kind == FormatTokKind.CLOSE)
+                elif (tk.kind == TokKind.CLOSE)
                 {
-                    format_pop_matching(stack_kinds, stack_lines, format_matching_open(tk.ch))
+                    pop_matching(stack_kinds, stack_lines, matching_open(tk.ch))
                 }
                 ti = ti + 1
             }
 
             if (!depth_recorded)
             {
-                eff_depth = format_distinct_lines(stack_lines)
+                eff_depth = distinct_lines(stack_lines)
+                if (after_arrow) { eff_depth = eff_depth + 1 }
             }
 
-            let trimmed: string = format_trim_ws(line_s)
+            let trimmed: string = trim_ws(line_s)
             if (trimmed.length() > 0)
             {
                 let d: int = 0
@@ -535,6 +550,7 @@ func format_prolang_with_options(source: string, opts: FormatOptions) : string
             }
         }
 
+        if (toks->len() > 0) { after_arrow = toks->get(toks->len() - 1).kind == TokKind.ARROW }
         toks->clear()
         state = next_state
         ln = ln + 1
@@ -548,7 +564,7 @@ func format_prolang_with_options(source: string, opts: FormatOptions) : string
 }
 
 // Formats ProLang source with the default options (4-space indentation).
-func format_prolang(source: string) : string
+func prolang(source: string) : string
 {
-    return format_prolang_with_options(source, format_options_default())
+    return prolang_with_options(source, options_default())
 }

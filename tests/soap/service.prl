@@ -18,15 +18,17 @@ import "soap/message"
 import "soap/service"
 import "envelope.prl"
 
-global tss_service: SoapService = tss_new_service()
-global tss_seen: string = ""        // what the last operation has to say
+namespace service_tests
+
+global service: soap::Service = new_service()
+global seen: string = ""        // what the last operation has to say
 
 // ── Operations ────────────────────────────────────────────────────────────────
 
 // <echo><text>...</text></echo>, answered in the same way.
-async func tss_echo(req: SoapRequest, res: SoapResponse)
+async func echo(req: soap::Request, res: soap::Response)
 {
-    let x: XmlReader = req.body
+    let x: xml::Reader = req.body
     let text: string = ""
     let operation: int = x.depth
     while (x->next_child(operation))
@@ -34,178 +36,181 @@ async func tss_echo(req: SoapRequest, res: SoapResponse)
         if (x->is("urn:t", "text")) { text = x->read_text() }
     }
     await yield_now()
-    let w: XmlWriter = res->body()
+    let w: xml::Writer = res->body()
     w->start("urn:t", "echoResponse")
     w->element("urn:t", "text", text)
     w->end()
 }
 
-async func tss_silent(req: SoapRequest, res: SoapResponse)
+async func silent(req: soap::Request, res: soap::Response)
 {
-    tss_seen = "silent " + req.action
+    seen = "silent " + req.action
 }
 
-async func tss_nothing(req: SoapRequest, res: SoapResponse)
+async func nothing(req: soap::Request, res: soap::Response)
 {
     res->body()
 }
 
-async func tss_action(req: SoapRequest, res: SoapResponse)
+async func action(req: soap::Request, res: soap::Response)
 {
-    tss_seen = "by action " + req.action + " from " + req.http->header("Host")
+    seen = "by action " + req.action + " from " + req.http->header("Host")
     res->body()->element("urn:t", "done", "")
 }
 
 // Does what the text of its element says.
-async func tss_do(req: SoapRequest, res: SoapResponse)
+async func perform(req: soap::Request, res: soap::Response)
 {
     let what: string = req.body->read_text()
-    let w: XmlWriter = null
-    if (what == "header")
+    let w: xml::Writer = null
+    switch (what)
     {
-        res->header()->element("urn:h", "a", "1")
-        res->header()->element("urn:h", "b", "2")
-        res->body()->element("urn:t", "c", "3")
-        res->body()->element("urn:t", "d", "4")
-        res.http->header("X-Extra", "5")
-        res.http.status = 203
+        "header" =>
+        {
+            res->header()->element("urn:h", "a", "1")
+            res->header()->element("urn:h", "b", "2")
+            res->body()->element("urn:t", "c", "3")
+            res->body()->element("urn:t", "d", "4")
+            res.http->header("X-Extra", "5")
+            res.http.status = 203
+        }
+        "header only" => res->header()->element("urn:h", "a", "1")
+        "fault" => res->fault(soap::Code.SENDER, "no <such> thing\r\n")
+        "fault here" => res->fault(soap::Code.RECEIVER, "try later")
+        "own code" => res->fault_as(soap::Code.SENDER, "urn:t", "Sold-Out", "gone")
+        "bare code" => res->fault_as(soap::Code.SENDER, "", "SoldOut", "gone")
+        "dotted code" => res->fault_as(soap::Code.SENDER, soap::uri(req.version), "Client.Authentication", "who?")
+        "detail" =>
+        {
+            res->fault(soap::Code.SENDER, "gone")
+            res->header()->element("urn:h", "a", "1")
+            res->detail()->element("urn:t", "left", "0")
+            w = res->detail()
+            w->start("urn:t", "sku")
+            w->attr("", "id", "7")
+            w->end()
+        }
+        "too late" =>
+        {
+            // The fault takes the place of all this, and what comes after it goes nowhere
+            res->header()->element("urn:h", "a", "1")
+            w = res->body()
+            w->start("urn:t", "c")
+            w->text("half of it")
+            res->fault(soap::Code.RECEIVER, "broken")
+            w->text("the other half")
+            w->end()
+            res->body()->element("urn:t", "d", "4")
+        }
+        "second thoughts" =>
+        {
+            res->fault(soap::Code.SENDER, "one")
+            res->detail()->element("", "a", "")
+            res->fault(soap::Code.RECEIVER, "two")
+        }
+        "odd reason" => res->fault(soap::Code.SENDER, "bell " + string(7 as char) + " and " + string(200 as char))
+        // What an operation can get wrong
+        "bad text" => res->body()->element("urn:t", "c", string(7 as char))
+        "no end" => res->body()->start("urn:t", "c")
+        "no end in the header" =>
+        {
+            res->header()->start("urn:t", "c")
+            res->body()
+        }
+        "one end too many" =>
+        {
+            res->body()->element("urn:t", "c", "")
+            res->body()->end()
+            res->body()->element("urn:t", "c", "")
+        }
+        "header after body" =>
+        {
+            res->body()
+            res->header()->element("urn:h", "a", "1")
+        }
+        "detail of nothing" => res->detail()->element("urn:h", "a", "1")
+        "bad detail" =>
+        {
+            res->fault_as(soap::Code.SENDER, "urn:t", "Sold-Out", "gone")
+            res->detail()->element("urn:t", "a", string(7 as char))
+        }
+        "bad code" => res->fault_as(soap::Code.SENDER, "urn:t", "sold out", "gone")
+        "reads too much" => req.body->read_text()
     }
-    else if (what == "header only") { res->header()->element("urn:h", "a", "1") }
-    else if (what == "fault") { res->fault(SoapCode.SENDER, "no <such> thing\r\n") }
-    else if (what == "fault here") { res->fault(SoapCode.RECEIVER, "try later") }
-    else if (what == "own code") { res->fault_as(SoapCode.SENDER, "urn:t", "Sold-Out", "gone") }
-    else if (what == "bare code") { res->fault_as(SoapCode.SENDER, "", "SoldOut", "gone") }
-    else if (what == "dotted code") { res->fault_as(SoapCode.SENDER, soap_uri(req.version), "Client.Authentication", "who?") }
-    else if (what == "detail")
-    {
-        res->fault(SoapCode.SENDER, "gone")
-        res->header()->element("urn:h", "a", "1")
-        res->detail()->element("urn:t", "left", "0")
-        w = res->detail()
-        w->start("urn:t", "sku")
-        w->attr("", "id", "7")
-        w->end()
-    }
-    else if (what == "too late")
-    {
-        // The fault takes the place of all this, and what comes after it goes nowhere
-        res->header()->element("urn:h", "a", "1")
-        w = res->body()
-        w->start("urn:t", "c")
-        w->text("half of it")
-        res->fault(SoapCode.RECEIVER, "broken")
-        w->text("the other half")
-        w->end()
-        res->body()->element("urn:t", "d", "4")
-    }
-    else if (what == "second thoughts")
-    {
-        res->fault(SoapCode.SENDER, "one")
-        res->detail()->element("", "a", "")
-        res->fault(SoapCode.RECEIVER, "two")
-    }
-    else if (what == "odd reason") { res->fault(SoapCode.SENDER, "bell " + string(7 as char) + " and " + string(200 as char)) }
-    // What an operation can get wrong
-    else if (what == "bad text") { res->body()->element("urn:t", "c", string(7 as char)) }
-    else if (what == "no end") { res->body()->start("urn:t", "c") }
-    else if (what == "no end in the header")
-    {
-        res->header()->start("urn:t", "c")
-        res->body()
-    }
-    else if (what == "one end too many")
-    {
-        res->body()->element("urn:t", "c", "")
-        res->body()->end()
-        res->body()->element("urn:t", "c", "")
-    }
-    else if (what == "header after body")
-    {
-        res->body()
-        res->header()->element("urn:h", "a", "1")
-    }
-    else if (what == "detail of nothing") { res->detail()->element("urn:h", "a", "1") }
-    else if (what == "bad detail")
-    {
-        res->fault_as(SoapCode.SENDER, "urn:t", "Sold-Out", "gone")
-        res->detail()->element("urn:t", "a", string(7 as char))
-    }
-    else if (what == "bad code") { res->fault_as(SoapCode.SENDER, "urn:t", "sold out", "gone") }
-    else if (what == "reads too much") { req.body->read_text() }
 }
 
-func tss_new_service() : SoapService
+func new_service() : soap::Service
 {
-    let s: SoapService = SoapService->new()
-    s->on("urn:t", "echo", tss_echo)
-    s->on("urn:t", "silent", tss_silent)
-    s->on("urn:t", "do", tss_do)
-    s->on("", "nothing", tss_nothing)
-    s->on_action("urn:act", tss_action)
+    let s: soap::Service = soap::Service->new()
+    s->on("urn:t", "echo", echo)
+    s->on("urn:t", "silent", silent)
+    s->on("urn:t", "do", perform)
+    s->on("", "nothing", nothing)
+    s->on_action("urn:act", action)
     return s
 }
 
 // ── From memory ───────────────────────────────────────────────────────────────
 
 // Has the service answer `document`, sent with `method` and the header lines `lines`.
-async func tss_send(method: string, lines: string, document: string) : Task<HttpResponse>
+async func send(method: string, lines: string, document: string) : Task<http::Response>
 {
-    let raw: [uint8] = tse_bytes(method + " /s HTTP/1.1\r\nHost: here\r\n" + lines + "\r\n")
-    let head: HttpHead = http_parse_head(raw, 20)
-    let res: HttpResponse = HttpResponse->new()
+    let raw: [uint8] = envelope_tests::bytes(method + " /s HTTP/1.1\r\nHost: here\r\n" + lines + "\r\n")
+    let head: http::Head = http::parse_head(raw, 20)
+    let res: http::Response = http::Response->new()
     t_eq_int("test request", head.status, 0)
-    head.request.body = tse_bytes(document)
-    await tss_service->answer(head.request, res)
+    head.request.body = envelope_tests::bytes(document)
+    await service->answer(head.request, res)
     return res
 }
 
-func tss_type(version: int) : string
+func media_type(version: int) : string
 {
-    if (version == SoapVersion.SOAP_11)
+    if (version == soap::Version.SOAP_11)
     {
         return "text/xml; charset=utf-8"
     }
     return "application/soap+xml; charset=utf-8"
 }
 
-func tss_text(res: HttpResponse) : string
+func text(res: http::Response) : string
 {
-    return string(res.status) + " " + res.content_type + "\n" + http_text(res.body->as_slice(), 0, res.body->len())
+    return string(res.status) + " " + res.content_type + "\n" + http::text(res.body->as_slice(), 0, res.body->len())
 }
 
-async func tss_answer(version: int, inside: string) : Task<string>
+async func answer(version: int, inside: string) : Task<string>
 {
-    return tss_text(await tss_send("POST", "Content-Type: " + tss_type(version) + "\r\n", tse_envelope(version, inside)))
+    return text(await send("POST", "Content-Type: " + media_type(version) + "\r\n", envelope_tests::envelope(version, inside)))
 }
 
-func tss_envelope(version: int, status: int, inside: string) : string
+func envelope(version: int, status: int, inside: string) : string
 {
-    return string(status) + " " + tss_type(version) + "\n<?xml version=\"1.0\" encoding=\"UTF-8\"?><soap:Envelope xmlns:soap=\""
-        + soap_uri(version) + "\">" + inside + "</soap:Envelope>"
+    return string(status) + " " + media_type(version) + "\n<?xml version=\"1.0\" encoding=\"UTF-8\"?><soap:Envelope xmlns:soap=\""
+        + soap::uri(version) + "\">" + inside + "</soap:Envelope>"
 }
 
 // Has `do` do `what` in both versions and compares what is within the Envelope.
-async func tss_do_both(what: string, status_11: int, want_11: string, status_12: int, want_12: string)
+async func do_both(what: string, status_11: int, want_11: string, status_12: int, want_12: string)
 {
     let body: string = "<e:Body><do xmlns='urn:t'>" + what + "</do></e:Body>"
-    t_eq_str(what + " (1.1)", await tss_answer(SoapVersion.SOAP_11, body), tss_envelope(SoapVersion.SOAP_11, status_11, want_11))
-    t_eq_str(what + " (1.2)", await tss_answer(SoapVersion.SOAP_12, body), tss_envelope(SoapVersion.SOAP_12, status_12, want_12))
+    t_eq_str(what + " (1.1)", await answer(soap::Version.SOAP_11, body), envelope(soap::Version.SOAP_11, status_11, want_11))
+    t_eq_str(what + " (1.2)", await answer(soap::Version.SOAP_12, body), envelope(soap::Version.SOAP_12, status_12, want_12))
 }
 
-func tss_fault_11(header: string, code: string, reason: string, detail: string) : string
+func fault_11(header: string, code: string, reason: string, detail: string) : string
 {
     return header + "<soap:Body><soap:Fault><faultcode" + code + "</faultcode><faultstring>" + reason + "</faultstring>" + detail
         + "</soap:Fault></soap:Body>"
 }
 
-func tss_fault_12(header: string, code: string, reason: string, detail: string) : string
+func fault_12(header: string, code: string, reason: string, detail: string) : string
 {
     return header + "<soap:Body><soap:Fault><soap:Code><soap:Value>" + code + "</soap:Code><soap:Reason><soap:Text xml:lang=\"en\">"
         + reason + "</soap:Text></soap:Reason>" + detail + "</soap:Fault></soap:Body>"
 }
 
 // The same for a fault without a code of its own, or anything else to it.
-async func tss_do_fault(what: string, is_ours: bool, reason: string)
+async func do_fault(what: string, is_ours: bool, reason: string)
 {
     let name_11: string = "Client"
     let name_12: string = "Sender"
@@ -216,215 +221,215 @@ async func tss_do_fault(what: string, is_ours: bool, reason: string)
         name_12 = "Receiver"
         status_12 = 500
     }
-    await tss_do_both(what, 500, tss_fault_11("", ">soap:" + name_11, reason, "<detail/>"),
-        status_12, tss_fault_12("", "soap:" + name_12 + "</soap:Value>", reason, ""))
+    await do_both(what, 500, fault_11("", ">soap:" + name_11, reason, "<detail/>"),
+        status_12, fault_12("", "soap:" + name_12 + "</soap:Value>", reason, ""))
 }
 
-async func tss_run_replies()
+async func run_replies()
 {
-    let v11: int = SoapVersion.SOAP_11
-    let v12: int = SoapVersion.SOAP_12
+    let v11: int = soap::Version.SOAP_11
+    let v12: int = soap::Version.SOAP_12
     let echo: string = "<e:Body><echo xmlns='urn:t'><text>a &lt; <![CDATA[b]]></text></echo></e:Body>"
     let reply: string = "<soap:Body><echoResponse xmlns=\"urn:t\"><text>a &lt; b</text></echoResponse></soap:Body>"
-    t_eq_str("SOAP 1.1", await tss_answer(v11, echo), tss_envelope(v11, 200, reply))
-    t_eq_str("SOAP 1.2", await tss_answer(v12, echo), tss_envelope(v12, 200, reply))
-    t_eq_str("no reply", await tss_answer(v11, "<e:Body><silent xmlns='urn:t'/></e:Body>"), "202 \n")
-    t_eq_str("an empty one", await tss_answer(v12, "<e:Body><nothing/></e:Body>"), tss_envelope(v12, 200, "<soap:Body/>"))
+    t_eq_str("SOAP 1.1", await answer(v11, echo), envelope(v11, 200, reply))
+    t_eq_str("SOAP 1.2", await answer(v12, echo), envelope(v12, 200, reply))
+    t_eq_str("no reply", await answer(v11, "<e:Body><silent xmlns='urn:t'/></e:Body>"), "202 \n")
+    t_eq_str("an empty one", await answer(v12, "<e:Body><nothing/></e:Body>"), envelope(v12, 200, "<soap:Body/>"))
 
     let header: string = "<soap:Header><a xmlns=\"urn:h\">1</a><b xmlns=\"urn:h\">2</b></soap:Header><soap:Body><c xmlns=\"urn:t\">3</c><d xmlns=\"urn:t\">4</d></soap:Body>"
-    await tss_do_both("header", 203, header, 203, header)
+    await do_both("header", 203, header, 203, header)
     header = "<soap:Header><a xmlns=\"urn:h\">1</a></soap:Header><soap:Body/>"
-    await tss_do_both("header only", 200, header, 200, header)
+    await do_both("header only", 200, header, 200, header)
 }
 
-func test_soap_replies()
+func test_replies()
 {
-    block_on(tss_run_replies())
+    block_on(run_replies())
 }
 
-async func tss_run_faults()
+async func run_faults()
 {
-    await tss_do_fault("fault", false, "no &lt;such&gt; thing&#xD;\n")
-    await tss_do_fault("fault here", true, "try later")
-    await tss_do_fault("too late", true, "broken")
-    await tss_do_fault("second thoughts", true, "two")
-    await tss_do_fault("odd reason", false, "bell � and �")
-    await tss_do_both("own code",
-        500, tss_fault_11("", " xmlns:code=\"urn:t\">code:Sold-Out", "gone", "<detail/>"),
-        400, tss_fault_12("", "soap:Sender</soap:Value><soap:Subcode><soap:Value xmlns:code=\"urn:t\">code:Sold-Out</soap:Value></soap:Subcode>", "gone", ""))
-    await tss_do_both("bare code",
-        500, tss_fault_11("", ">SoldOut", "gone", "<detail/>"),
-        400, tss_fault_12("", "soap:Sender</soap:Value><soap:Subcode><soap:Value>SoldOut</soap:Value></soap:Subcode>", "gone", ""))
+    await do_fault("fault", false, "no &lt;such&gt; thing&#xD;\n")
+    await do_fault("fault here", true, "try later")
+    await do_fault("too late", true, "broken")
+    await do_fault("second thoughts", true, "two")
+    await do_fault("odd reason", false, "bell � and �")
+    await do_both("own code",
+        500, fault_11("", " xmlns:code=\"urn:t\">code:Sold-Out", "gone", "<detail/>"),
+        400, fault_12("", "soap:Sender</soap:Value><soap:Subcode><soap:Value xmlns:code=\"urn:t\">code:Sold-Out</soap:Value></soap:Subcode>", "gone", ""))
+    await do_both("bare code",
+        500, fault_11("", ">SoldOut", "gone", "<detail/>"),
+        400, fault_12("", "soap:Sender</soap:Value><soap:Subcode><soap:Value>SoldOut</soap:Value></soap:Subcode>", "gone", ""))
     let header: string = "<soap:Header><a xmlns=\"urn:h\">1</a></soap:Header>"
     let detail: string = "<left xmlns=\"urn:t\">0</left><sku xmlns=\"urn:t\" id=\"7\"/>"
-    await tss_do_both("detail",
-        500, tss_fault_11(header, ">soap:Client", "gone", "<detail>" + detail + "</detail>"),
-        400, tss_fault_12(header, "soap:Sender</soap:Value>", "gone", "<soap:Detail>" + detail + "</soap:Detail>"))
+    await do_both("detail",
+        500, fault_11(header, ">soap:Client", "gone", "<detail>" + detail + "</detail>"),
+        400, fault_12(header, "soap:Sender</soap:Value>", "gone", "<soap:Detail>" + detail + "</soap:Detail>"))
 
-    let dotted: string = await tss_answer(SoapVersion.SOAP_11, "<e:Body><do xmlns='urn:t'>dotted code</do></e:Body>")
+    let dotted: string = await answer(soap::Version.SOAP_11, "<e:Body><do xmlns='urn:t'>dotted code</do></e:Body>")
     t_true("a dotted code", dotted.indexOf(":Client.Authentication</faultcode>") > 0)
 
     // Those the service finds itself
     let mandatory: string = "<e:Header><a xmlns='urn:h' e:mustUnderstand='1'/><b xmlns='urn:i' e:mustUnderstand='1'/></e:Header><e:Body/>"
     let reason: string = "the header block 'a' in the namespace 'urn:h' is mandatory, but not understood"
-    t_eq_str("not understood (1.1)", await tss_answer(SoapVersion.SOAP_11, mandatory),
-        tss_envelope(SoapVersion.SOAP_11, 500, tss_fault_11("", ">soap:MustUnderstand", reason, "")))
-    t_eq_str("not understood (1.2)", await tss_answer(SoapVersion.SOAP_12, mandatory), tss_envelope(SoapVersion.SOAP_12, 500,
-        tss_fault_12("<soap:Header><soap:NotUnderstood xmlns:ns=\"urn:h\" qname=\"ns:a\"/><soap:NotUnderstood xmlns:ns=\"urn:i\" qname=\"ns:b\"/></soap:Header>",
+    t_eq_str("not understood (1.1)", await answer(soap::Version.SOAP_11, mandatory),
+        envelope(soap::Version.SOAP_11, 500, fault_11("", ">soap:MustUnderstand", reason, "")))
+    t_eq_str("not understood (1.2)", await answer(soap::Version.SOAP_12, mandatory), envelope(soap::Version.SOAP_12, 500,
+        fault_12("<soap:Header><soap:NotUnderstood xmlns:ns=\"urn:h\" qname=\"ns:a\"/><soap:NotUnderstood xmlns:ns=\"urn:i\" qname=\"ns:b\"/></soap:Header>",
             "soap:MustUnderstand</soap:Value>", reason, "")))
 
     reason = "expected a SOAP 1.1 or SOAP 1.2 envelope, not 'a' in no namespace"
-    t_eq_str("another document (1.1)", tss_text(await tss_send("POST", "Content-Type: text/xml\r\n", "<a/>")),
-        tss_envelope(SoapVersion.SOAP_11, 500, tss_fault_11("", ">soap:VersionMismatch", reason, "")))
-    t_eq_str("another document (1.2)", tss_text(await tss_send("POST", "Content-Type: application/soap+xml\r\n", "<a/>")),
-        tss_envelope(SoapVersion.SOAP_12, 500, tss_fault_12("<soap:Header><soap:Upgrade><soap:SupportedEnvelope qname=\"soap:Envelope\"/>"
-            + "<soap:SupportedEnvelope xmlns:ns=\"" + soap_11_URI + "\" qname=\"ns:Envelope\"/></soap:Upgrade></soap:Header>",
+    t_eq_str("another document (1.1)", text(await send("POST", "Content-Type: text/xml\r\n", "<a/>")),
+        envelope(soap::Version.SOAP_11, 500, fault_11("", ">soap:VersionMismatch", reason, "")))
+    t_eq_str("another document (1.2)", text(await send("POST", "Content-Type: application/soap+xml\r\n", "<a/>")),
+        envelope(soap::Version.SOAP_12, 500, fault_12("<soap:Header><soap:Upgrade><soap:SupportedEnvelope qname=\"soap:Envelope\"/>"
+            + "<soap:SupportedEnvelope xmlns:ns=\"" + soap::URI_11 + "\" qname=\"ns:Envelope\"/></soap:Upgrade></soap:Header>",
             "soap:VersionMismatch</soap:Value>", reason, "")))
-    t_eq_str("an encoding nobody knows", await tss_answer(SoapVersion.SOAP_12, "<e:Body><a e:encodingStyle='urn:x'/></e:Body>"),
-        tss_envelope(SoapVersion.SOAP_12, 500, tss_fault_12("", "soap:DataEncodingUnknown</soap:Value>", "the data encoding of the message is not known", "")))
-    t_eq_str("no body", await tss_answer(SoapVersion.SOAP_12, ""), tss_envelope(SoapVersion.SOAP_12, 400,
-        tss_fault_12("", "soap:Sender</soap:Value>", "line 1, column 63: expected the envelope's Body", "")))
+    t_eq_str("an encoding nobody knows", await answer(soap::Version.SOAP_12, "<e:Body><a e:encodingStyle='urn:x'/></e:Body>"),
+        envelope(soap::Version.SOAP_12, 500, fault_12("", "soap:DataEncodingUnknown</soap:Value>", "the data encoding of the message is not known", "")))
+    t_eq_str("no body", await answer(soap::Version.SOAP_12, ""), envelope(soap::Version.SOAP_12, 400,
+        fault_12("", "soap:Sender</soap:Value>", "line 1, column 63: expected the envelope's Body", "")))
 
-    tss_service.language = "de"
-    let german: string = await tss_answer(SoapVersion.SOAP_12, "")
+    service.language = "de"
+    let german: string = await answer(soap::Version.SOAP_12, "")
     t_true("another language", german.indexOf("xml:lang=\"de\"") > 0)
-    tss_service.language = "en"
+    service.language = "en"
 }
 
-func test_soap_faults()
+func test_faults()
 {
-    block_on(tss_run_faults())
+    block_on(run_faults())
 }
 
-async func tss_run_misuse()
+async func run_misuse()
 {
     let reason: string = "the reply cannot be written: "
-    await tss_do_fault("bad text", true, reason + "text with a character XML does not allow, or that is not UTF-8")
-    await tss_do_fault("no end", true, reason + "an element is not ended")
-    await tss_do_fault("no end in the header", true, reason + "an element is not ended")
-    await tss_do_fault("one end too many", true, reason + "an end without a start")
-    await tss_do_fault("header after body", true, reason + "a header block after the body has begun")
-    await tss_do_fault("detail of nothing", true, reason + "a detail without a fault")
-    await tss_do_fault("bad detail", false, "gone (more about it cannot be written: text with a character XML does not allow, or that is not UTF-8)")
-    await tss_do_fault("bad code", false, "gone (more about it cannot be written: not a name: 'sold out')")
+    await do_fault("bad text", true, reason + "text with a character XML does not allow, or that is not UTF-8")
+    await do_fault("no end", true, reason + "an element is not ended")
+    await do_fault("no end in the header", true, reason + "an element is not ended")
+    await do_fault("one end too many", true, reason + "an end without a start")
+    await do_fault("header after body", true, reason + "a header block after the body has begun")
+    await do_fault("detail of nothing", true, reason + "a detail without a fault")
+    await do_fault("bad detail", false, "gone (more about it cannot be written: text with a character XML does not allow, or that is not UTF-8)")
+    await do_fault("bad code", false, "gone (more about it cannot be written: not a name: 'sold out')")
     // The end of the element is at a place that depends on the version
-    let got: string = await tss_answer(SoapVersion.SOAP_11, "<e:Body><do xmlns='urn:t'>reads too much</do></e:Body>")
+    let got: string = await answer(soap::Version.SOAP_11, "<e:Body><do xmlns='urn:t'>reads too much</do></e:Body>")
     t_true("an operation that did not find what it expected", got.indexOf(">soap:Client</faultcode>") > 0 && got.indexOf("expected an element</faultstring>") > 0)
 }
 
-func test_soap_misuse()
+func test_misuse()
 {
-    block_on(tss_run_misuse())
+    block_on(run_misuse())
 }
 
-async func tss_run_dispatch()
+async func run_dispatch()
 {
-    let v11: int = SoapVersion.SOAP_11
-    let v12: int = SoapVersion.SOAP_12
-    t_eq_str("no such operation", await tss_answer(v12, "<e:Body><echo xmlns='urn:u'/></e:Body>"), tss_envelope(v12, 400,
-        tss_fault_12("", "soap:Sender</soap:Value>", "there is no operation 'echo' in the namespace 'urn:u'", "")))
-    t_eq_str("nothing for an empty body", await tss_answer(v11, "<e:Body/>"), tss_envelope(v11, 500,
-        tss_fault_11("", ">soap:Client", "there is no operation for an empty body", "<detail/>")))
+    let v11: int = soap::Version.SOAP_11
+    let v12: int = soap::Version.SOAP_12
+    t_eq_str("no such operation", await answer(v12, "<e:Body><echo xmlns='urn:u'/></e:Body>"), envelope(v12, 400,
+        fault_12("", "soap:Sender</soap:Value>", "there is no operation 'echo' in the namespace 'urn:u'", "")))
+    t_eq_str("nothing for an empty body", await answer(v11, "<e:Body/>"), envelope(v11, 500,
+        fault_11("", ">soap:Client", "there is no operation for an empty body", "<detail/>")))
     let long: string = "x"
     while (long.length() < 1000)
     {
         long = long + long
     }
-    let got: string = await tss_answer(v12, "<e:Body><" + long + "/></e:Body>")
+    let got: string = await answer(v12, "<e:Body><" + long + "/></e:Body>")
     t_true("a long name is cut short", got.indexOf("xxx...</soap:Text>") > 0 && got.length() < 900)
 
     // By action, but only when there is no operation for the element
     let done: string = "<soap:Body><done xmlns=\"urn:t\"/></soap:Body>"
-    let other: string = tse_envelope(v11, "<e:Body><other/></e:Body>")
-    t_eq_str("by action", tss_text(await tss_send("POST", "Content-Type: text/xml\r\nSOAPAction: \"urn:act\"\r\n", other)), tss_envelope(v11, 200, done))
-    t_eq_str("the operation knows it", tss_seen, "by action urn:act from here")
-    t_eq_str("an action without quotes", tss_text(await tss_send("POST", "Content-Type: text/xml\r\nSOAPAction: urn:act\r\n", other)), tss_envelope(v11, 200, done))
-    let empty: string = tse_envelope(v12, "<e:Body/>")
-    t_eq_str("by action in SOAP 1.2", tss_text(await tss_send("POST", "Content-Type: application/soap+xml; action=\"urn:act\"\r\n", empty)), tss_envelope(v12, 200, done))
-    t_eq_int("another action", (await tss_send("POST", "Content-Type: application/soap+xml; action=\"urn:Act\"\r\n", empty)).status, 400)
-    let silent: string = tse_envelope(v11, "<e:Body><silent xmlns='urn:t'/></e:Body>")
-    t_eq_str("the element comes first", tss_text(await tss_send("POST", "Content-Type: text/xml\r\nSOAPAction: \"urn:act\"\r\n", silent)), "202 \n")
-    t_eq_str("and got the action", tss_seen, "silent urn:act")
+    let other: string = envelope_tests::envelope(v11, "<e:Body><other/></e:Body>")
+    t_eq_str("by action", text(await send("POST", "Content-Type: text/xml\r\nSOAPAction: \"urn:act\"\r\n", other)), envelope(v11, 200, done))
+    t_eq_str("the operation knows it", seen, "by action urn:act from here")
+    t_eq_str("an action without quotes", text(await send("POST", "Content-Type: text/xml\r\nSOAPAction: urn:act\r\n", other)), envelope(v11, 200, done))
+    let empty: string = envelope_tests::envelope(v12, "<e:Body/>")
+    t_eq_str("by action in SOAP 1.2", text(await send("POST", "Content-Type: application/soap+xml; action=\"urn:act\"\r\n", empty)), envelope(v12, 200, done))
+    t_eq_int("another action", (await send("POST", "Content-Type: application/soap+xml; action=\"urn:Act\"\r\n", empty)).status, 400)
+    let silent: string = envelope_tests::envelope(v11, "<e:Body><silent xmlns='urn:t'/></e:Body>")
+    t_eq_str("the element comes first", text(await send("POST", "Content-Type: text/xml\r\nSOAPAction: \"urn:act\"\r\n", silent)), "202 \n")
+    t_eq_str("and got the action", seen, "silent urn:act")
 
-    tss_service->on("", "", tss_nothing)
-    t_eq_str("an operation for an empty body", await tss_answer(v11, "<e:Body> </e:Body>"), tss_envelope(v11, 200, "<soap:Body/>"))
+    service->on("", "", nothing)
+    t_eq_str("an operation for an empty body", await answer(v11, "<e:Body> </e:Body>"), envelope(v11, 200, "<soap:Body/>"))
 }
 
-func test_soap_dispatch()
+func test_dispatch()
 {
-    block_on(tss_run_dispatch())
+    block_on(run_dispatch())
 }
 
-async func tss_status(name: string, status: int, method: string, lines: string)
+async func status(name: string, status: int, method: string, lines: string)
 {
-    let document: string = tse_envelope(SoapVersion.SOAP_12, "<e:Body><nothing/></e:Body>")
-    let res: HttpResponse = await tss_send(method, lines, document)
+    let document: string = envelope_tests::envelope(soap::Version.SOAP_12, "<e:Body><nothing/></e:Body>")
+    let res: http::Response = await send(method, lines, document)
     t_eq_int(name, res.status, status)
 }
 
-async func tss_run_http()
+async func run_http()
 {
-    await tss_status("the media type of SOAP 1.2", 200, "POST", "Content-Type: application/soap+xml\r\n")
-    await tss_status("any case, a charset", 200, "POST", "content-type: Application/SOAP+XML ; Charset=\"UTF-8\"\r\n")
-    await tss_status("a part of UTF-8", 200, "POST", "Content-Type: text/xml;charset=us-ascii\r\n")
-    await tss_status("a name some use for UTF-8", 200, "POST", "Content-Type: text/xml; charset=utf8\r\n")
-    await tss_status("no media type", 415, "POST", "")
-    await tss_status("another media type", 415, "POST", "Content-Type: text/plain\r\n")
-    await tss_status("attachments", 415, "POST", "Content-Type: multipart/related; type=\"text/xml\"\r\n")
-    await tss_status("another charset", 415, "POST", "Content-Type: text/xml; charset=iso-8859-1\r\n")
-    await tss_status("a compressed body", 415, "POST", "Content-Type: text/xml\r\nContent-Encoding: gzip\r\n")
-    await tss_status("a body that is not", 200, "POST", "Content-Type: text/xml\r\nContent-Encoding: identity\r\n")
-    await tss_status("GET", 405, "GET", "Content-Type: text/xml\r\n")
-    let res: HttpResponse = await tss_send("PUT", "Content-Type: text/xml\r\n", "")
-    t_eq_str("what is allowed", http_text(res.fields->as_slice(), 0, res.fields->len()), "Allow: POST\r\n")
+    await status("the media type of SOAP 1.2", 200, "POST", "Content-Type: application/soap+xml\r\n")
+    await status("any case, a charset", 200, "POST", "content-type: Application/SOAP+XML ; Charset=\"UTF-8\"\r\n")
+    await status("a part of UTF-8", 200, "POST", "Content-Type: text/xml;charset=us-ascii\r\n")
+    await status("a name some use for UTF-8", 200, "POST", "Content-Type: text/xml; charset=utf8\r\n")
+    await status("no media type", 415, "POST", "")
+    await status("another media type", 415, "POST", "Content-Type: text/plain\r\n")
+    await status("attachments", 415, "POST", "Content-Type: multipart/related; type=\"text/xml\"\r\n")
+    await status("another charset", 415, "POST", "Content-Type: text/xml; charset=iso-8859-1\r\n")
+    await status("a compressed body", 415, "POST", "Content-Type: text/xml\r\nContent-Encoding: gzip\r\n")
+    await status("a body that is not", 200, "POST", "Content-Type: text/xml\r\nContent-Encoding: identity\r\n")
+    await status("GET", 405, "GET", "Content-Type: text/xml\r\n")
+    let res: http::Response = await send("PUT", "Content-Type: text/xml\r\n", "")
+    t_eq_str("what is allowed", http::text(res.fields->as_slice(), 0, res.fields->len()), "Allow: POST\r\n")
     // The envelope counts, not the media type
-    t_eq_str("SOAP 1.2 as text/xml", tss_text(await tss_send("POST", "Content-Type: text/xml\r\n", tse_envelope(SoapVersion.SOAP_12, "<e:Body><nothing/></e:Body>"))),
-        tss_envelope(SoapVersion.SOAP_12, 200, "<soap:Body/>"))
+    t_eq_str("SOAP 1.2 as text/xml", text(await send("POST", "Content-Type: text/xml\r\n", envelope_tests::envelope(soap::Version.SOAP_12, "<e:Body><nothing/></e:Body>"))),
+        envelope(soap::Version.SOAP_12, 200, "<soap:Body/>"))
 }
 
-func test_soap_http()
+func test_http()
 {
-    block_on(tss_run_http())
+    block_on(run_http())
 }
 
 // ── Over a connection ─────────────────────────────────────────────────────────
 
-async func tss_route(req: HttpRequest, res: HttpResponse)
+async func route(req: http::Request, res: http::Response)
 {
-    await tss_service->answer(req, res)
+    await service->answer(req, res)
 }
 
-func tss_post(version: int, document: string, connection: string) : string
+func post(version: int, document: string, connection: string) : string
 {
-    return "POST /s HTTP/1.1\r\nHost: localhost\r\nContent-Type: " + tss_type(version) + "\r\nConnection: " + connection
+    return "POST /s HTTP/1.1\r\nHost: localhost\r\nContent-Type: " + media_type(version) + "\r\nConnection: " + connection
         + "\r\nContent-Length: " + string(document.length()) + "\r\n\r\n" + document
 }
 
-async func tss_over_connection()
+async func over_connection()
 {
-    let server: HttpServer = HttpServer->new()
-    server->route("POST", "/s", tss_route)
-    server->route_stream("POST", "/streams", tss_route)
+    let server: http::Server = http::Server->new()
+    server->route("POST", "/s", route)
+    server->route_stream("POST", "/streams", route)
     t_true("listens", server->listen("127.0.0.1", 0))
     let running: Task<void> = spawn(server->run())
-    let conn: TcpStream = await tcp_connect("127.0.0.1", server->port(), 5000)
+    let conn: net::TcpStream = await net::tcp_connect("127.0.0.1", server->port(), 5000)
     conn.read_timeout_ms = 5000
 
     // One after the other on the same connection: a reply, none, a fault
-    let echo: string = tse_envelope(SoapVersion.SOAP_11, "<e:Body><echo xmlns='urn:t'><text>hi</text></echo></e:Body>")
-    let silent: string = tse_envelope(SoapVersion.SOAP_12, "<e:Body><silent xmlns='urn:t'/></e:Body>")
-    await conn->write(tse_bytes(tss_post(SoapVersion.SOAP_11, echo, "keep-alive") + tss_post(SoapVersion.SOAP_12, silent, "keep-alive")
-        + tss_post(SoapVersion.SOAP_12, "<a/>", "close")))
+    let echo: string = envelope_tests::envelope(soap::Version.SOAP_11, "<e:Body><echo xmlns='urn:t'><text>hi</text></echo></e:Body>")
+    let silent: string = envelope_tests::envelope(soap::Version.SOAP_12, "<e:Body><silent xmlns='urn:t'/></e:Body>")
+    await conn->write(envelope_tests::bytes(post(soap::Version.SOAP_11, echo, "keep-alive") + post(soap::Version.SOAP_12, silent, "keep-alive")
+        + post(soap::Version.SOAP_12, "<a/>", "close")))
     let all: ByteBuffer = ByteBuffer->new()
     let buf: mut [uint8] = slice_alloc<uint8>(4096)
     let n: int = await conn->read(buf)
     while (n > 0)
     {
-        http_append_bytes(all, buf[0..n])
+        http::append_bytes(all, buf[0..n])
         n = await conn->read(buf)
     }
     conn->close()
-    let got: string = http_text(all->as_slice(), 0, all->len())
+    let got: string = http::text(all->as_slice(), 0, all->len())
     let ok: int = got.indexOf("HTTP/1.1 200 OK\r\n")
     let accepted: int = got.indexOf("HTTP/1.1 202 Accepted\r\n")
     let failed: int = got.indexOf("HTTP/1.1 500 Internal Server Error\r\n")
@@ -433,24 +438,24 @@ async func tss_over_connection()
     t_true("the fault", got.indexOf("VersionMismatch") > failed)
 
     // A route that streams leaves reading the envelope to the service
-    conn = await tcp_connect("127.0.0.1", server->port(), 5000)
+    conn = await net::tcp_connect("127.0.0.1", server->port(), 5000)
     conn.read_timeout_ms = 5000
-    let whole: string = tss_post(SoapVersion.SOAP_11, echo, "keep-alive")
+    let whole: string = post(soap::Version.SOAP_11, echo, "keep-alive")
     server.max_body_bytes = echo.length() as int64
-    let posts: string = whole + tss_post(SoapVersion.SOAP_11, echo + " ", "close")
+    let posts: string = whole + post(soap::Version.SOAP_11, echo + " ", "close")
     let split: int = whole.length() - 20
-    await conn->write(tse_bytes("POST /streams" + posts.substring(7, split)))
+    await conn->write(envelope_tests::bytes("POST /streams" + posts.substring(7, split)))
     await sleep_async(20)
-    await conn->write(tse_bytes(posts.substring(split, whole.length()) + "POST /streams" + posts.substring(whole.length() + 7, posts.length())))
+    await conn->write(envelope_tests::bytes(posts.substring(split, whole.length()) + "POST /streams" + posts.substring(whole.length() + 7, posts.length())))
     all->clear()
     n = await conn->read(buf)
     while (n > 0)
     {
-        http_append_bytes(all, buf[0..n])
+        http::append_bytes(all, buf[0..n])
         n = await conn->read(buf)
     }
     conn->close()
-    got = http_text(all->as_slice(), 0, all->len())
+    got = http::text(all->as_slice(), 0, all->len())
     t_true("on a route that streams", got.indexOf("HTTP/1.1 200 OK\r\n") == 0 && got.indexOf("<text>hi</text>") > 0)
     t_true("which has its limit too", got.indexOf("HTTP/1.1 413 ") > 0 && got.indexOf("soap:Fault") < 0)
 
@@ -458,7 +463,7 @@ async func tss_over_connection()
     await running
 }
 
-func test_soap_connection()
+func test_connection()
 {
-    block_on(tss_over_connection())
+    block_on(over_connection())
 }

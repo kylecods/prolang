@@ -6,9 +6,9 @@
 
 ## 5.1 Functions & `imp` Methods
 
-Top-level functions (`func name(params...) : RetType`) and methods inside `imp Type { ... }` / `imp<T> Box<T> { ... }` all live in `ScProgram.funcs`.
+Top-level functions (`func name(params...) : RetType`) and methods inside `imp Type { ... }` / `imp<T> Box<T> { ... }` all live in `Program.funcs`.
 
-- **Method name mangling:** `func get(self: Box<T>)` inside `imp<T> Box<T>` is parsed as `ScFuncDecl { name: "Box__get", owner_type: "Box", type_param: "T", ... }`.
+- **Method name mangling:** `func get(self: Box<T>)` inside `imp<T> Box<T>` is parsed as `FuncDecl { name: "Box__get", owner_type: "Box", type_param: "T", ... }`.
 - **Instance method calls (`x->m(args)`):** Lowers as a call to `OwnerType__m(x, args...)`.
 - **Static / associated calls (`Type->new(args)` or `List<int>->new()`):** Lowers as a call to `Type__new(args...)`, monomorphizing when generic type arguments are provided.
 - **No implicit `self`:** Instance methods explicitly declare `self: OwnerType` as parameter 0.
@@ -24,7 +24,7 @@ Monomorphization is **demand-driven** (`compiler/ir_lower.prl` and `compiler/ir_
 2. Whenever a call instantiates a generic function or method with concrete type arguments `(c1, c2)`, `request_mono` computes a deterministic mangled symbol name using `type_mangle`:
    - 1 type parameter: `name + "$" + mangle(c1)` (e.g., `id$int`, `Box__get$int`, `List__push$str`)
    - 2 type parameters: `name + "$" + mangle(c1) + "$" + mangle(c2)` (e.g., `HashMap__set$str$int`)
-3. If `mono_seen` has not seen that mangled name yet, an `ScIrMonoReq` is pushed onto `mono_queue`.
+3. If `mono_seen` has not seen that mangled name yet, an `IrMonoReq` is pushed onto `mono_queue`.
 4. After all non-generic functions are lowered, `lower_program` drains `mono_queue` in FIFO order until empty — so generic functions calling other generic functions (or instantiating nested generic types like `List<Task<int>>`) are monomorphized transitively.
 
 ### Type Arguments Worked Out from a Call
@@ -49,7 +49,7 @@ Generic code can ask what its type parameters are. The compiler answers while it
 | --- | --- |
 | `type_name<T>()` | `"List<int>"` |
 | `type_kind<T>()` | `"class"`, `"struct"`, `"slice"`, `"array"`, `"pointer"`, `"func"`, or the basic type: `"int"`, `"float64"`, `"string"`, … |
-| `type_base<T>()` | the name without type arguments: `"List"` |
+| `type_base<T>()` | the name without type arguments: `"List"`, with its namespace: `"web::Page"` |
 | `has_method<T>("name")` | whether the type has a method of that name |
 
 The first three also take a value: `type_kind(x)`. An `if` whose condition rests on such a question (or on an attribute query, [Chapter 6](06-attributes-and-metadata.md)) keeps only the branch that is taken. The other is not compiled for this `T`, so it may hold what would be wrong for it. `compile_error("text")` in a branch turns reaching it into an error that names the type and who asked for it.
@@ -77,7 +77,7 @@ func describe<T>(value: T) : string
 
 ### Mangled Names
 
-`type_mangle` codes: `int`, `u32`, `i64`, `u64`, `bool`, `i8`, `u8`, `char`, `i16`, `u16`, `str`, `f32`, `f64`, `fn`, `ptr_<T>`, `slice_<T>`, `<Name>[_<T1>][_<T2>]`.
+`type_mangle` codes: `int`, `u32`, `i64`, `u64`, `bool`, `i8`, `u8`, `char`, `i16`, `u16`, `str`, `f32`, `f64`, `fn`, `ptr_<T>`, `slice_<T>`, `<Name>[_<T1>][_<T2>]`. A name keeps its namespace (`json::parse`, `List__push$shop::Item`); the symbols of an object file have `__` for `::`.
 
 ---
 
@@ -95,7 +95,7 @@ Every function call in the IR obeys four uniform rules (`compiler/ir_lower_call.
 ## 5.4 Function Values & Indirect Calls
 
 ProLang supports first-class non-capturing function values (`func(T1, T2) : R`):
-- Referencing a declared function name as a value emits `IR_LEA_FUNC dst = &func_name` (recording the symbol in `ScIrModule.func_refs`).
+- Referencing a declared function name as a value emits `IR_LEA_FUNC dst = &func_name` (recording the symbol in `IrModule.func_refs`).
 - Calling a function-typed variable or expression (`EX_CALL_EXPR`) emits `IR_CALL_IND dst = (v_callee)(args...)` with full `arg_kinds` and `ret_kind` ABI metadata.
 - Because `IR_LEA_FUNC` yields a real native Win64/SysV code address (patched RIP-relatively on x86-64 via `PATCH_FUNC_RIP`), function values can be passed directly as Win32 C callbacks (e.g., `WNDPROC` in GUI apps).
 
@@ -112,7 +112,7 @@ ProLang supports first-class non-capturing function values (`func(T1, T2) : R`):
 extern func os_pid() : uint32
 ```
 
-- On x86-64 PE executables: registers an import in `ScIrModule.externs` → `ScX64Output.imports` → PE32+ IAT (`call qword ptr [rip + disp32]`). If `lib` is omitted or `"c"`, `normalize_dll_name` defaults to `"ucrtbase.dll"`; a missing `.dll` suffix is appended automatically.
+- On x86-64 PE executables: registers an import in `IrModule.externs` → `X64Output.imports` → PE32+ IAT (`call qword ptr [rip + disp32]`). If `lib` is omitted or `"c"`, `normalize_dll_name` defaults to `"ucrtbase.dll"`; a missing `.dll` suffix is appended automatically.
 - On x86-64 COFF/ELF64 objects: emits `call rel32` with an external symbol relocation (`IMAGE_REL_AMD64_REL32` or `R_X86_64_PLT32`). On SysV ELF64, `RAX` is automatically set to the number of XMM float arguments before calling external variadic-compatible C symbols.
 - On MIPS32 ELF32: emits `jal` with an `R_MIPS_26` relocation against an `SHN_UNDEF` symbol.
 
@@ -130,7 +130,7 @@ extern func sceDisplayWaitVblankStart() : int
 
 `asm { "nop" }` or `asm("nop")` lowers each string line (`compiler/ir_lower.prl:2022–2035`) to `IR_ASM` with strictly validated target mnemonics:
 
-| Inline `asm` String | `ScIrAsm` Opcode | x86-64 Encoding | MIPS32 Encoding |
+| Inline `asm` String | `IrAsm` Opcode | x86-64 Encoding | MIPS32 Encoding |
 | --- | --- | --- | --- |
 | `"nop"` | `ASM_NOP` (1) | `90` (`nop`) | `00000000` (`nop`) |
 | `"sync"` | `ASM_SYNC` (2) | `0F AE F0` (`mfence`) | `sync` |
@@ -142,11 +142,11 @@ Any other string emits `unsupported inline asm instruction '<ins>'`.
 
 ---
 
-## 5.6 All 57 Compiler Builtins (`ScBuiltinKind`)
+## 5.6 All 57 Compiler Builtins (`BuiltinKind`)
 
 Defined in `compiler/ast.prl` and lowered in `compiler/ir_lower_call.prl`:
 
-| Group | Builtins (`ScBuiltinKind` IDs) | Lowering |
+| Group | Builtins (`BuiltinKind` IDs) | Lowering |
 | --- | --- | --- |
 | **Core I/O & Strings** | `print` (1), `string` (2), `assert` (3), `string_from_chars` (36) | Calls `__prl_print_str`/`__prl_print_int`, `__prl_*_to_str`, `__prl_assert`, `__prl_str_from_bytes` |
 | **Memory & Hashing** | `slice_alloc<T>` (4), `prolang_hash` (5), `prolang_equals` (6), `gc_collect` (33), `region_begin` (34), `region_end` (35) | Calls `__prl_slice_alloc` / `__prl_slice_alloc_atomic`, `__prl_str_hash` / value hash, `__prl_str_eq` / value eq, `__prl_gc_collect`, `__prl_region_begin`/`__prl_region_end` |
@@ -282,7 +282,7 @@ func bit_ops (params 1, vregs 4, frame objects 0)
 
 Compare `bit_ops` across targets:
 - On **x86-64** (`ptr_size = 8`), `allegrex_ext(v, 4, 8)` expands into `shr v1 = v0, #4 (4)` + `and v2 = v1, #255`, and `allegrex_clz(v)` emits `intrin v3 = #1 [28, 0]` (`aux = 28 = BI_ALLEGREX_CLZ`, `imm = 1` arg at `args[0]`). Notice every 32-bit operation ends with `ext ... sx32` / `zx32`.
-- On **MIPS32** (`ptr_size = 4`), `ext sx32`/`zx32` vanishes completely (registers are natively 32-bit!), and `allegrex_ext(v, 4, 8)` stays a single hardware intrinsic `intrin v1 =, v2052 #1 [19, 0]` where `b = 2052 = 4 + (8 * 256)` encodes `(pos=4, size=8)` and `aux = 19 = BI_ALLEGREX_EXT`! (Because `sc_ir_format_inst` generically prints any `ins.b >= 0` as `v<b_val>`, the literal packed bitfield `2052` renders as `, v2052` in the text dump.)
+- On **MIPS32** (`ptr_size = 4`), `ext sx32`/`zx32` vanishes completely (registers are natively 32-bit!), and `allegrex_ext(v, 4, 8)` stays a single hardware intrinsic `intrin v1 =, v2052 #1 [19, 0]` where `b = 2052 = 4 + (8 * 256)` encodes `(pos=4, size=8)` and `aux = 19 = BI_ALLEGREX_EXT`! (Because `ir_format_inst` generically prints any `ins.b >= 0` as `v<b_val>`, the literal packed bitfield `2052` renders as `, v2052` in the text dump.)
 
 ---
 

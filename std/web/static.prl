@@ -1,14 +1,14 @@
 /*
  * Static file serving and MIME types (`web/static`)
  *
- * Native x86-64 only. Serves files from a directory asynchronously via `std/os/file` (`FileStream`):
+ * Native x86-64 only. Serves files from a directory asynchronously via `std/os/file` (`os::FileStream`):
  * small files go out in one write, large files stream in 64 KB chunks so memory stays bounded.
  * Paths are sanitized strictly (rejecting `..`, backslashes, drive prefixes, control characters
  * and Windows device names), and files whose name starts with a dot, such as `.env`, are not served.
  *
  * Every file gets an entity tag and a Last-Modified, so a client that has it gets a 304, and one that
  * wants a part of it (a film from the middle, the rest of a download) gets a 206. With
- * `WebApp.use_compression` files that get smaller are sent compressed; see `web/encoding`.
+ * `App.use_compression` files that get smaller are sent compressed; see `web/encoding`.
  */
 
 import "path"
@@ -18,38 +18,43 @@ import "http/message"
 import "http/conditional"
 import "web/encoding"
 
+namespace web
+
 // Returns the Content-Type for a file path based on its extension (case-insensitive).
-func web_mime_type(file_path: string) : string
+func mime_type(file_path: string) : string
 {
-    let ext: string = path_ascii_lower(path_extension(file_path))
-    if (ext == ".html" || ext == ".htm") { return "text/html; charset=utf-8" }
-    if (ext == ".css") { return "text/css; charset=utf-8" }
-    if (ext == ".js" || ext == ".mjs") { return "text/javascript; charset=utf-8" }
-    if (ext == ".json") { return "application/json; charset=utf-8" }
-    if (ext == ".svg") { return "image/svg+xml" }
-    if (ext == ".png") { return "image/png" }
-    if (ext == ".jpg" || ext == ".jpeg") { return "image/jpeg" }
-    if (ext == ".webp") { return "image/webp" }
-    if (ext == ".gif") { return "image/gif" }
-    if (ext == ".ico") { return "image/x-icon" }
-    if (ext == ".txt" || ext == ".md") { return "text/plain; charset=utf-8" }
-    if (ext == ".xml") { return "application/xml; charset=utf-8" }
-    if (ext == ".wasm") { return "application/wasm" }
-    if (ext == ".pdf") { return "application/pdf" }
-    if (ext == ".woff2") { return "font/woff2" }
-    if (ext == ".woff") { return "font/woff" }
-    if (ext == ".ttf") { return "font/ttf" }
-    if (ext == ".csv") { return "text/csv; charset=utf-8" }
-    return "application/octet-stream"
+    let ext: string = path::ascii_lower(path::extension(file_path))
+    return switch (ext)
+    {
+        ".html" | ".htm" => "text/html; charset=utf-8"
+        ".css" => "text/css; charset=utf-8"
+        ".js" | ".mjs" => "text/javascript; charset=utf-8"
+        ".json" => "application/json; charset=utf-8"
+        ".svg" => "image/svg+xml"
+        ".png" => "image/png"
+        ".jpg" | ".jpeg" => "image/jpeg"
+        ".webp" => "image/webp"
+        ".gif" => "image/gif"
+        ".ico" => "image/x-icon"
+        ".txt" | ".md" => "text/plain; charset=utf-8"
+        ".xml" => "application/xml; charset=utf-8"
+        ".wasm" => "application/wasm"
+        ".pdf" => "application/pdf"
+        ".woff2" => "font/woff2"
+        ".woff" => "font/woff"
+        ".ttf" => "font/ttf"
+        ".csv" => "text/csv; charset=utf-8"
+        _ => "application/octet-stream"
+    }
 }
 
-func web_is_windows_device(seg: string) : bool
+func is_windows_device(seg: string) : bool
 {
-    let low: string = path_ascii_lower(seg)
+    let low: string = path::ascii_lower(seg)
     let dot: int = low.indexOf(".")
     if (dot >= 0) { low = low.substring(0, dot) }
     // "nul .txt" is the device as well
-    low = http_trimmed(low, 0, low.length())
+    low = http::trimmed(low, 0, low.length())
     if (low == "con" || low == "prn" || low == "aux" || low == "nul") { return true }
     if (low.length() == 4)
     {
@@ -63,9 +68,9 @@ func web_is_windows_device(seg: string) : bool
 // Sanitizes a URL relative path (after the mount prefix) into a safe slash-separated relative
 // file path, or "" if it is unsafe or escapes the directory.
 // Empty input returns "/" to signal the directory index.
-func web_safe_subpath(raw_rel: string) : string
+func safe_subpath(raw_rel: string) : string
 {
-    let decoded: string = http_percent_decode(raw_rel, false)
+    let decoded: string = http::percent_decode(raw_rel, false)
     let n: int = decoded.length()
     if (n == 0) { return "/" }
     let i: int = 0
@@ -90,7 +95,7 @@ func web_safe_subpath(raw_rel: string) : string
         let seg: string = decoded.substring(pos, end)
         if (seg == "" || seg == "." || seg == "..") { return "" }
         if (seg.charCode(seg.length() - 1) == '.' || seg.charCode(seg.length() - 1) == ' ') { return "" }
-        if (web_is_windows_device(seg)) { return "" }
+        if (is_windows_device(seg)) { return "" }
         if (out == "") { out = seg }
         else { out = out + "/" + seg }
         pos = end + 1
@@ -100,7 +105,7 @@ func web_safe_subpath(raw_rel: string) : string
     return out
 }
 
-class WebStaticMount
+class StaticMount
 {
     prefix: string;         // URL prefix without trailing slash, e.g. "/static" or ""
     root: string;           // directory on disk
@@ -113,7 +118,7 @@ class WebStaticMount
 }
 
 // Whether a part of `path` starts with a dot. "/.well-known/" is meant to be public (RFC 8615).
-func web_is_hidden_path(path: string) : bool
+func is_hidden_path(path: string) : bool
 {
     let i: int = 0
     while (i < path.length())
@@ -121,16 +126,16 @@ func web_is_hidden_path(path: string) : bool
         if (path.charCode(i) == '.' && (i == 0 || path.charCode(i - 1) == '/'))
         {
             let rest: string = path.substring(i, path.length())
-            if (i > 0 || !web_starts_with(rest, ".well-known/")) { return true }
+            if (i > 0 || !starts_with(rest, ".well-known/")) { return true }
         }
         i = i + 1
     }
     return false
 }
 
-imp WebStaticMount
+imp StaticMount
 {
-    func new(prefix: string, root: string) : WebStaticMount
+    func new(prefix: string, root: string) : StaticMount
     {
         let p: string = prefix
         if (p != "" && p.charCode(0) != '/') { p = "/" + p }
@@ -139,9 +144,9 @@ imp WebStaticMount
             p = p.substring(0, p.length() - 1)
         }
         if (p == "/") { p = "" }
-        return WebStaticMount {
+        return StaticMount {
             prefix: p,
-            root: path_normalize(root),
+            root: path::normalize(root),
             index_file: "index.html",
             cache_control: "no-cache",
             serves_hidden: false
@@ -150,7 +155,7 @@ imp WebStaticMount
 
     // Resolves `url_path` to a disk path inside `root`, or "" if it does not match this mount or
     // is unsafe.
-    func resolve(self: WebStaticMount, url_path: string) : string
+    func resolve(self: StaticMount, url_path: string) : string
     {
         let rel: string = ""
         if (self.prefix == "")
@@ -170,8 +175,8 @@ imp WebStaticMount
             }
             rel = url_path.substring(plen, url_path.length())
         }
-        let safe: string = web_safe_subpath(rel)
-        if (safe == "" || (!self.serves_hidden && web_is_hidden_path(safe))) { return "" }
+        let safe: string = safe_subpath(rel)
+        if (safe == "" || (!self.serves_hidden && is_hidden_path(safe))) { return "" }
         if (safe == "/")
         {
             if (self.index_file == "") { return "" }
@@ -182,8 +187,8 @@ imp WebStaticMount
             if (self.index_file == "") { return "" }
             safe = safe + self.index_file
         }
-        let full: string = path_join(self.root, safe)
-        if (!path_is_within(full, self.root))
+        let full: string = path::join(self.root, safe)
+        if (!path::is_within(full, self.root))
         {
             return ""
         }
@@ -192,13 +197,13 @@ imp WebStaticMount
 }
 
 // What names the version of a file: when it was last written to and how large it is.
-func web_file_tag(changed_at: int64, size: int64) : string
+func file_tag(changed_at: int64, size: int64) : string
 {
-    return "\"" + web_hex(changed_at as uint64) + "-" + web_hex(size as uint64) + "\""
+    return "\"" + hex(changed_at as uint64) + "-" + hex(size as uint64) + "\""
 }
 
 // Reads `buf.len` bytes of `f` from where it is. False when there are fewer.
-async func web_read_whole(f: FileStream, buf: mut [uint8]) : Task<bool>
+async func read_whole(f: os::FileStream, buf: mut [uint8]) : Task<bool>
 {
     if (buf.len == 0) { return true }
     return (await f->read(buf)) == buf.len
@@ -207,9 +212,9 @@ async func web_read_whole(f: FileStream, buf: mut [uint8]) : Task<bool>
 // Replies with the file `disk_path`, or with what the conditions and the range of the request come to: 304,
 // 412, 206 or 416. Returns false when it cannot be opened; nothing has been done then. Files up to 64 KB go
 // into `res.body`, larger ones are sent in pieces of that size. `options` is null for no compression.
-async func web_send_file(req: HttpRequest, res: HttpResponse, disk_path: string, cache_control: string, options: WebCompression) : Task<bool>
+async func send_file(req: http::Request, res: http::Response, disk_path: string, cache_control: string, options: Compression) : Task<bool>
 {
-    let f: FileStream = await file_open(disk_path)
+    let f: os::FileStream = await os::file_open(disk_path)
     if (!f.ok)
     {
         return false
@@ -223,27 +228,27 @@ async func web_send_file(req: HttpRequest, res: HttpResponse, disk_path: string,
         return false
     }
     let seconds: int64 = changed_at / 10000000
-    let tag: string = web_file_tag(changed_at, size)
-    let type: string = web_mime_type(disk_path)
-    let packed: WebPackedFile = null
-    if (options != null && size >= options.min_bytes as int64 && size <= options.max_bytes as int64 && web_is_compressible(type))
+    let tag: string = file_tag(changed_at, size)
+    let type: string = mime_type(disk_path)
+    let packed: PackedFile = null
+    if (options != null && size >= options.min_bytes as int64 && size <= options.max_bytes as int64 && is_compressible(type))
     {
         res->header("Vary", "Accept-Encoding")
         // A range is one of the file's own bytes
-        if (web_accepts_gzip(req->header("Accept-Encoding")) && !req.headers->has("Range"))
+        if (accepts_gzip(req->header("Accept-Encoding")) && !req.headers->has("Range"))
         {
             packed = options.files->find(disk_path, tag)
             if (packed == null && !options.files.in_work->contains(disk_path))
             {
                 options.files.in_work->set(disk_path, true)
                 let whole: mut [uint8] = slice_alloc<uint8>(size as int)
-                if (await web_read_whole(f, whole))
+                if (await read_whole(f, whole))
                 {
-                    let bytes: [uint8] = await web_pack(whole, options.file_effort, options.here_bytes)
+                    let bytes: [uint8] = await pack(whole, options.file_effort, options.here_bytes)
                     // Not worth it for less than a tenth
                     if (bytes.len > whole.len - whole.len / 10) { bytes = bytes[0..0] }
                     options.files->keep(disk_path, tag, bytes)
-                    packed = WebPackedFile { tag: tag, bytes: bytes, used_at: 0 }
+                    packed = PackedFile { tag: tag, bytes: bytes, used_at: 0 }
                 }
                 options.files.in_work->remove(disk_path)
                 f.position = 0
@@ -259,14 +264,14 @@ async func web_send_file(req: HttpRequest, res: HttpResponse, disk_path: string,
     }
     else
     {
-        res->header("ETag", http_weak_tag(tag))
+        res->header("ETag", http::weak_tag(tag))
     }
-    res->header("Last-Modified", http_date_of(seconds))
+    res->header("Last-Modified", http::date_of(seconds))
     if (cache_control != "")
     {
         res->header("Cache-Control", cache_control)
     }
-    let verdict: int = http_precondition(req, tag, seconds)
+    let verdict: int = http::precondition(req, tag, seconds)
     if (verdict != 0)
     {
         await f->close()
@@ -287,11 +292,11 @@ async func web_send_file(req: HttpRequest, res: HttpResponse, disk_path: string,
         return true
     }
 
-    let range: HttpRange = http_range(req, size, tag, seconds)
+    let range: http::Range = http::range(req, size, tag, seconds)
     if (range.status != 200)
     {
         res.status = range.status
-        res->header("Content-Range", http_content_range(range, size))
+        res->header("Content-Range", http::content_range(range, size))
     }
     if (range.status == 416) { res.content_type = "" }
     let left: int64 = range.to_end - range.from
@@ -308,7 +313,7 @@ async func web_send_file(req: HttpRequest, res: HttpResponse, disk_path: string,
     {
         let need: int = left as int
         res.body->reserve(res.body.size + need)
-        let is_whole: bool = await web_read_whole(f, res.body.data[res.body.size..res.body.size + need])
+        let is_whole: bool = await read_whole(f, res.body.data[res.body.size..res.body.size + need])
         res.body.size = res.body.size + need
         await f->close()
         if (!is_whole)

@@ -2,7 +2,7 @@
  * ProLang IDE IR and Assembly tabs (`ide/listing`)
  *
  * View > IR and View > Assembly show the code the active project was compiled to, in read-only tabs
- * of the editor. What is shown is a `DbgListing`; `ide/listing_model` says where things are in it.
+ * of the editor. What is shown is a `debug::Listing`; `ide/listing_model` says where things are in it.
  *
  * A listing belongs to one build. Without a debug session that is the project's normal build, made
  * with `--listing`: by Build and Run while such a tab is open, otherwise by a compiler run of its
@@ -10,7 +10,7 @@
  * a source file of the build changes, the title says that the listing is out of date; the next
  * build brings a new one, at the same place of the same function.
  *
- * Nothing here blocks the window: the main loop calls `ide_list_poll`, which looks after the compiler
+ * Nothing here blocks the window: the main loop calls `list_poll`, which looks after the compiler
  * and adds functions to a new listing for a few milliseconds at a time. The old listing stays until
  * the new one is complete.
  */
@@ -45,31 +45,33 @@ import "debug.prl"
 import "listing_model.prl"
 import "nav.prl"
 
+namespace ide
+
 // The IR or the Assembly tab. There is one of each, open or not.
-class IdeListView
+class ListView
 {
-    kind: int;                  // a DbgListingKind
-    doc: IdeDoc;                // its tab, null while it has none
-    list: DbgListing;           // what the tab shows
-    build: IdeListBuild;        // and of what
-    next: DbgListing;           // the listing being made, or null
-    next_build: IdeListBuild;
+    kind: int;                  // a debug::ListingKind
+    doc: Doc;                   // its tab, null while it has none
+    list: debug::Listing;       // what the tab shows
+    build: ListBuild;           // and of what
+    next: debug::Listing;       // the listing being made, or null
+    next_build: ListBuild;
     started: uint64;            // when that began
     wanted: bool;               // waits for the compiler
-    goal: IdeListPlace;         // where to go when it is there; null to stay where it is
+    goal: ListPlace;            // where to go when it is there; null to stay where it is
     seen_stop: int;             // the last stop of the program this tab has been scrolled to
 }
 
-class IdeLister
+class Lister
 {
-    views: List<IdeListView>;   // by DbgListingKind
+    views: List<ListView>;      // by debug::ListingKind
     all: bool;                  // library and runtime code too
     bytes: bool;
     last_id: int;
-    latest: IdeListBuild;       // the last build of the project that can be listed, or null
-    session: IdeListBuild;      // the program being debugged, or null
-    proc: OsChildProcess;       // the compiler at work for `pending`, or null
-    pending: IdeListBuild;
+    latest: ListBuild;          // the last build of the project that can be listed, or null
+    session: ListBuild;         // the program being debugged, or null
+    proc: os::ChildProcess;     // the compiler at work for `pending`, or null
+    pending: ListBuild;
     command: string;
     file: string;
     lines: List<string>;        // what it has said
@@ -77,64 +79,64 @@ class IdeLister
     build_ms: int;              // how long it took; -1 once that has been told
 }
 
-func ide_list_view_new(kind: int) : IdeListView
+func list_view_new(kind: int) : ListView
 {
-    return IdeListView {
+    return ListView {
         kind: kind, doc: null, list: null, build: null, next: null, next_build: null, started: 0,
         wanted: false, goal: null, seen_stop: 0
     }
 }
 
-func ide_lister_new() : IdeLister
+func lister_new() : Lister
 {
-    let views: List<IdeListView> = List<IdeListView>->new()
-    views->push(ide_list_view_new(DbgListingKind.ASSEMBLY))
-    views->push(ide_list_view_new(DbgListingKind.IR))
-    return IdeLister {
+    let views: List<ListView> = List<ListView>->new()
+    views->push(list_view_new(debug::ListingKind.ASSEMBLY))
+    views->push(list_view_new(debug::ListingKind.IR))
+    return Lister {
         views: views, all: false, bytes: true, last_id: 0, latest: null, session: null, proc: null,
         pending: null, command: "", file: "", lines: List<string>->new(), proc_started: 0, build_ms: 0 - 1
     }
 }
 
 // The view of the active tab, null when that is a file.
-func ide_list_active(app: IdeApp) : IdeListView
+func list_active(app: App) : ListView
 {
     if (app.active_doc < 0 || app.active_doc >= app.docs->len()) { return null }
     return app.docs->get(app.active_doc).listing
 }
 
-// The DbgListingKind of the active tab, or -1.
-func ide_list_active_kind(app: IdeApp) : int
+// The debug::ListingKind of the active tab, or -1.
+func list_active_kind(app: App) : int
 {
-    let view: IdeListView = ide_list_active(app)
+    let view: ListView = list_active(app)
     if (view == null) { return 0 - 1 }
     return view.kind
 }
 
-func ide_list_any_open(app: IdeApp) : bool
+func list_any_open(app: App) : bool
 {
     return app.lister.views->get(0).doc != null || app.lister.views->get(1).doc != null
 }
 
 // Whether `view` shows the program being debugged.
-func ide_list_is_live(app: IdeApp, view: IdeListView) : bool
+func list_is_live(app: App, view: ListView) : bool
 {
     return app.lister.session != null && view.build != null && view.build.id == app.lister.session.id
 }
 
-func ide_list_new_build(app: IdeApp, exe: string, debug: bool) : IdeListBuild
+func list_new_build(app: App, exe: string, debug: bool) : ListBuild
 {
     app.lister.last_id = app.lister.last_id + 1
-    return ide_list_build_new(app.lister.last_id, exe, debug)
+    return list_build_new(app.lister.last_id, exe, debug)
 }
 
 // Index of the tab of `view`, or -1.
-func ide_list_tab(app: IdeApp, view: IdeListView) : int
+func list_tab(app: App, view: ListView) : int
 {
     let i: int = 0
     while (i < app.docs->len())
     {
-        let v: IdeListView = app.docs->get(i).listing
+        let v: ListView = app.docs->get(i).listing
         if (v != null && v.kind == view.kind) { return i }
         i = i + 1
     }
@@ -142,7 +144,7 @@ func ide_list_tab(app: IdeApp, view: IdeListView) : int
 }
 
 // The tab of `view` is gone.
-func ide_list_close(view: IdeListView)
+func list_close(view: ListView)
 {
     view.doc = null
     view.list = null
@@ -154,18 +156,18 @@ func ide_list_close(view: IdeListView)
 }
 
 // Another project becomes the active one: its listings and builds mean nothing any more.
-func ide_list_reset(app: IdeApp)
+func list_reset(app: App)
 {
-    ide_list_stop_compiler(app)
+    list_stop_compiler(app)
     app.lister.latest = null
     app.lister.session = null
     let i: int = 0
     while (i < app.lister.views->len())
     {
-        let view: IdeListView = app.lister.views->get(i)
-        let tab: int = ide_list_tab(app, view)
-        ide_list_close(view)
-        if (tab >= 0) { ide_close_tab(app, tab) }
+        let view: ListView = app.lister.views->get(i)
+        let tab: int = list_tab(app, view)
+        list_close(view)
+        if (tab >= 0) { close_tab(app, tab) }
         i = i + 1
     }
 }
@@ -173,48 +175,48 @@ func ide_list_reset(app: IdeApp)
 // ── Keeping up with the source ───────────────────────────────────────────────
 
 // The text of `file` as it is now: in the editor, else on the disk.
-func ide_list_text_now(app: IdeApp, file: string) : string
+func list_text_now(app: App, file: string) : string
 {
     let i: int = 0
     while (i < app.docs->len())
     {
-        let doc: IdeDoc = app.docs->get(i)
-        if (doc.path != "" && ide_paths_match(doc.path, file)) { return doc.editor.buf->to_text() }
+        let doc: Doc = app.docs->get(i)
+        if (doc.path != "" && paths_match(doc.path, file)) { return doc.editor.buf->to_text() }
         i = i + 1
     }
-    if (!os_fs_exists(file)) { return "" }
+    if (!os::exists(file)) { return "" }
     return readFile(file)
 }
 
-func ide_list_note(build: IdeListBuild, file: string, text: string)
+func list_note(build: ListBuild, file: string, text: string)
 {
     if (build != null) { build->note(file, text) }
 }
 
 // Notices edited source files, and which listings are out of date with them.
-func ide_list_watch(app: IdeApp)
+func list_watch(app: App)
 {
-    let l: IdeLister = app.lister
+    let l: Lister = app.lister
     let changed: bool = false
     let i: int = 0
     while (i < app.docs->len())
     {
-        let doc: IdeDoc = app.docs->get(i)
+        let doc: Doc = app.docs->get(i)
         if (doc.editor.revision != doc.list_revision)
         {
             doc.list_revision = doc.editor.revision
-            if (doc.listing == null && ide_doc_can_break(doc))
+            if (doc.listing == null && doc_can_break(doc))
             {
                 let text: string = ""
-                if (os_fs_exists(doc.path)) { text = readFile(doc.path) }
-                ide_list_note(l.latest, doc.path, text)
-                ide_list_note(l.session, doc.path, text)
-                ide_list_note(l.pending, doc.path, text)
+                if (os::exists(doc.path)) { text = readFile(doc.path) }
+                list_note(l.latest, doc.path, text)
+                list_note(l.session, doc.path, text)
+                list_note(l.pending, doc.path, text)
                 let v: int = 0
                 while (v < l.views->len())
                 {
-                    ide_list_note(l.views->get(v).build, doc.path, text)
-                    ide_list_note(l.views->get(v).next_build, doc.path, text)
+                    list_note(l.views->get(v).build, doc.path, text)
+                    list_note(l.views->get(v).next_build, doc.path, text)
                     v = v + 1
                 }
                 changed = true
@@ -222,23 +224,23 @@ func ide_list_watch(app: IdeApp)
         }
         i = i + 1
     }
-    if (changed) { ide_list_refresh_titles(app) }
+    if (changed) { list_refresh_titles(app) }
 }
 
-func ide_list_refresh_titles(app: IdeApp)
+func list_refresh_titles(app: App)
 {
     let i: int = 0
     while (i < app.lister.views->len())
     {
-        let view: IdeListView = app.lister.views->get(i)
+        let view: ListView = app.lister.views->get(i)
         if (view.doc != null)
         {
-            let title: string = ide_list_title(app.project.name, view.kind, view.build.debug, view.build->is_stale(view.list.info))
+            let title: string = list_title(app.project.name, view.kind, view.build.debug, view.build->is_stale(view.list.info))
             if (view.doc.name != title)
             {
                 view.doc.name = title
-                app.editor_tabs.items->set(ide_list_tab(app, view), title)
-                if (ide_list_active_kind(app) == view.kind) { ide_update_title(app) }
+                app.editor_tabs.items->set(list_tab(app, view), title)
+                if (list_active_kind(app) == view.kind) { update_title(app) }
                 app.form->invalidate()
             }
         }
@@ -248,7 +250,7 @@ func ide_list_refresh_titles(app: IdeApp)
 
 // ── Building ─────────────────────────────────────────────────────────────────
 
-func ide_list_stop_compiler(app: IdeApp)
+func list_stop_compiler(app: App)
 {
     if (app.lister.proc != null)
     {
@@ -259,7 +261,7 @@ func ide_list_stop_compiler(app: IdeApp)
 }
 
 // The listings that were asked for will not come.
-func ide_list_give_up(app: IdeApp)
+func list_give_up(app: App)
 {
     let i: int = 0
     while (i < app.lister.views->len())
@@ -271,51 +273,51 @@ func ide_list_give_up(app: IdeApp)
 }
 
 // Saves modified files and starts the compiler for a build that is only listed.
-func ide_list_compile(app: IdeApp)
+func list_compile(app: App)
 {
-    let l: IdeLister = app.lister
-    if (!ide_save_all_modified(app))
+    let l: Lister = app.lister
+    if (!save_all_modified(app))
     {
-        ide_list_give_up(app)
-        ide_set_status(app, IdeStatusKind.ERROR, "Build cancelled: a modified file could not be saved")
+        list_give_up(app)
+        set_status(app, StatusKind.ERROR, "Build cancelled: a modified file could not be saved")
         return
     }
-    ide_list_watch(app)
+    list_watch(app)
     let comp: string = app.project.compiler_path
-    l.file = ide_build_file(app)
-    if (comp == "" || !os_fs_exists(comp) || (l.file == "" && app.project.kind != IdePackageKind.EXECUTABLE))
+    l.file = build_file(app)
+    if (comp == "" || !os::exists(comp) || (l.file == "" && app.project.kind != PackageKind.EXECUTABLE))
     {
-        ide_list_give_up(app)
-        ide_set_status(app, IdeStatusKind.ERROR, "Build failed: no compiler or no file")
+        list_give_up(app)
+        set_status(app, StatusKind.ERROR, "Build failed: no compiler or no file")
         return
     }
-    let exe: string = ide_list_output_path(app.project.output_path)
-    let args: List<string> = ide_build_args(app, l.file, exe)
+    let exe: string = list_output_path(app.project.output_path)
+    let args: List<string> = build_args(app, l.file, exe)
     args->push("--listing")
-    l.command = os_proc_build_cmdline(comp, args)
+    l.command = os::build_cmdline(comp, args)
     l.lines = List<string>->new()
-    l.proc_started = win32_get_tick_count64()
-    let proc: OsChildProcess = os_proc_start(comp, args, app.project.root_dir)
+    l.proc_started = win32::get_tick_count64()
+    let proc: os::ChildProcess = os::start(comp, args, app.project.root_dir)
     if (!proc.ok)
     {
-        ide_list_give_up(app)
-        ide_set_status(app, IdeStatusKind.ERROR, "Build failed: " + proc.error)
+        list_give_up(app)
+        set_status(app, StatusKind.ERROR, "Build failed: " + proc.error)
         return
     }
     l.proc = proc
-    l.pending = ide_list_new_build(app, exe, false)
-    ide_set_status(app, IdeStatusKind.RUNNING, "Building " + app.project.name + " to list its code")
+    l.pending = list_new_build(app, exe, false)
+    set_status(app, StatusKind.RUNNING, "Building " + app.project.name + " to list its code")
 }
 
 // The compiler has ended: list what it has built, or show why it has not, as Build does.
-func ide_list_compiled(app: IdeApp)
+func list_compiled(app: App)
 {
-    let l: IdeLister = app.lister
+    let l: Lister = app.lister
     let code: int = l.proc.exit_code
-    let build: IdeListBuild = l.pending
+    let build: ListBuild = l.pending
     l.proc = null
     l.pending = null
-    l.build_ms = (win32_get_tick_count64() - l.proc_started) as int
+    l.build_ms = (win32::get_tick_count64() - l.proc_started) as int
     let text: string = ""
     let i: int = 0
     while (i < l.lines->len())
@@ -325,54 +327,54 @@ func ide_list_compiled(app: IdeApp)
     }
     if (code != 0)
     {
-        ide_list_give_up(app)
-        ide_output_clear(app)
+        list_give_up(app)
+        output_clear(app)
         app.output_list.items->push("$ " + l.command)
-        ide_build_report(app, text, code, l.file)
+        build_report(app, text, code, l.file)
         return
     }
-    ide_set_diagnostics(app, ide_parse_diagnostics(text, l.file), true)
+    set_diagnostics(app, parse_diagnostics(text, l.file), true)
     l.latest = build
     i = 0
     while (i < l.views->len())
     {
-        if (l.views->get(i).wanted) { ide_list_make(app, l.views->get(i), build) }
+        if (l.views->get(i).wanted) { list_make(app, l.views->get(i), build) }
         i = i + 1
     }
 }
 
 // Build or Run has built the project to `exe`, `listed` so that it can be listed.
-func ide_list_built(app: IdeApp, exe: string, listed: bool)
+func list_built(app: App, exe: string, listed: bool)
 {
-    let l: IdeLister = app.lister
-    ide_list_watch(app)
+    let l: Lister = app.lister
+    list_watch(app)
     l.latest = null
     if (!listed) { return }
-    ide_list_stop_compiler(app)
+    list_stop_compiler(app)
     l.build_ms = 0 - 1
-    l.latest = ide_list_new_build(app, exe, false)
-    ide_list_make_open(app, l.latest)
+    l.latest = list_new_build(app, exe, false)
+    list_make_open(app, l.latest)
 }
 
 // Lists `build` in every open tab, and those that were waiting for one.
-func ide_list_make_open(app: IdeApp, build: IdeListBuild)
+func list_make_open(app: App, build: ListBuild)
 {
     let i: int = 0
     while (i < app.lister.views->len())
     {
-        let view: IdeListView = app.lister.views->get(i)
-        if (view.doc != null || view.wanted || view.next != null) { ide_list_make(app, view, build) }
+        let view: ListView = app.lister.views->get(i)
+        if (view.doc != null || view.wanted || view.next != null) { list_make(app, view, build) }
         i = i + 1
     }
 }
 
 // A program built to `exe` is being debugged.
-func ide_list_session_begin(app: IdeApp, exe: string)
+func list_session_begin(app: App, exe: string)
 {
-    ide_list_watch(app)
-    ide_list_stop_compiler(app)
+    list_watch(app)
+    list_stop_compiler(app)
     app.lister.build_ms = 0 - 1
-    app.lister.session = ide_list_new_build(app, exe, true)
+    app.lister.session = list_new_build(app, exe, true)
     app.lister.session.info = app.dbg.session.info
     let i: int = 0
     while (i < app.lister.views->len())
@@ -380,30 +382,30 @@ func ide_list_session_begin(app: IdeApp, exe: string)
         app.lister.views->get(i).seen_stop = 0
         i = i + 1
     }
-    ide_list_make_open(app, app.lister.session)
+    list_make_open(app, app.lister.session)
 }
 
 // ── Making a listing ─────────────────────────────────────────────────────────
 
-// Starts a new listing of `build` for `view`; `ide_list_poll` makes it.
-func ide_list_make(app: IdeApp, view: IdeListView, build: IdeListBuild)
+// Starts a new listing of `build` for `view`; `list_poll` makes it.
+func list_make(app: App, view: ListView, build: ListBuild)
 {
     view.wanted = false
-    view.started = win32_get_tick_count64()
-    let l: DbgListing = build->open(view.kind)
+    view.started = win32::get_tick_count64()
+    let l: debug::Listing = build->open(view.kind)
     if (l.error != "")
     {
         view.next = null
         view.goal = null
         app.output_list.items->push("error: no listing: " + l.error)
-        ide_output_settle(app, true)
-        ide_set_status(app, IdeStatusKind.ERROR, "No listing: " + l.error)
+        output_settle(app, true)
+        set_status(app, StatusKind.ERROR, "No listing: " + l.error)
         return
     }
-    ide_list_make_from(app, view, build, l)
+    list_make_from(app, view, build, l)
 }
 
-func ide_list_make_from(app: IdeApp, view: IdeListView, build: IdeListBuild, l: DbgListing)
+func list_make_from(app: App, view: ListView, build: ListBuild, l: debug::Listing)
 {
     build->give_sources(l)
     l->begin(app.project.root_dir, app.std_dir, app.lister.all, app.lister.bytes)
@@ -412,20 +414,20 @@ func ide_list_make_from(app: IdeApp, view: IdeListView, build: IdeListBuild, l: 
 }
 
 // Changes what listings show: with LIST_ALL the library and the runtime, with LIST_BYTES the bytes.
-func ide_list_toggle(app: IdeApp, id: int)
+func list_toggle(app: App, id: int)
 {
-    let l: IdeLister = app.lister
-    if (id == IdeCmd.LIST_ALL) { l.all = !l.all }
+    let l: Lister = app.lister
+    if (id == Cmd.LIST_ALL) { l.all = !l.all }
     else { l.bytes = !l.bytes }
-    let bar: GuiMenuBar = app.form->menubar()
-    bar->set_checked(IdeCmd.LIST_ALL, l.all)
-    bar->set_checked(IdeCmd.LIST_BYTES, l.bytes)
+    let bar: gui::MenuBar = app.form->menubar()
+    bar->set_checked(Cmd.LIST_ALL, l.all)
+    bar->set_checked(Cmd.LIST_BYTES, l.bytes)
     let i: int = 0
     while (i < l.views->len())
     {
-        let view: IdeListView = l.views->get(i)
-        let old: DbgListing = view.next
-        let build: IdeListBuild = view.next_build
+        let view: ListView = l.views->get(i)
+        let old: debug::Listing = view.next
+        let build: ListBuild = view.next_build
         if (old == null)
         {
             old = view.list
@@ -433,8 +435,8 @@ func ide_list_toggle(app: IdeApp, id: int)
         }
         if (old != null)
         {
-            view.started = win32_get_tick_count64()
-            ide_list_make_from(app, view, build, dbg_listing_new(old.info, old.kind, old.image, old.ir_text))
+            view.started = win32::get_tick_count64()
+            list_make_from(app, view, build, debug::listing_new(old.info, old.kind, old.image, old.ir_text))
         }
         i = i + 1
     }
@@ -442,23 +444,23 @@ func ide_list_toggle(app: IdeApp, id: int)
 
 // Does the next bit of whatever is under way; returns in how many milliseconds to come back, or
 // -1 when there is nothing to do.
-func ide_list_poll(app: IdeApp) : int
+func list_poll(app: App) : int
 {
-    let l: IdeLister = app.lister
-    ide_list_watch(app)
-    if (l.proc != null && !l.proc->poll(l.lines, l.lines)) { ide_list_compiled(app) }
+    let l: Lister = app.lister
+    list_watch(app)
+    if (l.proc != null && !l.proc->poll(l.lines, l.lines)) { list_compiled(app) }
     let busy: bool = false
     let i: int = 0
     while (i < l.views->len())
     {
-        let view: IdeListView = l.views->get(i)
+        let view: ListView = l.views->get(i)
         if (view.next != null)
         {
             // Until the clock has moved on, which it does every 16 ms at most
-            let began: uint64 = win32_get_tick_count64()
+            let began: uint64 = win32::get_tick_count64()
             let more: bool = true
-            while (more && win32_get_tick_count64() == began) { more = view.next->advance() }
-            if (!more) { ide_list_install(app, view) }
+            while (more && win32::get_tick_count64() == began) { more = view.next->advance() }
+            if (!more) { list_install(app, view) }
             else { busy = true }
         }
         i = i + 1
@@ -469,11 +471,11 @@ func ide_list_poll(app: IdeApp) : int
 }
 
 // The new listing of `view` is complete: it takes the place of the old one, or gets a tab.
-func ide_list_install(app: IdeApp, view: IdeListView)
+func list_install(app: App, view: ListView)
 {
-    let old: DbgListing = view.list
-    let l: DbgListing = view.next
-    let ms: int = (win32_get_tick_count64() - view.started) as int
+    let old: debug::Listing = view.list
+    let l: debug::Listing = view.next
+    let ms: int = (win32::get_tick_count64() - view.started) as int
     // An empty listing still needs a line to put the caret on
     if (l.lines->len() == 0) { l->put("  ; the program has no code here", 0 - 1, 0 - 1, 0, 0) }
     view.list = l
@@ -483,159 +485,159 @@ func ide_list_install(app: IdeApp, view: IdeListView)
 
     if (view.doc == null)
     {
-        let doc: IdeDoc = IdeDoc {
-            path: "", name: "", editor: EditEditor->create("", false), syntax: ide_list_syntax(view.kind),
+        let doc: Doc = Doc {
+            path: "", name: "", editor: edit::Editor->create("", false), syntax: list_syntax(view.kind),
             scroll_x: 0, scroll_y: 0, seen_revision: 0, list_revision: 0, listing: view
         }
         doc.editor.read_only = true
         view.doc = doc
         app.docs->push(doc)
-        app.editor_tabs->tabs_add_icon("", true, ide_list_icon(view.kind))
-        ide_list_refresh_titles(app)
-        if (view.goal == null) { view.goal = ide_list_place_none() }
+        app.editor_tabs->tabs_add_icon("", true, list_icon(view.kind))
+        list_refresh_titles(app)
+        if (view.goal == null) { view.goal = list_place_none() }
     }
     let found: bool = true
-    if (view.goal != null) { found = ide_list_present(app, view) }
+    if (view.goal != null) { found = list_present(app, view) }
     else
     {
-        ide_list_keep_place(app, view, old)
-        ide_list_refresh_titles(app)
+        list_keep_place(app, view, old)
+        list_refresh_titles(app)
     }
-    if (ide_list_active_kind(app) == view.kind)
+    if (list_active_kind(app) == view.kind)
     {
-        ide_list_outline(app, view)
-        ide_refresh_exec_marker(app)
+        list_outline(app, view)
+        refresh_exec_marker(app)
     }
-    let other: bool = ide_list_active(app) != null && ide_list_active_kind(app) != view.kind
-    if (found && !other && !ide_is_debugging(app)) { ide_set_status(app, IdeStatusKind.OK, ide_list_ready_text(l, app.project.name, app.lister.build_ms, ms)) }
+    let other: bool = list_active(app) != null && list_active_kind(app) != view.kind
+    if (found && !other && !is_debugging(app)) { set_status(app, StatusKind.OK, list_ready_text(l, app.project.name, app.lister.build_ms, ms)) }
     if (!other) { app.lister.build_ms = 0 - 1 }
     app.form->invalidate()
 }
 
-func ide_list_syntax(kind: int) : EditSyntax
+func list_syntax(kind: int) : edit::Syntax
 {
-    if (kind == DbgListingKind.IR) { return EditSyntax->for_lang(EditLang.IR) }
-    return EditSyntax->for_lang(EditLang.ASM)
+    if (kind == debug::ListingKind.IR) { return edit::Syntax->for_lang(edit::Lang.IR) }
+    return edit::Syntax->for_lang(edit::Lang.ASM)
 }
 
-func ide_list_icon(kind: int) : int
+func list_icon(kind: int) : int
 {
-    if (kind == DbgListingKind.IR) { return GuiIcon.SYM_STRUCT }
-    return GuiIcon.SETTINGS
+    if (kind == debug::ListingKind.IR) { return gui::Icon.SYM_STRUCT }
+    return gui::Icon.SETTINGS
 }
 
 // ── Places ───────────────────────────────────────────────────────────────────
 
-func ide_list_scroll(app: IdeApp, view: IdeListView) : int
+func list_scroll(app: App, view: ListView) : int
 {
-    if (ide_list_active_kind(app) == view.kind) { return app.code_view.scroll_y }
+    if (list_active_kind(app) == view.kind) { return app.code_view.scroll_y }
     return view.doc.scroll_y
 }
 
-func ide_list_set_scroll(app: IdeApp, view: IdeListView, y: int)
+func list_set_scroll(app: App, view: ListView, y: int)
 {
     let to_y: int = y
     if (to_y < 0) { to_y = 0 }
-    if (ide_list_active_kind(app) == view.kind) { app.code_view.scroll_y = to_y }
+    if (list_active_kind(app) == view.kind) { app.code_view.scroll_y = to_y }
     else { view.doc.scroll_y = to_y }
 }
 
 // Shows the lines of the listing in the tab if they are not the ones it has.
-func ide_list_sync_text(app: IdeApp, view: IdeListView)
+func list_sync_text(app: App, view: ListView)
 {
-    let ed: EditEditor = view.doc.editor
-    ed.buf = EditBuffer->from_lines(view.list.lines)
+    let ed: edit::Editor = view.doc.editor
+    ed.buf = edit::Buffer->from_lines(view.list.lines)
     ed->move_to(ed.caret, false)
-    if (ide_list_active_kind(app) == view.kind) { ide_list_outline(app, view) }
+    if (list_active_kind(app) == view.kind) { list_outline(app, view) }
 }
 
 // Shows the new listing of `view` at the place the tab was in the old one, `old`.
-func ide_list_keep_place(app: IdeApp, view: IdeListView, old: DbgListing)
+func list_keep_place(app: App, view: ListView, old: debug::Listing)
 {
-    let theme: GuiTheme = app.form->theme()
-    let lh: int = gui_code_line_height(theme)
-    let ed: EditEditor = view.doc.editor
-    let scroll: int = ide_list_scroll(app, view)
+    let theme: gui::Theme = app.form->theme()
+    let lh: int = gui::code_line_height(theme)
+    let ed: edit::Editor = view.doc.editor
+    let scroll: int = list_scroll(app, view)
     // What stays where it is in the window: the caret's line, or the first one if that is not in it
     let anchor: int = ed.caret.line
     if (anchor * lh < scroll || anchor * lh > scroll + app.code_view.abs_h - lh * 2) { anchor = scroll / lh }
     let below: int = anchor * lh - scroll
-    let caret_place: IdeListPlace = ide_list_place_of(old, ed.caret.line)
-    let anchor_place: IdeListPlace = ide_list_place_of(old, anchor)
+    let caret_place: ListPlace = list_place_of(old, ed.caret.line)
+    let anchor_place: ListPlace = list_place_of(old, anchor)
     // Looking for a place may add its function to the listing, before the place found first
-    ide_list_find(view.list, caret_place)
-    let kept: int = ide_list_find(view.list, anchor_place)
-    let caret: int = ide_list_find(view.list, caret_place)
+    list_find(view.list, caret_place)
+    let kept: int = list_find(view.list, anchor_place)
+    let caret: int = list_find(view.list, caret_place)
     if (caret < 0) { caret = 0 }
     if (kept < 0) { kept = caret }
     let col: int = ed.caret.col
-    ide_list_sync_text(app, view)
-    ed->move_to(edit_pos(caret, col), false)
-    ide_list_set_scroll(app, view, kept * lh - below)
+    list_sync_text(app, view)
+    ed->move_to(edit::pos(caret, col), false)
+    list_set_scroll(app, view, kept * lh - below)
 }
 
 // Puts the caret on line `line` of the active tab and scrolls to it: with `top` the line becomes the
 // first one in view, otherwise it goes to the middle unless it is in view already.
-func ide_code_show_line(app: IdeApp, line: int, col: int, top: bool)
+func code_show_line(app: App, line: int, col: int, top: bool)
 {
-    let code: GuiWidget = app.code_view
-    code.editor->move_to(edit_pos(line, col), false)
-    let theme: GuiTheme = app.form->theme()
+    let code: gui::Widget = app.code_view
+    code.editor->move_to(edit::pos(line, col), false)
+    let theme: gui::Theme = app.form->theme()
     let m: mut [int] = app.form.code_metrics_buf
-    gui_code_layout_metrics(code, theme, m)
+    gui::code_layout_metrics(code, theme, m)
     let y: int = line * m[9] + theme.padding
-    let last: int = gui_clamp_int(m[6] - m[3], 0, m[6])
-    if (top) { code.scroll_y = gui_clamp_int(y - theme.padding, 0, last) }
-    elif (y < code.scroll_y || y + m[9] * 2 > code.scroll_y + m[3]) { code.scroll_y = gui_clamp_int(y - m[3] / 2, 0, last) }
-    gui_code_scroll_caret_into_view(code, theme, m)
+    let last: int = gui::clamp_int(m[6] - m[3], 0, m[6])
+    if (top) { code.scroll_y = gui::clamp_int(y - theme.padding, 0, last) }
+    elif (y < code.scroll_y || y + m[9] * 2 > code.scroll_y + m[3]) { code.scroll_y = gui::clamp_int(y - m[3] / 2, 0, last) }
+    gui::code_scroll_caret_into_view(code, theme, m)
     app.form->invalidate()
 }
 
 // Shows the tab of `view` at its goal. While the program is stopped, a goal that is only a function
 // gives way to where the program is. False when the listing has no such place.
-func ide_list_present(app: IdeApp, view: IdeListView) : bool
+func list_present(app: App, view: ListView) : bool
 {
-    let from_loc: IdeNavLoc = ide_current_nav_loc(app)
+    let from_loc: NavLoc = current_nav_loc(app)
     let was_nav: bool = false
     if (app.nav != null)
     {
         was_nav = app.nav.navigating
         app.nav.navigating = true
     }
-    let goal: IdeListPlace = view.goal
+    let goal: ListPlace = view.goal
     view.goal = null
-    let place: IdeListPlace = goal
+    let place: ListPlace = goal
     if (goal.file != "")
     {
-        let now: string = ide_list_text_now(app, goal.file)
-        place = ide_list_place_source(goal.file, view.build->built_line(goal.file, now, goal.line, goal.whole), goal.whole)
+        let now: string = list_text_now(app, goal.file)
+        place = list_place_source(goal.file, view.build->built_line(goal.file, now, goal.line, goal.whole), goal.whole)
     }
-    let line: int = ide_list_find(view.list, place)
-    ide_list_sync_text(app, view)
-    ide_list_refresh_titles(app)
-    let tab: int = ide_list_tab(app, view)
-    if (app.active_doc != tab) { ide_switch_tab(app, tab) }
+    let line: int = list_find(view.list, place)
+    list_sync_text(app, view)
+    list_refresh_titles(app)
+    let tab: int = list_tab(app, view)
+    if (app.active_doc != tab) { switch_tab(app, tab) }
     app.form->set_focus(app.code_view)
-    let at_stop: bool = ide_list_is_live(app, view) && app.dbg.showing
+    let at_stop: bool = list_is_live(app, view) && app.dbg.showing
     let exact: bool = goal.rva >= 0 || (goal.file != "" && !goal.whole)
     if (at_stop && !exact)
     {
-        ide_list_follow(app, view)
+        list_follow(app, view)
         if (app.nav != null)
         {
             app.nav.navigating = was_nav
-            app.nav->record_jump(from_loc, ide_current_nav_loc(app))
+            app.nav->record_jump(from_loc, current_nav_loc(app))
         }
         return true
     }
-    ide_refresh_exec_marker(app)
-    if (line >= 0) { ide_code_show_line(app, line, 0, !exact) }
-    elif (goal.rva >= 0) { ide_set_status(app, IdeStatusKind.WARN, "This function has no IR: it is written in machine code") }
-    elif (exact) { ide_set_status(app, IdeStatusKind.WARN, "No code for " + ide_dbg_place(goal.file, goal.line) + " in this build") }
+    refresh_exec_marker(app)
+    if (line >= 0) { code_show_line(app, line, 0, !exact) }
+    elif (goal.rva >= 0) { set_status(app, StatusKind.WARN, "This function has no IR: it is written in machine code") }
+    elif (exact) { set_status(app, StatusKind.WARN, "No code for " + dbg_place(goal.file, goal.line) + " in this build") }
     if (app.nav != null)
     {
         app.nav.navigating = was_nav
-        app.nav->record_jump(from_loc, ide_current_nav_loc(app))
+        app.nav->record_jump(from_loc, current_nav_loc(app))
     }
     return line >= 0 || !exact
 }
@@ -644,42 +646,42 @@ func ide_list_present(app: IdeApp, view: IdeListView) : bool
 
 // Shows the listing of `kind` at `goal`, building the project first if that is needed. With `goal`
 // null an open tab stays where it is.
-func ide_list_request(app: IdeApp, kind: int, goal: IdeListPlace)
+func list_request(app: App, kind: int, goal: ListPlace)
 {
-    let l: IdeLister = app.lister
-    let view: IdeListView = l.views->get(kind)
+    let l: Lister = app.lister
+    let view: ListView = l.views->get(kind)
     view.goal = goal
     let good: bool = view.list != null
-    if (good && l.session != null) { good = ide_list_is_live(app, view) }
+    if (good && l.session != null) { good = list_is_live(app, view) }
     elif (good) { good = !view.build->is_stale(view.list.info) }
     if (good)
     {
-        if (goal != null) { ide_list_present(app, view) }
-        else { ide_switch_tab(app, ide_list_tab(app, view)) }
+        if (goal != null) { list_present(app, view) }
+        else { switch_tab(app, list_tab(app, view)) }
         return
     }
-    if (goal == null && view.doc != null) { ide_switch_tab(app, ide_list_tab(app, view)) }
+    if (goal == null && view.doc != null) { switch_tab(app, list_tab(app, view)) }
     if (view.next != null) { return }
     if (l.session != null)
     {
-        ide_list_make(app, view, l.session)
+        list_make(app, view, l.session)
         return
     }
     view.wanted = true
     if (l.proc != null) { return }
-    if (l.latest != null && l.latest.changed->len() == 0 && os_fs_exists(l.latest.exe))
+    if (l.latest != null && l.latest.changed->len() == 0 && os::exists(l.latest.exe))
     {
-        ide_list_make(app, view, l.latest)
+        list_make(app, view, l.latest)
         return
     }
-    ide_list_compile(app)
+    list_compile(app)
 }
 
 // The build a listing of `kind` asked for now will be of, as its `id`; 0 for one yet to be made.
-func ide_list_build_for(app: IdeApp, kind: int) : int
+func list_build_for(app: App, kind: int) : int
 {
-    let l: IdeLister = app.lister
-    let view: IdeListView = l.views->get(kind)
+    let l: Lister = app.lister
+    let view: ListView = l.views->get(kind)
     if (l.session != null) { return l.session.id }
     if (view.list != null && !view.build->is_stale(view.list.info)) { return view.build.id }
     if (l.latest != null && l.latest.changed->len() == 0) { return l.latest.id }
@@ -688,79 +690,79 @@ func ide_list_build_for(app: IdeApp, kind: int) : int
 
 // The place in the other listing, of `kind`, of what the caret is on in `view`: the same address if
 // it will be of the same build, else the same source line.
-func ide_list_same_place(app: IdeApp, view: IdeListView, kind: int) : IdeListPlace
+func list_same_place(app: App, view: ListView, kind: int) : ListPlace
 {
     let line: int = view.doc.editor.caret.line
     let rva: int = view.list->code_at(line)
-    if (rva >= 0 && ide_list_build_for(app, kind) == view.build.id) { return ide_list_place_rva(rva) }
-    let p: IdeListPlace = ide_list_source_of(view.list, line)
-    if (p.line == 0) { return ide_list_place_of(view.list, line) }
-    p.line = view.build->shown_line(p.file, ide_list_text_now(app, p.file), p.line)
+    if (rva >= 0 && list_build_for(app, kind) == view.build.id) { return list_place_rva(rva) }
+    let p: ListPlace = list_source_of(view.list, line)
+    if (p.line == 0) { return list_place_of(view.list, line) }
+    p.line = view.build->shown_line(p.file, list_text_now(app, p.file), p.line)
     return p
 }
 
 // View > IR and View > Assembly: at the function the caret is in.
-func ide_list_view(app: IdeApp, kind: int)
+func list_view(app: App, kind: int)
 {
-    let view: IdeListView = ide_list_active(app)
+    let view: ListView = list_active(app)
     if (view != null)
     {
-        if (view.kind == kind) { ide_list_request(app, kind, null) }
-        else { ide_list_request(app, kind, ide_list_same_place(app, view, kind)) }
+        if (view.kind == kind) { list_request(app, kind, null) }
+        else { list_request(app, kind, list_same_place(app, view, kind)) }
         return
     }
     if (app.active_doc >= 0)
     {
-        let doc: IdeDoc = app.docs->get(app.active_doc)
-        if (ide_doc_can_break(doc))
+        let doc: Doc = app.docs->get(app.active_doc)
+        if (doc_can_break(doc))
         {
-            ide_list_request(app, kind, ide_list_place_source(doc.path, doc.editor.caret.line + 1, true))
+            list_request(app, kind, list_place_source(doc.path, doc.editor.caret.line + 1, true))
             return
         }
     }
-    ide_list_request(app, kind, null)
+    list_request(app, kind, null)
 }
 
 // Show in IR and Show in Assembly: at the code of the line the caret is on.
-func ide_list_show(app: IdeApp, kind: int)
+func list_show(app: App, kind: int)
 {
-    let view: IdeListView = ide_list_active(app)
+    let view: ListView = list_active(app)
     if (view != null)
     {
-        ide_list_request(app, kind, ide_list_same_place(app, view, kind))
+        list_request(app, kind, list_same_place(app, view, kind))
         return
     }
-    let doc: IdeDoc = app.docs->get(app.active_doc)
-    ide_list_request(app, kind, ide_list_place_source(doc.path, doc.editor.caret.line + 1, false))
+    let doc: Doc = app.docs->get(app.active_doc)
+    list_request(app, kind, list_place_source(doc.path, doc.editor.caret.line + 1, false))
 }
 
 // Goes from line `line` of a listing to its source line.
-func ide_list_goto_source(app: IdeApp, view: IdeListView, line: int)
+func list_goto_source(app: App, view: ListView, line: int)
 {
-    let p: IdeListPlace = ide_list_source_of(view.list, line)
-    if (p.line == 0 || !os_fs_exists(p.file))
+    let p: ListPlace = list_source_of(view.list, line)
+    if (p.line == 0 || !os::exists(p.file))
     {
-        ide_set_status(app, IdeStatusKind.INFO, "No source for this line")
+        set_status(app, StatusKind.INFO, "No source for this line")
         return
     }
-    let now: string = ide_list_text_now(app, p.file)
+    let now: string = list_text_now(app, p.file)
     let shown: int = view.build->shown_line(p.file, now, p.line)
     if (shown == 0)
     {
-        ide_set_status(app, IdeStatusKind.INFO, "Line " + string(p.line) + " of " + path_file_name(p.file) + " has changed since this build")
+        set_status(app, StatusKind.INFO, "Line " + string(p.line) + " of " + path::file_name(p.file) + " has changed since this build")
         return
     }
-    let text: string = EditBuffer->from_text(now)->line(shown - 1)
+    let text: string = edit::Buffer->from_text(now)->line(shown - 1)
     let col: int = 0
     while (col < text.length() && (text.charCode(col) == 32 || text.charCode(col) == 9)) { col = col + 1 }
-    ide_jump_to_pos(app, p.file, shown - 1, col, IdeStatusKind.INFO, "Source: " + ide_dbg_place(p.file, shown))
+    jump_to_pos(app, p.file, shown - 1, col, StatusKind.INFO, "Source: " + dbg_place(p.file, shown))
 }
 
 // ── Outline ──────────────────────────────────────────────────────────────────
 
-func ide_list_outline(app: IdeApp, view: IdeListView)
+func list_outline(app: App, view: ListView)
 {
-    let list: GuiWidget = app.outline_list
+    let list: gui::Widget = app.outline_list
     app.outline_syms->clear()
     list.items->clear()
     list.item_icons->clear()
@@ -770,44 +772,44 @@ func ide_list_outline(app: IdeApp, view: IdeListView)
     while (i < view.list.blocks->len())
     {
         list.items->push(view.list.info.funcs->get(view.list.blocks->get(i).func_idx).name)
-        list.item_icons->push(GuiIcon.SYM_FUNC)
+        list.item_icons->push(gui::Icon.SYM_FUNC)
         i = i + 1
     }
 }
 
-func ide_list_jump_to_block(app: IdeApp, view: IdeListView, idx: int)
+func list_jump_to_block(app: App, view: ListView, idx: int)
 {
     if (idx < 0 || idx >= view.list.blocks->len()) { return }
-    let from_loc: IdeNavLoc = ide_current_nav_loc(app)
-    ide_code_show_line(app, view.list.blocks->get(idx).first, 0, true)
+    let from_loc: NavLoc = current_nav_loc(app)
+    code_show_line(app, view.list.blocks->get(idx).first, 0, true)
     app.form->set_focus(app.code_view)
     if (app.nav != null)
     {
-        app.nav->record_jump(from_loc, ide_current_nav_loc(app))
+        app.nav->record_jump(from_loc, current_nav_loc(app))
     }
-    ide_set_status(app, IdeStatusKind.INFO, "")
+    set_status(app, StatusKind.INFO, "")
 }
 
 // ── Debugging ────────────────────────────────────────────────────────────────
 
 // Shows in the active tab, a listing, where the program is stopped, and its address breakpoints.
-func ide_list_refresh_marks(app: IdeApp, view: IdeListView)
+func list_refresh_marks(app: App, view: ListView)
 {
-    let code: GuiWidget = app.code_view
-    let dbg: IdeDebug = app.dbg
-    let live: bool = ide_list_is_live(app, view) && dbg.session != null
-    let marks: List<EditMark> = List<EditMark>->new()
+    let code: gui::Widget = app.code_view
+    let dbg: Debug = app.dbg
+    let live: bool = list_is_live(app, view) && dbg.session != null
+    let marks: List<edit::Mark> = List<edit::Mark>->new()
     let line: int = 0 - 1
     if (live)
     {
-        marks = ide_list_marks(view.list, dbg.session.addr_breakpoints)
+        marks = list_marks(view.list, dbg.session.addr_breakpoints)
         if (dbg.showing)
         {
-            let at: int = ide_list_frame(view.list, dbg.frames, dbg.frame)
+            let at: int = list_frame(view.list, dbg.frames, dbg.frame)
             if (at >= 0)
             {
                 line = view.list->line_of_rva(dbg.frames->get(at).lookup_rva)
-                code.exec_kind = ide_dbg_exec_kind(dbg.stop_state, at == 0)
+                code.exec_kind = dbg_exec_kind(dbg.stop_state, at == 0)
             }
         }
     }
@@ -819,29 +821,29 @@ func ide_list_refresh_marks(app: IdeApp, view: IdeListView)
 
 // Scrolls the active tab, a listing, to where the selected frame is, adding its function to the
 // listing if that is outside its scope.
-func ide_list_follow(app: IdeApp, view: IdeListView)
+func list_follow(app: App, view: ListView)
 {
-    let dbg: IdeDebug = app.dbg
-    if (!ide_list_is_live(app, view)) { return }
+    let dbg: Debug = app.dbg
+    if (!list_is_live(app, view)) { return }
     view.seen_stop = dbg.stops
-    let at: int = ide_list_frame(view.list, dbg.frames, dbg.frame)
+    let at: int = list_frame(view.list, dbg.frames, dbg.frame)
     if (at >= 0)
     {
-        let f: DbgFrame = dbg.frames->get(at)
+        let f: debug::Frame = dbg.frames->get(at)
         let count: int = view.list.lines->len()
-        ide_list_func_line(view.list, f.func_idx, 0)
-        if (view.list.lines->len() != count) { ide_list_sync_text(app, view) }
+        list_func_line(view.list, f.func_idx, 0)
+        if (view.list.lines->len() != count) { list_sync_text(app, view) }
         let line: int = view.list->line_of_rva(f.lookup_rva)
-        if (line >= 0) { ide_code_show_line(app, line, 0, false) }
+        if (line >= 0) { code_show_line(app, line, 0, false) }
     }
-    ide_refresh_exec_marker(app)
+    refresh_exec_marker(app)
 }
 
 // Sets a breakpoint at line `line` of the active tab, a listing of the program being debugged, or
 // removes the one there.
-func ide_list_toggle_breakpoint(app: IdeApp, view: IdeListView, line: int)
+func list_toggle_breakpoint(app: App, view: ListView, line: int)
 {
-    if (!ide_list_is_live(app, view) || app.dbg.session == null) { return }
-    ide_list_toggle_mark(view.list, app.dbg.session, line)
-    ide_refresh_exec_marker(app)
+    if (!list_is_live(app, view) || app.dbg.session == null) { return }
+    list_toggle_mark(view.list, app.dbg.session, line)
+    refresh_exec_marker(app)
 }
