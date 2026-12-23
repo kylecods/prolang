@@ -169,7 +169,7 @@ acceptable:
 
 ```json
 "dependencies": {
-  "std": { "path": "../std", "version": "^0.3.0" }
+  "std": { "path": "../std", "version": "^0.4.0" }
 }
 ```
 
@@ -186,12 +186,12 @@ graph too when it has a manifest. Either way its modules are imported without a 
 ```json
 {
   "name": "prolangc",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "The self-hosted ProLang compiler",
   "entry": "cli.prl",
   "target": "x86_64",
   "dependencies": {
-    "std": { "path": "../std", "version": "^0.3.0" },
+    "std": { "path": "../std", "version": "^0.4.0" },
     "kernel32": { "native": "kernel32.dll" }
   }
 }

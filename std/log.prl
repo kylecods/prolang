@@ -1,0 +1,185 @@
+/*
+ * Saying what a program does (`log`)
+ *
+ *     log::info("listening on port 8080")
+ *     log::with("table", "orders")->with("rows", 12)->warn("a slow query")
+ *
+ *     2026-12-23 14:03:40.123 INFO  listening on port 8080
+ *     2026-12-23 14:03:40.187 WARN  a slow query table=orders rows=12
+ *
+ * Parts of a program have loggers of their own, whose name is in what they write and whose level can be
+ * set apart from the others. `log::named` answers the same one for the same name wherever it is called:
+ *
+ *     let db: log::Logger = log::named("db")
+ *     db->set_level(log::Level.DEBUG)
+ *     db->debug("connected")                  // 2026-12-23 14:03:40.123 DEBUG [db] connected
+ *
+ * `with` answers a logger that adds a field to everything it writes, which can be kept for as long as
+ * the field is of interest. A value is text, a number, a `bool`, or anything with a `to_string`, such as
+ * a `time::Duration`:
+ *
+ *     let job: log::Logger = db->with("job", id)
+ *     job->info("started")
+ *     job->with("took", watch->elapsed())->info("finished")
+ *
+ * Without further ado records from the level INFO on go to the console. Outputs can be added or replaced
+ * at the beginning of the program (see `log/output`), each with its own level and form:
+ *
+ *     log::set_level(log::Level.DEBUG)
+ *     log::add_output(log::Output->daily_file("logs/app.log", 14)->as_json())
+ *     log::add_output(log::Output->file("logs/errors.log")->at_least(log::Level.ERROR))
+ *
+ * A record is written before the call returns, so none is lost when the program stops right after it.
+ * Text that is only worth its while when it is written can wait for `is_on`:
+ *
+ *     if (log::is_on(log::Level.DEBUG)) { log::debug("state: " + describe(state)) }
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "time/datetime"
+import "log/record"
+import "log/output"
+
+namespace log
+
+// What the loggers of one name have in common.
+class Category
+{
+    name: string;
+    level: int;             // the lowest one it writes, or -1 for that of `set_level`
+}
+
+class Logger
+{
+    category: Category;
+    fields: List<Field>;
+}
+
+global general_level: int = Level.INFO
+global no_fields: List<Field> = List<Field>->new()
+global general: Logger = Logger { category: Category { name: "", level: 0 - 1 }, fields: no_fields }
+global loggers: HashMap<string, Logger> = HashMap<string, Logger>->new()
+global outputs: List<Output> = console_only()
+
+func console_only() : List<Output>
+{
+    let list: List<Output> = List<Output>->new()
+    list->push(Output->console())
+    return list
+}
+
+// ── Writing ───────────────────────────────────────────────────────────────────
+
+func trace(message: string) { general->write(Level.TRACE, message) }
+func debug(message: string) { general->write(Level.DEBUG, message) }
+func info(message: string) { general->write(Level.INFO, message) }
+func warn(message: string) { general->write(Level.WARN, message) }
+func error(message: string) { general->write(Level.ERROR, message) }
+func critical(message: string) { general->write(Level.CRITICAL, message) }
+
+// For a level that is only known when the program runs.
+func write(level: int, message: string) { general->write(level, message) }
+
+func with<T>(name: string, value: T) : Logger { return general->with(name, value) }
+
+// The logger of that name.
+func named(name: string) : Logger
+{
+    if (name == "") { return general }
+    if (loggers->contains(name)) { return loggers->get_or(name, general) }
+    let logger: Logger = Logger { category: Category { name: name, level: 0 - 1 }, fields: no_fields }
+    loggers->set(name, logger)
+    return logger
+}
+
+// ── Settings ──────────────────────────────────────────────────────────────────
+
+// The lowest level that is written, for all loggers that have none of their own. `Level.OFF` is for none.
+func set_level(level: int) { general_level = level }
+
+// Whether records of that level are written at all. The outputs can still leave them out.
+func is_on(level: int) : bool { return general->is_on(level) }
+
+// Adds an output to those there are, the first of which is the console.
+func add_output(output: Output) { outputs->push(output) }
+
+// Removes all outputs, for a program that wants others instead.
+func clear_outputs()
+{
+    let i: int = 0
+    while (i < outputs->len())
+    {
+        outputs->get(i)->close()
+        i = i + 1
+    }
+    outputs = List<Output>->new()
+}
+
+// Everything as it is when a program begins.
+func reset()
+{
+    clear_outputs()
+    outputs = console_only()
+    general_level = Level.INFO
+    let i: int = 0
+    while (i < loggers.states.len)
+    {
+        if (loggers.states[i] == 1) { loggers.values[i].category.level = 0 - 1 }
+        i = i + 1
+    }
+}
+
+imp Logger
+{
+    func trace(self: Logger, message: string) { self->write(Level.TRACE, message) }
+    func debug(self: Logger, message: string) { self->write(Level.DEBUG, message) }
+    func info(self: Logger, message: string) { self->write(Level.INFO, message) }
+    func warn(self: Logger, message: string) { self->write(Level.WARN, message) }
+    func error(self: Logger, message: string) { self->write(Level.ERROR, message) }
+    func critical(self: Logger, message: string) { self->write(Level.CRITICAL, message) }
+
+    // A logger that writes the same as this one and `name=value` with it. A field of that name it has
+    // already is replaced.
+    func with<T>(self: Logger, name: string, value: T) : Logger
+    {
+        let fields: List<Field> = List<Field>->new()
+        let i: int = 0
+        while (i < self.fields->len())
+        {
+            if (self.fields->get(i).name != name) { fields->push(self.fields->get(i)) }
+            i = i + 1
+        }
+        fields->push(field(name, value))
+        return Logger { category: self.category, fields: fields }
+    }
+
+    // The lowest level that is written by all loggers of this one's name, whatever `log::set_level` says.
+    func set_level(self: Logger, level: int)
+    {
+        if (self.category.name == "") { general_level = level }
+        else { self.category.level = level }
+    }
+
+    func is_on(self: Logger, level: int) : bool
+    {
+        let least: int = self.category.level
+        if (least < 0) { least = general_level }
+        return level >= least && level < Level.OFF
+    }
+
+    func write(self: Logger, level: int, message: string)
+    {
+        if (!self->is_on(level)) { return }
+        let record: Record = Record {
+            time: time::now(), level: level, logger: self.category.name, message: message, fields: self.fields
+        }
+        let i: int = 0
+        while (i < outputs->len())
+        {
+            let output: Output = outputs->get(i)
+            if (level >= output.level) { output->write(record) }
+            i = i + 1
+        }
+    }
+}

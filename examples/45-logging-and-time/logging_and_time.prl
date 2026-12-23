@@ -1,0 +1,182 @@
+/*
+ * Example 45: Logging, Dates, Stopwatches and Timers (`std/log`, `std/time`)
+ *
+ * Demonstrates:
+ *   - `time::DateTime`: now, calculating with days and months, texts by a pattern and back, comparing
+ *   - `time::Duration`: lengths of time as values
+ *   - `time::Stopwatch`: how long something takes, in laps
+ *   - `time::every`, `time::after` and `time::Timer`: things that happen later or again and again
+ *   - `log::info` and the other levels, fields, loggers with a name, a level for each
+ *   - Outputs: the console, a file of JSON lines, a function
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/45-logging-and-time/logging_and_time.prl --target x86_64 -o logging.exe
+ *   .\logging.exe
+ */
+
+import "io"
+import "async"
+import "collections/list"
+import "log"
+import "path"
+import "time"
+import "os/fs"
+
+// ── Dates ─────────────────────────────────────────────────────────────────────
+
+func dates()
+{
+    print("== Dates ==")
+    let now: time::DateTime = time::now()
+    print("now             " + now->to_string())
+    print("for people      " + now->format("dddd, d MMMM yyyy, h:mm tt"))
+    print("in UTC          " + now->to_utc()->format("yyyy-MM-dd HH:mm:ss 'UTC'"))
+    print("week            " + string(now->week()) + ", day " + string(now->day_of_year()) + " of the year")
+
+    // Every operation answers a new value
+    let invoiced: time::DateTime = time::date(2026, 1, 31)
+    let due: time::DateTime = invoiced->add_months(1)
+    print("invoiced        " + invoiced->format("d MMM yyyy") + ", due " + due->format("d MMM yyyy"))
+    print("days to pay     " + string(due->days_since(invoiced)))
+    let birth: time::DateTime = time::date(1990, 6, 15)
+    print("an age          " + string(time::date(2026, 6, 14)->years_since(birth)) + ", the next day " + string(time::date(2026, 6, 15)->years_since(birth)))
+
+    // A text that comes from outside may not be a date
+    let texts: [string; 3] = ["2026-12-23T14:03:40+03:00", "2026-02-30", "tomorrow"]
+    for (let i = 0 to texts.len - 1)
+    {
+        let read: time::Result<time::DateTime> = time::parse(texts[i])
+        if (read.ok) { print(texts[i] + " is " + read.value->to_utc()->to_string()) }
+        else { print(texts[i] + " is no date") }
+    }
+    let german: time::Result<time::DateTime> = time::parse_format("23.12.2026 14:03", "dd.MM.yyyy HH:mm")
+    assert(german.ok && german.value->equals(time::utc(2026, 12, 23, 14, 3, 0)), "a date by a pattern")
+}
+
+// ── Stopwatch ─────────────────────────────────────────────────────────────────
+
+func count_primes(below: int) : int
+{
+    let found: int = 0
+    for (let n = 2 to below - 1)
+    {
+        let d: int = 2
+        while (d * d <= n && n % d != 0) { d = d + 1 }
+        if (d * d > n) { found = found + 1 }
+    }
+    return found
+}
+
+func stopwatch()
+{
+    print("")
+    print("== Stopwatch ==")
+    let watch: time::Stopwatch = time::Stopwatch->started()
+    for (let i = 1 to 3)
+    {
+        let found: int = count_primes(i * 20000)
+        print(string(found) + " primes below " + string(i * 20000) + " in " + watch->lap()->to_string())
+    }
+    print("together " + watch->elapsed()->to_string())
+}
+
+// ── Timers ────────────────────────────────────────────────────────────────────
+
+class Job
+{
+    name: string;
+    done: int;          // percent
+}
+
+func report(job: Job) { print("  " + job.name + ": " + string(job.done) + "%") }
+func warn_late(job: Job) { print("  " + job.name + " takes longer than expected") }
+
+async func timers()
+{
+    print("")
+    print("== Timers ==")
+    let job: Job = Job { name: "backup", done: 0 }
+
+    // Called while the job below waits for something. They get the job, as functions capture nothing
+    let progress: time::Timer = time::every(time::ms(50), job, report)
+    let warning: time::Timer = time::after(time::seconds(30), job, warn_late)
+    while (job.done < 100)
+    {
+        await time::sleep(time::ms(20))
+        job.done = job.done + 10
+    }
+    progress->stop()
+    warning->stop()
+
+    // Or a loop of its own
+    let beat: time::Timer = time::Timer->every(time::ms(10))
+    let beats: int = 0
+    while (await beat->tick())
+    {
+        beats = beats + 1
+        if (beats == 5) { beat->stop() }
+    }
+    print("  " + string(beats) + " beats")
+}
+
+// ── Logging ───────────────────────────────────────────────────────────────────
+
+global alarms: int = 0
+
+func alarm(record: log::Record)
+{
+    // Here an application would send a message to someone
+    alarms = alarms + 1
+}
+
+class Order
+{
+    id: int;
+    total: f64;
+}
+
+func ship(order: Order)
+{
+    // Everything written about this order says which one it is
+    let of_order: log::Logger = log::named("orders")->with("order", order.id)
+    of_order->debug("packing")
+    if (order.total > 1000.0)
+    {
+        of_order->with("total", order.total)->warn("needs an approval")
+        return
+    }
+    of_order->info("shipped")
+}
+
+func logging()
+{
+    print("")
+    print("== Logging ==")
+    // Records go to the console already. Add a file for machines, and a function for what is serious
+    let file: string = path::join(path::dir_of(os::exe_path()), "logging_example.log")
+    os::remove_file(file)
+    log::add_output(log::Output->file(file)->as_json())
+    log::add_output(log::Output->call(alarm)->at_least(log::Level.ERROR))
+
+    log::info("starting")
+    log::debug("not written: the level is INFO")
+    log::named("orders")->set_level(log::Level.DEBUG)
+    ship(Order { id: 17, total: 99.5 })
+    ship(Order { id: 18, total: 2500.0 })
+    log::with("retry_in", time::seconds(90))->error("the printer does not answer\nis it switched on?")
+
+    log::reset()        // closes the file
+    print("")
+    print("The same as JSON lines:")
+    print(readFile(file))
+    os::remove_file(file)
+    assert(alarms == 1, "one error")
+}
+
+async func main()
+{
+    dates()
+    stopwatch()
+    await timers()
+    logging()
+}

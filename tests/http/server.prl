@@ -342,11 +342,44 @@ async func connection_limit(s: http::Server)
     s.max_connections = 10000
 }
 
+class Told
+{
+    text: string;
+    odd: int;           // times that cannot be
+}
+
+func note(raw_told: uint64, x: http::Exchange)
+{
+    let told: Told = raw_told as Told
+    let what: string = "-"
+    if (x.req != null) { what = x.req.path }
+    told.text = told.text + what + " " + string(x.res.status) + " " + string(x.res.body.size) + "; "
+    let us: uint64 = os::aio_now_us() - x.began
+    if (x.began == 0 || us > 10000000) { told.odd = told.odd + 1 }
+}
+
+// `on_reply` is told of each request once.
+async func replies(s: http::Server)
+{
+    let told: Told = Told { text: "", odd: 0 }
+    s.on_reply = note
+    s.on_reply_ctx = told as uint64
+    await send(s, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /none HTTP/1.1\r\nHost: x\r\n\r\nGET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1000)
+    await send(s, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 9999999\r\n\r\n", 1000)
+    await send(s, "GET /hello HTTP/9.9\r\n\r\n", 1000)
+    t_eq_str("each request is told of", told.text, "/hello 200 5; /none 404 14; /slow 200 5; /echo 413 22; - 505 31; ")
+    t_eq_int("with when it began", told.odd, 0)
+    s.on_reply = null
+    await send(s, "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1000)
+    t_true("only when that is asked for", told.text.indexOf("- 505") == told.text.length() - 10)
+}
+
 async func all()
 {
     let s: http::Server = server()
     let running: Task<void> = spawn(s->run())
     await requests(s)
+    await replies(s)
     await bodies(s)
     await continues(s)
     await refusals(s)

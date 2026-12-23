@@ -105,6 +105,8 @@ A ProLang file consists of any sequence of:
    - `extern func name(params...) [: RetType]`
    - `[async] func name[<T [, U]>](params...) [: RetType] { ... }`
 
+The initial values of globals are worked out before `main` is called, file by file: those of a file come after those of all files it imports, and within a file they follow the order of the declarations (`Program.global_order`). So they can be made of the globals and functions of imported modules. When two files import each other, the globals of the one that was reached first come last.
+
 Top-level executable statements are rejected. Semicolons after statements, struct fields, and imports are optional (consumed via `match_tok(TokKind.SEMI)`).
 
 ### Nested Generic `>>` Splitting (`expect_gt`)

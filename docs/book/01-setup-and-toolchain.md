@@ -57,7 +57,7 @@ Why Stage-A and Stage-B are bit-for-bit identical:
 
 ## 1.3 Complete `prolangc` Command-Line Reference
 
-Defined in `compiler/cli.prl`, `prolangc` reports version `0.2.0` (`prolangc 0.2.0 (targets: mipsel-allegrex, x86_64-windows-pe)`) and provides seven top-level commands:
+Defined in `compiler/cli.prl`, `prolangc` reports version `0.3.0` (`prolangc 0.3.0 (targets: mipsel-allegrex, x86_64-windows-pe)`) and provides seven top-level commands:
 
 | Command | Synopsis |
 | --- | --- |
@@ -116,12 +116,12 @@ For example, the compiler's own manifest (`compiler/prolang.json`):
 ```json
 {
   "name": "prolangc",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "The self-hosted ProLang compiler",
   "entry": "cli.prl",
   "target": "x86_64",
   "dependencies": {
-    "std": { "path": "../std", "version": "^0.3.0" },
+    "std": { "path": "../std", "version": "^0.4.0" },
     "kernel32": { "native": "kernel32.dll" }
   }
 }
@@ -159,7 +159,7 @@ artifacts\prolangc\prolangc-native.exe deps compiler
 
 | Import Syntax | Resolution Rule |
 | --- | --- |
-| Built-in module name (`"io"`, `"fs"`, `"test"`, `"math"`, `"time"`, `"console"`, `"memory"`, `"string"`) | Handled natively by compiler builtins; no `.prl` file is opened (`loader_is_builtin_mod`). |
+| Built-in module name (`"io"`, `"fs"`, `"test"`, `"math"`, `"time"`, `"console"`, `"memory"`, `"string"`) | Handled natively by compiler builtins; no `.prl` file is opened (`loader_is_builtin_mod`). For x86-64 `"time"` is `<std_dir>/time.prl` as well, the dates and timers of the standard library. |
 | Ends with `.prl` (case-insensitive) | Resolved relative to the importing file's directory. In a package build, escaping the owning package's source directory is an error. |
 | Extensionless `"pkg"` or `"pkg/sub"` (in a package build) | If `pkg` matches a **direct** dependency of the importing file's package, `"pkg"` resolves to that dependency's `entry` file and `"pkg/sub"` to `<dep source_dir>/sub.prl`. Transitive dependencies are not visible. Ambiguity with `std/` is an error. |
 | Extensionless `"mod"` (otherwise) | Resolved to `<std_dir>/<mod>.prl`. |

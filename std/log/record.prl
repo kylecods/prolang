@@ -1,0 +1,299 @@
+/*
+ * What is written to a log (`log/record`): the levels, a record, and the two forms it can have.
+ *
+ *     2026-12-23 14:03:40.123 WARN  [db] a slow query table=orders rows=12 reason="no index"
+ *     {"time":"2026-12-23T14:03:40.123+03:00","level":"WARN","logger":"db","message":"a slow query","table":"orders","rows":12,"reason":"no index"}
+ *
+ * Whatever is in a message or a field, a record of the first form begins with a time at the beginning of
+ * a line, and nothing else does: further lines of a message are indented, and control characters, which a
+ * terminal could take for commands, are written as `\u001b`. A record of the second form is one line.
+ */
+
+import "runtime/string"
+import "collections/list"
+import "collections/bytebuf"
+import "path"
+import "json/writer"
+import "time/datetime"
+
+namespace log
+
+enum Level { TRACE = 0, DEBUG = 1, INFO = 2, WARN = 3, ERROR = 4, CRITICAL = 5, OFF = 6 }
+
+func level_name(level: int) : string
+{
+    return switch (level)
+    {
+        Level.TRACE => "TRACE"
+        Level.DEBUG => "DEBUG"
+        Level.INFO => "INFO"
+        Level.WARN => "WARN"
+        Level.ERROR => "ERROR"
+        Level.CRITICAL => "CRITICAL"
+        _ => "OFF"
+    }
+}
+
+// The level `name` stands for, in capitals or not, as a program is told it from outside; -1 for none.
+func level_of(name: string) : int
+{
+    return switch (path::ascii_lower(name))
+    {
+        "trace" => Level.TRACE
+        "debug" => Level.DEBUG
+        "info" => Level.INFO
+        "warn" | "warning" => Level.WARN
+        "error" => Level.ERROR
+        "critical" => Level.CRITICAL
+        "off" => Level.OFF
+        _ => 0 - 1
+    }
+}
+
+class Field
+{
+    name: string;
+    value: string;
+    is_text: bool;      // and not a number or a bool, which JSON has as they are
+}
+
+func field<T>(name: string, value: T) : Field
+{
+    if (has_method<T>("to_string"))
+    {
+        if (type_kind<T>() == "class")
+        {
+            if (value == null) { return Field { name: name, value: "null", is_text: false } }
+        }
+        return Field { name: name, value: value->to_string(), is_text: true }
+    }
+    else if (type_kind<T>() == "string" || type_kind<T>() == "char") { return Field { name: name, value: string(value), is_text: true } }
+    else if (type_kind<T>() == "float32" || type_kind<T>() == "float64")
+    {
+        // The words for what is not a number are none in JSON
+        let text: string = string(value)
+        return Field { name: name, value: text, is_text: text == "NaN" || text.indexOf("Infinity") >= 0 }
+    }
+    else if (type_kind<T>() == "bool")
+    {
+        if (value) { return Field { name: name, value: "true", is_text: false } }
+        return Field { name: name, value: "false", is_text: false }
+    }
+    else if (type_kind<T>() == "class" || type_kind<T>() == "struct" || type_kind<T>() == "slice" || type_kind<T>() == "array")
+    {
+        compile_error("a value in a log is text, a number, a bool, or something with a method to_string")
+    }
+    else { return Field { name: name, value: string(value), is_text: false } }
+}
+
+class Record
+{
+    time: time::DateTime;
+    level: int;
+    logger: string;         // "" for the general one
+    message: string;
+    fields: List<Field>;
+}
+
+imp Record
+{
+    // The value of a field, or "" when there is none of that name.
+    func get(self: Record, name: string) : string
+    {
+        let i: int = 0
+        while (i < self.fields->len())
+        {
+            if (self.fields->get(i).name == name) { return self.fields->get(i).value }
+            i = i + 1
+        }
+        return ""
+    }
+
+    // The record in the first form, or in JSON, without the end of the line.
+    func to_text(self: Record) : string
+    {
+        let out: ByteBuffer = ByteBuffer->new()
+        self->append_text(out, false)
+        return time::text_of(out)
+    }
+
+    func to_json_text(self: Record) : string
+    {
+        let out: ByteBuffer = ByteBuffer->new()
+        self->append_json(out)
+        return time::text_of(out)
+    }
+
+    func append_text(self: Record, out: ByteBuffer, colours: bool)
+    {
+        self.time->append_to(out, "yyyy-MM-dd HH:mm:ss.fff ")
+        let level: string = level_name(self.level)
+        if (colours) { append_colour(out, colour_of(self.level)) }
+        out->push_ascii(level)
+        if (colours) { append_colour(out, "0") }
+        // The shorter ones as wide as most are, so that what follows stands in a column
+        if (level.length() < 5) { out->push_u8(' ') }
+        out->push_u8(' ')
+        if (self.logger != "")
+        {
+            out->push_u8('[')
+            append_plain(out, self.logger)
+            out->push_ascii("] ")
+        }
+        append_plain(out, self.message)
+        let i: int = 0
+        while (i < self.fields->len())
+        {
+            let field: Field = self.fields->get(i)
+            out->push_u8(' ')
+            append_plain(out, field.name)
+            out->push_u8('=')
+            if (field.is_text && needs_quotes(field.value)) { append_quoted(out, field.value) }
+            else { append_plain(out, field.value) }
+            i = i + 1
+        }
+    }
+
+    func append_json(self: Record, out: ByteBuffer)
+    {
+        let w: json::Writer = json::Writer->into(out)
+        w->begin_object()
+        w->put("\"time\":\"")
+        self.time->append_to(out, "yyyy-MM-ddTHH:mm:ss.fffK")
+        w->put("\",\"level\":\"")
+        w->put(level_name(self.level))
+        w->put("\",")
+        if (self.logger != "")
+        {
+            w->put("\"logger\":")
+            w->write_text(self.logger)
+        }
+        w->put("\"message\":")
+        w->write_text(self.message)
+        let i: int = 0
+        while (i < self.fields->len())
+        {
+            let field: Field = self.fields->get(i)
+            w->name(json_name(field.name))
+            if (field.is_text) { w->write_text(field.value) }
+            else { w->write_raw(field.value) }
+            i = i + 1
+        }
+        w->end_object()
+        w->end()
+    }
+}
+
+// The members every record has keep their names: a field that is called the same gets another one.
+func json_name(name: string) : string
+{
+    return switch (name)
+    {
+        "time" | "level" | "logger" | "message" => name + "_"
+        _ => name
+    }
+}
+
+// The colour of a level, as terminals number them: grey, green, yellow, red, and white on red.
+func colour_of(level: int) : string
+{
+    return switch (level)
+    {
+        Level.TRACE | Level.DEBUG => "90"
+        Level.INFO => "32"
+        Level.WARN => "33"
+        Level.ERROR => "31"
+        _ => "97;41"
+    }
+}
+
+func append_colour(out: ByteBuffer, colour: string)
+{
+    out->push_u8(27)
+    out->push_u8('[')
+    out->push_ascii(colour)
+    out->push_u8('m')
+}
+
+// True for a value that would not be told apart from what comes before and after it.
+func needs_quotes(value: string) : bool
+{
+    let n: int = value.length()
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = value.charCode(i)
+        if (c <= ' ' || c == '"' || c == '=' || c == 127 || is_hidden(value, i)) { return true }
+        i = i + 1
+    }
+    return n == 0
+}
+
+// Whether one of the control characters beyond ASCII, U+0080 to U+009F, begins at `at`.
+func is_hidden(text: string, at: int) : bool
+{
+    if (text.charCode(at) != 0xC2 || at + 1 >= text.length()) { return false }
+    let next: int = text.charCode(at + 1)
+    return next >= 0x80 && next < 0xA0
+}
+
+func append_code(out: ByteBuffer, c: int)
+{
+    let digits: string = "0123456789abcdef"
+    out->push_ascii("\\u00")
+    out->push_u8(digits.charCode(c >> 4) as uint8)
+    out->push_u8(digits.charCode(c & 15) as uint8)
+}
+
+// Text as it is, further lines indented.
+func append_plain(out: ByteBuffer, text: string)
+{
+    let n: int = text.length()
+    out->reserve(out.size + n)
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = text.charCode(i)
+        if (c >= ' ' && c < 127) { out->push_u8(c as uint8) }
+        else if (c == '\n') { out->push_ascii("\n    ") }
+        else if (c == '\r' && i + 1 < n && text.charCode(i + 1) == '\n') { }
+        else if (is_hidden(text, i))
+        {
+            append_code(out, text.charCode(i + 1))
+            i = i + 1
+        }
+        else if (c > 127 || c == '\t') { out->push_u8(c as uint8) }
+        else { append_code(out, c) }
+        i = i + 1
+    }
+}
+
+// Text in quotes, all of it on one line.
+func append_quoted(out: ByteBuffer, text: string)
+{
+    let n: int = text.length()
+    out->reserve(out.size + n + 2)
+    out->push_u8('"')
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = text.charCode(i)
+        switch (c)
+        {
+            '"' => out->push_ascii("\\\"")
+            '\\' => out->push_ascii("\\\\")
+            '\n' => out->push_ascii("\\n")
+            '\r' => out->push_ascii("\\r")
+            '\t' => out->push_ascii("\\t")
+            _ if (c < ' ' || c == 127) => append_code(out, c)
+            _ if (is_hidden(text, i)) =>
+            {
+                append_code(out, text.charCode(i + 1))
+                i = i + 1
+            }
+            _ => out->push_u8(c as uint8)
+        }
+        i = i + 1
+    }
+    out->push_u8('"')
+}

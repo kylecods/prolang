@@ -1,0 +1,141 @@
+/*
+ * Doing things later, or again and again (`time/timer`)
+ *
+ *     let timer: time::Timer = time::Timer->every(time::seconds(1))
+ *     while (await timer->tick()) { refresh() }              // until someone calls timer->stop()
+ *
+ * or with a function that is called by the timer, and is given what it works on:
+ *
+ *     func sweep(cache: Cache) { ... }
+ *
+ *     let sweeper: time::Timer = time::every(time::minutes(5), cache, sweep)
+ *     let warning: time::Timer = time::after(time::seconds(30), job, warn_about)
+ *     ...
+ *     warning->stop()                                        // it did not take that long
+ *
+ *     await time::sleep(time::ms(250))
+ *
+ * All of it happens on the one thread the program's tasks take turns on: other tasks run while a timer
+ * waits, and a timer that is due waits for the task that is running to `await` something. Nothing is
+ * called any more once `main` has returned.
+ *
+ * The beats of a timer keep to the times they were planned for, so that being late once does not delay
+ * all that follow. Those that were missed altogether, because the work took longer than that, count as one.
+ */
+
+import "runtime/async"
+import "os/aio"
+import "time/duration"
+
+namespace time
+
+class Timer
+{
+    interval: int64;            // in microseconds, as all of these
+    due: uint64;                // when the next beat is, by `os::aio_now_us`
+    stopped: bool;
+    waiting: bool;              // a task is in `tick`
+    beats: int64;               // how many there have been
+    alarm: os::AioTimer;
+}
+
+// `time` in microseconds, rounded up, and none when it is negative.
+func alarm_us(time: Duration) : int64
+{
+    if (time.ticks <= 0) { return 0 }
+    return (time.ticks - 1) / MICROSECOND + 1
+}
+
+imp Timer
+{
+    // A timer with a beat each time `interval` has passed, from now on.
+    func every(interval: Duration) : Timer
+    {
+        let us: int64 = alarm_us(interval)
+        assert(us > 0, "time::Timer.every: the interval has to be longer than nothing")
+        return Timer {
+            interval: us, due: os::aio_now_us() + us as uint64, stopped: false, waiting: false, beats: 0,
+            alarm: os::AioTimer->new()
+        }
+    }
+
+    // Suspends the current task until the next beat. False means that the timer has been stopped, now or
+    // while it was waiting. Only one task can wait for a timer.
+    async func tick(self: Timer) : Task<bool>
+    {
+        assert(!self.waiting, "time::Timer.tick: another task is waiting for this timer")
+        if (self.stopped) { return false }
+        self.waiting = true
+        if (os::aio_now_us() < self.due)
+        {
+            self.alarm->start_at(self.due)
+            await self.alarm->wait()
+        }
+        else
+        {
+            // Late already. The others still get their turn
+            await yield_now()
+        }
+        self.waiting = false
+        if (self.stopped) { return false }
+        self.beats = self.beats + 1
+        // The first beat that is still to come
+        let late: int64 = (os::aio_now_us() - self.due) as int64
+        self.due = self.due + ((late / self.interval + 1) * self.interval) as uint64
+        return true
+    }
+
+    // Ends the timer. A task that waits for it goes on, with false.
+    func stop(self: Timer)
+    {
+        if (self.stopped) { return }
+        self.stopped = true
+        self.alarm->fire()
+    }
+}
+
+// Calls `work` with `state` each time `interval` has passed, until the timer is stopped.
+func every<T>(interval: Duration, state: T, work: func(T)) : Timer
+{
+    let timer: Timer = Timer->every(interval)
+    spawn(run_every(timer, state, work))
+    return timer
+}
+
+// Calls `work` with `state` once, after `delay`, unless the timer is stopped before.
+func after<T>(delay: Duration, state: T, work: func(T)) : Timer
+{
+    // A delay of nothing still is one: `work` does not run before this returns
+    let timer: Timer = Timer->every(us(alarm_us(delay) + 1))
+    timer.due = timer.due - 1
+    spawn(run_once(timer, state, work))
+    return timer
+}
+
+async func run_every<T>(timer: Timer, state: T, work: func(T))
+{
+    while (await timer->tick()) { work(state) }
+}
+
+async func run_once<T>(timer: Timer, state: T, work: func(T))
+{
+    if (await timer->tick())
+    {
+        timer->stop()
+        work(state)
+    }
+}
+
+// Suspends the current task for at least that long.
+async func sleep(time: Duration)
+{
+    let us: int64 = alarm_us(time)
+    if (us == 0)
+    {
+        await yield_now()
+        return
+    }
+    let alarm: os::AioTimer = os::AioTimer->new()
+    alarm->start_at(os::aio_now_us() + us as uint64)
+    await alarm->wait()
+}

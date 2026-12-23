@@ -1,0 +1,106 @@
+import "testing"
+import "time/datetime"
+
+namespace time_tests
+
+// A DYNAMIC_TIME_ZONE_INFORMATION, which stays where it is while the tests use it
+global rules: mut [int] = slice_alloc<int>(108)
+
+// SYSTEMTIME of a change: the `week`th (5 for the last) such `weekday` (0 for Sunday) of a month.
+func change(at: int, month: int, week: int, weekday: int, hour: int)
+{
+    rules[at] = month << 16
+    rules[at + 1] = weekday | (week << 16)
+    rules[at + 2] = hour
+    rules[at + 3] = 0
+}
+
+// `minutes` is how far the winter time is ahead of UTC. `key` names a zone of Windows, whose rules
+// then depend on the year.
+func use_rules(minutes: int, key: string)
+{
+    for (let i = 0 to 107) { rules[i] = 0 }
+    rules[0] = 0 - minutes
+    rules[42] = 0 - 60
+    let name: *mut uint16 = ((&rules[43]) as uint64) as *mut uint16
+    for (let i = 0 to key.length() - 1) { name[i] = key.charCode(i) as uint16 }
+    time::zone_rules = (&rules[0]) as uint64
+    time::zone_slot = 0 - 1
+}
+
+func zones()
+{
+    t_begin_module()
+
+    // Whatever this computer is set to
+    let now: time::DateTime = time::now()
+    t_true("now", now->since(time::utc_now())->abs()->seconds() < 5.0 && now->year() >= 2026)
+    t_true("today", now->days_since(time::today()) == 0 && time::today()->hour() == 0)
+    t_true("a local time", time::local(2026, 6, 15, 12, 30, 0)->format("yyyy-MM-dd HH:mm") == "2026-06-15 12:30")
+
+    // Central Europe: an hour ahead, two from the last Sunday of March to that of October
+    use_rules(60, "")
+    change(17, 10, 5, 0, 3)
+    change(38, 3, 5, 0, 2)
+    gives("in winter", time::utc(2026, 1, 15, 12, 0, 0)->to_local(), "2026-01-15T13:00:00+01:00")
+    gives("in summer", time::utc(2026, 7, 15, 12, 0, 0)->to_local(), "2026-07-15T14:00:00+02:00")
+    gives("the last moment of winter", time::utc(2026, 3, 29, 0, 59, 59)->to_local(), "2026-03-29T01:59:59+01:00")
+    gives("the first one of summer", time::utc(2026, 3, 29, 1, 0, 0)->to_local(), "2026-03-29T03:00:00+02:00")
+    gives("a local time in summer", time::local(2026, 7, 15, 12, 0, 0), "2026-07-15T12:00:00+02:00")
+    gives("in UTC", time::local(2026, 7, 15, 12, 0, 0)->to_utc(), "2026-07-15T10:00:00Z")
+    gives("before the clocks are set forward", time::local(2026, 3, 29, 1, 59, 0), "2026-03-29T01:59:00+01:00")
+    gives("a time that is left out", time::local(2026, 3, 29, 2, 30, 0), "2026-03-29T03:30:00+02:00")
+    gives("after it", time::local(2026, 3, 29, 3, 0, 0), "2026-03-29T03:00:00+02:00")
+    gives("a time there is twice", time::local(2026, 10, 25, 2, 30, 0), "2026-10-25T02:30:00+02:00")
+    gives("an hour later", time::local(2026, 10, 25, 2, 30, 0)->add_hours(1), "2026-10-25T02:30:00+01:00")
+    gives("after both", time::local(2026, 10, 25, 3, 0, 0), "2026-10-25T03:00:00+01:00")
+
+    // Steps of the calendar keep the clock reading, passing time does not
+    let noon: time::DateTime = time::local(2026, 3, 28, 12, 0, 0)
+    gives("the next day", noon->add_days(1), "2026-03-29T12:00:00+02:00")
+    t_true("was a short one", noon->add_days(1)->since(noon)->hours() == 23.0)
+    gives("24 hours later", noon->add_hours(24), "2026-03-29T13:00:00+02:00")
+    gives("months later", noon->add_months(7), "2026-10-28T12:00:00+01:00")
+    gives("the beginning of the day the clocks changed", time::local(2026, 3, 29, 15, 0, 0)->start_of_day(), "2026-03-29T00:00:00+01:00")
+    gives("the beginning of the month", time::local(2026, 10, 31, 15, 0, 0)->start_of_month(), "2026-10-01T00:00:00+02:00")
+    gives("the beginning of the year", time::local(2026, 7, 1, 15, 0, 0)->start_of_year(), "2026-01-01T00:00:00+01:00")
+    gives("others stay where they are", time::utc(2026, 3, 28, 12, 0, 0)->to_offset(60)->add_days(1), "2026-03-29T13:00:00+01:00")
+    gives("a time without a place", time::parse("2026-07-15T12:00").value->as_local(), "2026-07-15T12:00:00+02:00")
+    gives("long ago", time::utc(1500, 1, 15, 12, 0, 0)->to_local(), "1500-01-15T13:00:00+01:00")
+    t_eq_str("at the very end", time::DateTime->local(time::LAST_TICK)->format("yyyy-MM-dd HH:mm"), "9999-12-31 23:59")
+
+    // Every half hour of a year there and back
+    let lost: int = 0
+    let t: time::DateTime = time::utc(2025, 12, 31, 0, 0, 0)->to_local()
+    for (let i = 0 to 367 * 48)
+    {
+        let back: time::DateTime = time::at_local(t->wall())
+        // The second time round of the hour there is twice gives the first
+        if (!back->equals(t) && !back->add_hours(1)->equals(t)) { lost = lost + 1 }
+        if (back->wall() != t->wall()) { lost = lost + 1 }
+        t = t->add_minutes(30)
+    }
+    t_eq_int("local times lost on the way", lost, 0)
+
+    // The south, where summer is around the new year, and half an hour that is not whole
+    use_rules(570, "")
+    change(17, 4, 1, 0, 3)
+    change(38, 10, 1, 0, 2)
+    gives("summer in January", time::utc(2026, 1, 15, 12, 0, 0)->to_local(), "2026-01-15T22:30:00+10:30")
+    gives("winter in July", time::utc(2026, 7, 15, 12, 0, 0)->to_local(), "2026-07-15T21:30:00+09:30")
+    gives("a time there is twice in April", time::local(2026, 4, 5, 2, 30, 0), "2026-04-05T02:30:00+10:30")
+
+    // West of UTC, and with rules that were changed in 2007
+    use_rules(0 - 300, "Eastern Standard Time")
+    change(17, 11, 1, 0, 2)
+    change(38, 3, 2, 0, 2)
+    gives("New York in winter", time::utc(2026, 1, 15, 2, 0, 0)->to_local(), "2026-01-14T21:00:00-05:00")
+    gives("late in March", time::utc(2026, 3, 20, 12, 0, 0)->to_local(), "2026-03-20T08:00:00-04:00")
+    gives("late in March of 2006", time::utc(2006, 3, 20, 12, 0, 0)->to_local(), "2006-03-20T07:00:00-05:00")
+    gives("a time that is left out there", time::local(2026, 3, 8, 2, 15, 0), "2026-03-08T03:15:00-04:00")
+    gives("the first moment there is", time::DateTime->local(0), "0001-01-01T00:00:00-05:00")
+
+    time::zone_rules = 0
+    time::zone_slot = 0 - 1
+    t_end_module("zones")
+}

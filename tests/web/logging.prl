@@ -1,0 +1,289 @@
+/*
+ * Tests for `web::App.use_logging`: what is written for each kind of request, by whom it is answered or
+ * refused, what the settings change, and what an application says when it begins and stops. That of the
+ * workers is in `workers.prl`.
+ */
+
+import "testing"
+import "async"
+import "path"
+import "log"
+import "collections/list"
+import "os/fs"
+import "os/file"
+import "net/tcp"
+import "http/message"
+import "http/transfer"
+import "json/convert"
+import "web/app"
+import "replies.prl"
+
+namespace logging_tests
+
+class Note
+{
+    @[json::Required] title: string;
+}
+
+// ── What has been written ─────────────────────────────────────────────────────
+
+global records: List<string> = List<string>->new()
+global odd_times: int = 0       // `ms` that are missing or none
+global last_ms: string = ""
+
+// "INFO web GET /a status=200", without the time it took.
+func see(record: log::Record)
+{
+    let text: string = log::level_name(record.level) + " " + record.logger + " " + record.message
+    let i: int = 0
+    while (i < record.fields->len())
+    {
+        let field: log::Field = record.fields->get(i)
+        if (field.name == "ms") { last_ms = field.value }
+        else { text = text + " " + field.name + "=" + field.value }
+        i = i + 1
+    }
+    if (record->get("status") != "")
+    {
+        let ms: string = record->get("ms")
+        if (ms == "" || ms.charCode(0) < '0' || ms.charCode(0) > '9' || ms.length() > 9) { odd_times = odd_times + 1 }
+    }
+    records->push(text)
+}
+
+// What there is since the last time, and then forgets it. A record can come a moment after the client has the
+// reply, so this waits until there are `count`, and a little longer for one too many.
+async func written(count: int) : Task<string>
+{
+    let i: int = 0
+    while (i < 200 && records->len() < count)
+    {
+        await sleep_async(10)
+        i = i + 1
+    }
+    await sleep_async(10)
+    let all: string = ""
+    i = 0
+    while (i < records->len())
+    {
+        if (i > 0) { all = all + "|" }
+        all = all + records->get(i)
+        i = i + 1
+    }
+    records->clear()
+    return all
+}
+
+// ── An application ────────────────────────────────────────────────────────────
+
+func h_plain(ctx: web::Context) : string { return "plain" }
+func h_note(ctx: web::Context, note: Note) : Note { return note }
+func h_long(ctx: web::Context) : string { return replies_tests::page(3000) }
+func h_broken(ctx: web::Context) { ctx->problem(503, "out of order") }
+
+async func h_later(ctx: web::Context) : Task<string>
+{
+    await sleep_async(5)
+    return "later"
+}
+
+async func h_slow(ctx: web::Context) : Task<string>
+{
+    await sleep_async(150)
+    return "slow"
+}
+
+async func h_pieces(ctx: web::Context)
+{
+    ctx.res->write("one ")
+    await ctx.res->send(http::bytes("two "))
+    await sleep_async(5)
+    await ctx.res->send(http::bytes("three"))
+}
+
+// Announces more than it sends.
+async func h_short(ctx: web::Context)
+{
+    ctx.res.length = 100
+    await ctx.res->send(http::bytes("only this"))
+}
+
+func make(folder: string) : web::App
+{
+    let app: web::App = web::App->new()
+    app->use_before(web::security_headers)
+    app->use_compression()
+    app->get("/plain", h_plain)
+    app->get("/later", h_later)
+    app->get("/slow", h_slow)
+    app->get("/long", h_long)
+    app->get("/broken", h_broken)
+    app->stream("GET", "/pieces", h_pieces)
+    app->stream("GET", "/short", h_short)
+    app->post_json("/notes", h_note)
+    app->static_files("/s", folder)
+    return app
+}
+
+// ── The tests ─────────────────────────────────────────────────────────────────
+
+async func requests(port: int)
+{
+    await replies_tests::get(port, "/plain", "")
+    t_eq_str("a handler that returns", await written(1), "INFO web GET /plain status=200")
+    await replies_tests::get(port, "/later", "")
+    t_eq_str("one that waits", await written(1), "INFO web GET /later status=200")
+    await replies_tests::get(port, "/pieces", "")
+    t_eq_str("one that sends in pieces", await written(1), "INFO web GET /pieces status=200")
+    await replies_tests::get(port, "/s/a.txt", "")
+    t_eq_str("a file", await written(1), "INFO web GET /s/a.txt status=200")
+    await replies_tests::ask(port, "HEAD", "/plain", "", "")
+    t_eq_str("HEAD", await written(1), "INFO web HEAD /plain status=200")
+    let long: replies_tests::Reply = await replies_tests::get(port, "/long", replies_tests::GZIP)
+    t_eq_str("a reply compressed on another thread", long->field("Content-Encoding") + " " + await written(1), "gzip INFO web GET /long status=200")
+
+    await replies_tests::get(port, "/nothing", "")
+    t_eq_str("404", await written(1), "INFO web GET /nothing status=404")
+    await replies_tests::ask(port, "DELETE", "/plain", "", "")
+    t_eq_str("405", await written(1), "INFO web DELETE /plain status=405")
+    await replies_tests::ask(port, "POST", "/notes", "Content-Type: application/json\r\n", "{}")
+    t_eq_str("400 for a body that lacks something", await written(1), "INFO web POST /notes status=400")
+    await replies_tests::get(port, "/broken", "")
+    t_eq_str("503 is an error", await written(1), "ERROR web GET /broken status=503")
+
+    // Three at once on one connection
+    let more: string = " HTTP/1.1\r\nHost: a\r\n\r\n"
+    await replies_tests::send(port, "GET /plain" + more + "GET /nothing" + more + "GET /later HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    t_eq_str("each of several requests", await written(3), "INFO web GET /plain status=200|INFO web GET /nothing status=404|INFO web GET /later status=200")
+}
+
+// The server does not hand these to the application.
+async func refused(port: int)
+{
+    t_eq_str("no HTTP", (await replies_tests::send(port, "what is this\r\n\r\n"))->status(), "400")
+    t_eq_str("is written", await written(1), "INFO web refused a request status=400")
+    let long: string = "/"
+    while (long.length() < 20000) { long = long + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    t_eq_str("too long an address", (await replies_tests::send(port, "GET " + long))->status(), "414")
+    t_eq_str("is written, too", await written(1), "INFO web refused a request status=414")
+}
+
+async func aborted(port: int)
+{
+    await replies_tests::get(port, "/short", "")
+    t_eq_str("a handler that sends less than it said", await written(1), "INFO web GET /short status=200 aborted=true")
+
+    let conn: net::TcpStream = await net::tcp_connect("127.0.0.1", port, 5000)
+    await conn->write(http::bytes("POST /notes HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"ti"))
+    await sleep_async(20)
+    conn->close()
+    let text: string = await written(1)
+    t_true("a client that leaves in the middle: " + text, text.indexOf("INFO web POST /notes status=") == 0 && text.indexOf(" aborted=true") > 0)
+
+    // Nobody has asked for anything
+    let idle: net::TcpStream = await net::tcp_connect("127.0.0.1", port, 5000)
+    await sleep_async(20)
+    idle->close()
+    t_eq_str("a connection without a request", await written(0), "")
+}
+
+async func settings(app: web::App, port: int)
+{
+    let logging: web::Logging = app->use_logging()
+    await replies_tests::get(port, "/plain?key=secret", "")
+    t_eq_str("without the query", await written(1), "INFO web GET /plain status=200")
+    logging.with_query = true
+    logging.with_client = true
+    await replies_tests::get(port, "/plain?key=a%20b", "")
+    t_eq_str("with it, and the client", await written(1), "INFO web GET /plain?key=a%20b status=200 client=127.0.0.1")
+    await replies_tests::send(port, "nonsense\r\n\r\n")
+    t_eq_str("the client that is refused", await written(1), "INFO web refused a request status=400 client=127.0.0.1")
+    logging.with_query = false
+    logging.with_client = false
+
+    logging.slow_ms = 100
+    await replies_tests::get(port, "/plain", "")
+    await replies_tests::get(port, "/slow", "")
+    t_eq_str("a slow one is a warning", await written(2), "INFO web GET /plain status=200|WARN web GET /slow status=200")
+    t_true("it took as long as it did: " + last_ms, last_ms.length() >= 3 && last_ms.charCode(0) >= '1' && last_ms.charCode(0) <= '9' && last_ms.indexOf(".") != 1 && last_ms.indexOf(".") != 2)
+    logging.slow_ms = 0
+
+    logging->ignore("/plain")->ignore("/s/*")->ignore("/broken")
+    await replies_tests::get(port, "/plain", "")
+    await replies_tests::get(port, "/s/a.txt", "")
+    await replies_tests::get(port, "/s/none.txt", "")
+    await replies_tests::get(port, "/s", "")
+    await replies_tests::get(port, "/plain/x", "")
+    await replies_tests::get(port, "/broken", "")
+    t_eq_str("what is left out", await written(3), "INFO web GET /s status=404|INFO web GET /plain/x status=404|ERROR web GET /broken status=503")
+    logging.ignored->clear()
+
+    logging.logger->set_level(log::Level.ERROR)
+    await replies_tests::get(port, "/plain", "")
+    await replies_tests::get(port, "/broken", "")
+    t_eq_str("only errors", await written(1), "ERROR web GET /broken status=503")
+    logging.logger = log::named("shop")->with("site", "a")
+    await replies_tests::get(port, "/plain", "")
+    t_eq_str("another logger", await written(1), "INFO shop GET /plain site=a status=200")
+    logging.logger = log::named("web")
+    logging.logger->set_level(log::Level.INFO)
+}
+
+// One that is not asked to says nothing.
+async func quiet(folder: string)
+{
+    let app: web::App = make(folder)
+    t_true("listens", app->listen("127.0.0.1", 0))
+    let running: Task<void> = spawn(app->serve())
+    await replies_tests::get(app->port(), "/broken", "")
+    await replies_tests::send(app->port(), "nonsense\r\n\r\n")
+    app->stop()
+    await running
+    t_eq_str("an application without logging", await written(0), "")
+}
+
+async func run()
+{
+    t_begin_module()
+    let folder: string = path::join(path::dir_of(os::exe_path()), "_web_test_logging")
+    os::create_dir(folder)
+    let file: string = path::join(folder, "a.txt")
+    t_true("a file", os::write_file(file, http::bytes("0123456789")))
+    log::clear_outputs()
+    log::add_output(log::Output->call(see))
+    await quiet(folder)
+
+    let app: web::App = make(folder)
+    app->use_logging().slow_ms = 7
+    t_eq_int("the settings are the same each time", app->use_logging().slow_ms, 7)
+    app->use_logging().slow_ms = 0
+    t_true("listens", app->listen("127.0.0.1", 0))
+    let port: int = app->port()
+    t_eq_str("says where", await written(1), "INFO web listening on http://127.0.0.1:" + string(port))
+    let running: Task<void> = spawn(app->serve())
+
+    let other: web::App = web::App->new()
+    other->use_logging()
+    t_false("the port is taken", await other->run("127.0.0.1", port))
+    t_eq_str("says why", await written(1), "ERROR web cannot listen: " + other.error + " host=127.0.0.1 port=" + string(port))
+
+    await requests(port)
+    await refused(port)
+    await aborted(port)
+    await settings(app, port)
+    t_false("handlers that return still need no task", app.has_async_mw)
+
+    // The request it is on when it is stopped
+    let last: Task<replies_tests::Reply> = spawn(replies_tests::get(port, "/slow", ""))
+    await sleep_async(50)
+    app->stop()
+    app->stop()
+    t_eq_str("is finished", (await last)->text(), "slow")
+    await running
+    t_eq_str("stops", await written(3), "INFO web stopping|INFO web GET /slow status=200|INFO web stopped")
+    t_eq_int("times that are none", odd_times, 0)
+
+    log::reset()
+    t_true("cleaned up", os::remove_file(file) && os::remove_dir(folder))
+    t_end_module("web/logging")
+}

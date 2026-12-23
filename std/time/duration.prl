@@ -1,0 +1,299 @@
+/*
+ * Lengths of time (`time/duration`)
+ *
+ *     let timeout: time::Duration = time::seconds(30)
+ *     let total: time::Duration = time::hours(1)->plus(time::ms(250))
+ *     total->ms()                 // 3600250
+ *     total->to_string()          // 1h0.25s
+ *     time::parse_duration("1h30m").value->minutes()      // 90
+ *
+ * A `Duration` is a value, like a number: every operation answers a new one. It counts units of
+ * 100 ns, forwards or backwards, up to some 29000 years; what would be longer than that stays at the
+ * longest one. A day is always 24 hours here. For days of the calendar, which can have 23 or 25, see
+ * `DateTime.add_days`.
+ */
+
+import "runtime/string"
+import "collections/bytebuf"
+
+namespace time
+
+// How many units of 100 ns there are in each
+global MICROSECOND: int64 = 10
+global MILLISECOND: int64 = 10000
+global SECOND: int64 = 10000000
+global MINUTE: int64 = SECOND * 60
+global HOUR: int64 = SECOND * 3600
+global DAY: int64 = SECOND * 86400
+
+global LONGEST: int64 = ((1 as int64) << 62) - 1 + ((1 as int64) << 62)
+
+struct Duration
+{
+    ticks: int64;       // units of 100 ns
+}
+
+// What reading a text came to. When it was not `ok`, `value` is of no use.
+struct Result<T>
+{
+    ok: bool;
+    value: T;
+}
+
+func us(n: int64) : Duration { return Duration { ticks: scaled(n, MICROSECOND) } }
+func ms(n: int64) : Duration { return Duration { ticks: scaled(n, MILLISECOND) } }
+func seconds(n: int64) : Duration { return Duration { ticks: scaled(n, SECOND) } }
+func minutes(n: int64) : Duration { return Duration { ticks: scaled(n, MINUTE) } }
+func hours(n: int64) : Duration { return Duration { ticks: scaled(n, HOUR) } }
+func days(n: int64) : Duration { return Duration { ticks: scaled(n, DAY) } }
+
+// `n * unit`, or the largest number there is with that sign when it does not fit.
+func scaled(n: int64, unit: int64) : int64
+{
+    if (n > LONGEST / unit) { return LONGEST }
+    if (n < (0 - LONGEST) / unit) { return 0 - LONGEST }
+    return n * unit
+}
+
+// `a + b`, limited in the same way.
+func sum(a: int64, b: int64) : int64
+{
+    if (b > 0 && a > LONGEST - b) { return LONGEST }
+    if (b < 0 && a < (0 - LONGEST) - b) { return 0 - LONGEST }
+    return a + b
+}
+
+imp Duration
+{
+    // ── In other units ────────────────────────────────────────────────────────
+
+    // Whole ones, without what is left over
+    func us(self: Duration) : int64 { return self.ticks / MICROSECOND }
+    func ms(self: Duration) : int64 { return self.ticks / MILLISECOND }
+
+    func seconds(self: Duration) : f64 { return (self.ticks as f64) / (SECOND as f64) }
+    func minutes(self: Duration) : f64 { return (self.ticks as f64) / (MINUTE as f64) }
+    func hours(self: Duration) : f64 { return (self.ticks as f64) / (HOUR as f64) }
+    func days(self: Duration) : f64 { return (self.ticks as f64) / (DAY as f64) }
+
+    // ── Calculating ───────────────────────────────────────────────────────────
+
+    func plus(self: Duration, other: Duration) : Duration
+    {
+        return Duration { ticks: sum(self.ticks, other.ticks) }
+    }
+
+    func minus(self: Duration, other: Duration) : Duration
+    {
+        return Duration { ticks: sum(self.ticks, 0 - other.ticks) }
+    }
+
+    func times(self: Duration, n: int64) : Duration
+    {
+        if (n == 0) { return Duration { ticks: 0 } }
+        if (n < 0) { return Duration { ticks: scaled(0 - self.ticks, 0 - n) } }
+        return Duration { ticks: scaled(self.ticks, n) }
+    }
+
+    func divided_by(self: Duration, n: int64) : Duration
+    {
+        assert(n != 0, "time::Duration.divided_by: division by zero")
+        return Duration { ticks: self.ticks / n }
+    }
+
+    // The same length without its direction.
+    func abs(self: Duration) : Duration
+    {
+        if (self.ticks < 0) { return Duration { ticks: 0 - self.ticks } }
+        return self
+    }
+
+    // Below 0 when it is shorter than `other`, above 0 when it is longer.
+    func compare(self: Duration, other: Duration) : int
+    {
+        if (self.ticks < other.ticks) { return 0 - 1 }
+        if (self.ticks > other.ticks) { return 1 }
+        return 0
+    }
+
+    // ── As text ───────────────────────────────────────────────────────────────
+
+    // "2d4h", "1h30m", "2.5s", "12.345ms", "0.8us": the exact length, as `parse_duration` reads it.
+    func to_string(self: Duration) : string
+    {
+        let out: ByteBuffer = ByteBuffer->with_capacity(48)
+        self->append_to(out)
+        return text_of(out)
+    }
+
+    func append_to(self: Duration, out: ByteBuffer)
+    {
+        let left: int64 = self.ticks
+        if (left == 0)
+        {
+            out->push_ascii("0s")
+            return
+        }
+        if (left < 0)
+        {
+            out->push_u8('-')
+            left = 0 - left
+        }
+        if (left < MILLISECOND)
+        {
+            put_number(out, left / MICROSECOND, 1)
+            put_fraction(out, left % MICROSECOND, 1)
+            out->push_ascii("us")
+            return
+        }
+        if (left < SECOND)
+        {
+            put_number(out, left / MILLISECOND, 1)
+            put_fraction(out, left % MILLISECOND, 4)
+            out->push_ascii("ms")
+            return
+        }
+        left = put_unit(out, left, DAY, 'd')
+        left = put_unit(out, left, HOUR, 'h')
+        left = put_unit(out, left, MINUTE, 'm')
+        if (left > 0)
+        {
+            put_number(out, left / SECOND, 1)
+            put_fraction(out, left % SECOND, 7)
+            out->push_u8('s')
+        }
+    }
+
+    // In JSON it is this text. The types of the reader and the writer are left open, so that
+    // programs without JSON do not carry it.
+    func to_json<W>(self: Duration, w: W) { w->write_text(self->to_string()) }
+
+    func from_json<R>(r: R) : Duration
+    {
+        let read: Result<Duration> = parse_duration(r->read_text())
+        if (!read.ok) { r->fail("expected a length of time such as 1h30m or 2.5s") }
+        return read.value
+    }
+
+    func json_schema<W>(w: W) { w->put("{\"type\":\"string\",\"examples\":[\"1h30m\"]},") }
+}
+
+// ── Reading ───────────────────────────────────────────────────────────────────
+
+// Reads numbers with units, "1h30m", "2.5s", "-250ms", "1d 12h": d, h, m, s, ms and us.
+func parse_duration(text: string) : Result<Duration>
+{
+    let none: Result<Duration> = Result<Duration> { ok: false, value: Duration { ticks: 0 } }
+    let n: int = text.length()
+    let i: int = 0
+    let negative: bool = n > 0 && text.charCode(0) == '-'
+    if (negative || (n > 0 && text.charCode(0) == '+')) { i = 1 }
+    let total: int64 = 0
+    let parts: int = 0
+    while (i < n)
+    {
+        if (parts > 0 && text.charCode(i) == ' ') { i = i + 1 }
+        let from: int = i
+        let whole: int64 = 0
+        while (i < n && is_digit(text.charCode(i)))
+        {
+            whole = sum(scaled(whole, 10), text.charCode(i) - '0')
+            i = i + 1
+        }
+        if (i == from) { return none }
+        let fraction_at: int = i
+        if (i < n && text.charCode(i) == '.')
+        {
+            i = i + 1
+            while (i < n && is_digit(text.charCode(i))) { i = i + 1 }
+            if (i == fraction_at + 1) { return none }
+        }
+        let fraction_end: int = i
+        while (i < n && text.charCode(i) >= 'a' && text.charCode(i) <= 'z') { i = i + 1 }
+        let unit: int64 = switch (text.substring(fraction_end, i))
+        {
+            "d" => DAY
+            "h" => HOUR
+            "m" => MINUTE
+            "s" => SECOND
+            "ms" => MILLISECOND
+            "us" => MICROSECOND
+            _ => 0
+        }
+        // Too long is not a length that was read, other than when calculating
+        if (unit == 0 || whole > LONGEST / unit) { return none }
+        let part: int64 = whole * unit
+        let place: int64 = unit
+        let f: int = fraction_at + 1
+        while (f < fraction_end)
+        {
+            place = place / 10
+            part = sum(part, place * ((text.charCode(f) - '0') as int64))
+            f = f + 1
+        }
+        if (part > LONGEST - total) { return none }
+        total = total + part
+        parts = parts + 1
+    }
+    if (parts == 0) { return none }
+    if (negative) { total = 0 - total }
+    return Result<Duration> { ok: true, value: Duration { ticks: total } }
+}
+
+func is_digit(c: int) : bool { return c >= '0' && c <= '9' }
+
+// ── Writing numbers ───────────────────────────────────────────────────────────
+
+func text_of(out: ByteBuffer) : string
+{
+    if (out.size == 0) { return "" }
+    let chars: *char = (&out.data[0]) as *char
+    return string_from_chars(chars[0..out.size])
+}
+
+// The digits of `value`, which is not negative, with zeros in front of them up to `width`.
+func put_number(out: ByteBuffer, value: int64, width: int)
+{
+    let digits: int = 1
+    let rest: int64 = value / 10
+    while (rest > 0)
+    {
+        digits = digits + 1
+        rest = rest / 10
+    }
+    if (digits < width) { digits = width }
+    out->reserve(out.size + digits)
+    let i: int = out.size + digits
+    rest = value
+    while (i > out.size)
+    {
+        i = i - 1
+        out.data[i] = ('0' + (rest % 10) as int) as uint8
+        rest = rest / 10
+    }
+    out.size = out.size + digits
+}
+
+// A point and `value` as the `digits` digits behind it, without the zeros at the end; nothing for 0.
+func put_fraction(out: ByteBuffer, value: int64, digits: int)
+{
+    if (value == 0) { return }
+    let shown: int64 = value
+    let width: int = digits
+    while (shown % 10 == 0)
+    {
+        shown = shown / 10
+        width = width - 1
+    }
+    out->push_u8('.')
+    put_number(out, shown, width)
+}
+
+// How often `unit` goes into `ticks`, with its letter, unless that is 0. Answers what is left.
+func put_unit(out: ByteBuffer, ticks: int64, unit: int64, letter: int) : int64
+{
+    if (ticks < unit) { return ticks }
+    put_number(out, ticks / unit, 1)
+    out->push_u8(letter as uint8)
+    return ticks % unit
+}

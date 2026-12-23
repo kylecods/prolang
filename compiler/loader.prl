@@ -2,7 +2,8 @@
  * Multi-File Import Loader (`compiler/loader.prl`).
  *
  * Recursively resolves ProLang `import "..."` directives:
- *   - Built-in modules ("io", "fs", "test", "math", "time", "console", "memory", "string") -> handled natively
+ *   - Built-in modules ("io", "fs", "test", "math", "time", "console", "memory", "string") -> handled natively;
+ *     for x86-64 "time" is `<std_dir>/time.prl` as well
  *   - Extensioned ("token.prl", "ast.prl") -> relative to the importing file's directory
  *   - Extensionless ("collections/list", "mips", "x64") -> `<std_dir>/<mod>.prl`
  * Deduplicates files so every `.prl` file is parsed once into a single `Program`.
@@ -141,6 +142,7 @@ class Loader
     found_path: string;             // result of `resolve`: the file an import names,
     found_pkg: int;                 //   the package that file belongs to,
     found_runtime: bool;            //   and whether it is a `runtime/` module
+    is_x64: bool;                   // the program is for x86-64
 }
 
 imp Loader
@@ -150,7 +152,8 @@ imp Loader
         return Loader {
             prog: Program->new(), graph: graph, std_dir: std_dir, std_pkg: graph->find(loader_std_name()),
             visited: HashMap<string, int>->new(), deferred: List<string>->new(), deferred_pkg: List<int>->new(),
-            func_pkg: List<int>->new(), memory_mods: List<int>->new(), found_path: "", found_pkg: 0 - 1, found_runtime: false
+            func_pkg: List<int>->new(), memory_mods: List<int>->new(), found_path: "", found_pkg: 0 - 1, found_runtime: false,
+            is_x64: false
         }
     }
 
@@ -283,6 +286,7 @@ imp Loader
         let source: string = readFile(norm)
         let prev_imp_count: int = prog.imports->len()
         let prev_func_count: int = prog.funcs->len()
+        let first_global: int = prog.globals->len()
         prog.cur_file = 0
         if (!runtime_phase)
         {
@@ -297,6 +301,7 @@ imp Loader
             ei = ei + 1
         }
         let new_imp_count: int = prog.imports->len()
+        let global_count: int = prog.globals->len()
         let fi: int = prev_func_count
         let is_memory: bool = runtime_phase && loader_is_memory_mod(norm)
         while (fi < prog.funcs->len())
@@ -311,7 +316,9 @@ imp Loader
         while (i < new_imp_count)
         {
             let imp_name: string = prog.imports->get(i)
-            if (!loader_is_builtin_mod(imp_name))
+            // The dates and timers of "time" need the 64-bit numbers of x86-64. Elsewhere it is only the
+            // name of `thread_sleep` and the like
+            if (!loader_is_builtin_mod(imp_name) || (imp_name == "time" && self.is_x64))
             {
                 if (self->resolve(imp_name, norm, cur_dir, pkg))
                 {
@@ -331,16 +338,26 @@ imp Loader
             }
             i = i + 1
         }
+
+        // By now everything it imports has been here
+        let gi: int = first_global
+        while (gi < global_count)
+        {
+            prog.global_order->push(gi)
+            gi = gi + 1
+        }
     }
 
     // Loads the program rooted at `entry_path`, a file of package `pkg`. With `with_runtime`,
     // the native runtime (`runtime/gc`, `runtime/string`) is loaded as well, as every x86-64
     // executable needs it. With `with_async`, so is the scheduler (`runtime/async`) when the
-    // program uses async: it depends on nothing but the allocator, so x86-64 objects carry it too.
+    // program uses async: it depends on nothing but the allocator, so x86-64 objects carry it too, and
+    // `with_async` is true for every program for x86-64.
     // Runtime modules, whether asked for here or imported by the program, are parsed last.
     func load(self: Loader, entry_path: string, pkg: int, with_runtime: bool, with_async: bool)
     {
         let prog: Program = self.prog
+        self.is_x64 = with_async
         self->visit(entry_path, pkg, false)
 
         if (with_runtime)

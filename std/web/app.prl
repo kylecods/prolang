@@ -15,6 +15,7 @@
  *   async func main()
  *   {
  *       let app: App = App->new()
+ *       app->use_logging()
  *       app->get("/ping", ping)
  *       app->get("/users/{id:int}", get_user)
  *       app->post_json("/users", create_user)
@@ -31,9 +32,14 @@
  *     validating `Content-Type` (415) and JSON decoding (400 Problem Details) automatically.
  *   - `stream` registers a handler that starts before the request body is buffered.
  *   - Synchronous handlers with no async middleware run on a zero-Task fast path.
+ *
+ * What an application does beyond that is asked for with `use_logging`, `use_etags`, `use_compression`,
+ * `use_cors`, `use_openapi`, and middleware of its own.
  */
 
+import "log"
 import "collections/list"
+import "net/workers"
 import "http/message"
 import "http/server"
 import "http/workers"
@@ -42,6 +48,7 @@ import "web/router"
 import "web/context"
 import "web/static"
 import "web/encoding"
+import "web/logging"
 import "web/middleware"
 import "web/html"
 import "web/openapi"
@@ -251,6 +258,7 @@ class App
     cors: Cors;
     compression: Compression;       // null: replies are sent as they are
     tags_replies: bool;             // see `use_etags`
+    logging: Logging;               // null: nothing is logged
     error: string;
     sync_match: Match;   // reusable scratch match for the single-threaded sync fast path
 }
@@ -494,6 +502,7 @@ imp App
             cors: null,
             compression: null,
             tags_replies: false,
+            logging: null,
             error: "",
             sync_match: Match->new()
         }
@@ -606,6 +615,19 @@ imp App
         self.tags_replies = true
     }
 
+    // Writes to the log where the application listens, each request with its status and how long it took, and
+    // when the application stops or a worker crashes. The result can be used to change what is written.
+    func use_logging(self: App) : Logging
+    {
+        if (self.logging == null)
+        {
+            self.logging = Logging->new()
+            self.server.on_reply = log_reply
+            self.server.on_reply_ctx = self.logging as uint64
+        }
+        return self.logging
+    }
+
     // Serves the files in the folder `root` for the addresses below `prefix`. The result can be used to change
     // how, for instance its `cache_control`.
     func static_files(self: App, prefix: string, root: string) : StaticMount
@@ -666,6 +688,7 @@ imp App
     {
         let ok: bool = self.server->listen(host, port)
         self.error = self.server.error
+        if (self.logging != null) { self.logging->opened(self.server, host, port) }
         return ok
     }
 
@@ -677,13 +700,14 @@ imp App
     async func serve(self: App)
     {
         await self.server->run()
+        if (self.logging != null) { self.logging.logger->info("stopped") }
     }
 
     // Listens on `host:port` and serves requests until `stop` is called. Returns false if listen fails.
     async func run(self: App, host: string, port: int) : Task<bool>
     {
         if (!self->listen(host, port)) { return false }
-        await self.server->run()
+        await self->serve()
         return true
     }
 
@@ -693,13 +717,38 @@ imp App
     // `net::workers_index()` tells them apart. See `net/workers`.
     async func run_workers(self: App, host: string, port: int, count: int) : Task<bool>
     {
-        let ok: bool = await self.server->run_workers(host, port, count)
+        let ok: bool = false
+        if (net::workers_index() > 0)
+        {
+            // Whether it listens and has stopped is for the first process to say
+            let logging: Logging = self.logging
+            if (logging != null) { logging.logger = logging.logger->with("worker", net::workers_index()) }
+            ok = await self.server->run_workers(host, port, count)
+            self.error = self.server.error
+            if (!ok && logging != null) { logging.logger->error("cannot listen: " + self.error) }
+            return ok
+        }
+        if (!self->listen(host, port)) { return false }
+        let group: net::WorkerGroup = net::WorkerGroup->new(count)
+        if (self.logging != null)
+        {
+            workers_logger = self.logging.logger
+            group.on_end = log_worker_end
+            workers_logger->with("workers", group.count)->info("starting workers")
+        }
+        ok = await self.server->supervise(group)
         self.error = self.server.error
+        if (self.logging != null)
+        {
+            if (ok) { self.logging.logger->info("stopped") }
+            else { self.logging.logger->error(self.error) }
+        }
         return ok
     }
 
     func stop(self: App)
     {
+        if (self.logging != null && !self.server.stopping) { self.logging.logger->info("stopping") }
         self.server->stop()
     }
 }
