@@ -103,6 +103,10 @@ class Server
     raw_ctx: uint64;
     on_stop: func(uint64);      // told when `stop` is called, with `on_stop_ctx` (`http/workers`)
     on_stop_ctx: uint64;
+    // Told of every request once its reply is complete, also of those that are refused: for a log, or to
+    // count them. It gets `on_reply_ctx`, and must not wait or change the reply.
+    on_reply: func(uint64, Exchange);
+    on_reply_ctx: uint64;
 }
 
 // One client connection.
@@ -144,6 +148,7 @@ class Exchange
     ok: bool;               // the client can be sent the reply
     keep: bool;             // and the next request can follow
     has_rest: bool;         // after what is left of this one's body
+    began: uint64;          // when its header was here, by `os::aio_now_us`; 0 without an `on_reply`
 }
 
 // What is next on a connection.
@@ -168,7 +173,7 @@ imp Server
             error: "", listener: net::tcp_failed_listener(0), routes: List<Route>->new(),
             connections: List<Connection>->new(), budget: Budget { most: 0, used: 0 }, stopping: false, connection_ended: AsyncEvent->new(),
             raw_handler: null, raw_sync_handler: null, raw_finish: null, raw_ctx: 0,
-            on_stop: null, on_stop_ctx: 0
+            on_stop: null, on_stop_ctx: 0, on_reply: null, on_reply_ctx: 0
         }
     }
 
@@ -489,6 +494,8 @@ async func receive(server: Server, conn: Connection) : Task<bool>
 
 func new_exchange(server: Server, conn: Connection, head: Head) : Exchange
 {
+    let began: uint64 = 0
+    if (server.on_reply != null) { began = os::aio_now_us() }
     let req: Request = head.request
     let body: Body = null
     // A new one each time: a task that the handler leaves behind must not get into the next reply
@@ -512,7 +519,8 @@ func new_exchange(server: Server, conn: Connection, head: Head) : Exchange
         }
     }
     return Exchange {
-        head: head, req: req, body: body, res: res, out: out, stage: Stage.NEW, answer: null, ok: true, keep: false, has_rest: false
+        head: head, req: req, body: body, res: res, out: out, stage: Stage.NEW, answer: null, ok: true, keep: false, has_rest: false,
+        began: began
     }
 }
 
@@ -598,10 +606,22 @@ func is_simple(x: Exchange) : bool
     return x.body == null || !x.body.busy
 }
 
+// The reply is complete: it has been sent, or is in memory, or `x.out.failed` says that the client did not
+// get all of it.
+func tell(server: Server, x: Exchange)
+{
+    if (server.on_reply != null)
+    {
+        let on_reply: func(uint64, Exchange) = server.on_reply
+        on_reply(server.on_reply_ctx, x)
+    }
+}
+
 // Puts the reply where it is sent from: after those before it when the next request is here already,
 // so that they go out together.
-func compose(conn: Connection, x: Exchange) : int
+func compose(server: Server, conn: Connection, x: Exchange) : int
 {
+    tell(server, x)
     let out: Output = x.out
     let res: Response = x.res
     let size: int = res.body.size
@@ -699,7 +719,7 @@ func answer_now(server: Server, conn: Connection) : int
         settle(server, x)
         if (is_simple(x))
         {
-            return compose(conn, x)
+            return compose(server, conn, x)
         }
     }
     conn.work = x
@@ -781,7 +801,7 @@ async func work(server: Server, conn: Connection) : Task<int>
     }
     if (is_simple(x))
     {
-        return compose(conn, x)
+        return compose(server, conn, x)
     }
 
     let keep: bool = x.keep
@@ -802,6 +822,7 @@ async func work(server: Server, conn: Connection) : Task<int>
     {
         out.failed = true
     }
+    tell(server, x)
     out.ended = true
     if (keep && x.has_rest && !out.failed)
     {

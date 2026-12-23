@@ -17,6 +17,7 @@ func create_user(ctx: web::Context, body: CreateUser) : User { ... }
 async func main()
 {
     let app: web::App = web::App->new()
+    app->use_logging()
     app->use_cors(web::Cors->permissive())
     app->use_before(web::security_headers)
     app->get("/ping", ping)
@@ -35,8 +36,9 @@ async func main()
 | [`web/html`](../../std/web/html.prl) | XSS-safe HTML escaping (`web::html_escape`, `web::html_append`) and `web::Html`, a zero-copy builder writing straight into a `ByteBuffer` |
 | [`web/static`](../../std/web/static.prl) | MIME detection, strict path sanitization (blocking `..`, encoded traversal, backslashes, NUL, Windows device names), files with a leading dot left out, async `os::FileStream` serving (buffered `<= 64 KB`, streamed in 64 KB chunks above), `ETag`, `Last-Modified`, 304, 412, and byte ranges |
 | [`web/context`](../../std/web/context.prl) | `web::Context` (route/query/header/cookie/bearer/form/JSON binding, inline parameter spans for up to 8 params, direct `ByteBuffer` JSON writing, `web::Html` writer, RFC 9457 `application/problem+json` errors) |
-| [`web/middleware`](../../std/web/middleware.prl) | `web::Next` async around-middleware, zero-Task synchronous `use_before` pre-middleware, `web::Cors`, `web::security_headers`, `web::access_log`, which writes each request to the logger `web` ([time-and-logging.md](time-and-logging.md)) |
+| [`web/middleware`](../../std/web/middleware.prl) | `web::Next` async around-middleware, zero-Task synchronous `use_before` pre-middleware, `web::Cors`, `web::security_headers`, `web::access_log` for the requests of a single group |
 | [`web/app`](../../std/web/app.prl) | `web::App`, `web::Group`, compile-time handler adapters, sync fast-path dispatch, in-memory `handle()` for socket-free unit tests |
+| [`web/logging`](../../std/web/logging.prl) | what an application writes to the log about itself and each request (`web::Logging`) |
 | [`web/encoding`](../../std/web/encoding.prl) | gzip for replies and files (`web::Compression`), entity tags for replies |
 | [`web/openapi`](../../std/web/openapi.prl) | an OpenAPI 3.1 description made from the routes and the types of their handlers (`web::Route`, `web::OpenApi`, `web::schema<T>`) |
 | [`compress/gzip`](../../std/compress/gzip.prl) | the compressor and decompressor themselves; no I/O |
@@ -50,6 +52,50 @@ async func main()
 - Returning a value writes `text/plain; charset=utf-8` for `string`, `404 application/problem+json` for a `null` class (when the handler hasn't already settled the reply), and `application/json; charset=utf-8` directly into `res.body` for any other JSON-serializable type.
 - `post_json` / `put_json` / `patch_json` enforce a JSON `Content-Type` (`415` Problem Details otherwise), decode `B` directly from `req.body` bytes (`400` Problem Details with field path, line, and column on invalid JSON or missing `@[json::Required]`), and invoke the handler.
 - `stream` starts before the request body is received so large uploads/downloads and SSE use constant memory (`ctx.req->limit_body`, `ctx.req->read`, `ctx->send`).
+
+## Logging
+
+```prolang
+let logging: web::Logging = app->use_logging()
+logging.slow_ms = 500
+logging->ignore("/health")->ignore("/static/*")
+```
+
+```text
+2026-12-23 14:03:40.123 INFO  [web] listening on http://127.0.0.1:8080
+2026-12-23 14:03:41.318 INFO  [web] GET /users/42 status=200 ms=0.184
+2026-12-23 14:03:44.870 WARN  [web] GET /report status=200 ms=731.052
+2026-12-23 14:03:52.006 ERROR [web] POST /orders status=503 ms=12.771
+2026-12-23 14:03:53.419 INFO  [web] refused a request status=400 ms=0.031
+```
+
+`app->use_logging()`, called before `run`, has the application say where it listens or why it cannot, when it
+stops, and what became of each request. It uses the logger `web` of [`std/log`](time-and-logging.md#logging), so the program decides
+where that goes: the console without further ado, or a file, as text or JSON, with `log::add_output`. The
+`web::Logging` it returns changes what is written:
+
+| Field | |
+| --- | --- |
+| `logger` | the logger, `log::named("web")` at first. One with fields of its own, `log::named("web")->with("site", "eu")`, has them in every record |
+| `slow_ms` | requests that take at least this long are warnings. 0, as at first, is for none |
+| `with_query` | adds what follows the `?`. Off, for there may be passwords and keys in it |
+| `with_client` | adds the client's address as `client`; behind a proxy that is the proxy's. Off, for it is personal data in many countries |
+| `ignore(path)` | leaves out requests for a path, or for all below it with `/*` at the end, unless they fail with a status from 500 on |
+
+- A status from 500 on is an `ERROR`. One from 400 to 499 is not, for the server did what it should.
+  `log::named("web")->set_level(log::Level.WARN)` leaves only what is slow or has failed.
+- `ms` counts from the end of the request's header until the reply was complete: in memory, or sent when a
+  handler sends it in pieces. `aborted=true` says that the client did not get all of it.
+- Requests the server refuses before they reach the application are there too, without a method and a path. That is
+  why this is not a middleware: `http::Server.on_reply` is told of every reply, whoever made it.
+- With `run_workers` each record of a request has the `worker` it was made by, and the first process writes when one of
+  them fails. All of them can write to the same file.
+- Requests given to `app->handle` in a test are not logged, as there is no server.
+
+`web::access_log` is a middleware that does this for one group: `group->use(web::access_log)`. As it goes on after the
+handler, its routes do not take the fast path below. On the computer described below, with 16 requests in flight on
+one connection, the client in the same process and the log in a file, a request took 10.8 µs without a log, 16.3 µs with
+`use_logging` and 49.1 µs with `access_log` (medians of five rounds of 32,000).
 
 ## Not sending what the client has
 

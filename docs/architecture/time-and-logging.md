@@ -89,4 +89,4 @@ db->with("table", "orders")->with("rows", 12)->warn("a slow query")
 
 **A log does not stop the program.** If a file cannot be written, that is said once on the error stream, and tried again every second. `Output.error` has the reason.
 
-`web::access_log` writes each request to the logger `web`, with `status` and `ms`; replies of status 500 and above are errors.
+A web application writes each request to the logger `web` once it is told to with `app->use_logging()`; see [web.md](web.md#logging).

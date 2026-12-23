@@ -1,0 +1,133 @@
+/*
+ * What an application says about itself (`web/logging`)
+ *
+ * Native x86-64 only. `App.use_logging` has it write to the logger `web`; where that goes and in which
+ * form is up to the program (see `log`):
+ *
+ *     let logging: web::Logging = app->use_logging()
+ *     logging.slow_ms = 500
+ *     logging->ignore("/health")
+ *
+ *     2026-12-23 14:03:40.123 INFO  [web] listening on http://127.0.0.1:8080
+ *     2026-12-23 14:03:41.318 INFO  [web] GET /users/42 status=200 ms=0.184
+ *     2026-12-23 14:03:44.870 WARN  [web] GET /report status=200 ms=731.052
+ *     2026-12-23 14:03:52.006 ERROR [web] POST /orders status=503 ms=12.771
+ *     2026-12-23 14:03:53.419 INFO  [web] refused a request status=400 ms=0.031
+ *     2026-12-23 14:10:00.002 INFO  [web] stopping
+ *     2026-12-23 14:10:00.015 INFO  [web] stopped
+ *
+ * There is one record for each request, whatever answered it: a handler, a file, or the server itself when
+ * what came was no proper request, which then has no method and no path to be named. `ms` counts from the
+ * end of the request's header until the reply was complete. `aborted=true` says that the client did not get
+ * all of it.
+ */
+
+import "log"
+import "collections/list"
+import "os/aio"
+import "net/addr"
+import "net/tcp"
+import "http/message"
+import "http/transfer"
+import "http/server"
+import "web/encoding"
+
+namespace web
+
+class Logging
+{
+    logger: log::Logger;        // the one named "web", unless changed
+    slow_ms: int;               // requests that take at least this long are warnings, 0 for none
+    with_query: bool;           // also what is after the "?", where some clients put passwords and keys
+    with_client: bool;          // also the address of the client, or of the proxy in between
+    ignored: List<string>;      // see `ignore`
+}
+
+imp Logging
+{
+    func new() : Logging
+    {
+        return Logging {
+            logger: log::named("web"), slow_ms: 0, with_query: false, with_client: false, ignored: List<string>->new()
+        }
+    }
+
+    // Leaves out the requests for `path`, or for all below it when it ends in "/*", such as those of a monitor
+    // that asks every second. When the server fails at one (status 500 and above) it is written all the same.
+    func ignore(self: Logging, path: string) : Logging
+    {
+        self.ignored->push(path)
+        return self
+    }
+
+    func is_ignored(self: Logging, path: string) : bool
+    {
+        let i: int = 0
+        while (i < self.ignored->len())
+        {
+            let one: string = self.ignored->get(i)
+            let n: int = one.length()
+            if (one == path) { return true }
+            if (n >= 2 && one.substring(n - 2, n) == "/*" && starts_with(path, one.substring(0, n - 1))) { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    // The application listens, or cannot.
+    func opened(self: Logging, server: http::Server, host: string, port: int)
+    {
+        if (server.listener.ok) { self.logger->info("listening on http://" + server.listener.addr->text()) }
+        else { self.logger->with("host", host)->with("port", port)->error("cannot listen: " + server.error) }
+    }
+}
+
+// The level for a reply. What a client did wrong is no trouble of the server's.
+func level_for(status: int) : int
+{
+    if (status >= 500) { return log::Level.ERROR }
+    return log::Level.INFO
+}
+
+// `logger` with what a record of a request has in any case.
+func with_result(logger: log::Logger, status: int, took_us: uint64) : log::Logger
+{
+    return logger->with("status", status)->with("ms", took_us as f64 / 1000.0)
+}
+
+// Writes one request (`http::Server.on_reply`).
+func log_reply(raw_logging: uint64, x: http::Exchange)
+{
+    let logging: Logging = raw_logging as Logging
+    let took_us: uint64 = os::aio_now_us() - x.began
+    let status: int = x.res.status
+    let level: int = level_for(status)
+    if (level < log::Level.WARN && logging.slow_ms > 0 && took_us / 1000 >= logging.slow_ms as uint64) { level = log::Level.WARN }
+    if (!logging.logger->is_on(level)) { return }
+
+    let what: string = "refused a request"
+    if (x.req != null)
+    {
+        if (status < 500 && logging->is_ignored(x.req.path)) { return }
+        what = x.req.method + " " + x.req.path
+        if (logging.with_query && x.req.query != "") { what = what + "?" + x.req.query }
+    }
+    let logger: log::Logger = with_result(logging.logger, status, took_us)
+    if (logging.with_client)
+    {
+        let client: net::Addr = x.out.stream->peer()
+        if (client != null) { logger = logger->with("client", client->host()) }
+    }
+    if (x.out.failed) { logger = logger->with("aborted", true) }
+    logger->write(level, what)
+}
+
+// Where `log_worker_end` writes to. `net::WorkerGroup.on_end` is only given numbers, and a program that is
+// started again for its workers has one group of them.
+global workers_logger: log::Logger = null
+
+// Writes that a worker has crashed, or had to be ended because it did not stop (`net::WorkerGroup.on_end`).
+func log_worker_end(index: int, code: int)
+{
+    if (code != 0) { workers_logger->with("worker", index)->with("exit_code", code)->error("a worker failed") }
+}
