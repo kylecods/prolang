@@ -8,11 +8,11 @@
  *
  * What a route takes and gives is known already: the parameters are in its pattern, and what the handler
  * gets as a body and returns are types, whose schemas the compiler writes from their fields, by the same
- * rules as `json/convert`. The methods of `WebRoute` add what only a person knows.
+ * rules as `json/convert`. The methods of `Route` add what only a person knows.
  *
  * A type that does its own JSON (`to_json`) can say what that looks like, or anything goes:
  *
- *     func json_schema(w: JsonWriter)        // of the class Date
+ *     func json_schema(w: json::Writer)        // of the class Date
  *     {
  *         w->begin_object()
  *         w->name("type")
@@ -20,7 +20,7 @@
  *         w->end_object()
  *     }
  *
- * Routes for any method (`WebApp.any`) are left out, as the format has no word for them.
+ * Routes for any method (`App.any`) are left out, as the format has no word for them.
  */
 
 import "collections/list"
@@ -30,20 +30,22 @@ import "json/writer"
 import "json/convert"
 import "web/router"
 
+namespace web
+
 // ── Schemas from types ────────────────────────────────────────────────────────
 
 // The classes and structs a description has come across, each described once.
-class WebSchemas
+class Schemas
 {
     names: List<string>;
     texts: List<ByteBuffer>;
 }
 
-imp WebSchemas
+imp Schemas
 {
-    func new() : WebSchemas { return WebSchemas { names: List<string>->new(), texts: List<ByteBuffer>->new() } }
+    func new() : Schemas { return Schemas { names: List<string>->new(), texts: List<ByteBuffer>->new() } }
 
-    func has(self: WebSchemas, name: string) : bool
+    func has(self: Schemas, name: string) : bool
     {
         let i: int = 0
         while (i < self.names->len())
@@ -54,7 +56,7 @@ imp WebSchemas
         return false
     }
 
-    func add(self: WebSchemas, name: string) : ByteBuffer
+    func add(self: Schemas, name: string) : ByteBuffer
     {
         let text: ByteBuffer = ByteBuffer->with_capacity(256)
         self.names->push(name)
@@ -63,8 +65,9 @@ imp WebSchemas
     }
 }
 
-// The name of a type as the description may use it: "Page<User>" is "Page_User".
-func web_schema_name(type_text: string) : string
+// The name of a type as the description may use it: "Page<User>" is "Page_User", "shop::User" is
+// "shop.User".
+func schema_name(type_text: string) : string
 {
     let out: ByteBuffer = ByteBuffer->with_capacity(type_text.length() + 8)
     let i: int = 0
@@ -72,14 +75,15 @@ func web_schema_name(type_text: string) : string
     {
         let c: int = type_text.charCode(i)
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { out->push_u8(c as uint8) }
+        else if (c == ':') { if (type_text.charCode(i + 1) == ':') { out->push_u8('.' as uint8) } }
         else if (out.size > 0 && out.data[out.size - 1] != '_') { out->push_u8('_' as uint8) }
         i = i + 1
     }
     while (out.size > 0 && out.data[out.size - 1] == '_') { out.size = out.size - 1 }
-    return http_text(out->as_slice(), 0, out.size)
+    return http::text(out->as_slice(), 0, out.size)
 }
 
-func web_schema_basic(w: JsonWriter, type_text: string, format: string)
+func schema_basic(w: json::Writer, type_text: string, format: string)
 {
     w->begin_object()
     w->name("type")
@@ -92,7 +96,7 @@ func web_schema_basic(w: JsonWriter, type_text: string, format: string)
     w->end_object()
 }
 
-func web_schema_whole(w: JsonWriter, least: int64, most: int64)
+func schema_whole(w: json::Writer, least: int64, most: int64)
 {
     w->begin_object()
     w->name("type")
@@ -107,23 +111,23 @@ func web_schema_whole(w: JsonWriter, least: int64, most: int64)
     w->end_object()
 }
 
-// Writes the schema of `T`: what `json_write_value` makes of its values and `json_read_value` takes.
-func web_schema<T>(s: WebSchemas, w: JsonWriter)
+// Writes the schema of `T`: what `json::write_value` makes of its values and `json::read_value` takes.
+func schema<T>(s: Schemas, w: json::Writer)
 {
     if (has_method<T>("json_schema")) { T->json_schema(w) }
     else if (has_method<T>("to_json") || has_method<T>("from_json")) { w->put("{},") }
-    else if (type_kind<T>() == "string") { web_schema_basic(w, "string", "") }
-    else if (type_kind<T>() == "bool") { web_schema_basic(w, "boolean", "") }
-    else if (type_kind<T>() == "int") { web_schema_basic(w, "integer", "int32") }
-    else if (type_kind<T>() == "int64") { web_schema_basic(w, "integer", "int64") }
-    else if (type_kind<T>() == "int16") { web_schema_whole(w, 0 - 32768, 32767) }
-    else if (type_kind<T>() == "int8") { web_schema_whole(w, 0 - 128, 127) }
-    else if (type_kind<T>() == "uint64") { web_schema_whole(w, 0, 0) }
-    else if (type_kind<T>() == "uint32") { web_schema_whole(w, 0, 0xFFFFFFFF as uint64 as int64) }
-    else if (type_kind<T>() == "uint16") { web_schema_whole(w, 0, 65535) }
-    else if (type_kind<T>() == "uint8") { web_schema_whole(w, 0, 255) }
-    else if (type_kind<T>() == "float64") { web_schema_basic(w, "number", "double") }
-    else if (type_kind<T>() == "float32") { web_schema_basic(w, "number", "float") }
+    else if (type_kind<T>() == "string") { schema_basic(w, "string", "") }
+    else if (type_kind<T>() == "bool") { schema_basic(w, "boolean", "") }
+    else if (type_kind<T>() == "int") { schema_basic(w, "integer", "int32") }
+    else if (type_kind<T>() == "int64") { schema_basic(w, "integer", "int64") }
+    else if (type_kind<T>() == "int16") { schema_whole(w, 0 - 32768, 32767) }
+    else if (type_kind<T>() == "int8") { schema_whole(w, 0 - 128, 127) }
+    else if (type_kind<T>() == "uint64") { schema_whole(w, 0, 0) }
+    else if (type_kind<T>() == "uint32") { schema_whole(w, 0, 0xFFFFFFFF as uint64 as int64) }
+    else if (type_kind<T>() == "uint16") { schema_whole(w, 0, 65535) }
+    else if (type_kind<T>() == "uint8") { schema_whole(w, 0, 255) }
+    else if (type_kind<T>() == "float64") { schema_basic(w, "number", "double") }
+    else if (type_kind<T>() == "float32") { schema_basic(w, "number", "float") }
     else if (type_kind<T>() == "char")
     {
         w->put("{\"type\":\"string\",\"minLength\":1,\"maxLength\":1},")
@@ -132,33 +136,33 @@ func web_schema<T>(s: WebSchemas, w: JsonWriter)
     {
         w->put("{\"type\":\"string\",\"contentEncoding\":\"base64\"},")
     }
-    else if (type_base<T>() == "List") { web_schema_list(s, w, null as T) }
-    else if (type_base<T>() == "HashMap") { web_schema_map(s, w, null as T) }
-    else if (type_kind<T>() == "slice") { web_schema_items(s, w, T {}, 0 - 1) }
+    else if (type_base<T>() == "List") { schema_list(s, w, null as T) }
+    else if (type_base<T>() == "HashMap") { schema_map(s, w, null as T) }
+    else if (type_kind<T>() == "slice") { schema_items(s, w, T {}, 0 - 1) }
     else if (type_kind<T>() == "array")
     {
         let like: T = T {}
-        web_schema_items(s, w, like[0..like.len], like.len)
+        schema_items(s, w, like[0..like.len], like.len)
     }
     else if (type_kind<T>() == "class" || type_kind<T>() == "struct")
     {
-        web_add_schema<T>(s)
+        add_schema<T>(s)
         w->begin_object()
         w->name("$ref")
-        w->write_text("#/components/schemas/" + web_schema_name(type_name<T>()))
+        w->write_text("#/components/schemas/" + schema_name(type_name<T>()))
         w->end_object()
     }
     else { compile_error("only values can be JSON, not pointers, functions or tasks") }
 }
 
 // `like` only says what the items are.
-func web_schema_items<T>(s: WebSchemas, w: JsonWriter, like: [T], count: int)
+func schema_items<T>(s: Schemas, w: json::Writer, like: [T], count: int)
 {
     w->begin_object()
     w->name("type")
     w->write_text("array")
     w->name("items")
-    web_schema_or_null<T>(s, w)
+    schema_or_null<T>(s, w)
     if (count >= 0)
     {
         w->name("minItems")
@@ -169,50 +173,50 @@ func web_schema_items<T>(s: WebSchemas, w: JsonWriter, like: [T], count: int)
     w->end_object()
 }
 
-func web_schema_list<T>(s: WebSchemas, w: JsonWriter, like: List<T>)
+func schema_list<T>(s: Schemas, w: json::Writer, like: List<T>)
 {
     let none: mut [T] = slice_alloc<T>(0)
-    web_schema_items(s, w, none, 0 - 1)
+    schema_items(s, w, none, 0 - 1)
 }
 
-func web_schema_map<K, V>(s: WebSchemas, w: JsonWriter, like: HashMap<K, V>)
+func schema_map<K, V>(s: Schemas, w: json::Writer, like: HashMap<K, V>)
 {
     w->begin_object()
     w->name("type")
     w->write_text("object")
     w->name("additionalProperties")
-    web_schema_or_null<V>(s, w)
+    schema_or_null<V>(s, w)
     w->end_object()
 }
 
 // Objects of a class can be null; lists and maps are empty instead.
-func web_schema_or_null<T>(s: WebSchemas, w: JsonWriter)
+func schema_or_null<T>(s: Schemas, w: json::Writer)
 {
     if (type_kind<T>() == "class" && type_base<T>() != "List" && type_base<T>() != "HashMap")
     {
         w->begin_object()
         w->name("anyOf")
         w->begin_list()
-        web_schema<T>(s, w)
+        schema<T>(s, w)
         w->put("{\"type\":\"null\"},")
         w->end_list()
         w->end_object()
     }
-    else { web_schema<T>(s, w) }
+    else { schema<T>(s, w) }
 }
 
-func web_schema_field<T>(s: WebSchemas, w: JsonWriter, like: T, needed: bool)
+func schema_field<T>(s: Schemas, w: json::Writer, like: T, needed: bool)
 {
-    if (needed) { web_schema<T>(s, w) }
-    else { web_schema_or_null<T>(s, w) }
+    if (needed) { schema<T>(s, w) }
+    else { schema_or_null<T>(s, w) }
 }
 
-func web_add_schema<T>(s: WebSchemas)
+func add_schema<T>(s: Schemas)
 {
-    let name: string = web_schema_name(type_name<T>())
+    let name: string = schema_name(type_name<T>())
     if (s->has(name)) { return }
     // Before its fields are looked at, for one of them may be of this type again
-    let w: JsonWriter = JsonWriter->into(s->add(name))
+    let w: json::Writer = json::Writer->into(s->add(name))
     let like: T = T {}
     w->begin_object()
     w->name("type")
@@ -222,11 +226,11 @@ func web_add_schema<T>(s: WebSchemas)
     w->begin_object()
     for (let f in fields<T>())
     {
-        if (has_attr(f.key, "JsonIgnore")) { continue }
-        if (has_attr(f.key, "JsonName")) { w->name(attr_get_string(f.key, "JsonName", "name")) }
+        if (has_attr(f.key, "json::Ignore")) { continue }
+        if (has_attr(f.key, "json::Name")) { w->name(attr_get_string(f.key, "json::Name", "name")) }
         else { w->name(f.name) }
-        web_schema_field(s, w, like[f], has_attr(f.key, "JsonRequired"))
-        if (has_attr(f.key, "JsonRequired")) { needed = needed + 1 }
+        schema_field(s, w, like[f], has_attr(f.key, "json::Required"))
+        if (has_attr(f.key, "json::Required")) { needed = needed + 1 }
     }
     w->end_object()
     if (needed > 0)
@@ -235,10 +239,10 @@ func web_add_schema<T>(s: WebSchemas)
         w->begin_list()
         for (let f in fields<T>())
         {
-            if (has_attr(f.key, "JsonIgnore")) { continue }
-            if (has_attr(f.key, "JsonRequired"))
+            if (has_attr(f.key, "json::Ignore")) { continue }
+            if (has_attr(f.key, "json::Required"))
             {
-                if (has_attr(f.key, "JsonName")) { w->write_text(attr_get_string(f.key, "JsonName", "name")) }
+                if (has_attr(f.key, "json::Name")) { w->write_text(attr_get_string(f.key, "json::Name", "name")) }
                 else { w->write_text(f.name) }
             }
         }
@@ -251,7 +255,7 @@ func web_add_schema<T>(s: WebSchemas)
 // ── Routes ────────────────────────────────────────────────────────────────────
 
 // How a reply is sent.
-enum WebReplyKind
+enum ReplyKind
 {
     OWN = 0,        // the handler returns nothing and fills it in itself
     TEXT = 1,
@@ -259,22 +263,22 @@ enum WebReplyKind
 }
 
 // A parameter in the query, or a reply with a status of its own.
-class WebRouteNote
+class RouteNote
 {
     name: string;
     status: int;
     text: string;
     needed: bool;
-    schema: func(WebSchemas, JsonWriter) : void;    // null for none
+    schema: func(Schemas, json::Writer) : void;    // null for none
 }
 
 // What there is to say about a route. The functions that register one return it.
-class WebRoute
+class Route
 {
     method: string;
     pattern: string;
-    body: func(WebSchemas, JsonWriter) : void;      // null when it takes no JSON
-    reply: func(WebSchemas, JsonWriter) : void;     // null unless `reply_kind` is JSON
+    body: func(Schemas, json::Writer) : void;      // null when it takes no JSON
+    reply: func(Schemas, json::Writer) : void;     // null unless `reply_kind` is JSON
     reply_kind: int;
     may_miss: bool;             // it returns an object, or null for 404
     success: int;
@@ -284,98 +288,98 @@ class WebRoute
     id: string;
     is_hidden: bool;
     bearer: bool;
-    queries: List<WebRouteNote>;
-    replies: List<WebRouteNote>;
+    queries: List<RouteNote>;
+    replies: List<RouteNote>;
 }
 
-imp WebRoute
+imp Route
 {
-    func new(method: string, pattern: string) : WebRoute
+    func new(method: string, pattern: string) : Route
     {
-        return WebRoute {
-            method: method, pattern: pattern, body: null, reply: null, reply_kind: WebReplyKind.OWN, may_miss: false, success: 200,
+        return Route {
+            method: method, pattern: pattern, body: null, reply: null, reply_kind: ReplyKind.OWN, may_miss: false, success: 200,
             title: "", text: "", tag_names: List<string>->new(), id: "", is_hidden: false, bearer: false,
-            queries: List<WebRouteNote>->new(), replies: List<WebRouteNote>->new()
+            queries: List<RouteNote>->new(), replies: List<RouteNote>->new()
         }
     }
 
     // What it does, in a few words.
-    func summary(self: WebRoute, text: string) : WebRoute
+    func summary(self: Route, text: string) : Route
     {
         self.title = text
         return self
     }
 
     // Everything else there is to know, as Markdown.
-    func describe(self: WebRoute, text: string) : WebRoute
+    func describe(self: Route, text: string) : Route
     {
         self.text = text
         return self
     }
 
     // Puts it under a heading together with others. Can be called again for further ones.
-    func tag(self: WebRoute, name: string) : WebRoute
+    func tag(self: Route, name: string) : Route
     {
         self.tag_names->push(name)
         return self
     }
 
     // The name by which generated clients call it. It must be the only one with that name.
-    func named(self: WebRoute, id: string) : WebRoute
+    func named(self: Route, id: string) : Route
     {
         self.id = id
         return self
     }
 
     // Leaves it out of the description.
-    func hide(self: WebRoute) : WebRoute
+    func hide(self: Route) : Route
     {
         self.is_hidden = true
         return self
     }
 
     // It wants a token: `Authorization: Bearer ...`. This only says so, a middleware has to look.
-    func needs_bearer(self: WebRoute) : WebRoute
+    func needs_bearer(self: Route) : Route
     {
         self.bearer = true
         return self
     }
 
     // The status when all goes well, 200 unless changed. The handler has to set it, too.
-    func succeeds_with(self: WebRoute, status: int) : WebRoute
+    func succeeds_with(self: Route, status: int) : Route
     {
         self.success = status
         return self
     }
 
     // A parameter in the query that the handler looks at.
-    func query<T>(self: WebRoute, name: string, text: string) : WebRoute
+    func query<T>(self: Route, name: string, text: string) : Route
     {
-        self.queries->push(WebRouteNote { name: name, status: 0, text: text, needed: false, schema: web_schema<T> })
+        self.queries->push(RouteNote { name: name, status: 0, text: text, needed: false, schema: schema<T> })
         return self
     }
 
     // One without which the handler refuses the request.
-    func needs_query<T>(self: WebRoute, name: string, text: string) : WebRoute
+    func needs_query<T>(self: Route, name: string, text: string) : Route
     {
-        self.queries->push(WebRouteNote { name: name, status: 0, text: text, needed: true, schema: web_schema<T> })
+        self.queries->push(RouteNote { name: name, status: 0, text: text, needed: true, schema: schema<T> })
         return self
     }
 
-    // Another reply it may give, for errors with what `WebContext.problem` sends.
-    func replies(self: WebRoute, status: int, text: string) : WebRoute
+    // Another reply it may give, for errors with what `Context.problem` sends.
+    func replies(self: Route, status: int, text: string) : Route
     {
-        self.replies->push(WebRouteNote { name: "", status: status, text: text, needed: false, schema: null })
+        self.replies->push(RouteNote { name: "", status: status, text: text, needed: false, schema: null })
         return self
     }
 
-    func replies_with<T>(self: WebRoute, status: int, text: string) : WebRoute
+    func replies_with<T>(self: Route, status: int, text: string) : Route
     {
-        self.replies->push(WebRouteNote { name: "", status: status, text: text, needed: false, schema: web_schema<T> })
+        self.replies->push(RouteNote { name: "", status: status, text: text, needed: false, schema: schema<T> })
         return self
     }
 
-    func has_reply(self: WebRoute, status: int) : bool
+    func has_reply(self: Route, status: int) : bool
     {
         let i: int = 0
         while (i < self.replies->len())
@@ -389,27 +393,27 @@ imp WebRoute
 
 // ── The description ───────────────────────────────────────────────────────────
 
-class WebOpenApi
+class OpenApi
 {
     title: string;
     version: string;
     text: string;               // about the API as a whole, as Markdown
     servers: List<string>;      // where it can be reached; none means wherever this comes from
-    routes: List<WebRoute>;
+    routes: List<Route>;
     made: string;               // the description, once it has been asked for
     made_of: int;               // from how many routes
 }
 
 // Parameters are the only difference between the pattern of a route and a path of the description.
-struct WebApiPath
+struct ApiPath
 {
     text: string;       // "/users/{id}"
     shape: string;      // "/users/{}": two paths of the same shape are one to the format
 }
 
-func web_api_path(pattern: string) : WebApiPath
+func api_path(pattern: string) : ApiPath
 {
-    let path: WebApiPath = WebApiPath { text: "", shape: "" }
+    let path: ApiPath = ApiPath { text: "", shape: "" }
     let at: int = 0
     while (at < pattern.length())
     {
@@ -420,32 +424,32 @@ func web_api_path(pattern: string) : WebApiPath
         if (stop == pattern.length()) { return path }
         at = stop
         while (pattern.charCode(at) != '}') { at = at + 1 }
-        path.text = path.text + "{" + web_api_parameter(pattern.substring(stop + 1, at)).name + "}"
+        path.text = path.text + "{" + api_parameter(pattern.substring(stop + 1, at)).name + "}"
         path.shape = path.shape + "{}"
         at = at + 1
     }
     return path
 }
 
-struct WebApiParameter
+struct ApiParameter
 {
     name: string;
     constraint: string;
 }
 
 // "id:int" or "*path"
-func web_api_parameter(text: string) : WebApiParameter
+func api_parameter(text: string) : ApiParameter
 {
     let colon: int = text.indexOf(":")
-    if (colon >= 0) { return WebApiParameter { name: text.substring(0, colon), constraint: text.substring(colon + 1, text.length()) } }
-    if (text.length() > 0 && text.charCode(0) == '*') { return WebApiParameter { name: text.substring(1, text.length()), constraint: "*" } }
-    return WebApiParameter { name: text, constraint: "" }
+    if (colon >= 0) { return ApiParameter { name: text.substring(0, colon), constraint: text.substring(colon + 1, text.length()) } }
+    if (text.length() > 0 && text.charCode(0) == '*') { return ApiParameter { name: text.substring(1, text.length()), constraint: "*" } }
+    return ApiParameter { name: text, constraint: "" }
 }
 
 // The parameters of `pattern` in order.
-func web_api_parameters(pattern: string) : List<WebApiParameter>
+func api_parameters(pattern: string) : List<ApiParameter>
 {
-    let list: List<WebApiParameter> = List<WebApiParameter>->new()
+    let list: List<ApiParameter> = List<ApiParameter>->new()
     let at: int = 0
     while (at < pattern.length())
     {
@@ -453,7 +457,7 @@ func web_api_parameters(pattern: string) : List<WebApiParameter>
         {
             let from: int = at + 1
             while (pattern.charCode(at) != '}') { at = at + 1 }
-            list->push(web_api_parameter(pattern.substring(from, at)))
+            list->push(api_parameter(pattern.substring(from, at)))
         }
         at = at + 1
     }
@@ -461,50 +465,53 @@ func web_api_parameters(pattern: string) : List<WebApiParameter>
 }
 
 // The word the format has for `method`, "" when it has none.
-func web_api_method(method: string) : string
+func api_method(method: string) : string
 {
-    if (method == "GET") { return "get" }
-    if (method == "PUT") { return "put" }
-    if (method == "POST") { return "post" }
-    if (method == "DELETE") { return "delete" }
-    if (method == "OPTIONS") { return "options" }
-    if (method == "HEAD") { return "head" }
-    if (method == "PATCH") { return "patch" }
-    if (method == "TRACE") { return "trace" }
-    return ""
+    return switch (method)
+    {
+        "GET" => "get"
+        "PUT" => "put"
+        "POST" => "post"
+        "DELETE" => "delete"
+        "OPTIONS" => "options"
+        "HEAD" => "head"
+        "PATCH" => "patch"
+        "TRACE" => "trace"
+        _ => ""
+    }
 }
 
-func web_text_member(w: JsonWriter, name: string, value: string)
+func text_member(w: json::Writer, name: string, value: string)
 {
     if (value == "") { return }
     w->name(name)
     w->write_text(value)
 }
 
-imp WebOpenApi
+imp OpenApi
 {
-    func new(title: string, version: string, routes: List<WebRoute>) : WebOpenApi
+    func new(title: string, version: string, routes: List<Route>) : OpenApi
     {
-        return WebOpenApi {
+        return OpenApi {
             title: title, version: version, text: "", servers: List<string>->new(), routes: routes, made: "", made_of: 0 - 1
         }
     }
 
     // The description as JSON. It is made when it is asked for the first time after a route has been added.
-    func json(self: WebOpenApi) : string
+    func json(self: OpenApi) : string
     {
         if (self.made_of == self.routes->len()) { return self.made }
-        let schemas: WebSchemas = WebSchemas->new()
-        let w: JsonWriter = JsonWriter->new()
+        let schemas: Schemas = Schemas->new()
+        let w: json::Writer = json::Writer->new()
         w->begin_object()
-        web_text_member(w, "openapi", "3.1.1")
+        text_member(w, "openapi", "3.1.1")
         w->name("info")
         w->begin_object()
         w->name("title")
         w->write_text(self.title)
         w->name("version")
         w->write_text(self.version)
-        web_text_member(w, "description", self.text)
+        text_member(w, "description", self.text)
         w->end_object()
         if (self.servers->len() > 0)
         {
@@ -514,7 +521,7 @@ imp WebOpenApi
             while (k < self.servers->len())
             {
                 w->begin_object()
-                web_text_member(w, "url", self.servers->get(k))
+                text_member(w, "url", self.servers->get(k))
                 w->end_object()
                 k = k + 1
             }
@@ -531,7 +538,7 @@ imp WebOpenApi
         {
             let text: ByteBuffer = schemas.texts->get(i)
             w->name(schemas.names->get(i))
-            w->write_raw(http_text(text->as_slice(), 0, text.size))
+            w->write_raw(http::text(text->as_slice(), 0, text.size))
             i = i + 1
         }
         w->end_object()
@@ -543,34 +550,34 @@ imp WebOpenApi
         w->end_object()
         w->end_object()
         self.made = w->finish()
-        assert(w.error == "", "WebOpenApi: " + w.error)
+        assert(w.error == "", "web::OpenApi: " + w.error)
         self.made_of = self.routes->len()
         return self.made
     }
 
     // Routes with the same path stand together. Of two that only differ in what their parameters are called
     // or may be, the names of the first are used, and for the same method the first is described.
-    func write_paths(self: WebOpenApi, schemas: WebSchemas, w: JsonWriter) : bool
+    func write_paths(self: OpenApi, schemas: Schemas, w: json::Writer) : bool
     {
         let has_bearer: bool = false
-        let paths: List<WebApiPath> = List<WebApiPath>->new()
+        let paths: List<ApiPath> = List<ApiPath>->new()
         let i: int = 0
         while (i < self.routes->len())
         {
-            paths->push(web_api_path(self.routes->get(i).pattern))
+            paths->push(api_path(self.routes->get(i).pattern))
             i = i + 1
         }
         w->begin_object()
         i = 0
         while (i < paths->len())
         {
-            let first: WebRoute = self.routes->get(i)
+            let first: Route = self.routes->get(i)
             let k: int = 0
-            let is_new: bool = !first.is_hidden && web_api_method(first.method) != ""
+            let is_new: bool = !first.is_hidden && api_method(first.method) != ""
             while (k < i && is_new)
             {
-                let r: WebRoute = self.routes->get(k)
-                is_new = r.is_hidden || web_api_method(r.method) == "" || paths->get(k).shape != paths->get(i).shape
+                let r: Route = self.routes->get(k)
+                is_new = r.is_hidden || api_method(r.method) == "" || paths->get(k).shape != paths->get(i).shape
                 k = k + 1
             }
             if (is_new)
@@ -581,13 +588,13 @@ imp WebOpenApi
                 k = i
                 while (k < paths->len())
                 {
-                    let r: WebRoute = self.routes->get(k)
-                    let method: string = web_api_method(r.method)
+                    let r: Route = self.routes->get(k)
+                    let method: string = api_method(r.method)
                     if (!r.is_hidden && method != "" && paths->get(k).shape == paths->get(i).shape && done.indexOf("," + method + ",") < 0)
                     {
                         done = done + method + ","
                         w->name(method)
-                        self->write_route(schemas, w, r, web_api_parameters(first.pattern))
+                        self->write_route(schemas, w, r, api_parameters(first.pattern))
                         has_bearer = has_bearer || r.bearer
                     }
                     k = k + 1
@@ -600,12 +607,12 @@ imp WebOpenApi
         return has_bearer
     }
 
-    func write_route(self: WebOpenApi, schemas: WebSchemas, w: JsonWriter, r: WebRoute, names: List<WebApiParameter>)
+    func write_route(self: OpenApi, schemas: Schemas, w: json::Writer, r: Route, names: List<ApiParameter>)
     {
         w->begin_object()
-        web_text_member(w, "summary", r.title)
-        web_text_member(w, "description", r.text)
-        web_text_member(w, "operationId", r.id)
+        text_member(w, "summary", r.title)
+        text_member(w, "description", r.text)
+        text_member(w, "operationId", r.id)
         let i: int = 0
         if (r.tag_names->len() > 0)
         {
@@ -618,7 +625,7 @@ imp WebOpenApi
             }
             w->end_list()
         }
-        let parameters: List<WebApiParameter> = web_api_parameters(r.pattern)
+        let parameters: List<ApiParameter> = api_parameters(r.pattern)
         if (parameters->len() + r.queries->len() > 0)
         {
             w->name("parameters")
@@ -632,18 +639,18 @@ imp WebOpenApi
             i = 0
             while (i < r.queries->len())
             {
-                let q: WebRouteNote = r.queries->get(i)
+                let q: RouteNote = r.queries->get(i)
                 w->begin_object()
-                web_text_member(w, "name", q.name)
-                web_text_member(w, "in", "query")
-                web_text_member(w, "description", q.text)
+                text_member(w, "name", q.name)
+                text_member(w, "in", "query")
+                text_member(w, "description", q.text)
                 if (q.needed)
                 {
                     w->name("required")
                     w->write_bool(true)
                 }
                 w->name("schema")
-                let schema: func(WebSchemas, JsonWriter) : void = q.schema
+                let schema: func(Schemas, json::Writer) : void = q.schema
                 schema(schemas, w)
                 w->end_object()
                 i = i + 1
@@ -664,17 +671,17 @@ imp WebOpenApi
         w->name(string(r.success))
         w->begin_object()
         w->name("description")
-        w->write_text(http_reason(r.success))
-        if (!http_has_no_body(r.success))
+        w->write_text(http::reason(r.success))
+        if (!http::has_no_body(r.success))
         {
-            if (r.reply_kind == WebReplyKind.JSON) { self->write_content(schemas, w, "application/json", r.reply) }
-            else if (r.reply_kind == WebReplyKind.TEXT) { self->write_content(schemas, w, "text/plain", web_schema<string>) }
+            if (r.reply_kind == ReplyKind.JSON) { self->write_content(schemas, w, "application/json", r.reply) }
+            else if (r.reply_kind == ReplyKind.TEXT) { self->write_content(schemas, w, "text/plain", web::schema<string>) }
         }
         w->end_object()
         i = 0
         while (i < r.replies->len())
         {
-            let note: WebRouteNote = r.replies->get(i)
+            let note: RouteNote = r.replies->get(i)
             self->write_reply(schemas, w, note.status, note.text, note.schema)
             i = i + 1
         }
@@ -694,24 +701,27 @@ imp WebOpenApi
         w->end_object()
     }
 
-    func write_path_parameter(self: WebOpenApi, w: JsonWriter, name: string, constraint: string)
+    func write_path_parameter(self: OpenApi, w: json::Writer, name: string, constraint: string)
     {
         w->begin_object()
-        web_text_member(w, "name", name)
-        web_text_member(w, "in", "path")
+        text_member(w, "name", name)
+        text_member(w, "in", "path")
         w->name("required")
         w->write_bool(true)
         w->name("schema")
-        if (constraint == "int") { web_schema_basic(w, "integer", "int32") }
-        else if (constraint == "uint") { web_schema_whole(w, 0, 2147483647) }
-        else if (constraint == "int64") { web_schema_basic(w, "integer", "int64") }
-        else if (constraint == "bool") { web_schema_basic(w, "boolean", "") }
-        else if (constraint == "alpha") { w->put("{\"type\":\"string\",\"pattern\":\"^[A-Za-z]+$\"},") }
-        else { web_schema_basic(w, "string", "") }
+        switch (constraint)
+        {
+            "int" => schema_basic(w, "integer", "int32")
+            "uint" => schema_whole(w, 0, 2147483647)
+            "int64" => schema_basic(w, "integer", "int64")
+            "bool" => schema_basic(w, "boolean", "")
+            "alpha" => w->put("{\"type\":\"string\",\"pattern\":\"^[A-Za-z]+$\"},")
+            _ => schema_basic(w, "string", "")
+        }
         w->end_object()
     }
 
-    func write_content(self: WebOpenApi, schemas: WebSchemas, w: JsonWriter, media_type: string, schema: func(WebSchemas, JsonWriter) : void)
+    func write_content(self: OpenApi, schemas: Schemas, w: json::Writer, media_type: string, schema: func(Schemas, json::Writer) : void)
     {
         w->name("content")
         w->begin_object()
@@ -723,21 +733,21 @@ imp WebOpenApi
         w->end_object()
     }
 
-    func write_reply(self: WebOpenApi, schemas: WebSchemas, w: JsonWriter, status: int, text: string, schema: func(WebSchemas, JsonWriter) : void)
+    func write_reply(self: OpenApi, schemas: Schemas, w: json::Writer, status: int, text: string, schema: func(Schemas, json::Writer) : void)
     {
         w->name(string(status))
         w->begin_object()
         w->name("description")
-        if (text == "") { w->write_text(http_reason(status)) }
+        if (text == "") { w->write_text(http::reason(status)) }
         else { w->write_text(text) }
         if (schema != null) { self->write_content(schemas, w, "application/json", schema) }
-        else if (status >= 400) { self->write_content(schemas, w, "application/problem+json", web_schema<WebProblem>) }
+        else if (status >= 400) { self->write_content(schemas, w, "application/problem+json", web::schema<Problem>) }
         w->end_object()
     }
 }
 
-// What `WebContext.problem` sends (RFC 9457).
-class WebProblem
+// What `Context.problem` sends (RFC 9457).
+class Problem
 {
     type: string;
     title: string;

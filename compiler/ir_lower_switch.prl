@@ -1,0 +1,1412 @@
+/*
+ * Self-hosted ProLang Compiler — AST to IR Lowering: `switch` (`compiler/ir_lower_switch.prl`).
+ *
+ * A `switch` evaluates its value once and goes to the first arm whose pattern and guard fit. It is
+ * lowered in four steps:
+ *   1. a value known while compiling (`switch (type_kind<T>())`) leaves one arm, and only that one
+ *      is compiled;
+ *   2. the patterns are checked against the type of the value and against each other;
+ *   3. arms are tested in order, each jumping to the next when it does not fit. Leading arms that
+ *      are plain constants are not tested one by one: whole numbers are searched for by halves and
+ *      strings by their length first;
+ *   4. as an expression, every arm leaves its value in the same place.
+ *
+ * All branches go forward, and a pattern's variables are set once the whole pattern fits.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "collections/bytebuf"
+import "token.prl"
+import "ast.prl"
+import "attr_check.prl"
+import "ir.prl"
+
+namespace prolangc
+
+// The value a pattern looks at.
+struct IrSubject
+{
+    tid: int;           // its type
+    a: int;             // the value, or the pointer of a slice; -1 when it is in memory
+    b: int;             // the length of a slice; -1 otherwise
+    place: IrAddr;      // where a value struct or a fixed array is
+}
+
+// Where the value of a `switch` goes.
+struct IrResult
+{
+    tid: int;           // its type; -1 when the `switch` is a statement
+    a: int;             // the variable for the value, or for the pointer of a slice
+    b: int;             // the variable for the length of a slice
+    dest: IrAddr;       // the storage for a value struct or a fixed array
+    fresh: bool;        // see `lower_aggregate_into`
+    untyped: bool;      // every arm is null, so the place the value goes to says what is right
+}
+
+// How much of a type a pattern fits.
+enum IrFit
+{
+    FIT_SOME = 0,
+    FIT_NOT_NULL = 1,   // every object of a class
+    FIT_ALL = 2
+}
+
+// The constant of a pattern.
+struct IrPatConst
+{
+    ok: bool;
+    kind: int;          // AttrValKind
+    num: int64;         // of a number, a character or a bool
+    text: string;       // of a string, still escaped, or of a float
+}
+
+// The values of a type, for types of whole numbers.
+struct IrRange
+{
+    ok: bool;
+    lo: int64;
+    hi: int64;
+}
+
+// Which whole numbers the arms take: ranges in rising order that do not overlap, each with the arm
+// it belongs to.
+class IrCover
+{
+    los: List<int64>;
+    his: List<int64>;
+    arms: List<int>;
+}
+
+imp IrCover
+{
+    func new() : IrCover
+    {
+        return IrCover { los: List<int64>->new(), his: List<int64>->new(), arms: List<int>->new() }
+    }
+
+    func push(self: IrCover, lo: int64, hi: int64, arm: int)
+    {
+        self.los->push(lo)
+        self.his->push(hi)
+        self.arms->push(arm)
+    }
+
+    // Gives `arm` those numbers from `lo` to `hi` that no arm has yet. False when there are none.
+    func add(self: IrCover, lo: int64, hi: int64, arm: int) : bool
+    {
+        let old: IrCover = IrCover { los: self.los, his: self.his, arms: self.arms }
+        self.los = List<int64>->new()
+        self.his = List<int64>->new()
+        self.arms = List<int>->new()
+        let from: int64 = lo
+        let added: bool = false
+        let i: int = 0
+        while (i < old.los->len())
+        {
+            let next: int64 = old.los->get(i)
+            if (from <= hi && from < next)
+            {
+                let last: int64 = hi
+                if (last >= next) { last = next - 1 }
+                self->push(from, last, arm)
+                added = true
+            }
+            if (from <= old.his->get(i)) { from = old.his->get(i) + 1 }
+            self->push(next, old.his->get(i), old.arms->get(i))
+            i = i + 1
+        }
+        if (from <= hi)
+        {
+            self->push(from, hi, arm)
+            added = true
+        }
+        return added
+    }
+
+    func has(self: IrCover, lo: int64, hi: int64) : bool
+    {
+        let from: int64 = lo
+        let i: int = 0
+        while (i < self.los->len() && from <= hi)
+        {
+            if (from < self.los->get(i)) { return false }
+            if (from <= self.his->get(i)) { from = self.his->get(i) + 1 }
+            i = i + 1
+        }
+        return from > hi
+    }
+
+    // Joins neighbours that belong to one arm.
+    func joined(self: IrCover) : IrCover
+    {
+        let out: IrCover = IrCover->new()
+        let i: int = 0
+        while (i < self.los->len())
+        {
+            let last: int = out.los->len() - 1
+            if (last >= 0 && out.arms->get(last) == self.arms->get(i) && out.his->get(last) + 1 == self.los->get(i))
+            {
+                out.his->set(last, self.his->get(i))
+            }
+            else { out->push(self.los->get(i), self.his->get(i), self.arms->get(i)) }
+            i = i + 1
+        }
+        return out
+    }
+}
+
+// What the arms of a `switch` take, found out before any of them is lowered.
+class IrArms
+{
+    list: List<int>;             // the arms: indices into prog.arms
+    tid: int;                    // the type of the value
+    cover: IrCover;              // the whole numbers taken so far
+    texts: HashMap<string, int>; // the strings and floats taken so far
+    enum_name: string;           // the enum its patterns name, or ""
+    not_null: bool;              // an arm takes every object of the class
+    closed: int;                 // the arm that takes all that is left, or -1
+    constants: int;              // how many arms from the first on are constants without a guard
+}
+
+// The strings the leading arms take: each literal with its length in bytes and its arm, and the
+// different lengths there are. The arm of a length is the place it was met at.
+class IrWords
+{
+    texts: List<int>;
+    sizes: List<int>;
+    arms: List<int>;
+    lengths: IrCover;
+}
+
+// How many bytes a literal takes when the program runs.
+func ir_literal_length(text: string) : int
+{
+    let bytes: ByteBuffer = ByteBuffer->new()
+    push_literal_bytes(bytes, text)
+    return bytes->len()
+}
+
+imp IrLower
+{
+    func report_at(self: IrLower, line: int, message: string)
+    {
+        let at: string = "line " + string(line) + ": "
+        if (self.src_file > 0) { at = self.prog.source_files->get(self.src_file - 1) + ": " + at }
+        self->report(at + message)
+    }
+
+    // ── What is known about patterns ──────────────────────────────────────────
+
+    // The numbers of type `tid`. Not ok for a type that has none, or more than can be listed.
+    func type_range(self: IrLower, tid: int) : IrRange
+    {
+        let k: int = self->type_kind(tid)
+        let one: int64 = 1
+        let r: IrRange = IrRange { ok: true, lo: 0, hi: 0 }
+        switch (k)
+        {
+            TypeKind.TY_BOOL => r.hi = 1
+            TypeKind.TY_CHAR | TypeKind.TY_UINT8 => r.hi = 255
+            TypeKind.TY_UINT16 => r.hi = 65535
+            TypeKind.TY_UINT32 => r.hi = (one << 32) - 1
+            TypeKind.TY_INT8 =>
+            {
+                r.lo = 0 - 128
+                r.hi = 127
+            }
+            TypeKind.TY_INT16 =>
+            {
+                r.lo = 0 - 32768
+                r.hi = 32767
+            }
+            TypeKind.TY_INT =>
+            {
+                r.lo = 0 - (one << 31)
+                r.hi = (one << 31) - 1
+            }
+            _ => r.ok = false
+        }
+        return r
+    }
+
+    func pattern_const(self: IrLower, expr_idx: int) : IrPatConst
+    {
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        let negative: bool = e.kind == ExprKind.EX_UNARY
+        if (negative) { e = self.prog.exprs->get(e.lhs) }
+        let v: AttrConst = eval_attr_const(self.prog, expr_idx)
+        let c: IrPatConst = IrPatConst { ok: v.ok, kind: v.kind, num: 0, text: v.str_val }
+        if (e.kind == ExprKind.EX_FIELD) { c.num = v.int_val }
+        else if (v.kind != AttrValKind.AV_FLOAT)
+        {
+            // Literals go up to 4294967295
+            let bits: uint64 = u32_to_u64(e.u32_val)
+            c.num = bits
+            if (negative) { c.num = 0 - c.num }
+        }
+        return c
+    }
+
+    func const_text(self: IrLower, expr_idx: int) : string
+    {
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        switch (e.kind)
+        {
+            ExprKind.EX_FIELD => return self.prog.exprs->get(e.lhs).text + "." + e.text
+            ExprKind.EX_UNARY => return "-" + self->const_text(e.lhs)
+            ExprKind.EX_STR => return "\"" + e.text + "\""
+            ExprKind.EX_NULL => return "null"
+            ExprKind.EX_CHAR if (e.u32_val >= 32 && e.u32_val < 127) =>
+            {
+                let code: int = e.u32_val
+                return "'" + string(utf8::as_char(code)) + "'"
+            }
+        }
+        return e.text
+    }
+
+    // The number the constant `c` is as a value of type `tid`. An `int` may be written by its bits,
+    // as in 0xFFFFFFFF for -1.
+    func const_number(self: IrLower, c: IrPatConst, tid: int) : int64
+    {
+        let one: int64 = 1
+        if (self->type_kind(tid) == TypeKind.TY_INT && c.num >= (one << 31)) { return c.num - (one << 32) }
+        return c.num
+    }
+
+    // Reports a constant in a pattern that no value of type `tid` equals. True when it is right.
+    func check_const(self: IrLower, expr_idx: int, tid: int, line: int) : bool
+    {
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        let k: int = self->type_kind(tid)
+        if (e.kind == ExprKind.EX_NULL)
+        {
+            if (k == TypeKind.TY_POINTER || k == TypeKind.TY_FUNC || self->is_class_type(tid)) { return true }
+            self->report_at(line, "a value of type '" + self->type_display_name(tid) + "' is never null")
+            return false
+        }
+        if (e.kind == ExprKind.EX_FIELD && !self.prog->has_enum_item(self.prog.exprs->get(e.lhs).text, e.text))
+        {
+            self->report_at(line, "unknown enum variant '" + self->const_text(expr_idx) + "'")
+            return false
+        }
+        let c: IrPatConst = self->pattern_const(expr_idx)
+        let fits: bool = false
+        if (k == TypeKind.TY_BOOL) { fits = c.kind == AttrValKind.AV_BOOL }
+        else if (k == TypeKind.TY_STRING) { fits = c.kind == AttrValKind.AV_STR }
+        else if (self->is_float_type(tid)) { fits = c.kind == AttrValKind.AV_FLOAT }
+        else if (self->is_primitive_scalar_type(tid)) { fits = c.kind == AttrValKind.AV_INT || c.kind == AttrValKind.AV_CHAR }
+        if (!fits)
+        {
+            self->report_at(line, "the pattern " + self->const_text(expr_idx) + " cannot fit a value of type '" + self->type_display_name(tid) + "'")
+            return false
+        }
+        if (c.kind != AttrValKind.AV_INT && c.kind != AttrValKind.AV_CHAR) { return true }
+        let num: int64 = self->const_number(c, tid)
+        let r: IrRange = self->type_range(tid)
+        if ((r.ok && (num < r.lo || num > r.hi)) || (k == TypeKind.TY_UINT64 && num < 0))
+        {
+            self->report_at(line, self->const_text(expr_idx) + " is not a value of type '" + self->type_display_name(tid) + "'")
+            return false
+        }
+        return true
+    }
+
+    // The name of the struct or class a pattern with fields is for; a type parameter may stand for it.
+    func pattern_type_name(self: IrLower, p: PatNode) : string
+    {
+        let at: int = self->type_param_named(p.text)
+        if (at < 0) { return p.text }
+        return self.prog.types->get(at).name
+    }
+
+    // Checks a pattern against the type of the value it looks at, and answers how much of the type
+    // it fits (`IrFit`).
+    func check_pattern(self: IrLower, pat: int, tid: int) : int
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        switch (p.kind)
+        {
+            PatKind.PT_ANY | PatKind.PT_BIND => return IrFit.FIT_ALL
+            PatKind.PT_VALUE =>
+            {
+                self->check_const(p.expr1, tid, p.line)
+                return IrFit.FIT_SOME
+            }
+            PatKind.PT_RANGE =>
+            {
+                if (!self->check_const(p.expr1, tid, p.line) || !self->check_const(p.expr2, tid, p.line)) { return IrFit.FIT_SOME }
+                let low: IrPatConst = self->pattern_const(p.expr1)
+                let shown: string = self->const_text(p.expr1) + " to " + self->const_text(p.expr2)
+                if (low.kind != AttrValKind.AV_INT && low.kind != AttrValKind.AV_CHAR)
+                {
+                    self->report_at(p.line, "a range of values is one of whole numbers or characters, not " + shown)
+                }
+                else if (self->const_number(low, tid) > self->const_number(self->pattern_const(p.expr2), tid))
+                {
+                    self->report_at(p.line, "the range " + shown + " is empty")
+                }
+                return IrFit.FIT_SOME
+            }
+        }
+        let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+        let i: int = 0
+        if (p.kind == PatKind.PT_EITHER)
+        {
+            let most: int = IrFit.FIT_SOME
+            while (i < parts->len())
+            {
+                let part: int = self->check_pattern(parts->get(i), tid)
+                if (part > most) { most = part }
+                i = i + 1
+            }
+            return most
+        }
+
+        let tn: TypeNode = self.prog.types->get(self->resolve_type(tid))
+        let name: string = self->pattern_type_name(p)
+        let sidx: int = self.prog->find_struct(name)
+        if (sidx < 0)
+        {
+            self->report_at(p.line, "unknown struct/class '" + name + "'")
+            return IrFit.FIT_SOME
+        }
+        if (tn.kind != TypeKind.TY_NAMED || tn.name != name)
+        {
+            self->report_at(p.line, "a pattern for '" + name + "' cannot fit a value of type '" + self->type_display_name(tid) + "'")
+            return IrFit.FIT_SOME
+        }
+        // A class value can be null, which has no fields
+        let fit: int = IrFit.FIT_ALL
+        if (self.prog.structs->get(sidx).is_class) { fit = IrFit.FIT_NOT_NULL }
+        let names: List<string> = self.prog->get_str_list(p.names_idx)
+        while (i < parts->len())
+        {
+            let field: string = names->get(i)
+            let k: int = 0
+            while (k < i)
+            {
+                if (names->get(k) == field) { self->report_at(p.line, "this pattern names the field '" + field + "' twice") }
+                k = k + 1
+            }
+            if (!self->has_struct_field(sidx, field))
+            {
+                self->report_at(p.line, "unknown field '" + field + "' on struct/class '" + name + "'")
+                fit = IrFit.FIT_SOME
+            }
+            else if (self->check_pattern(parts->get(i), self->struct_field_type(sidx, field, tn.type_arg, tn.type_arg2)) != IrFit.FIT_ALL)
+            {
+                fit = IrFit.FIT_SOME
+            }
+            i = i + 1
+        }
+        return fit
+    }
+
+    // True when a pattern is a constant or constants, with no value inside to look at.
+    func is_constant_pattern(self: IrLower, pat: int) : bool
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        if (p.kind == PatKind.PT_VALUE || p.kind == PatKind.PT_RANGE) { return true }
+        if (p.kind != PatKind.PT_EITHER) { return false }
+        let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+        let i: int = 0
+        while (i < parts->len())
+        {
+            if (!self->is_constant_pattern(parts->get(i))) { return false }
+            i = i + 1
+        }
+        return true
+    }
+
+    // Notes the constants of an arm's pattern as taken by arm `arm`, and reports those that arms
+    // above it already took. With a guard the arm takes none for certain.
+    func take_constants(self: IrLower, arms: IrArms, pat: int, arm: int, guarded: bool)
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        if (p.kind == PatKind.PT_EITHER)
+        {
+            let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+            let i: int = 0
+            while (i < parts->len())
+            {
+                self->take_constants(arms, parts->get(i), arm, guarded)
+                i = i + 1
+            }
+            return
+        }
+        if (p.kind != PatKind.PT_VALUE && p.kind != PatKind.PT_RANGE) { return }
+        let first: ExprNode = self.prog.exprs->get(p.expr1)
+        if (first.kind == ExprKind.EX_FIELD && arms.enum_name == "") { arms.enum_name = self.prog.exprs->get(first.lhs).text }
+
+        let shown: string = self->const_text(p.expr1)
+        let low: IrPatConst = self->pattern_const(p.expr1)
+        let taken: bool = false
+        if (first.kind == ExprKind.EX_NULL || low.kind == AttrValKind.AV_STR || low.kind == AttrValKind.AV_FLOAT)
+        {
+            taken = arms.texts->contains(shown)
+            if (!taken && !guarded) { arms.texts->set(shown, arm) }
+        }
+        else
+        {
+            let lo: int64 = self->const_number(low, arms.tid)
+            let hi: int64 = lo
+            if (p.kind == PatKind.PT_RANGE)
+            {
+                hi = self->const_number(self->pattern_const(p.expr2), arms.tid)
+                shown = shown + " to " + self->const_text(p.expr2)
+            }
+            if (guarded) { taken = arms.cover->has(lo, hi) }
+            else { taken = !arms.cover->add(lo, hi, arm) }
+        }
+        if (taken) { self->report_at(p.line, "an arm above already takes " + shown) }
+    }
+
+    // Checks the arms of a `switch` whose value has type `tid`.
+    func check_arms(self: IrLower, arms_idx: int, tid: int) : IrArms
+    {
+        let arms: IrArms = IrArms {
+            list: self.prog->get_expr_list(arms_idx), tid: tid, cover: IrCover->new(), texts: HashMap<string, int>->new(),
+            enum_name: "", not_null: false, closed: 0 - 1, constants: 0
+        }
+        let errors: int = self.mod.errors->len()
+        let r: IrRange = self->type_range(tid)
+        let i: int = 0
+        while (i < arms.list->len())
+        {
+            let arm: ArmNode = self.prog.arms->get(arms.list->get(i))
+            let kind: int = self.prog.pats->get(arm.pat).kind
+            if (arms.closed >= 0 || (arms.not_null && kind == PatKind.PT_FIELDS))
+            {
+                self->report_at(arm.line, "this arm is never reached: the arms above it take every value")
+                return arms
+            }
+            let fit: int = self->check_pattern(arm.pat, tid)
+            if (self.mod.errors->len() == errors) { self->take_constants(arms, arm.pat, i, arm.guard >= 0) }
+            if (arm.guard < 0)
+            {
+                if (arms.constants == i && self->is_constant_pattern(arm.pat)) { arms.constants = i + 1 }
+                if (fit == IrFit.FIT_NOT_NULL) { arms.not_null = true }
+                if (fit == IrFit.FIT_ALL || (r.ok && arms.cover->has(r.lo, r.hi)) || (arms.not_null && arms.texts->contains("null"))) { arms.closed = i }
+            }
+            i = i + 1
+        }
+        return arms
+    }
+
+    // Reports the values for which a `switch` used as a value has none.
+    func check_every_value(self: IrLower, arms: IrArms, line: int)
+    {
+        if (arms.closed >= 0) { return }
+        let missing: string = ""
+        let count: int = 0
+        if (self->type_kind(arms.tid) == TypeKind.TY_BOOL)
+        {
+            count = 1
+            missing = "false"
+            if (!arms.cover->has(1, 1)) { missing = "true" }
+            if (!arms.cover->has(0, 0) && missing == "true") { missing = "true and false" }
+        }
+        else if (arms.enum_name != "")
+        {
+            let items: List<EnumItem> = self.prog.enums->get(self.prog->find_enum(arms.enum_name)).items
+            let i: int = 0
+            while (i < items->len())
+            {
+                let num: int64 = items->get(i).value
+                if (!arms.cover->has(num, num))
+                {
+                    if (count > 0 && count < 4) { missing = missing + ", " }
+                    if (count < 4) { missing = missing + arms.enum_name + "." + items->get(i).name }
+                    count = count + 1
+                }
+                i = i + 1
+            }
+            if (count == 0) { return }
+            if (count > 4) { missing = missing + " and " + string(count - 4) + " more" }
+        }
+        else if (arms.not_null)
+        {
+            count = 1
+            missing = "null"
+        }
+        if (count > 0) { self->report_at(line, "this 'switch' is used as a value, but has no arm for " + missing) }
+        else { self->report_at(line, "this 'switch' is used as a value, so it needs an arm for every '" + self->type_display_name(arms.tid) + "': add _ => ...") }
+    }
+
+    // ── A value known while compiling ─────────────────────────────────────────
+
+    // 1 or 0 when it is known whether a pattern fits the constant `v`, else -1.
+    func static_fits(self: IrLower, pat: int, v: AttrConst) : int
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        switch (p.kind)
+        {
+            PatKind.PT_ANY | PatKind.PT_BIND => return 1
+            PatKind.PT_EITHER =>
+            {
+                let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+                let known: int = 0
+                let i: int = 0
+                while (i < parts->len())
+                {
+                    let part: int = self->static_fits(parts->get(i), v)
+                    if (part == 1) { return 1 }
+                    if (part < 0) { known = 0 - 1 }
+                    i = i + 1
+                }
+                return known
+            }
+            PatKind.PT_FIELDS => return 0 - 1
+        }
+        let low: AttrConst = eval_attr_const(self.prog, p.expr1)
+        if (!low.ok || low.kind != v.kind) { return 0 - 1 }
+        let fits: bool = false
+        if (p.kind == PatKind.PT_RANGE)
+        {
+            let high: AttrConst = eval_attr_const(self.prog, p.expr2)
+            if (!high.ok || high.kind != v.kind) { return 0 - 1 }
+            fits = low.int_val <= v.int_val && v.int_val <= high.int_val
+        }
+        else if (v.kind == AttrValKind.AV_STR) { fits = low.str_val == v.str_val }
+        else { fits = low.int_val == v.int_val }
+        if (fits) { return 1 }
+        return 0
+    }
+
+    // The arm a `switch` over the constant expression `subject` goes to when a question about a type,
+    // an attribute or a field settles that: its place in the list. -1 when it is not settled, and -2
+    // when no arm fits.
+    func static_arm(self: IrLower, subject: int, arms_idx: int) : int
+    {
+        self.static_asked = false
+        let v: AttrConst = self->static_eval(subject, 0)
+        if (!v.ok || !self.static_asked) { return 0 - 1 }
+        let arms: List<int> = self.prog->get_expr_list(arms_idx)
+        let i: int = 0
+        while (i < arms->len())
+        {
+            let arm: ArmNode = self.prog.arms->get(arms->get(i))
+            let fits: int = self->static_fits(arm.pat, v)
+            if (fits == 1 && arm.guard >= 0) { fits = self->static_cond(arm.guard) }
+            if (fits < 0) { return 0 - 1 }
+            if (fits == 1) { return i }
+            i = i + 1
+        }
+        return 0 - 2
+    }
+
+    // True when every way through a `switch` statement leaves the block it stands in.
+    func switch_leaves(self: IrLower, st: StmtNode) : bool
+    {
+        let arms: List<int> = self.prog->get_expr_list(st.list_idx)
+        let known: int = self->static_arm(st.expr1, st.list_idx)
+        if (known >= 0) { return self->always_leaves(self.prog.arms->get(arms->get(known)).body) }
+        let closed: bool = false
+        let i: int = 0
+        while (i < arms->len())
+        {
+            let arm: ArmNode = self.prog.arms->get(arms->get(i))
+            let kind: int = self.prog.pats->get(arm.pat).kind
+            if (!self->always_leaves(arm.body)) { return false }
+            if (arm.guard < 0 && (kind == PatKind.PT_ANY || kind == PatKind.PT_BIND)) { closed = true }
+            i = i + 1
+        }
+        return closed
+    }
+
+    // ── The type of a `switch` used as a value ────────────────────────────────
+
+    // Makes the variables of a pattern known to type inference.
+    func infer_pattern(self: IrLower, pat: int, tid: int)
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        if (p.kind == PatKind.PT_BIND) { self->infer_local(p.text, tid) }
+        if (p.kind != PatKind.PT_FIELDS) { return }
+        let tn: TypeNode = self.prog.types->get(self->resolve_type(tid))
+        if (tn.kind != TypeKind.TY_NAMED) { return }
+        let sidx: int = self.prog->find_struct(tn.name)
+        if (sidx < 0) { return }
+        let names: List<string> = self.prog->get_str_list(p.names_idx)
+        let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+        let i: int = 0
+        while (i < parts->len())
+        {
+            self->infer_pattern(parts->get(i), self->struct_field_type(sidx, names->get(i), tn.type_arg, tn.type_arg2))
+            i = i + 1
+        }
+    }
+
+    func infer_local(self: IrLower, name: string, tid: int)
+    {
+        self.locals->push(IrLocal { name: name, type_idx: self->resolve_type(tid), vreg: 0 - 1, vreg2: 0 - 1, slot: 0 - 1, async_off: 0 - 1 })
+    }
+
+    // True for an expression whose type only shows where it is used: null, an array literal, or a
+    // `switch` with nothing else in its arms.
+    func is_untyped(self: IrLower, expr_idx: int) : bool
+    {
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind == ExprKind.EX_NULL || e.kind == ExprKind.EX_ARRAY_LIT || e.kind == ExprKind.EX_ARRAY_REPEAT) { return true }
+        if (e.kind != ExprKind.EX_SWITCH) { return false }
+        let arms: List<int> = self.prog->get_expr_list(e.extra)
+        let i: int = 0
+        while (i < arms->len())
+        {
+            let value: int = self.prog.arms->get(arms->get(i)).value
+            if (value >= 0 && !self->is_untyped(value)) { return false }
+            i = i + 1
+        }
+        return true
+    }
+
+    // The type for values of the types `a` and `b`, of which `a` came first or is -1.
+    func join_types(self: IrLower, a: int, b: int) : int
+    {
+        if (a < 0) { return b }
+        let ak: int = self->type_kind(a)
+        let bk: int = self->type_kind(b)
+        if (ak == bk) { return a }
+        if (ak == TypeKind.TY_VOID || (ak == TypeKind.TY_FIXED_ARRAY && bk == TypeKind.TY_SLICE)) { return b }
+        if (self->is_primitive_scalar_type(a) && self->is_primitive_scalar_type(b) && self->is_float_type(a) == self->is_float_type(b))
+        {
+            return self->wider_numeric_type(a, b)
+        }
+        return a
+    }
+
+    func infer_switch_type(self: IrLower, expr_idx: int) : int
+    {
+        let known: int = self.switch_types->get_or(expr_idx, 0 - 1)
+        if (known >= 0) { return known }
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        let result: int = 0 - 1
+        if (self->is_untyped(expr_idx)) { result = self.ty_i64 }
+        else
+        {
+            let subject: int = self->infer_expr_type(e.lhs)
+            let arms: List<int> = self.prog->get_expr_list(e.extra)
+            let picked: int = self->static_arm(e.lhs, e.extra)
+            let i: int = 0
+            while (i < arms->len())
+            {
+                let arm: ArmNode = self.prog.arms->get(arms->get(i))
+                if (arm.value >= 0 && (picked < 0 || picked == i) && !self->is_untyped(arm.value))
+                {
+                    let saved: int = self.locals->len()
+                    self->infer_pattern(arm.pat, subject)
+                    if (arm.body >= 0)
+                    {
+                        let stmts: List<int> = self.prog->get_stmt_list(self.prog.stmts->get(arm.body).list_idx)
+                        let k: int = 0
+                        while (k < stmts->len())
+                        {
+                            let st: StmtNode = self.prog.stmts->get(stmts->get(k))
+                            if (st.kind == StmtKind.ST_LET)
+                            {
+                                if (st.type_idx >= 0) { self->infer_local(st.text, st.type_idx) }
+                                else { self->infer_local(st.text, self->infer_expr_type(st.expr1)) }
+                            }
+                            k = k + 1
+                        }
+                    }
+                    result = self->join_types(result, self->resolve_type(self->infer_expr_type(arm.value)))
+                    while (self.locals->len() > saved)
+                    {
+                        self.locals->pop()
+                    }
+                }
+                i = i + 1
+            }
+            if (result < 0) { result = self.ty_void }
+        }
+        self.switch_types->set(expr_idx, result)
+        return result
+    }
+
+    // ── Testing patterns ──────────────────────────────────────────────────────
+
+    // Branches to `label` when `v`, a whole number of type `tid`, compares with `num` as `cc` says.
+    func branch_number(self: IrLower, cc: int, v: int, tid: int, num: int64, label: int)
+    {
+        let one: int64 = 1
+        let small: int = num
+        let unsigned: bool = self->is_unsigned_operation(tid, tid)
+        if (num < (one << 31) && num >= 0 - (one << 31) && (num >= 0 || !unsigned))
+        {
+            self->e_bri(cc, v, small, label)
+            return
+        }
+        if (num >= 0)
+        {
+            let bits: uint32 = num
+            self->e_br(cc, v, self->e_const_u32(bits), label)
+            return
+        }
+        let wide: uint64 = num
+        self->e_br(cc, v, self->e_const64(wide), label)
+    }
+
+    // Branches to `label` when `v` is from `lo` to `hi` (`inside`), or when it is not.
+    func branch_range(self: IrLower, v: int, tid: int, lo: int64, hi: int64, inside: bool, label: int)
+    {
+        let one: int64 = 1
+        if (lo == hi)
+        {
+            let cc: int = IrCc.CC_NE
+            if (inside) { cc = IrCc.CC_EQ }
+            self->branch_number(cc, v, tid, lo, label)
+            return
+        }
+        let unsigned: bool = self->is_unsigned_operation(tid, tid)
+        if (hi - lo < (one << 31) && lo >= 0 - (one << 31) && lo < (one << 31))
+        {
+            // One comparison: what is below `lo` wraps round to more than any distance
+            let distance: int = v
+            let from: int = lo
+            let span: int = hi - lo
+            if (from != 0) { distance = self->e_bini(IrOp.IR_SUB, v, from) }
+            let cc: int = IrCc.CC_UGT
+            if (inside) { cc = IrCc.CC_ULE }
+            self->e_bri(cc, distance, span, label)
+            return
+        }
+        let below: int = IrCc.CC_LT
+        let above: int = IrCc.CC_GT
+        let within: int = IrCc.CC_LE
+        if (unsigned)
+        {
+            below = IrCc.CC_ULT
+            above = IrCc.CC_UGT
+            within = IrCc.CC_ULE
+        }
+        if (!inside)
+        {
+            self->branch_number(below, v, tid, lo, label)
+            self->branch_number(above, v, tid, hi, label)
+            return
+        }
+        let out: int = self.fn->new_label()
+        self->branch_number(below, v, tid, lo, out)
+        self->branch_number(within, v, tid, hi, label)
+        self->e_label(out)
+    }
+
+    // The value of the field `name` of a struct or class value.
+    func field_subject(self: IrLower, s: IrSubject, name: string) : IrSubject
+    {
+        let tn: TypeNode = self.prog.types->get(s.tid)
+        let sidx: int = self.prog->find_struct(tn.name)
+        let base: IrAddr = s.place
+        if (self.prog.structs->get(sidx).is_class) { base = self->addr_vreg(s.a, 0) }
+        let tid: int = self->resolve_type(self->struct_field_type(sidx, name, tn.type_arg, tn.type_arg2))
+        return self->subject_at(self->addr_add(base, self->struct_field_offset(sidx, name, tn.type_arg, tn.type_arg2)), tid)
+    }
+
+    // The value of type `tid` at `place`.
+    func subject_at(self: IrLower, place: IrAddr, tid: int) : IrSubject
+    {
+        let s: IrSubject = IrSubject { tid: tid, a: 0 - 1, b: 0 - 1, place: place }
+        if (self->is_slice_type(tid))
+        {
+            let pair: IrPair = self->load_slice(place)
+            s.a = pair.a
+            s.b = pair.b
+        }
+        else if (!self->is_aggregate_type(tid)) { s.a = self->load_typed(place, tid) }
+        return s
+    }
+
+    // Branches to `fail_lbl` when the pattern does not fit.
+    func test_pattern(self: IrLower, pat: int, s: IrSubject, fail_lbl: int)
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        if (p.kind == PatKind.PT_ANY || p.kind == PatKind.PT_BIND) { return }
+        if (p.kind == PatKind.PT_VALUE || p.kind == PatKind.PT_RANGE)
+        {
+            self->test_constant(p, s, false, fail_lbl)
+            return
+        }
+        let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+        let i: int = 0
+        if (p.kind == PatKind.PT_EITHER)
+        {
+            let fits_lbl: int = self.fn->new_label()
+            while (i < parts->len())
+            {
+                let part: PatNode = self.prog.pats->get(parts->get(i))
+                let constant: bool = part.kind == PatKind.PT_VALUE || part.kind == PatKind.PT_RANGE
+                if (i == parts->len() - 1) { self->test_pattern(parts->get(i), s, fail_lbl) }
+                else if (constant) { self->test_constant(part, s, true, fits_lbl) }
+                else
+                {
+                    let next_lbl: int = self.fn->new_label()
+                    self->test_pattern(parts->get(i), s, next_lbl)
+                    self->e_jmp(fits_lbl)
+                    self->e_label(next_lbl)
+                }
+                i = i + 1
+            }
+            self->e_label(fits_lbl)
+            return
+        }
+        if (self->is_class_type(s.tid)) { self->e_bri(IrCc.CC_EQ, s.a, 0, fail_lbl) }
+        let names: List<string> = self.prog->get_str_list(p.names_idx)
+        while (i < parts->len())
+        {
+            let kind: int = self.prog.pats->get(parts->get(i)).kind
+            if (kind != PatKind.PT_ANY && kind != PatKind.PT_BIND)
+            {
+                self->test_pattern(parts->get(i), self->field_subject(s, names->get(i)), fail_lbl)
+            }
+            i = i + 1
+        }
+    }
+
+    // Branches to `label` when the value is the constant or in the range (`fits`), or when it is not.
+    func test_constant(self: IrLower, p: PatNode, s: IrSubject, fits: bool, label: int)
+    {
+        let e: ExprNode = self.prog.exprs->get(p.expr1)
+        let c: IrPatConst = self->pattern_const(p.expr1)
+        let cc: int = IrCc.CC_NE
+        if (fits) { cc = IrCc.CC_EQ }
+        if (e.kind == ExprKind.EX_NULL)
+        {
+            self->e_bri(cc, s.a, 0, label)
+            return
+        }
+        if (c.kind == AttrValKind.AV_STR || c.kind == AttrValKind.AV_FLOAT)
+        {
+            let node: ExprNode = ExprNode {
+                kind: ExprKind.EX_BINARY, op: TokKind.EQEQ, u32_val: 0, text: "",
+                lhs: 0 - 1, rhs: p.expr1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+            }
+            let outer_ty: int = self.bin_ty
+            let same: int = self->binary_step(node, s.tid, s.a)
+            self.bin_ty = outer_ty
+            self->e_bri(self->invert_cc(cc), same, 0, label)
+            return
+        }
+        if (c.kind == AttrValKind.AV_BOOL)
+        {
+            // Whatever is not 0 is true
+            if ((c.num != 0) == fits) { self->e_bri(IrCc.CC_NE, s.a, 0, label) }
+            else { self->e_bri(IrCc.CC_EQ, s.a, 0, label) }
+            return
+        }
+        let lo: int64 = self->const_number(c, s.tid)
+        let hi: int64 = lo
+        if (p.kind == PatKind.PT_RANGE) { hi = self->const_number(self->pattern_const(p.expr2), s.tid) }
+        self->branch_range(s.a, s.tid, lo, hi, fits, label)
+    }
+
+    // ── The variables of patterns ─────────────────────────────────────────────
+
+    // Declares and sets the variables of a pattern that fits.
+    func bind_pattern(self: IrLower, pat: int, s: IrSubject)
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        if (p.kind == PatKind.PT_BIND) { self->bind_variable(p.text, s) }
+        if (p.kind != PatKind.PT_FIELDS) { return }
+        let names: List<string> = self.prog->get_str_list(p.names_idx)
+        let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+        let i: int = 0
+        while (i < parts->len())
+        {
+            if (self->pattern_binds(parts->get(i))) { self->bind_pattern(parts->get(i), self->field_subject(s, names->get(i))) }
+            i = i + 1
+        }
+    }
+
+    func pattern_binds(self: IrLower, pat: int) : bool
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        if (p.kind == PatKind.PT_BIND) { return true }
+        if (p.kind != PatKind.PT_FIELDS) { return false }
+        let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+        let i: int = 0
+        while (i < parts->len())
+        {
+            if (self->pattern_binds(parts->get(i))) { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    func bind_variable(self: IrLower, name: string, s: IrSubject)
+    {
+        let size: int = self->type_byte_size(s.tid)
+        let lv: IrLocal = IrLocal { name: name, type_idx: s.tid, vreg: 0 - 1, vreg2: 0 - 1, slot: 0 - 1, async_off: 0 - 1 }
+        let aggregate: bool = self->is_aggregate_type(s.tid)
+        let slice: bool = self->is_slice_type(s.tid)
+        if (!self.in_async && !aggregate && !self->in_memory(name))
+        {
+            if (slice)
+            {
+                lv.vreg = self->new_raw_var()
+                lv.vreg2 = self->new_raw_var()
+                self->e_mov(lv.vreg2, s.b)
+            }
+            else { lv.vreg = self->new_var(s.tid) }
+            self->e_mov(lv.vreg, s.a)
+            self->push_local(lv, s.tid, false)
+            return
+        }
+        if (self.in_async) { lv.async_off = self->async_alloc_field(size) }
+        else
+        {
+            if (size < 8) { size = 8 }
+            lv.slot = self.fn->new_frame_object(size)
+        }
+        let dest: IrAddr = self->local_addr(lv)
+        if (aggregate) { self->copy_bytes(dest, self->addr_value(s.place), self->type_byte_size(s.tid)) }
+        else if (slice) { self->store_slice(dest, IrPair { a: s.a, b: s.b }) }
+        else { self->store_typed(dest, s.a, s.tid) }
+        self->push_local(lv, s.tid, false)
+    }
+
+    // ── Lowering ──────────────────────────────────────────────────────────────
+
+    // Evaluates the value of a `switch`. It stays as it is while guards run.
+    func lower_subject(self: IrLower, expr_idx: int, tid: int, arms: List<int>) : IrSubject
+    {
+        let s: IrSubject = IrSubject { tid: tid, a: 0 - 1, b: 0 - 1, place: self->addr_frame(0, 0) }
+        let assigns: int = 0 - 1        // a guard that may change a variable
+        let calls: bool = false         // whether a guard may change what is in memory
+        let i: int = 0
+        while (i < arms->len())
+        {
+            let guard: int = self.prog.arms->get(arms->get(i)).guard
+            if (guard >= 0)
+            {
+                if (self->expr_may_assign(guard)) { assigns = guard }
+                if (!self->expr_only_reads(guard)) { calls = true }
+            }
+            i = i + 1
+        }
+        if (self->is_slice_type(tid))
+        {
+            let pair: IrPair = self->lower_slice_pair(expr_idx)
+            s.a = self->hold(pair.a, assigns)
+            s.b = self->hold(pair.b, assigns)
+        }
+        else if (!self->is_aggregate_type(tid)) { s.a = self->hold(self->coerce(self->lower_expr(expr_idx), tid), assigns) }
+        else if (calls)
+        {
+            s.place = self->addr_frame(self.fn->new_frame_object(self->type_byte_size(tid)), 0)
+            self->lower_aggregate_into(expr_idx, s.place, tid, true)
+        }
+        else { s.place = self->addr_vreg(self->lower_expr(expr_idx), 0) }
+        return s
+    }
+
+    // True when evaluating an expression changes nothing: it has no calls and no assignments.
+    func expr_only_reads(self: IrLower, expr_idx: int) : bool
+    {
+        let work: List<int> = List<int>->new()
+        work->push(expr_idx)
+        while (work->len() > 0)
+        {
+            let at: int = work->pop()
+            let reads: bool = switch (self.prog.exprs->get(at).kind)
+            {
+                ExprKind.EX_INT | ExprKind.EX_FLOAT | ExprKind.EX_BOOL | ExprKind.EX_CHAR | ExprKind.EX_STR
+                    | ExprKind.EX_NULL | ExprKind.EX_IDENT | ExprKind.EX_FIELD | ExprKind.EX_LEN | ExprKind.EX_INDEX
+                    | ExprKind.EX_UNARY | ExprKind.EX_BINARY | ExprKind.EX_CAST | ExprKind.EX_DEREF | ExprKind.EX_DOT_CALL => true
+                _ => false
+            }
+            if (!reads) { return false }
+            self.prog->push_operands(at, work)
+        }
+        return true
+    }
+
+    // Lowers the `switch` at `line` over the expression `subject`, and leaves its value where `out`
+    // says.
+    func lower_switch(self: IrLower, subject: int, arms_idx: int, line: int, out: IrResult)
+    {
+        let tid: int = self->resolve_type(self->infer_expr_type(subject))
+        if (self->type_kind(tid) == TypeKind.TY_VOID)
+        {
+            self->report_at(line, "'switch' needs a value to look at")
+            return
+        }
+        let arm_list: List<int> = self.prog->get_expr_list(arms_idx)
+        let picked: int = self->static_arm(subject, arms_idx)
+        if (picked != 0 - 1)
+        {
+            if (picked >= 0) { self->lower_arm(self.prog.arms->get(arm_list->get(picked)), subject, tid, out) }
+            else if (out.tid >= 0)
+            {
+                self->report_at(line, "no arm of this 'switch' fits " + self->static_text(subject) + self->instance_trail())
+            }
+            return
+        }
+
+        let errors: int = self.mod.errors->len()
+        let arms: IrArms = self->check_arms(arms_idx, tid)
+        if (out.tid >= 0 && self.mod.errors->len() == errors) { self->check_every_value(arms, line) }
+        if (self.mod.errors->len() > errors) { return }
+
+        let file: int = self.fn.cur_file
+        let at_line: int = self.fn.cur_line
+        let s: IrSubject = self->lower_subject(subject, tid, arm_list)
+        let end_lbl: int = self.fn->new_label()
+        let i: int = self->lower_search(arms, s, end_lbl, out)
+        while (i < arm_list->len())
+        {
+            let arm: ArmNode = self.prog.arms->get(arm_list->get(i))
+            let next_lbl: int = self.fn->new_label()
+            if (i > 0) { self->dbg_position(IrDbg.DBG_CONT, file, at_line) }
+            if (i != arms.closed) { self->test_pattern(arm.pat, s, next_lbl) }
+            let saved: int = self.locals->len()
+            self->bind_pattern(arm.pat, s)
+            if (arm.guard >= 0) { self->lower_cond_false(arm.guard, next_lbl) }
+            self->lower_arm_result(arm, out)
+            self->pop_locals(saved)
+            if (i < arm_list->len() - 1 || (out.tid >= 0 && arms.closed < 0)) { self->e_jmp(end_lbl) }
+            self->e_label(next_lbl)
+            i = i + 1
+        }
+        // The line goes on with the value; a statement is done
+        if (out.tid >= 0) { self->dbg_position(IrDbg.DBG_CONT, file, at_line) }
+        if (out.tid >= 0 && arms.closed < 0) { self->e_jmp(self->get_no_arm_label()) }
+        self->e_label(end_lbl)
+    }
+
+    // Lowers the leading arms that are constants when there are enough of them to search instead of
+    // testing one after the other. Answers how many arms that were; code goes on where none fits.
+    func lower_search(self: IrLower, arms: IrArms, s: IrSubject, end_lbl: int, out: IrResult) : int
+    {
+        let count: int = arms.constants
+        if (arms.closed == count - 1) { count = count - 1 }     // that one needs no test
+        let numbers: IrCover = IrCover->new()
+        let words: IrWords = IrWords { texts: List<int>->new(), sizes: List<int>->new(), arms: List<int>->new(), lengths: IrCover->new() }
+        let is_text: bool = self->is_string_type(s.tid) && self.tgt.managed_strings
+        if (is_text) { self->collect_words(arms, count, words) }
+        else if (self->is_primitive_scalar_type(s.tid) && !self->is_float_type(s.tid))
+        {
+            let k: int = 0
+            while (k < arms.cover.los->len())
+            {
+                if (arms.cover.arms->get(k) < count) { numbers->push(arms.cover.los->get(k), arms.cover.his->get(k), arms.cover.arms->get(k)) }
+                k = k + 1
+            }
+            numbers = numbers->joined()
+        }
+        if (numbers.los->len() < 5 && words.lengths.los->len() < 3) { return 0 }
+
+        let labels: List<int> = List<int>->new()
+        let i: int = 0
+        while (i < count)
+        {
+            labels->push(self.fn->new_label())
+            i = i + 1
+        }
+        let rest_lbl: int = self.fn->new_label()
+        if (is_text) { self->search_words(words, s, labels, rest_lbl) }
+        else { self->search_numbers(numbers, 0, numbers.los->len() - 1, s.a, s.tid, labels, rest_lbl) }
+
+        let file: int = self.fn.cur_file
+        let at_line: int = self.fn.cur_line
+        i = 0
+        while (i < count)
+        {
+            self->e_label(labels->get(i))
+            self->lower_arm_result(self.prog.arms->get(arms.list->get(i)), out)
+            self->e_jmp(end_lbl)
+            i = i + 1
+        }
+        if (out.tid >= 0 || count < arms.list->len()) { self->dbg_position(IrDbg.DBG_CONT, file, at_line) }
+        self->e_label(rest_lbl)
+        return count
+    }
+
+    // Goes to the label of the arm that has the number `v`, looking only at the ranges from `first`
+    // to `last`, or to `rest_lbl`.
+    func search_numbers(self: IrLower, numbers: IrCover, first: int, last: int, v: int, tid: int, labels: List<int>, rest_lbl: int)
+    {
+        if (last - first < 3)
+        {
+            let i: int = first
+            while (i <= last)
+            {
+                self->branch_range(v, tid, numbers.los->get(i), numbers.his->get(i), true, labels->get(numbers.arms->get(i)))
+                i = i + 1
+            }
+            self->e_jmp(rest_lbl)
+            return
+        }
+        let middle: int = first + (last - first + 1) / 2
+        let below: int = IrCc.CC_LT
+        if (self->is_unsigned_operation(tid, tid)) { below = IrCc.CC_ULT }
+        let low_lbl: int = self.fn->new_label()
+        self->branch_number(below, v, tid, numbers.los->get(middle), low_lbl)
+        self->search_numbers(numbers, middle, last, v, tid, labels, rest_lbl)
+        self->e_label(low_lbl)
+        self->search_numbers(numbers, first, middle - 1, v, tid, labels, rest_lbl)
+    }
+
+    // The strings of the first `count` arms, and which lengths they have.
+    func collect_words(self: IrLower, arms: IrArms, count: int, words: IrWords)
+    {
+        let i: int = 0
+        while (i < count)
+        {
+            self->push_words(self.prog.arms->get(arms.list->get(i)).pat, i, words)
+            i = i + 1
+        }
+    }
+
+    func push_words(self: IrLower, pat: int, arm: int, words: IrWords)
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        if (p.kind == PatKind.PT_EITHER)
+        {
+            let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+            let i: int = 0
+            while (i < parts->len())
+            {
+                self->push_words(parts->get(i), arm, words)
+                i = i + 1
+            }
+            return
+        }
+        let size: int = ir_literal_length(self.prog.exprs->get(p.expr1).text)
+        words.lengths->add(size, size, words.lengths.los->len())
+        words.texts->push(p.expr1)
+        words.sizes->push(size)
+        words.arms->push(arm)
+    }
+
+    // Goes to the label of the arm that has the string: first by its length, then by comparing it
+    // with the strings of that length.
+    func search_words(self: IrLower, words: IrWords, s: IrSubject, labels: List<int>, rest_lbl: int)
+    {
+        let groups: List<int> = List<int>->new()
+        let g: int = 0
+        while (g < words.lengths.los->len())
+        {
+            groups->push(self.fn->new_label())
+            g = g + 1
+        }
+        let lengths: IrCover = words.lengths
+        self->search_numbers(lengths, 0, lengths.los->len() - 1, self->managed_length(s.a), self.ty_int, groups, rest_lbl)
+        g = 0
+        while (g < lengths.los->len())
+        {
+            self->e_label(groups->get(lengths.arms->get(g)))
+            let size: int = lengths.los->get(g)
+            let i: int = 0
+            while (i < words.texts->len())
+            {
+                if (words.sizes->get(i) == size)
+                {
+                    if (size > 0)
+                    {
+                        let text: int = self->str_literal(self.prog.exprs->get(words.texts->get(i)).text)
+                        let same: int = self->rt_call2("__prl_str_eq", s.a, text)
+                        self->e_bri(IrCc.CC_NE, same, 0, labels->get(words.arms->get(i)))
+                    }
+                    else { self->e_jmp(labels->get(words.arms->get(i))) }
+                }
+                i = i + 1
+            }
+            self->e_jmp(rest_lbl)
+            g = g + 1
+        }
+    }
+
+    // The value of a constant expression as an error shows it.
+    func static_text(self: IrLower, expr_idx: int) : string
+    {
+        let v: AttrConst = self->static_eval(expr_idx, 0)
+        if (v.kind == AttrValKind.AV_STR) { return "\"" + v.str_val + "\"" }
+        if (v.kind == AttrValKind.AV_BOOL)
+        {
+            if (v.int_val == 0) { return "false" }
+            return "true"
+        }
+        return attr_format_const(v)
+    }
+
+    // The one arm left of a `switch` that is settled while compiling.
+    func lower_arm(self: IrLower, arm: ArmNode, subject: int, tid: int, out: IrResult)
+    {
+        let saved: int = self.locals->len()
+        if (self->pattern_binds(arm.pat)) { self->bind_pattern(arm.pat, self->lower_subject(subject, tid, List<int>->new())) }
+        self->lower_arm_result(arm, out)
+        self->pop_locals(saved)
+    }
+
+    // What an arm does, once its pattern fits.
+    func lower_arm_result(self: IrLower, arm: ArmNode, out: IrResult)
+    {
+        if (arm.value < 0)
+        {
+            self->lower_stmt(arm.body)
+            if (out.tid >= 0 && !self->always_leaves(arm.body))
+            {
+                self->report_at(arm.line, "this arm gives no value: end it with one, or leave with 'return', 'break' or 'continue'")
+            }
+            return
+        }
+        let saved: int = self.locals->len()
+        let left: bool = false
+        if (arm.body >= 0) { left = self->lower_stmts(self.prog->get_stmt_list(self.prog.stmts->get(arm.body).list_idx)) }
+        if (!left)
+        {
+            if (arm.value_line != self.fn.cur_line) { self->dbg_position(IrDbg.DBG_LINE, self.fn_file, arm.value_line) }
+            self->store_result(arm.value, arm.value_line, out)
+        }
+        self->pop_locals(saved)
+    }
+
+    func store_result(self: IrLower, value: int, line: int, out: IrResult)
+    {
+        if (out.tid < 0 || self->type_kind(out.tid) == TypeKind.TY_VOID)
+        {
+            self->lower_expr(value)
+            return
+        }
+        let errors: int = self.mod.errors->len()
+        if (!out.untyped) { self->check_kind_compatible(out.tid, value, "arm of 'switch'") }
+        if (self.mod.errors->len() > errors) { self->report_at(line, self.mod.errors->pop()) }
+        if (self->is_slice_type(out.tid))
+        {
+            let pair: IrPair = self->lower_slice_pair(value)
+            self->e_mov(out.a, pair.a)
+            self->e_mov(out.b, pair.b)
+        }
+        else if (self->is_aggregate_type(out.tid)) { self->lower_aggregate_into(value, out.dest, out.tid, out.fresh) }
+        else
+        {
+            let from: int = self->infer_expr_type(value)
+            self->assign_var(out.a, self->coerce_typed(self->lower_expr(value), from, out.tid))
+        }
+    }
+
+    // A `switch` as an expression.
+    func lower_switch_value(self: IrLower, expr_idx: int) : int
+    {
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        let line: int = e.u32_val
+        let tid: int = self->infer_switch_type(expr_idx)
+        let out: IrResult = IrResult { tid: tid, a: 0 - 1, b: 0 - 1, dest: self->addr_frame(0, 0), fresh: true, untyped: self->is_untyped(expr_idx) }
+        if (self->is_aggregate_type(tid))
+        {
+            out.dest = self->addr_frame(self.fn->new_frame_object(self->type_byte_size(tid)), 0)
+            self->lower_switch(e.lhs, e.extra, line, out)
+            return self->addr_value(out.dest)
+        }
+        if (self->type_kind(tid) == TypeKind.TY_VOID)
+        {
+            self->lower_switch(e.lhs, e.extra, line, out)
+            return self->e_const(0)
+        }
+        if (self->is_slice_type(tid))
+        {
+            out.a = self->new_raw_var()
+            out.b = self->new_raw_var()
+        }
+        else { out.a = self->new_var(tid) }
+        self->lower_switch(e.lhs, e.extra, line, out)
+        if (out.b >= 0) { self.pair_b = out.b }
+        return out.a
+    }
+
+    // ── `switch` in loops over fields and in async functions ──────────────────
+
+    // Copies the arms of a `switch` in a loop over fields; see `clone_stmt`. Patterns name no field,
+    // so the copies share them.
+    func clone_arms(self: IrLower, arms_idx: int, v: IrFieldVar) : int
+    {
+        let arms: List<int> = self.prog->get_expr_list(arms_idx)
+        let copies: List<int> = List<int>->new()
+        let i: int = 0
+        while (i < arms->len())
+        {
+            let arm: ArmNode = self.prog.arms->get(arms->get(i))
+            if (self->pattern_names(arm.pat, v.name)) { self->report("'" + v.name + "' already stands for a field here: give this variable another name") }
+            copies->push(self.prog->add_arm(ArmNode {
+                pat: arm.pat, guard: self->clone_expr(arm.guard, v), body: self->clone_stmt(arm.body, v), value: self->clone_expr(arm.value, v), value_line: arm.value_line, line: arm.line
+            }))
+            i = i + 1
+        }
+        return self.prog->add_expr_list(copies)
+    }
+
+    // True when a pattern has the variable `name`.
+    func pattern_names(self: IrLower, pat: int, name: string) : bool
+    {
+        let names: List<string> = List<string>->new()
+        self->push_pattern_names(pat, names)
+        let i: int = 0
+        while (i < names->len())
+        {
+            if (names->get(i) == name) { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    func push_pattern_names(self: IrLower, pat: int, out: List<string>)
+    {
+        let p: PatNode = self.prog.pats->get(pat)
+        if (p.kind == PatKind.PT_BIND) { out->push(p.text) }
+        if (p.list_idx < 0) { return }
+        let parts: List<int> = self.prog->get_expr_list(p.list_idx)
+        let i: int = 0
+        while (i < parts->len())
+        {
+            self->push_pattern_names(parts->get(i), out)
+            i = i + 1
+        }
+    }
+
+    // Takes the `await`s out of the arms of a `switch`. What an arm awaits runs in the arm.
+    func async_hoist_arms(self: IrLower, arms_idx: int) : int
+    {
+        let arms: List<int> = self.prog->get_expr_list(arms_idx)
+        let hoisted: List<int> = List<int>->new()
+        let i: int = 0
+        while (i < arms->len())
+        {
+            let arm: ArmNode = self.prog.arms->get(arms->get(i))
+            if (self->async_expr_has_await(arm.guard)) { self->report_at(arm.line, "the condition of an arm cannot 'await': do that before the 'switch', or in the arm") }
+            if (arm.value < 0) { arm.body = self->async_hoist_stmt(arm.body) }
+            else
+            {
+                let stmts: List<int> = List<int>->new()
+                if (arm.body >= 0)
+                {
+                    let items: List<int> = self.prog->get_stmt_list(self.prog.stmts->get(arm.body).list_idx)
+                    let k: int = 0
+                    while (k < items->len())
+                    {
+                        self->async_hoist_stmt_into(items->get(k), stmts)
+                        k = k + 1
+                    }
+                }
+                arm.value = self->async_hoist_expr(arm.value, stmts)
+                if (stmts->len() > 0) { arm.body = self->async_make_block(stmts) }
+            }
+            hoisted->push(self.prog->add_arm(arm))
+            i = i + 1
+        }
+        return self.prog->add_expr_list(hoisted)
+    }
+
+    // Takes the `await`s out of the expression of a whole statement. A `switch` may stay the
+    // expression, with the awaits in its arms: nothing else is being evaluated around it.
+    func async_hoist_root(self: IrLower, expr_idx: int, out: List<int>) : int
+    {
+        if (expr_idx < 0 || !self->async_expr_has_await(expr_idx)) { return expr_idx }
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind != ExprKind.EX_SWITCH) { return self->async_hoist_expr(expr_idx, out) }
+        e.lhs = self->async_hoist_expr(e.lhs, out)
+        e.extra = self->async_hoist_arms(e.extra)
+        return self.prog->add_expr(e)
+    }
+}

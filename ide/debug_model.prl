@@ -5,7 +5,7 @@
  * reports: the status-bar texts, the rows of Call Stack and Registers, the tree of Locals, and the
  * lines a value adds to the hover card.
  *
- * `IdeVarModel` never reads a value itself. It says what it needs with `next_request` and is given
+ * `VarModel` never reads a value itself. It says what it needs with `next_request` and is given
  * it with `supply`, so nothing is read before its node is expanded, and tests can play the program.
  */
 
@@ -22,8 +22,10 @@ import "debug/engine"
 import "debug/machine"
 import "x64/inst"
 
-// Severity of a status-bar message; picks the icon beside it (`ide_status_icon`).
-enum IdeStatusKind
+namespace ide
+
+// Severity of a status-bar message; picks the icon beside it (`status_icon`).
+enum StatusKind
 {
     OK = 0,
     INFO = 1,
@@ -35,7 +37,7 @@ enum IdeStatusKind
 // ── Status bar ───────────────────────────────────────────────────────────────
 
 // `text` on one line: control characters become spaces.
-func ide_dbg_one_line(text: string) : string
+func dbg_one_line(text: string) : string
 {
     let res: string = ""
     let start: int = 0
@@ -53,7 +55,7 @@ func ide_dbg_one_line(text: string) : string
 }
 
 // `text` with its first letter in upper case.
-func ide_dbg_capital(text: string) : string
+func dbg_capital(text: string) : string
 {
     if (text.length() == 0) { return text }
     let ch: int = text.charCode(0)
@@ -63,99 +65,102 @@ func ide_dbg_capital(text: string) : string
 }
 
 // What Windows exception `code` means.
-func ide_dbg_crash_name(code: uint32) : string
+func dbg_crash_name(code: uint32) : string
 {
-    if (code == 0xC0000005) { return "access violation" }
-    if (code == 0xC00000FD) { return "stack overflow" }
-    if (code == 0xC0000094) { return "integer division by zero" }
-    if (code == 0xC0000095) { return "integer overflow" }
-    if (code == 0xC000001D) { return "illegal instruction" }
-    if (code == 0xC0000096) { return "privileged instruction" }
-    if (code == 0xC0000006) { return "in-page error" }
-    if (code == 0x80000003) { return "breakpoint instruction" }
-    return "exception " + dbg_hex(code as uint64)
+    return switch (code)
+    {
+        0xC0000005 => "access violation"
+        0xC00000FD => "stack overflow"
+        0xC0000094 => "integer division by zero"
+        0xC0000095 => "integer overflow"
+        0xC000001D => "illegal instruction"
+        0xC0000096 => "privileged instruction"
+        0xC0000006 => "in-page error"
+        0x80000003 => "breakpoint instruction"
+        _ => "exception " + debug::hex(code as uint64)
+    }
 }
 
 // `main.prl:12`, or "" when there is no source line.
-func ide_dbg_place(file: string, line: int) : string
+func dbg_place(file: string, line: int) : string
 {
     if (file.length() == 0 || line <= 0) { return "" }
-    return path_file_name(file) + ":" + string(line)
+    return path::file_name(file) + ":" + string(line)
 }
 
 // ` at main.prl:12`, or "".
-func ide_dbg_at(file: string, line: int) : string
+func dbg_at(file: string, line: int) : string
 {
-    let place: string = ide_dbg_place(file, line)
+    let place: string = dbg_place(file, line)
     if (place.length() == 0) { return "" }
     return " at " + place
 }
 
-func ide_dbg_paused_text(reason: int, file: string, line: int) : string
+func dbg_paused_text(reason: int, file: string, line: int) : string
 {
     let why: string = "pause"
-    if (reason == DbgReason.BREAKPOINT) { why = "breakpoint" }
-    elif (reason == DbgReason.STEP) { why = "step" }
-    return "Paused" + ide_dbg_at(file, line) + " (" + why + ")"
+    if (reason == debug::Reason.BREAKPOINT) { why = "breakpoint" }
+    elif (reason == debug::Reason.STEP) { why = "step" }
+    return "Paused" + dbg_at(file, line) + " (" + why + ")"
 }
 
 // The same while a listing is the active tab: `name` is the function the program is really in,
 // which may have no source.
-func ide_dbg_paused_in_text(reason: int, name: string, file: string, line: int) : string
+func dbg_paused_in_text(reason: int, name: string, file: string, line: int) : string
 {
-    let text: string = ide_dbg_paused_text(reason, file, line)
+    let text: string = dbg_paused_text(reason, file, line)
     return "Paused in " + name + text.substring(6, text.length())
 }
 
 // What the status bar adds while a listing is the active tab: what F10 and F11 go by.
-func ide_dbg_unit_text(unit: int) : string
+func dbg_unit_text(unit: int) : string
 {
-    if (unit == DbgStepUnit.INSTRUCTION) { return "  -  stepping by machine instruction" }
-    if (unit == DbgStepUnit.IR) { return "  -  stepping by IR instruction" }
+    if (unit == debug::StepUnit.INSTRUCTION) { return "  -  stepping by machine instruction" }
+    if (unit == debug::StepUnit.IR) { return "  -  stepping by IR instruction" }
     return ""
 }
 
-func ide_dbg_failure_text(failure_text: string, file: string, line: int) : string
+func dbg_failure_text(failure_text: string, file: string, line: int) : string
 {
-    return ide_dbg_capital(ide_dbg_one_line(failure_text)) + ide_dbg_at(file, line)
+    return dbg_capital(dbg_one_line(failure_text)) + dbg_at(file, line)
 }
 
-func ide_dbg_crash_text(code: uint32, file: string, line: int) : string
+func dbg_crash_text(code: uint32, file: string, line: int) : string
 {
-    return "Crashed: " + ide_dbg_crash_name(code) + ide_dbg_at(file, line)
+    return "Crashed: " + dbg_crash_name(code) + dbg_at(file, line)
 }
 
-func ide_dbg_running_text(project_name: string) : string
+func dbg_running_text(project_name: string) : string
 {
     return "Debugging " + project_name
 }
 
-// The IdeStatusKind of a stop in `state`, a DbgState.
-func ide_dbg_stop_kind(state: int) : int
+// The StatusKind of a stop in `state`, a debug::State.
+func dbg_stop_kind(state: int) : int
 {
-    if (state == DbgState.STOPPED) { return IdeStatusKind.INFO }
-    return IdeStatusKind.ERROR
+    if (state == debug::State.STOPPED) { return StatusKind.INFO }
+    return StatusKind.ERROR
 }
 
-// How the editor marks the line of a frame, a GuiExecKind: `innermost` is the one the program
+// How the editor marks the line of a frame, a gui::ExecKind: `innermost` is the one the program
 // stopped in.
-func ide_dbg_exec_kind(state: int, innermost: bool) : int
+func dbg_exec_kind(state: int, innermost: bool) : int
 {
-    if (!innermost) { return GuiExecKind.OUTER }
-    if (state == DbgState.STOPPED) { return GuiExecKind.STOPPED }
-    return GuiExecKind.FAILED
+    if (!innermost) { return gui::ExecKind.OUTER }
+    if (state == debug::State.STOPPED) { return gui::ExecKind.STOPPED }
+    return gui::ExecKind.FAILED
 }
 
 // Adds to a session's status that the source has changed since the program was built.
-func ide_dbg_stale_text(text: string) : string
+func dbg_stale_text(text: string) : string
 {
     return text + "  -  changes take effect at the next start"
 }
 
 // The lines Output shows for `text`, which the program passed to OutputDebugString.
-func ide_dbg_debug_lines(text: string) : List<string>
+func dbg_debug_lines(text: string) : List<string>
 {
-    let parts: List<string> = edit_mark_lines(text)
+    let parts: List<string> = edit::mark_lines(text)
     let res: List<string> = List<string>->new()
     let i: int = 0
     while (i < parts->len())
@@ -171,7 +176,7 @@ func ide_dbg_debug_lines(text: string) : List<string>
 
 // How long after a step begins the last stop stays on screen, in milliseconds. Most steps end
 // sooner, and then nothing flickers.
-func ide_dbg_step_grace() : int
+func dbg_step_grace() : int
 {
     return 150
 }
@@ -179,7 +184,7 @@ func ide_dbg_step_grace() : int
 // In how many milliseconds the main loop has to look at the program again: `live` while it runs,
 // `waiting` while a step or a pause is expected to take effect, `had_output` when the last look
 // brought output.
-func ide_dbg_wake(live: bool, waiting: bool, had_output: bool) : int
+func dbg_wake(live: bool, waiting: bool, had_output: bool) : int
 {
     if (live && waiting) { return 1 }
     if (live || had_output) { return 15 }
@@ -189,15 +194,15 @@ func ide_dbg_wake(live: bool, waiting: bool, had_output: bool) : int
 // ── Call Stack ───────────────────────────────────────────────────────────────
 
 // One row of Call Stack: `name  file:line`, or only the name without a source position.
-func ide_dbg_stack_row(name: string, file: string, line: int) : string
+func dbg_stack_row(name: string, file: string, line: int) : string
 {
-    let place: string = ide_dbg_place(file, line)
+    let place: string = dbg_place(file, line)
     if (place.length() == 0) { return name }
     return name + "  " + place
 }
 
 // Index of the first frame with a source line, or 0.
-func ide_dbg_first_frame(frames: List<DbgFrame>) : int
+func dbg_first_frame(frames: List<debug::Frame>) : int
 {
     let i: int = 0
     while (i < frames->len())
@@ -210,58 +215,58 @@ func ide_dbg_first_frame(frames: List<DbgFrame>) : int
 
 // ── Registers ────────────────────────────────────────────────────────────────
 
-class IdeRegRow
+class RegRow
 {
     text: string;
     changed: bool;      // it had another value at the stop before
 }
 
 // `value` in hex, and in decimal where that says more.
-func ide_reg_number(value: uint64) : string
+func reg_number(value: uint64) : string
 {
     let v: int64 = value as int64
-    if (v >= 0 && v < 10) { return dbg_hex(value) }
-    return dbg_hex(value) + " (" + string(v) + ")"
+    if (v >= 0 && v < 10) { return debug::hex(value) }
+    return debug::hex(value) + " (" + string(v) + ")"
 }
 
 // The low 8 bytes `bits` of a floating-point register. What is computed as float32 leaves nothing
 // in the upper half, so that is how the number is read when there is nothing.
-func ide_reg_float(bits: uint64) : string
+func reg_float(bits: uint64) : string
 {
-    if ((bits >> 32) != 0) { return dbg_hex(bits) + " (float64 " + string(f64_from_bits(bits)) + ")" }
-    return dbg_hex(bits) + " (float32 " + string(f32_from_bits(bits as uint32)) + ")"
+    if ((bits >> 32) != 0) { return debug::hex(bits) + " (float64 " + string(f64_from_bits(bits)) + ")" }
+    return debug::hex(bits) + " (float32 " + string(f32_from_bits(bits as uint32)) + ")"
 }
 
 // The rows of Registers for `now`; `before` is what they were at the stop before, or null. `place`
 // names the code `rip` points at.
-func ide_reg_rows(now: DbgRegisters, before: DbgRegisters, place: string) : List<IdeRegRow>
+func reg_rows(now: debug::Registers, before: debug::Registers, place: string) : List<RegRow>
 {
-    let rows: List<IdeRegRow> = List<IdeRegRow>->new()
+    let rows: List<RegRow> = List<RegRow>->new()
     let i: int = 0
     while (i < 16)
     {
         let changed: bool = false
         if (before != null) { changed = before.general[i] != now.general[i] }
-        rows->push(IdeRegRow { text: x64_reg64_name(i) + " = " + ide_reg_number(now.general[i]), changed: changed })
+        rows->push(RegRow { text: x64::reg64_name(i) + " = " + reg_number(now.general[i]), changed: changed })
         i = i + 1
     }
-    let rip: string = "rip = " + dbg_hex(now.rip)
+    let rip: string = "rip = " + debug::hex(now.rip)
     if (place != "") { rip = rip + " (" + place + ")" }
     let rip_changed: bool = false
     let flags_changed: bool = false
     if (before != null)
     {
         rip_changed = before.rip != now.rip
-        flags_changed = dbg_flags_text(before.flags) != dbg_flags_text(now.flags)
+        flags_changed = debug::flags_text(before.flags) != debug::flags_text(now.flags)
     }
-    rows->push(IdeRegRow { text: rip, changed: rip_changed })
-    rows->push(IdeRegRow { text: "flags = " + dbg_flags_text(now.flags), changed: flags_changed })
+    rows->push(RegRow { text: rip, changed: rip_changed })
+    rows->push(RegRow { text: "flags = " + debug::flags_text(now.flags), changed: flags_changed })
     i = 0
     while (i < now.xmm.len)
     {
         let changed: bool = false
         if (before != null) { changed = before.xmm[i] != now.xmm[i] }
-        rows->push(IdeRegRow { text: "xmm" + string(i) + " = " + ide_reg_float(now.xmm[i]), changed: changed })
+        rows->push(RegRow { text: "xmm" + string(i) + " = " + reg_float(now.xmm[i]), changed: changed })
         i = i + 1
     }
     return rows
@@ -269,7 +274,7 @@ func ide_reg_rows(now: DbgRegisters, before: DbgRegisters, place: string) : List
 
 // ── Locals ───────────────────────────────────────────────────────────────────
 
-enum IdeVarKind
+enum VarKind
 {
     VALUE = 0,
     GLOBALS = 1,    // the node that holds the globals
@@ -280,131 +285,131 @@ enum IdeVarKind
 }
 
 // `v7 = 0x10 (16) in rbx`.
-func ide_ir_value_label(v: DbgIrValue) : string
+func ir_value_label(v: debug::IrValue) : string
 {
     if (!v.readable) { return "v" + string(v.vreg) + " = <unreadable> in " + v.place }
-    return "v" + string(v.vreg) + " = " + ide_reg_number(v.value) + " in " + v.place
+    return "v" + string(v.vreg) + " = " + reg_number(v.value) + " in " + v.place
 }
 
-class IdeVarNode
+class VarNode
 {
     kind: int;
     key: string;            // names the variable or part of one across stops
     label: string;
-    value: DbgValue;        // null unless VALUE
+    value: debug::Value;    // null unless VALUE
     count: int;             // children it has in the program
-    children: List<IdeVarNode>;
-    parent: IdeVarNode;     // null at the top
+    children: List<VarNode>;
+    parent: VarNode;        // null at the top
     asked: bool;            // for GLOBALS: they have been read
 }
 
 // A node the user has expanded, and how many of its children are to be shown.
-class IdeVarOpen
+class VarOpen
 {
     key: string;
     shown: int;
 }
 
 // Children `start` .. `start + max - 1` of `node`, which are its globals when it is that node.
-class IdeVarRequest
+class VarRequest
 {
-    node: IdeVarNode;
+    node: VarNode;
     start: int;
     max: int;
 }
 
-class IdeVarModel
+class VarModel
 {
-    roots: List<IdeVarNode>;
-    open: List<IdeVarOpen>;
-    rows: List<IdeVarNode>;     // every loaded node, parents before children, as `to_tree` left them
+    roots: List<VarNode>;
+    open: List<VarOpen>;
+    rows: List<VarNode>;     // every loaded node, parents before children, as `to_tree` left them
 }
 
 // How many children a node shows at first, and how many "more" adds.
-func ide_var_page() : int
+func var_page() : int
 {
     return 100
 }
 
-func ide_var_label(v: DbgValue) : string
+func var_label(v: debug::Value) : string
 {
     return v.name + ": " + v.type_name + " = " + v.text
 }
 
-func ide_var_node(kind: int, key: string, label: string, parent: IdeVarNode) : IdeVarNode
+func var_node(kind: int, key: string, label: string, parent: VarNode) : VarNode
 {
-    return IdeVarNode {
+    return VarNode {
         kind: kind,
         key: key,
         label: label,
         value: null,
         count: 0,
-        children: List<IdeVarNode>->new(),
+        children: List<VarNode>->new(),
         parent: parent,
         asked: false
     }
 }
 
-func ide_var_value_node(prefix: string, v: DbgValue, parent: IdeVarNode) : IdeVarNode
+func var_value_node(prefix: string, v: debug::Value, parent: VarNode) : VarNode
 {
-    let n: IdeVarNode = ide_var_node(IdeVarKind.VALUE, prefix + "/" + v.name + ":" + v.type_name, ide_var_label(v), parent)
+    let n: VarNode = var_node(VarKind.VALUE, prefix + "/" + v.name + ":" + v.type_name, var_label(v), parent)
     n.value = v
     if (v.readable) { n.count = v.child_count }
     return n
 }
 
-imp IdeVarModel
+imp VarModel
 {
-    func new() : IdeVarModel
+    func new() : VarModel
     {
-        return IdeVarModel {
-            roots: List<IdeVarNode>->new(),
-            open: List<IdeVarOpen>->new(),
-            rows: List<IdeVarNode>->new()
+        return VarModel {
+            roots: List<VarNode>->new(),
+            open: List<VarOpen>->new(),
+            rows: List<VarNode>->new()
         }
     }
 
     // Shows nothing, but remembers what is expanded.
-    func clear(self: IdeVarModel)
+    func clear(self: VarModel)
     {
-        self.roots = List<IdeVarNode>->new()
-        self.rows = List<IdeVarNode>->new()
+        self.roots = List<VarNode>->new()
+        self.rows = List<VarNode>->new()
     }
 
     // Shows the variables `locals` of function `scope`, and a Globals node when the program has
     // any. Nodes expanded before are expanded again where the same variable is there.
-    func show(self: IdeVarModel, scope: string, locals: List<DbgValue>, has_globals: bool)
+    func show(self: VarModel, scope: string, locals: List<debug::Value>, has_globals: bool)
     {
         self->clear()
         let i: int = 0
         while (i < locals->len())
         {
-            self.roots->push(ide_var_value_node(scope, locals->get(i), null))
+            self.roots->push(var_value_node(scope, locals->get(i), null))
             i = i + 1
         }
-        if (locals->len() == 0) { self.roots->push(ide_var_node(IdeVarKind.NOTE, "note", "No variables here", null)) }
+        if (locals->len() == 0) { self.roots->push(var_node(VarKind.NOTE, "note", "No variables here", null)) }
         if (has_globals)
         {
-            let g: IdeVarNode = ide_var_node(IdeVarKind.GLOBALS, "globals", "Globals", null)
+            let g: VarNode = var_node(VarKind.GLOBALS, "globals", "Globals", null)
             g.count = 1
             self.roots->push(g)
         }
     }
 
     // Adds the node of the virtual registers `values` of function `scope` before everything else.
-    func show_ir(self: IdeVarModel, scope: string, values: List<DbgIrValue>)
+    func show_ir(self: VarModel, scope: string, values: List<debug::IrValue>)
     {
-        let node: IdeVarNode = ide_var_node(IdeVarKind.IR, "ir", "IR registers of " + scope, null)
+        let node: VarNode = var_node(VarKind.IR, "ir", "IR registers of " + scope, null)
         let i: int = 0
         while (i < values->len())
         {
-            let v: DbgIrValue = values->get(i)
-            node.children->push(ide_var_node(IdeVarKind.IR_VALUE, "ir/v" + string(v.vreg), ide_ir_value_label(v), node))
+            let v: debug::IrValue = values->get(i)
+            node.children->push(var_node(VarKind.IR_VALUE, "ir/v" + string(v.vreg), ir_value_label(v), node))
             i = i + 1
         }
-        if (values->len() == 0) { node.children->push(ide_var_node(IdeVarKind.NOTE, "ir/note", "None is in use here", node)) }
+        if (values->len() == 0) { node.children->push(var_node(VarKind.NOTE, "ir/note", "None is in use here", node)) }
         node.count = node.children->len()
-        let roots: List<IdeVarNode> = List<IdeVarNode>->new()
+        let roots: List<VarNode> = List<VarNode>->new()
         roots->push(node)
         i = 0
         while (i < self.roots->len())
@@ -416,7 +421,7 @@ imp IdeVarModel
     }
 
     // Index of the entry of `key` in `open`, or -1.
-    func open_index(self: IdeVarModel, key: string) : int
+    func open_index(self: VarModel, key: string) : int
     {
         let i: int = 0
         while (i < self.open->len())
@@ -427,52 +432,52 @@ imp IdeVarModel
         return 0 - 1
     }
 
-    func is_open(self: IdeVarModel, node: IdeVarNode) : bool
+    func is_open(self: VarModel, node: VarNode) : bool
     {
         return node.count > 0 && self->open_index(node.key) >= 0
     }
 
-    func set_open(self: IdeVarModel, node: IdeVarNode, expanded: bool)
+    func set_open(self: VarModel, node: VarNode, expanded: bool)
     {
         let at: int = self->open_index(node.key)
-        if (expanded && at < 0) { self.open->push(IdeVarOpen { key: node.key, shown: ide_var_page() }) }
+        if (expanded && at < 0) { self.open->push(VarOpen { key: node.key, shown: var_page() }) }
         elif (!expanded && at >= 0) { self.open->swap_remove(at) }
     }
 
     // Shows another page of the children the MORE node `more` stands for.
-    func load_more(self: IdeVarModel, more: IdeVarNode)
+    func load_more(self: VarModel, more: VarNode)
     {
-        if (more.kind != IdeVarKind.MORE) { return }
+        if (more.kind != VarKind.MORE) { return }
         let at: int = self->open_index(more.parent.key)
-        if (at >= 0) { self.open->get(at).shown = more.parent.children->len() + ide_var_page() }
+        if (at >= 0) { self.open->get(at).shown = more.parent.children->len() + var_page() }
     }
 
     // The next thing that has to be read for what is expanded, or null when all of it is there.
-    func next_request(self: IdeVarModel) : IdeVarRequest
+    func next_request(self: VarModel) : VarRequest
     {
         return self->request_in(self.roots)
     }
 
-    func request_in(self: IdeVarModel, nodes: List<IdeVarNode>) : IdeVarRequest
+    func request_in(self: VarModel, nodes: List<VarNode>) : VarRequest
     {
         let i: int = 0
         while (i < nodes->len())
         {
-            let n: IdeVarNode = nodes->get(i)
+            let n: VarNode = nodes->get(i)
             if (self->is_open(n))
             {
-                if (n.kind == IdeVarKind.GLOBALS)
+                if (n.kind == VarKind.GLOBALS)
                 {
-                    if (!n.asked) { return IdeVarRequest { node: n, start: 0, max: 0 } }
+                    if (!n.asked) { return VarRequest { node: n, start: 0, max: 0 } }
                 }
-                elif (n.kind == IdeVarKind.VALUE)
+                elif (n.kind == VarKind.VALUE)
                 {
                     let want: int = self.open->get(self->open_index(n.key)).shown
                     if (want > n.count) { want = n.count }
                     let have: int = n.children->len()
-                    if (have < want) { return IdeVarRequest { node: n, start: have, max: want - have } }
+                    if (have < want) { return VarRequest { node: n, start: have, max: want - have } }
                 }
-                let inner: IdeVarRequest = self->request_in(n.children)
+                let inner: VarRequest = self->request_in(n.children)
                 if (inner != null) { return inner }
             }
             i = i + 1
@@ -481,33 +486,33 @@ imp IdeVarModel
     }
 
     // Answers `req`. Fewer values than asked for mean there are no more to be had.
-    func supply(self: IdeVarModel, req: IdeVarRequest, values: List<DbgValue>)
+    func supply(self: VarModel, req: VarRequest, values: List<debug::Value>)
     {
-        let n: IdeVarNode = req.node
+        let n: VarNode = req.node
         n.asked = true
         let i: int = 0
         while (i < values->len())
         {
-            n.children->push(ide_var_value_node(n.key, values->get(i), n))
+            n.children->push(var_value_node(n.key, values->get(i), n))
             i = i + 1
         }
-        if (n.kind == IdeVarKind.VALUE && values->len() == 0) { n.count = n.children->len() }
+        if (n.kind == VarKind.VALUE && values->len() == 0) { n.count = n.children->len() }
     }
 
     // Fills `tree` with the nodes, parents before children, and `rows` with the same nodes.
-    func to_tree(self: IdeVarModel, tree: List<GuiTreeNode>)
+    func to_tree(self: VarModel, tree: List<gui::TreeNode>)
     {
         tree->clear()
-        self.rows = List<IdeVarNode>->new()
+        self.rows = List<VarNode>->new()
         self->add_rows(tree, self.roots, 0 - 1)
     }
 
-    func add_rows(self: IdeVarModel, tree: List<GuiTreeNode>, nodes: List<IdeVarNode>, parent: int)
+    func add_rows(self: VarModel, tree: List<gui::TreeNode>, nodes: List<VarNode>, parent: int)
     {
         let i: int = 0
         while (i < nodes->len())
         {
-            let n: IdeVarNode = nodes->get(i)
+            let n: VarNode = nodes->get(i)
             let at: int = tree->len()
             let expanded: bool = self->is_open(n)
             self->add_row(tree, n, parent, expanded)
@@ -515,26 +520,29 @@ imp IdeVarModel
             {
                 self->add_rows(tree, n.children, at)
                 let have: int = n.children->len()
-                if (n.kind == IdeVarKind.VALUE && have < n.count)
+                if (n.kind == VarKind.VALUE && have < n.count)
                 {
                     let label: string = "more  (" + string(have) + " of " + string(n.count) + " shown)"
-                    self->add_row(tree, ide_var_node(IdeVarKind.MORE, n.key + "/more", label, n), at, false)
+                    self->add_row(tree, var_node(VarKind.MORE, n.key + "/more", label, n), at, false)
                 }
             }
             i = i + 1
         }
     }
 
-    func add_row(self: IdeVarModel, tree: List<GuiTreeNode>, n: IdeVarNode, parent: int, expanded: bool)
+    func add_row(self: VarModel, tree: List<gui::TreeNode>, n: VarNode, parent: int, expanded: bool)
     {
-        let icon: int = GuiIcon.NONE
-        if (n.kind == IdeVarKind.GLOBALS) { icon = GuiIcon.GLOBALS }
-        elif (n.kind == IdeVarKind.MORE) { icon = GuiIcon.MORE }
-        elif (n.kind == IdeVarKind.IR) { icon = GuiIcon.SYM_STRUCT }
-        let dim: bool = n.kind == IdeVarKind.MORE || n.kind == IdeVarKind.NOTE
-        if (n.kind == IdeVarKind.VALUE) { dim = !n.value.readable }
+        let icon: int = switch (n.kind)
+        {
+            VarKind.GLOBALS => gui::Icon.GLOBALS
+            VarKind.MORE => gui::Icon.MORE
+            VarKind.IR => gui::Icon.SYM_STRUCT
+            _ => gui::Icon.NONE
+        }
+        let dim: bool = n.kind == VarKind.MORE || n.kind == VarKind.NOTE
+        if (n.kind == VarKind.VALUE) { dim = !n.value.readable }
         self.rows->push(n)
-        tree->push(GuiTreeNode {
+        tree->push(gui::TreeNode {
             label: n.label,
             parent: parent,
             is_dir: n.count > 0,
@@ -547,7 +555,7 @@ imp IdeVarModel
 }
 
 // Index of the row with key `key`, or -1.
-func ide_var_row_of(rows: List<IdeVarNode>, key: string) : int
+func var_row_of(rows: List<VarNode>, key: string) : int
 {
     let i: int = 0
     while (i < rows->len())
@@ -562,20 +570,20 @@ func ide_var_row_of(rows: List<IdeVarNode>, key: string) : int
 
 // The identifier at column `col` of `line` when it can name a variable: not a member after `.`
 // or `->`, and not in a comment or a string according to the line's tokens `toks`. Else "".
-func ide_dbg_ident_at(line: string, col: int, toks: List<EditTok>) : string
+func dbg_ident_at(line: string, col: int, toks: List<edit::Tok>) : string
 {
-    if (col < 0 || col >= line.length() || !edit_syn_is_ident_cont(line.charCode(col))) { return "" }
+    if (col < 0 || col >= line.length() || !edit::is_ident_cont(line.charCode(col))) { return "" }
     let start: int = col
-    while (start > 0 && edit_syn_is_ident_cont(line.charCode(start - 1))) { start = start - 1 }
+    while (start > 0 && edit::is_ident_cont(line.charCode(start - 1))) { start = start - 1 }
     let stop: int = col + 1
-    while (stop < line.length() && edit_syn_is_ident_cont(line.charCode(stop))) { stop = stop + 1 }
-    if (!edit_syn_is_ident_start(line.charCode(start))) { return "" }
+    while (stop < line.length() && edit::is_ident_cont(line.charCode(stop))) { stop = stop + 1 }
+    if (!edit::is_ident_start(line.charCode(start))) { return "" }
 
     let i: int = 0
     while (i < toks->len())
     {
-        let t: EditTok = toks->get(i)
-        if (start >= t.start && start < t.start + t.len && (t.kind == EditTokKind.COMMENT || t.kind == EditTokKind.STRING)) { return "" }
+        let t: edit::Tok = toks->get(i)
+        if (start >= t.start && start < t.start + t.len && (t.kind == edit::TokKind.COMMENT || t.kind == edit::TokKind.STRING)) { return "" }
         i = i + 1
     }
 
@@ -588,7 +596,7 @@ func ide_dbg_ident_at(line: string, col: int, toks: List<EditTok>) : string
 }
 
 // The variable called `name`, or null. Of several the last one is meant: it hides the others.
-func ide_dbg_find_value(values: List<DbgValue>, name: string) : DbgValue
+func dbg_find_value(values: List<debug::Value>, name: string) : debug::Value
 {
     let i: int = values->len() - 1
     while (i >= 0)
@@ -600,32 +608,32 @@ func ide_dbg_find_value(values: List<DbgValue>, name: string) : DbgValue
 }
 
 // How many children of a value the hover card lists.
-func ide_dbg_hover_children() : int
+func dbg_hover_children() : int
 {
     return 5
 }
 
 // The hover card's lines for `v` with its first children `children`.
-func ide_dbg_hover_lines(v: DbgValue, children: List<DbgValue>) : List<GuiCardLine>
+func dbg_hover_lines(v: debug::Value, children: List<debug::Value>) : List<gui::CardLine>
 {
-    let lines: List<GuiCardLine> = List<GuiCardLine>->new()
-    lines->push(GuiCardLine { kind: GuiCardKind.CODE, text: ide_var_label(v) })
+    let lines: List<gui::CardLine> = List<gui::CardLine>->new()
+    lines->push(gui::CardLine { kind: gui::CardKind.CODE, text: var_label(v) })
     let i: int = 0
-    while (i < children->len() && i < ide_dbg_hover_children())
+    while (i < children->len() && i < dbg_hover_children())
     {
-        lines->push(GuiCardLine { kind: GuiCardKind.CODE, text: "    " + ide_var_label(children->get(i)) })
+        lines->push(gui::CardLine { kind: gui::CardKind.CODE, text: "    " + var_label(children->get(i)) })
         i = i + 1
     }
-    if (v.child_count > i && i > 0) { lines->push(GuiCardLine { kind: GuiCardKind.CODE, text: "    ..." }) }
+    if (v.child_count > i && i > 0) { lines->push(gui::CardLine { kind: gui::CardKind.CODE, text: "    ..." }) }
     return lines
 }
 
 // The first and last line (1-based) of function `func_idx`, as far as it has code, in `out[0..1]`.
 // False when it has no source.
-func ide_dbg_func_lines(info: DbgInfo, func_idx: int, out: mut [int]) : bool
+func dbg_func_lines(info: debug::Info, func_idx: int, out: mut [int]) : bool
 {
     if (func_idx < 0) { return false }
-    let fn: DbgFunc = info.funcs->get(func_idx)
+    let fn: debug::Func = info.funcs->get(func_idx)
     if (fn.file == 0 || fn.line_from >= fn.line_to) { return false }
     out[0] = fn.line
     out[1] = fn.line

@@ -6,7 +6,9 @@
 import "collections/list"
 import "x64/inst"
 
-func x64_read_i32(bytes: [uint8], off: int) : int
+namespace x64
+
+func read_i32(bytes: [uint8], off: int) : int
 {
     let b0: uint32 = bytes[off]
     let b1: uint32 = bytes[off + 1]
@@ -19,28 +21,28 @@ func x64_read_i32(bytes: [uint8], off: int) : int
     return sv
 }
 
-func x64_read_i64(bytes: [uint8], off: int) : int64
+func read_i64(bytes: [uint8], off: int) : int64
 {
     let b0: int64 = bytes[off]
     let b1: int64 = bytes[off + 1]
     let b2: int64 = bytes[off + 2]
     let b3: int64 = bytes[off + 3]
     let lo64: int64 = b0 + (b1 * 256) + (b2 * 65536) + (b3 * 16777216)
-    let hi_s: int = x64_read_i32(bytes, off + 4)
+    let hi_s: int = read_i32(bytes, off + 4)
     let hi64: int64 = hi_s
     let shift16: int64 = 65536
     return (hi64 * shift16 * shift16) + lo64
 }
 
-func x64_make_inst(pc: uint64, len: int, kind: int, dst: int, src: int, base: int, disp: int, imm: int64, cc: int, target: uint64) : X64Inst
+func make_inst(pc: uint64, len: int, kind: int, dst: int, src: int, base: int, disp: int, imm: int64, cc: int, target: uint64) : Inst
 {
-    return X64Inst {
+    return Inst {
         pc: pc, len: len, kind: kind, dst: dst, src: src,
         base: base, disp: disp, imm: imm, cc: cc, target: target
     }
 }
 
-struct X64MemDecode
+struct MemDecode
 {
     ok: bool;
     next_off: int;
@@ -49,11 +51,11 @@ struct X64MemDecode
     disp: int;
 }
 
-func x64_decode_modrm_mem(bytes: [uint8], modrm_off: int, rex_b: int) : X64MemDecode
+func decode_modrm_mem(bytes: [uint8], modrm_off: int, rex_b: int) : MemDecode
 {
     if (modrm_off >= bytes.len)
     {
-        return X64MemDecode { ok: false, next_off: modrm_off, is_rip: false, base: 0, disp: 0 }
+        return MemDecode { ok: false, next_off: modrm_off, is_rip: false, base: 0, disp: 0 }
     }
     let modrm: int = bytes[modrm_off]
     let m: int = (modrm >> 6) & 3
@@ -64,10 +66,10 @@ func x64_decode_modrm_mem(bytes: [uint8], modrm_off: int, rex_b: int) : X64MemDe
     {
         if (pos + 4 > bytes.len)
         {
-            return X64MemDecode { ok: false, next_off: pos, is_rip: true, base: 5, disp: 0 }
+            return MemDecode { ok: false, next_off: pos, is_rip: true, base: 5, disp: 0 }
         }
-        let d: int = x64_read_i32(bytes, pos)
-        return X64MemDecode { ok: true, next_off: pos + 4, is_rip: true, base: 5, disp: d }
+        let d: int = read_i32(bytes, pos)
+        return MemDecode { ok: true, next_off: pos + 4, is_rip: true, base: 5, disp: d }
     }
 
     // SIB byte when low 3 bits of rm == 4 (RSP / R12)
@@ -75,40 +77,40 @@ func x64_decode_modrm_mem(bytes: [uint8], modrm_off: int, rex_b: int) : X64MemDe
     {
         if (pos >= bytes.len)
         {
-            return X64MemDecode { ok: false, next_off: pos, is_rip: false, base: 4, disp: 0 }
+            return MemDecode { ok: false, next_off: pos, is_rip: false, base: 4, disp: 0 }
         }
         let sib: int = bytes[pos]
         rm = (sib & 7) | (rex_b << 3)
         pos = pos + 1
     }
 
-    if (m == 0)
+    switch (m)
     {
-        return X64MemDecode { ok: true, next_off: pos, is_rip: false, base: rm, disp: 0 }
-    }
-    if (m == 1)
-    {
-        if (pos >= bytes.len)
+        0 => return MemDecode { ok: true, next_off: pos, is_rip: false, base: rm, disp: 0 }
+        1 =>
         {
-            return X64MemDecode { ok: false, next_off: pos, is_rip: false, base: rm, disp: 0 }
+            if (pos >= bytes.len)
+            {
+                return MemDecode { ok: false, next_off: pos, is_rip: false, base: rm, disp: 0 }
+            }
+            let d8: int = allegrex_seb(bytes[pos])
+            return MemDecode { ok: true, next_off: pos + 1, is_rip: false, base: rm, disp: d8 }
         }
-        let d8: int = allegrex_seb(bytes[pos])
-        return X64MemDecode { ok: true, next_off: pos + 1, is_rip: false, base: rm, disp: d8 }
-    }
-    if (m == 2)
-    {
-        if (pos + 4 > bytes.len)
+        2 =>
         {
-            return X64MemDecode { ok: false, next_off: pos, is_rip: false, base: rm, disp: 0 }
+            if (pos + 4 > bytes.len)
+            {
+                return MemDecode { ok: false, next_off: pos, is_rip: false, base: rm, disp: 0 }
+            }
+            let d32: int = read_i32(bytes, pos)
+            return MemDecode { ok: true, next_off: pos + 4, is_rip: false, base: rm, disp: d32 }
         }
-        let d32: int = x64_read_i32(bytes, pos)
-        return X64MemDecode { ok: true, next_off: pos + 4, is_rip: false, base: rm, disp: d32 }
     }
 
-    return X64MemDecode { ok: false, next_off: pos, is_rip: false, base: rm, disp: 0 }
+    return MemDecode { ok: false, next_off: pos, is_rip: false, base: rm, disp: 0 }
 }
 
-func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
+func decode_one(bytes: [uint8], off: int, pc: uint64) : Inst
 {
     let start: int = off
     let pos: int = off
@@ -145,231 +147,225 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
 
     if (pos >= bytes.len)
     {
-        return x64_make_inst(pc, 1, X64OpKind.UNKNOWN, 0, 0, 0, 0, 0, 0, 0)
+        return make_inst(pc, 1, OpKind.UNKNOWN, 0, 0, 0, 0, 0, 0, 0)
     }
 
     let op: int = bytes[pos]
     pos = pos + 1
 
     // Single-byte zero-operand & stack ops
-    if (op == 0x90) { return x64_make_inst(pc, pos - start, X64OpKind.NOP, 0, 0, 0, 0, 0, 0, 0) }
-    if (op == 0xC3) { return x64_make_inst(pc, pos - start, X64OpKind.RET, 0, 0, 0, 0, 0, 0, 0) }
-    if (op == 0xCC) { return x64_make_inst(pc, pos - start, X64OpKind.INT3, 0, 0, 0, 0, 0, 0, 0) }
-    if (op == 0x99)
+    switch (op)
     {
-        if (rex_w != 0) { return x64_make_inst(pc, pos - start, X64OpKind.CQO, 0, 0, 0, 0, 0, 0, 0) }
-        return x64_make_inst(pc, pos - start, X64OpKind.CDQ, 0, 0, 0, 0, 0, 0, 0)
-    }
-    if (op >= 0x50 && op <= 0x57)
-    {
-        return x64_make_inst(pc, pos - start, X64OpKind.PUSH, (op - 0x50) | (rex_b << 3), 0, 0, 0, 0, 0, 0)
-    }
-    if (op >= 0x58 && op <= 0x5F)
-    {
-        return x64_make_inst(pc, pos - start, X64OpKind.POP, (op - 0x58) | (rex_b << 3), 0, 0, 0, 0, 0, 0)
-    }
-
-    // mov r64, imm64 (REX.W B8+rd imm64)
-    if (op >= 0xB8 && op <= 0xBF && rex_w != 0 && pos + 8 <= bytes.len)
-    {
-        let imm64: int64 = x64_read_i64(bytes, pos)
-        return x64_make_inst(pc, (pos + 8) - start, X64OpKind.MOV_RI64, (op - 0xB8) | (rex_b << 3), 0, 0, 0, imm64, 0, 0)
-    }
-
-    // mov r32, imm32 (B8+rd imm32, zero-extending)
-    if (op >= 0xB8 && op <= 0xBF && rex_w == 0 && pos + 4 <= bytes.len)
-    {
-        let imm32: int = x64_read_i32(bytes, pos)
-        return x64_make_inst(pc, (pos + 4) - start, X64OpKind.MOV_RI32Z, (op - 0xB8) | (rex_b << 3), 0, 0, 0, imm32, 0, 0)
-    }
-
-    // jmp rel32 / call rel32
-    if (op == 0xE9 && pos + 4 <= bytes.len)
-    {
-        let rel: int = x64_read_i32(bytes, pos)
-        let ilen: int = (pos + 4) - start
-        let target: uint64 = pc + ilen + rel
-        return x64_make_inst(pc, ilen, X64OpKind.JMP_REL32, 0, 0, 0, rel, 0, 0, target)
-    }
-    if (op == 0xE8 && pos + 4 <= bytes.len)
-    {
-        let rel: int = x64_read_i32(bytes, pos)
-        let ilen: int = (pos + 4) - start
-        let target: uint64 = pc + ilen + rel
-        return x64_make_inst(pc, ilen, X64OpKind.CALL_REL32, 0, 0, 0, rel, 0, 0, target)
-    }
-
-    // call qword ptr [rip + disp32] (FF 15 disp32)
-    if (op == 0xFF && pos + 5 <= bytes.len && bytes[pos] == 0x15)
-    {
-        let disp: int = x64_read_i32(bytes, pos + 1)
-        let ilen: int = (pos + 5) - start
-        let target: uint64 = pc + ilen + disp
-        return x64_make_inst(pc, ilen, X64OpKind.CALL_RIP_IND, 0, 0, 5, disp, 0, 0, target)
-    }
-
-    // call r64 ([REX.B] FF /2, mod == 3)
-    if (op == 0xFF && pos < bytes.len && ((bytes[pos] >> 6) & 3) == 3 && ((bytes[pos] >> 3) & 7) == 2)
-    {
-        let reg_rm: int = (bytes[pos] & 7) | (rex_b << 3)
-        return x64_make_inst(pc, (pos + 1) - start, X64OpKind.CALL_REG, reg_rm, 0, 0, 0, 0, 0, 0)
-    }
-
-    // Two-byte 0x0F escape opcodes
-    if (op == 0x0F && pos < bytes.len)
-    {
-        let op2: int = bytes[pos]
-        pos = pos + 1
-
-        // Multi-byte NOP (0F 1F /0)
-        if (op2 == 0x1F && pos < bytes.len && ((bytes[pos] >> 3) & 7) == 0)
+        0x90 => return make_inst(pc, pos - start, OpKind.NOP, 0, 0, 0, 0, 0, 0, 0)
+        0xC3 => return make_inst(pc, pos - start, OpKind.RET, 0, 0, 0, 0, 0, 0, 0)
+        0xCC => return make_inst(pc, pos - start, OpKind.INT3, 0, 0, 0, 0, 0, 0, 0)
+        0x99 =>
         {
-            if (((bytes[pos] >> 6) & 3) == 3)
-            {
-                return x64_make_inst(pc, (pos + 1) - start, X64OpKind.NOP, 0, 0, 0, 0, 0, 0, 0)
-            }
-            let mem: X64MemDecode = x64_decode_modrm_mem(bytes, pos, rex_b)
-            if (mem.ok)
-            {
-                return x64_make_inst(pc, mem.next_off - start, X64OpKind.NOP, 0, 0, 0, 0, 0, 0, 0)
-            }
+            if (rex_w != 0) { return make_inst(pc, pos - start, OpKind.CQO, 0, 0, 0, 0, 0, 0, 0) }
+            return make_inst(pc, pos - start, OpKind.CDQ, 0, 0, 0, 0, 0, 0, 0)
         }
-        // mfence (0F AE F0)
-        if (op2 == 0xAE && pos < bytes.len && bytes[pos] == 0xF0)
+        0x50 to 0x57 => return make_inst(pc, pos - start, OpKind.PUSH, (op - 0x50) | (rex_b << 3), 0, 0, 0, 0, 0, 0)
+        0x58 to 0x5F => return make_inst(pc, pos - start, OpKind.POP, (op - 0x58) | (rex_b << 3), 0, 0, 0, 0, 0, 0)
+        // mov r64, imm64 (REX.W B8+rd imm64)
+        0xB8 to 0xBF if (rex_w != 0 && pos + 8 <= bytes.len) =>
         {
-            return x64_make_inst(pc, (pos + 1) - start, X64OpKind.MFENCE, 0, 0, 0, 0, 0, 0, 0)
+            let imm64: int64 = read_i64(bytes, pos)
+            return make_inst(pc, (pos + 8) - start, OpKind.MOV_RI64, (op - 0xB8) | (rex_b << 3), 0, 0, 0, imm64, 0, 0)
         }
-        // jcc rel32 (0F 80..8F rel32)
-        if (op2 >= 0x80 && op2 <= 0x8F && pos + 4 <= bytes.len)
+        // mov r32, imm32 (B8+rd imm32, zero-extending)
+        0xB8 to 0xBF if (rex_w == 0 && pos + 4 <= bytes.len) =>
         {
-            let rel: int = x64_read_i32(bytes, pos)
+            let imm32: int = read_i32(bytes, pos)
+            return make_inst(pc, (pos + 4) - start, OpKind.MOV_RI32Z, (op - 0xB8) | (rex_b << 3), 0, 0, 0, imm32, 0, 0)
+        }
+        // jmp rel32 / call rel32
+        0xE9 if (pos + 4 <= bytes.len) =>
+        {
+            let rel: int = read_i32(bytes, pos)
             let ilen: int = (pos + 4) - start
             let target: uint64 = pc + ilen + rel
-            return x64_make_inst(pc, ilen, X64OpKind.JCC_REL32, 0, 0, 0, rel, 0, op2 - 0x80, target)
+            return make_inst(pc, ilen, OpKind.JMP_REL32, 0, 0, 0, rel, 0, 0, target)
         }
-        // bswap r32 (0F C8..CF)
-        if (op2 >= 0xC8 && op2 <= 0xCF)
+        0xE8 if (pos + 4 <= bytes.len) =>
         {
-            return x64_make_inst(pc, pos - start, X64OpKind.BSWAP32, (op2 - 0xC8) | (rex_b << 3), 0, 0, 0, 0, 0, 0)
+            let rel: int = read_i32(bytes, pos)
+            let ilen: int = (pos + 4) - start
+            let target: uint64 = pc + ilen + rel
+            return make_inst(pc, ilen, OpKind.CALL_REL32, 0, 0, 0, rel, 0, 0, target)
         }
-        // setcc r8 (0F 90..9F /0)
-        if (op2 >= 0x90 && op2 <= 0x9F && pos < bytes.len)
+        // call qword ptr [rip + disp32] (FF 15 disp32)
+        0xFF if (pos + 5 <= bytes.len && bytes[pos] == 0x15) =>
         {
-            let rm: int = (bytes[pos] & 7) | (rex_b << 3)
-            return x64_make_inst(pc, (pos + 1) - start, X64OpKind.SETCC, rm, 0, 0, 0, 0, op2 - 0x90, 0)
+            let disp: int = read_i32(bytes, pos + 1)
+            let ilen: int = (pos + 5) - start
+            let target: uint64 = pc + ilen + disp
+            return make_inst(pc, ilen, OpKind.CALL_RIP_IND, 0, 0, 5, disp, 0, 0, target)
         }
-        // cmovcc r64, r64 (0F 40..4F /r)
-        if (op2 >= 0x40 && op2 <= 0x4F && pos < bytes.len)
+        // call r64 ([REX.B] FF /2, mod == 3)
+        0xFF if (pos < bytes.len && ((bytes[pos] >> 6) & 3) == 3 && ((bytes[pos] >> 3) & 7) == 2) =>
         {
-            let modrm: int = bytes[pos]
-            let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
-            let src: int = (modrm & 7) | (rex_b << 3)
-            return x64_make_inst(pc, (pos + 1) - start, X64OpKind.CMOVCC, dst, src, 0, 0, 0, op2 - 0x40, 0)
+            let reg_rm: int = (bytes[pos] & 7) | (rex_b << 3)
+            return make_inst(pc, (pos + 1) - start, OpKind.CALL_REG, reg_rm, 0, 0, 0, 0, 0, 0)
         }
-        // imul r64, r64 (0F AF /r)
-        if (op2 == 0xAF && pos < bytes.len)
+        // Two-byte 0x0F escape opcodes
+        0x0F if (pos < bytes.len) =>
         {
-            let modrm: int = bytes[pos]
-            let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
-            let src: int = (modrm & 7) | (rex_b << 3)
-            return x64_make_inst(pc, (pos + 1) - start, X64OpKind.IMUL_RR, dst, src, 0, 0, 0, 0, 0)
-        }
-        // bsr r32, r32 (0F BD /r)
-        if (op2 == 0xBD && pos < bytes.len)
-        {
-            let modrm: int = bytes[pos]
-            let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
-            let src: int = (modrm & 7) | (rex_b << 3)
-            return x64_make_inst(pc, (pos + 1) - start, X64OpKind.BSR32, dst, src, 0, 0, 0, 0, 0)
-        }
-        // movsx r64, r8/r16 (0F BE / 0F BF) or movsx r64, byte/word [mem] (0F BE / 0F BF mem)
-        if ((op2 == 0xBE || op2 == 0xBF) && pos < bytes.len)
-        {
-            if (((bytes[pos] >> 6) & 3) == 3)
+            let op2: int = bytes[pos]
+            pos = pos + 1
+
+            // Multi-byte NOP (0F 1F /0)
+            if (op2 == 0x1F && pos < bytes.len && ((bytes[pos] >> 3) & 7) == 0)
+            {
+                if (((bytes[pos] >> 6) & 3) == 3)
+                {
+                    return make_inst(pc, (pos + 1) - start, OpKind.NOP, 0, 0, 0, 0, 0, 0, 0)
+                }
+                let mem: MemDecode = decode_modrm_mem(bytes, pos, rex_b)
+                if (mem.ok)
+                {
+                    return make_inst(pc, mem.next_off - start, OpKind.NOP, 0, 0, 0, 0, 0, 0, 0)
+                }
+            }
+            // mfence (0F AE F0)
+            if (op2 == 0xAE && pos < bytes.len && bytes[pos] == 0xF0)
+            {
+                return make_inst(pc, (pos + 1) - start, OpKind.MFENCE, 0, 0, 0, 0, 0, 0, 0)
+            }
+            // jcc rel32 (0F 80..8F rel32)
+            if (op2 >= 0x80 && op2 <= 0x8F && pos + 4 <= bytes.len)
+            {
+                let rel: int = read_i32(bytes, pos)
+                let ilen: int = (pos + 4) - start
+                let target: uint64 = pc + ilen + rel
+                return make_inst(pc, ilen, OpKind.JCC_REL32, 0, 0, 0, rel, 0, op2 - 0x80, target)
+            }
+            // bswap r32 (0F C8..CF)
+            if (op2 >= 0xC8 && op2 <= 0xCF)
+            {
+                return make_inst(pc, pos - start, OpKind.BSWAP32, (op2 - 0xC8) | (rex_b << 3), 0, 0, 0, 0, 0, 0)
+            }
+            // setcc r8 (0F 90..9F /0)
+            if (op2 >= 0x90 && op2 <= 0x9F && pos < bytes.len)
+            {
+                let rm: int = (bytes[pos] & 7) | (rex_b << 3)
+                return make_inst(pc, (pos + 1) - start, OpKind.SETCC, rm, 0, 0, 0, 0, op2 - 0x90, 0)
+            }
+            // cmovcc r64, r64 (0F 40..4F /r)
+            if (op2 >= 0x40 && op2 <= 0x4F && pos < bytes.len)
             {
                 let modrm: int = bytes[pos]
                 let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
                 let src: int = (modrm & 7) | (rex_b << 3)
-                let kind: int = X64OpKind.MOVSX_B
-                if (op2 == 0xBF) { kind = X64OpKind.MOVSX_W }
-                return x64_make_inst(pc, (pos + 1) - start, kind, dst, src, 0, 0, 0, 0, 0)
+                return make_inst(pc, (pos + 1) - start, OpKind.CMOVCC, dst, src, 0, 0, 0, op2 - 0x40, 0)
             }
-            let reg: int = ((bytes[pos] >> 3) & 7) | (rex_r << 3)
-            let mem: X64MemDecode = x64_decode_modrm_mem(bytes, pos, rex_b)
-            if (mem.ok)
+            // imul r64, r64 (0F AF /r)
+            if (op2 == 0xAF && pos < bytes.len)
             {
-                let kind: int = X64OpKind.MOVSX_BM
-                if (op2 == 0xBF) { kind = X64OpKind.MOVSX_WM }
-                return x64_make_inst(pc, mem.next_off - start, kind, reg, 0, mem.base, mem.disp, 0, 0, 0)
+                let modrm: int = bytes[pos]
+                let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
+                let src: int = (modrm & 7) | (rex_b << 3)
+                return make_inst(pc, (pos + 1) - start, OpKind.IMUL_RR, dst, src, 0, 0, 0, 0, 0)
             }
-        }
-        // movzx r32, r8/r16 (0F B6 / 0F B7, register form)
-        if ((op2 == 0xB6 || op2 == 0xB7) && pos < bytes.len && ((bytes[pos] >> 6) & 3) == 3)
-        {
-            let modrm: int = bytes[pos]
-            let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
-            let src: int = (modrm & 7) | (rex_b << 3)
-            let kind: int = X64OpKind.MOVZX_BR
-            if (op2 == 0xB7) { kind = X64OpKind.MOVZX_WR }
-            return x64_make_inst(pc, (pos + 1) - start, kind, dst, src, 0, 0, 0, 0, 0)
-        }
-        // movzx r32, byte/word [mem] (0F B6 / 0F B7)
-        if ((op2 == 0xB6 || op2 == 0xB7) && pos < bytes.len)
-        {
-            let reg: int = ((bytes[pos] >> 3) & 7) | (rex_r << 3)
-            let mem: X64MemDecode = x64_decode_modrm_mem(bytes, pos, rex_b)
-            if (mem.ok)
+            // bsr r32, r32 (0F BD /r)
+            if (op2 == 0xBD && pos < bytes.len)
             {
-                let kind: int = X64OpKind.MOVZX_B
-                if (op2 == 0xB7) { kind = X64OpKind.MOVZX_W }
-                return x64_make_inst(pc, mem.next_off - start, kind, reg, 0, mem.base, mem.disp, 0, 0, 0)
+                let modrm: int = bytes[pos]
+                let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
+                let src: int = (modrm & 7) | (rex_b << 3)
+                return make_inst(pc, (pos + 1) - start, OpKind.BSR32, dst, src, 0, 0, 0, 0, 0)
             }
-        }
-        // SSE2 register-register ops (mod == 3)
-        if (pos < bytes.len && ((bytes[pos] >> 6) & 3) == 3)
-        {
-            let modrm: int = bytes[pos]
-            let sreg: int = ((modrm >> 3) & 7) | (rex_r << 3)
-            let srm: int = (modrm & 7) | (rex_b << 3)
-            let slen: int = (pos + 1) - start
-            if (op2 == 0x6E && has66)
+            // movsx r64, r8/r16 (0F BE / 0F BF) or movsx r64, byte/word [mem] (0F BE / 0F BF mem)
+            if ((op2 == 0xBE || op2 == 0xBF) && pos < bytes.len)
             {
-                let k: int = X64OpKind.MOVD_XR
-                if (rex_w != 0) { k = X64OpKind.MOVQ_XR }
-                return x64_make_inst(pc, slen, k, sreg, srm, 0, 0, 0, 0, 0)
+                if (((bytes[pos] >> 6) & 3) == 3)
+                {
+                    let modrm: int = bytes[pos]
+                    let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
+                    let src: int = (modrm & 7) | (rex_b << 3)
+                    let kind: int = OpKind.MOVSX_B
+                    if (op2 == 0xBF) { kind = OpKind.MOVSX_W }
+                    return make_inst(pc, (pos + 1) - start, kind, dst, src, 0, 0, 0, 0, 0)
+                }
+                let reg: int = ((bytes[pos] >> 3) & 7) | (rex_r << 3)
+                let mem: MemDecode = decode_modrm_mem(bytes, pos, rex_b)
+                if (mem.ok)
+                {
+                    let kind: int = OpKind.MOVSX_BM
+                    if (op2 == 0xBF) { kind = OpKind.MOVSX_WM }
+                    return make_inst(pc, mem.next_off - start, kind, reg, 0, mem.base, mem.disp, 0, 0, 0)
+                }
             }
-            if (op2 == 0x7E && has66)
+            // movzx r32, r8/r16 (0F B6 / 0F B7, register form)
+            if ((op2 == 0xB6 || op2 == 0xB7) && pos < bytes.len && ((bytes[pos] >> 6) & 3) == 3)
             {
-                let k: int = X64OpKind.MOVD_RX
-                if (rex_w != 0) { k = X64OpKind.MOVQ_RX }
-                return x64_make_inst(pc, slen, k, srm, sreg, 0, 0, 0, 0, 0)
+                let modrm: int = bytes[pos]
+                let dst: int = ((modrm >> 3) & 7) | (rex_r << 3)
+                let src: int = (modrm & 7) | (rex_b << 3)
+                let kind: int = OpKind.MOVZX_BR
+                if (op2 == 0xB7) { kind = OpKind.MOVZX_WR }
+                return make_inst(pc, (pos + 1) - start, kind, dst, src, 0, 0, 0, 0, 0)
             }
-            if (op2 == 0x58 && hasF3) { return x64_make_inst(pc, slen, X64OpKind.ADDSS, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x5C && hasF3) { return x64_make_inst(pc, slen, X64OpKind.SUBSS, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x59 && hasF3) { return x64_make_inst(pc, slen, X64OpKind.MULSS, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x5E && hasF3) { return x64_make_inst(pc, slen, X64OpKind.DIVSS, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x58 && hasF2) { return x64_make_inst(pc, slen, X64OpKind.ADDSD, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x5C && hasF2) { return x64_make_inst(pc, slen, X64OpKind.SUBSD, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x59 && hasF2) { return x64_make_inst(pc, slen, X64OpKind.MULSD, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x5E && hasF2) { return x64_make_inst(pc, slen, X64OpKind.DIVSD, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x2E && has66) { return x64_make_inst(pc, slen, X64OpKind.UCOMISD, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x2E && !has66 && !hasF2 && !hasF3) { return x64_make_inst(pc, slen, X64OpKind.UCOMISS, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x2A && hasF3 && rex_w != 0) { return x64_make_inst(pc, slen, X64OpKind.CVTSI2SS, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x2A && hasF2 && rex_w != 0) { return x64_make_inst(pc, slen, X64OpKind.CVTSI2SD, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x2C && hasF3 && rex_w != 0) { return x64_make_inst(pc, slen, X64OpKind.CVTTSS2SI, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x2C && hasF2 && rex_w != 0) { return x64_make_inst(pc, slen, X64OpKind.CVTTSD2SI, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x5A && hasF3) { return x64_make_inst(pc, slen, X64OpKind.CVTSS2SD, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x5A && hasF2) { return x64_make_inst(pc, slen, X64OpKind.CVTSD2SS, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x10 && hasF3) { return x64_make_inst(pc, slen, X64OpKind.MOVSS_RR, sreg, srm, 0, 0, 0, 0, 0) }
-            if (op2 == 0x10 && hasF2) { return x64_make_inst(pc, slen, X64OpKind.MOVSD_RR, sreg, srm, 0, 0, 0, 0, 0) }
+            // movzx r32, byte/word [mem] (0F B6 / 0F B7)
+            if ((op2 == 0xB6 || op2 == 0xB7) && pos < bytes.len)
+            {
+                let reg: int = ((bytes[pos] >> 3) & 7) | (rex_r << 3)
+                let mem: MemDecode = decode_modrm_mem(bytes, pos, rex_b)
+                if (mem.ok)
+                {
+                    let kind: int = OpKind.MOVZX_B
+                    if (op2 == 0xB7) { kind = OpKind.MOVZX_W }
+                    return make_inst(pc, mem.next_off - start, kind, reg, 0, mem.base, mem.disp, 0, 0, 0)
+                }
+            }
+            // SSE2 register-register ops (mod == 3)
+            if (pos < bytes.len && ((bytes[pos] >> 6) & 3) == 3)
+            {
+                let modrm: int = bytes[pos]
+                let sreg: int = ((modrm >> 3) & 7) | (rex_r << 3)
+                let srm: int = (modrm & 7) | (rex_b << 3)
+                let slen: int = (pos + 1) - start
+                switch (op2)
+                {
+                    0x6E if (has66) =>
+                    {
+                        let k: int = OpKind.MOVD_XR
+                        if (rex_w != 0) { k = OpKind.MOVQ_XR }
+                        return make_inst(pc, slen, k, sreg, srm, 0, 0, 0, 0, 0)
+                    }
+                    0x7E if (has66) =>
+                    {
+                        let k: int = OpKind.MOVD_RX
+                        if (rex_w != 0) { k = OpKind.MOVQ_RX }
+                        return make_inst(pc, slen, k, srm, sreg, 0, 0, 0, 0, 0)
+                    }
+                    0x58 if (hasF3) => return make_inst(pc, slen, OpKind.ADDSS, sreg, srm, 0, 0, 0, 0, 0)
+                    0x5C if (hasF3) => return make_inst(pc, slen, OpKind.SUBSS, sreg, srm, 0, 0, 0, 0, 0)
+                    0x59 if (hasF3) => return make_inst(pc, slen, OpKind.MULSS, sreg, srm, 0, 0, 0, 0, 0)
+                    0x5E if (hasF3) => return make_inst(pc, slen, OpKind.DIVSS, sreg, srm, 0, 0, 0, 0, 0)
+                    0x58 if (hasF2) => return make_inst(pc, slen, OpKind.ADDSD, sreg, srm, 0, 0, 0, 0, 0)
+                    0x5C if (hasF2) => return make_inst(pc, slen, OpKind.SUBSD, sreg, srm, 0, 0, 0, 0, 0)
+                    0x59 if (hasF2) => return make_inst(pc, slen, OpKind.MULSD, sreg, srm, 0, 0, 0, 0, 0)
+                    0x5E if (hasF2) => return make_inst(pc, slen, OpKind.DIVSD, sreg, srm, 0, 0, 0, 0, 0)
+                    0x2E if (has66) => return make_inst(pc, slen, OpKind.UCOMISD, sreg, srm, 0, 0, 0, 0, 0)
+                    0x2E if (!has66 && !hasF2 && !hasF3) => return make_inst(pc, slen, OpKind.UCOMISS, sreg, srm, 0, 0, 0, 0, 0)
+                    0x2A if (hasF3 && rex_w != 0) => return make_inst(pc, slen, OpKind.CVTSI2SS, sreg, srm, 0, 0, 0, 0, 0)
+                    0x2A if (hasF2 && rex_w != 0) => return make_inst(pc, slen, OpKind.CVTSI2SD, sreg, srm, 0, 0, 0, 0, 0)
+                    0x2C if (hasF3 && rex_w != 0) => return make_inst(pc, slen, OpKind.CVTTSS2SI, sreg, srm, 0, 0, 0, 0, 0)
+                    0x2C if (hasF2 && rex_w != 0) => return make_inst(pc, slen, OpKind.CVTTSD2SI, sreg, srm, 0, 0, 0, 0, 0)
+                    0x5A if (hasF3) => return make_inst(pc, slen, OpKind.CVTSS2SD, sreg, srm, 0, 0, 0, 0, 0)
+                    0x5A if (hasF2) => return make_inst(pc, slen, OpKind.CVTSD2SS, sreg, srm, 0, 0, 0, 0, 0)
+                    0x10 if (hasF3) => return make_inst(pc, slen, OpKind.MOVSS_RR, sreg, srm, 0, 0, 0, 0, 0)
+                    0x10 if (hasF2) => return make_inst(pc, slen, OpKind.MOVSD_RR, sreg, srm, 0, 0, 0, 0, 0)
+                }
+            }
+            return make_inst(pc, 1, OpKind.UNKNOWN, 0, 0, 0, 0, 0, 0, 0)
         }
-        return x64_make_inst(pc, 1, X64OpKind.UNKNOWN, 0, 0, 0, 0, 0, 0, 0)
     }
 
     // Remaining single-byte opcodes require at least a ModR/M byte
     if (pos >= bytes.len)
     {
-        return x64_make_inst(pc, 1, X64OpKind.UNKNOWN, 0, 0, 0, 0, 0, 0, 0)
+        return make_inst(pc, 1, OpKind.UNKNOWN, 0, 0, 0, 0, 0, 0, 0)
     }
     let modrm: int = bytes[pos]
     let m: int = (modrm >> 6) & 3
@@ -379,25 +375,25 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
     // mov r64, imm32 (C7 /0 imm32)
     if (op == 0xC7 && m == 3 && ((modrm >> 3) & 7) == 0 && pos + 5 <= bytes.len)
     {
-        let imm: int = x64_read_i32(bytes, pos + 1)
-        return x64_make_inst(pc, (pos + 5) - start, X64OpKind.MOV_RI32, rm_f, 0, 0, 0, imm, 0, 0)
+        let imm: int = read_i32(bytes, pos + 1)
+        return make_inst(pc, (pos + 5) - start, OpKind.MOV_RI32, rm_f, 0, 0, 0, imm, 0, 0)
     }
 
     // ALU r/m64, imm32 (81 /0 add, /4 and, /5 sub, /7 cmp)
     if (op == 0x81 && m == 3 && pos + 5 <= bytes.len)
     {
         let subop: int = (modrm >> 3) & 7
-        let imm: int = x64_read_i32(bytes, pos + 1)
-        let kind: int = X64OpKind.UNKNOWN
-        if (subop == 0) { kind = X64OpKind.ADD_RI }
-        else if (subop == 1) { kind = X64OpKind.OR_RI }
-        else if (subop == 4) { kind = X64OpKind.AND_RI }
-        else if (subop == 5) { kind = X64OpKind.SUB_RI }
-        else if (subop == 6) { kind = X64OpKind.XOR_RI }
-        else if (subop == 7) { kind = X64OpKind.CMP_RI }
-        if (kind != X64OpKind.UNKNOWN)
+        let imm: int = read_i32(bytes, pos + 1)
+        let kind: int = OpKind.UNKNOWN
+        if (subop == 0) { kind = OpKind.ADD_RI }
+        else if (subop == 1) { kind = OpKind.OR_RI }
+        else if (subop == 4) { kind = OpKind.AND_RI }
+        else if (subop == 5) { kind = OpKind.SUB_RI }
+        else if (subop == 6) { kind = OpKind.XOR_RI }
+        else if (subop == 7) { kind = OpKind.CMP_RI }
+        if (kind != OpKind.UNKNOWN)
         {
-            return x64_make_inst(pc, (pos + 5) - start, kind, rm_f, 0, 0, 0, imm, 0, 0)
+            return make_inst(pc, (pos + 5) - start, kind, rm_f, 0, 0, 0, imm, 0, 0)
         }
     }
 
@@ -406,16 +402,16 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
     {
         let subop: int = (modrm >> 3) & 7
         let imm: int = allegrex_seb(bytes[pos + 1])
-        let kind: int = X64OpKind.UNKNOWN
-        if (subop == 0) { kind = X64OpKind.ADD_RI }
-        else if (subop == 1) { kind = X64OpKind.OR_RI }
-        else if (subop == 4) { kind = X64OpKind.AND_RI }
-        else if (subop == 5) { kind = X64OpKind.SUB_RI }
-        else if (subop == 6) { kind = X64OpKind.XOR_RI }
-        else if (subop == 7) { kind = X64OpKind.CMP_RI }
-        if (kind != X64OpKind.UNKNOWN)
+        let kind: int = OpKind.UNKNOWN
+        if (subop == 0) { kind = OpKind.ADD_RI }
+        else if (subop == 1) { kind = OpKind.OR_RI }
+        else if (subop == 4) { kind = OpKind.AND_RI }
+        else if (subop == 5) { kind = OpKind.SUB_RI }
+        else if (subop == 6) { kind = OpKind.XOR_RI }
+        else if (subop == 7) { kind = OpKind.CMP_RI }
+        if (kind != OpKind.UNKNOWN)
         {
-            return x64_make_inst(pc, (pos + 2) - start, kind, rm_f, 0, 0, 0, imm, 0, 0)
+            return make_inst(pc, (pos + 2) - start, kind, rm_f, 0, 0, 0, imm, 0, 0)
         }
     }
 
@@ -424,22 +420,22 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
     {
         let subop: int = (modrm >> 3) & 7
         let imm8: int = bytes[pos + 1]
-        let kind: int = X64OpKind.UNKNOWN
-        if (subop == 1) { kind = X64OpKind.ROR32_I }
+        let kind: int = OpKind.UNKNOWN
+        if (subop == 1) { kind = OpKind.ROR32_I }
         else if (subop == 4)
         {
-            if (rex_w != 0) { kind = X64OpKind.SHL_I }
-            else { kind = X64OpKind.SHL32_I }
+            if (rex_w != 0) { kind = OpKind.SHL_I }
+            else { kind = OpKind.SHL32_I }
         }
         else if (subop == 5)
         {
-            if (rex_w != 0) { kind = X64OpKind.SHR_I }
-            else { kind = X64OpKind.SHR32_I }
+            if (rex_w != 0) { kind = OpKind.SHR_I }
+            else { kind = OpKind.SHR32_I }
         }
-        else if (subop == 7) { kind = X64OpKind.SAR_I }
-        if (kind != X64OpKind.UNKNOWN)
+        else if (subop == 7) { kind = OpKind.SAR_I }
+        if (kind != OpKind.UNKNOWN)
         {
-            return x64_make_inst(pc, (pos + 2) - start, kind, rm_f, 0, 0, 0, imm8, 0, 0)
+            return make_inst(pc, (pos + 2) - start, kind, rm_f, 0, 0, 0, imm8, 0, 0)
         }
     }
 
@@ -447,22 +443,22 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
     if (op == 0xD3 && m == 3)
     {
         let subop: int = (modrm >> 3) & 7
-        let kind: int = X64OpKind.UNKNOWN
-        if (subop == 1) { kind = X64OpKind.ROR32_CL }
+        let kind: int = OpKind.UNKNOWN
+        if (subop == 1) { kind = OpKind.ROR32_CL }
         else if (subop == 4)
         {
-            if (rex_w != 0) { kind = X64OpKind.SHL_CL }
-            else { kind = X64OpKind.SHL32_CL }
+            if (rex_w != 0) { kind = OpKind.SHL_CL }
+            else { kind = OpKind.SHL32_CL }
         }
         else if (subop == 5)
         {
-            if (rex_w != 0) { kind = X64OpKind.SHR_CL }
-            else { kind = X64OpKind.SHR32_CL }
+            if (rex_w != 0) { kind = OpKind.SHR_CL }
+            else { kind = OpKind.SHR32_CL }
         }
-        else if (subop == 7) { kind = X64OpKind.SAR_CL }
-        if (kind != X64OpKind.UNKNOWN)
+        else if (subop == 7) { kind = OpKind.SAR_CL }
+        if (kind != OpKind.UNKNOWN)
         {
-            return x64_make_inst(pc, (pos + 1) - start, kind, rm_f, 1, 0, 0, 0, 0, 0)
+            return make_inst(pc, (pos + 1) - start, kind, rm_f, 1, 0, 0, 0, 0, 0)
         }
     }
 
@@ -470,20 +466,20 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
     if (op == 0xF7 && m == 3)
     {
         let subop: int = (modrm >> 3) & 7
-        if (subop == 2) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.NOT64, rm_f, 0, 0, 0, 0, 0, 0) }
-        if (subop == 3) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.NEG64, rm_f, 0, 0, 0, 0, 0, 0) }
-        if (subop == 4 && rex_w != 0) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.MUL64, rm_f, 0, 0, 0, 0, 0, 0) }
+        if (subop == 2) { return make_inst(pc, (pos + 1) - start, OpKind.NOT64, rm_f, 0, 0, 0, 0, 0, 0) }
+        if (subop == 3) { return make_inst(pc, (pos + 1) - start, OpKind.NEG64, rm_f, 0, 0, 0, 0, 0, 0) }
+        if (subop == 4 && rex_w != 0) { return make_inst(pc, (pos + 1) - start, OpKind.MUL64, rm_f, 0, 0, 0, 0, 0, 0) }
         if (subop == 6)
         {
-            let dkind: int = X64OpKind.DIV32
-            if (rex_w != 0) { dkind = X64OpKind.DIV64 }
-            return x64_make_inst(pc, (pos + 1) - start, dkind, rm_f, 0, 0, 0, 0, 0, 0)
+            let dkind: int = OpKind.DIV32
+            if (rex_w != 0) { dkind = OpKind.DIV64 }
+            return make_inst(pc, (pos + 1) - start, dkind, rm_f, 0, 0, 0, 0, 0, 0)
         }
         if (subop == 7)
         {
-            let kind: int = X64OpKind.IDIV32
-            if (rex_w != 0) { kind = X64OpKind.IDIV64 }
-            return x64_make_inst(pc, (pos + 1) - start, kind, rm_f, 0, 0, 0, 0, 0, 0)
+            let kind: int = OpKind.IDIV32
+            if (rex_w != 0) { kind = OpKind.IDIV64 }
+            return make_inst(pc, (pos + 1) - start, kind, rm_f, 0, 0, 0, 0, 0, 0)
         }
     }
 
@@ -492,227 +488,225 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
     {
         if (m == 3)
         {
-            return x64_make_inst(pc, (pos + 1) - start, X64OpKind.MOVSXD, reg_f, rm_f, 0, 0, 0, 0, 0)
+            return make_inst(pc, (pos + 1) - start, OpKind.MOVSXD, reg_f, rm_f, 0, 0, 0, 0, 0)
         }
-        let mem: X64MemDecode = x64_decode_modrm_mem(bytes, pos, rex_b)
+        let mem: MemDecode = decode_modrm_mem(bytes, pos, rex_b)
         if (mem.ok)
         {
-            return x64_make_inst(pc, mem.next_off - start, X64OpKind.MOVSXD_M, reg_f, 0, mem.base, mem.disp, 0, 0, 0)
+            return make_inst(pc, mem.next_off - start, OpKind.MOVSXD_M, reg_f, 0, mem.base, mem.disp, 0, 0, 0)
         }
     }
 
     // Register-register ALU & MOV (mod == 3)
     if (m == 3)
     {
-        if (op == 0x89)
+        switch (op)
         {
-            let mkind: int = X64OpKind.MOV_RR32
-            if (rex_w != 0) { mkind = X64OpKind.MOV_RR }
-            return x64_make_inst(pc, (pos + 1) - start, mkind, rm_f, reg_f, 0, 0, 0, 0, 0)
+            0x89 =>
+            {
+                let mkind: int = OpKind.MOV_RR32
+                if (rex_w != 0) { mkind = OpKind.MOV_RR }
+                return make_inst(pc, (pos + 1) - start, mkind, rm_f, reg_f, 0, 0, 0, 0, 0)
+            }
+            0x01 => return make_inst(pc, (pos + 1) - start, OpKind.ADD_RR, rm_f, reg_f, 0, 0, 0, 0, 0)
+            0x29 => return make_inst(pc, (pos + 1) - start, OpKind.SUB_RR, rm_f, reg_f, 0, 0, 0, 0, 0)
+            0x21 => return make_inst(pc, (pos + 1) - start, OpKind.AND_RR, rm_f, reg_f, 0, 0, 0, 0, 0)
+            0x09 => return make_inst(pc, (pos + 1) - start, OpKind.OR_RR, rm_f, reg_f, 0, 0, 0, 0, 0)
+            0x31 => return make_inst(pc, (pos + 1) - start, OpKind.XOR_RR, rm_f, reg_f, 0, 0, 0, 0, 0)
+            0x39 => return make_inst(pc, (pos + 1) - start, OpKind.CMP_RR, rm_f, reg_f, 0, 0, 0, 0, 0)
+            0x85 => return make_inst(pc, (pos + 1) - start, OpKind.TEST_RR, rm_f, reg_f, 0, 0, 0, 0, 0)
         }
-        if (op == 0x01) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.ADD_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
-        if (op == 0x29) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.SUB_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
-        if (op == 0x21) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.AND_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
-        if (op == 0x09) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.OR_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
-        if (op == 0x31) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.XOR_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
-        if (op == 0x39) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.CMP_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
-        if (op == 0x85) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.TEST_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
     }
 
     // 64-bit MOV store (0x89), SUB (0x2B) and CMP (0x3B) with [rip + disp32]
     if (m != 3 && rex_w != 0 && (op == 0x89 || op == 0x2B || op == 0x3B))
     {
-        let mem: X64MemDecode = x64_decode_modrm_mem(bytes, pos, rex_b)
+        let mem: MemDecode = decode_modrm_mem(bytes, pos, rex_b)
         if (mem.ok && mem.is_rip)
         {
             let ilen: int = mem.next_off - start
-            let kind: int = X64OpKind.MOV_M_RIP
-            if (op == 0x2B) { kind = X64OpKind.SUB_R_RIP }
-            else if (op == 0x3B) { kind = X64OpKind.CMP_R_RIP }
+            let kind: int = OpKind.MOV_M_RIP
+            if (op == 0x2B) { kind = OpKind.SUB_R_RIP }
+            else if (op == 0x3B) { kind = OpKind.CMP_R_RIP }
             let target: uint64 = pc + ilen + mem.disp
-            return x64_make_inst(pc, ilen, kind, reg_f, reg_f, 5, mem.disp, 0, 0, target)
+            return make_inst(pc, ilen, kind, reg_f, reg_f, 5, mem.disp, 0, 0, target)
         }
     }
 
     // Memory operands: LEA (0x8D), MOV load (0x8B), MOV store (0x89 / 0x88)
     if (m != 3 && (op == 0x8D || op == 0x8B || op == 0x89 || op == 0x88))
     {
-        let mem: X64MemDecode = x64_decode_modrm_mem(bytes, pos, rex_b)
+        let mem: MemDecode = decode_modrm_mem(bytes, pos, rex_b)
         if (mem.ok)
         {
             let ilen: int = mem.next_off - start
-            if (op == 0x8D)
+            switch (op)
             {
-                if (mem.is_rip)
+                0x8D =>
                 {
-                    let target: uint64 = pc + ilen + mem.disp
-                    return x64_make_inst(pc, ilen, X64OpKind.LEA_RIP, reg_f, 0, 5, mem.disp, 0, 0, target)
+                    if (mem.is_rip)
+                    {
+                        let target: uint64 = pc + ilen + mem.disp
+                        return make_inst(pc, ilen, OpKind.LEA_RIP, reg_f, 0, 5, mem.disp, 0, 0, target)
+                    }
+                    return make_inst(pc, ilen, OpKind.LEA_DISP, reg_f, 0, mem.base, mem.disp, 0, 0, 0)
                 }
-                return x64_make_inst(pc, ilen, X64OpKind.LEA_DISP, reg_f, 0, mem.base, mem.disp, 0, 0, 0)
-            }
-            if (op == 0x8B)
-            {
-                let kind: int = X64OpKind.MOV_RM32
-                if (rex_w != 0) { kind = X64OpKind.MOV_RM64 }
-                return x64_make_inst(pc, ilen, kind, reg_f, 0, mem.base, mem.disp, 0, 0, 0)
-            }
-            if (op == 0x89)
-            {
-                let kind: int = X64OpKind.MOV_MR32
-                if (has66) { kind = X64OpKind.MOV_MR16 }
-                else if (rex_w != 0) { kind = X64OpKind.MOV_MR64 }
-                return x64_make_inst(pc, ilen, kind, 0, reg_f, mem.base, mem.disp, 0, 0, 0)
-            }
-            if (op == 0x88)
-            {
-                return x64_make_inst(pc, ilen, X64OpKind.MOV_MR8, 0, reg_f, mem.base, mem.disp, 0, 0, 0)
+                0x8B =>
+                {
+                    let kind: int = OpKind.MOV_RM32
+                    if (rex_w != 0) { kind = OpKind.MOV_RM64 }
+                    return make_inst(pc, ilen, kind, reg_f, 0, mem.base, mem.disp, 0, 0, 0)
+                }
+                0x89 =>
+                {
+                    let kind: int = OpKind.MOV_MR32
+                    if (has66) { kind = OpKind.MOV_MR16 }
+                    else if (rex_w != 0) { kind = OpKind.MOV_MR64 }
+                    return make_inst(pc, ilen, kind, 0, reg_f, mem.base, mem.disp, 0, 0, 0)
+                }
+                0x88 => return make_inst(pc, ilen, OpKind.MOV_MR8, 0, reg_f, mem.base, mem.disp, 0, 0, 0)
             }
         }
     }
 
-    return x64_make_inst(pc, 1, X64OpKind.UNKNOWN, 0, 0, 0, 0, 0, 0, 0)
+    return make_inst(pc, 1, OpKind.UNKNOWN, 0, 0, 0, 0, 0, 0, 0)
 }
 
-func x64_format_mem(base: int, disp: int) : string
+func format_mem(base: int, disp: int) : string
 {
-    let b: string = x64_reg64_name(base)
+    let b: string = reg64_name(base)
     if (disp == 0) { return "[" + b + "]" }
     if (disp > 0) { return "[" + b + " + " + string(disp) + "]" }
     return "[" + b + " - " + string(0 - disp) + "]"
 }
 
-func x64_format_inst(inst: X64Inst) : string
+func format_inst(inst: Inst) : string
 {
     let k: int = inst.kind
-    if (k == X64OpKind.NOP)    { return "nop" }
-    if (k == X64OpKind.RET)    { return "ret" }
-    if (k == X64OpKind.INT3)   { return "int3" }
-    if (k == X64OpKind.MFENCE) { return "mfence" }
-    if (k == X64OpKind.CQO)    { return "cqo" }
-    if (k == X64OpKind.CDQ)    { return "cdq" }
-    if (k == X64OpKind.PUSH)   { return "push " + x64_reg64_name(inst.dst) }
-    if (k == X64OpKind.POP)    { return "pop " + x64_reg64_name(inst.dst) }
-
-    if (k == X64OpKind.MOV_RR)   { return "mov " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.MOV_RR32) { return "mov " + x64_reg32_name(inst.dst) + ", " + x64_reg32_name(inst.src) }
-    if (k == X64OpKind.MOV_RI32Z) { return "mov " + x64_reg32_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.MOVZX_BR) { return "movzx " + x64_reg32_name(inst.dst) + ", " + x64_reg8_name(inst.src) }
-    if (k == X64OpKind.MOVZX_WR) { return "movzx " + x64_reg32_name(inst.dst) + ", " + x64_reg16_name(inst.src) }
-    if (k == X64OpKind.MOV_RI64) { return "mov " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.MOV_RI32) { return "mov " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.MOV_RM64) { return "mov " + x64_reg64_name(inst.dst) + ", qword ptr " + x64_format_mem(inst.base, inst.disp) }
-    if (k == X64OpKind.MOV_MR64) { return "mov qword ptr " + x64_format_mem(inst.base, inst.disp) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.MOV_RM32) { return "mov " + x64_reg32_name(inst.dst) + ", dword ptr " + x64_format_mem(inst.base, inst.disp) }
-    if (k == X64OpKind.MOV_MR32) { return "mov dword ptr " + x64_format_mem(inst.base, inst.disp) + ", " + x64_reg32_name(inst.src) }
-    if (k == X64OpKind.MOV_MR16) { return "mov word ptr " + x64_format_mem(inst.base, inst.disp) + ", " + x64_reg16_name(inst.src) }
-    if (k == X64OpKind.MOV_MR8)  { return "mov byte ptr " + x64_format_mem(inst.base, inst.disp) + ", " + x64_reg8_name(inst.src) }
-    if (k == X64OpKind.MOVZX_B)  { return "movzx " + x64_reg32_name(inst.dst) + ", byte ptr " + x64_format_mem(inst.base, inst.disp) }
-    if (k == X64OpKind.MOVZX_W)  { return "movzx " + x64_reg32_name(inst.dst) + ", word ptr " + x64_format_mem(inst.base, inst.disp) }
-    if (k == X64OpKind.MOVSX_B)  { return "movsx " + x64_reg64_name(inst.dst) + ", " + x64_reg8_name(inst.src) }
-    if (k == X64OpKind.MOVSX_W)  { return "movsx " + x64_reg64_name(inst.dst) + ", " + x64_reg16_name(inst.src) }
-    if (k == X64OpKind.MOVSXD)   { return "movsxd " + x64_reg64_name(inst.dst) + ", " + x64_reg32_name(inst.src) }
-    if (k == X64OpKind.MOVSXD_M) { return "movsxd " + x64_reg64_name(inst.dst) + ", dword ptr " + x64_format_mem(inst.base, inst.disp) }
-    if (k == X64OpKind.MOVSX_BM) { return "movsx " + x64_reg64_name(inst.dst) + ", byte ptr " + x64_format_mem(inst.base, inst.disp) }
-    if (k == X64OpKind.MOVSX_WM) { return "movsx " + x64_reg64_name(inst.dst) + ", word ptr " + x64_format_mem(inst.base, inst.disp) }
-    if (k == X64OpKind.LEA_DISP) { return "lea " + x64_reg64_name(inst.dst) + ", " + x64_format_mem(inst.base, inst.disp) }
-    if (k == X64OpKind.MOV_M_RIP) { return "mov qword ptr [rip + " + string(inst.disp) + "], " + x64_reg64_name(inst.src) + " ; 0x" + x64_hex_u64(inst.target) }
-    if (k == X64OpKind.SUB_R_RIP) { return "sub " + x64_reg64_name(inst.dst) + ", qword ptr [rip + " + string(inst.disp) + "] ; 0x" + x64_hex_u64(inst.target) }
-    if (k == X64OpKind.CMP_R_RIP) { return "cmp " + x64_reg64_name(inst.dst) + ", qword ptr [rip + " + string(inst.disp) + "] ; 0x" + x64_hex_u64(inst.target) }
-    if (k == X64OpKind.LEA_RIP)  { return "lea " + x64_reg64_name(inst.dst) + ", [rip + " + string(inst.disp) + "] ; 0x" + x64_hex_u64(inst.target) }
-
-    if (k == X64OpKind.ADD_RR)  { return "add " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.ADD_RI)  { return "add " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.SUB_RR)  { return "sub " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.SUB_RI)  { return "sub " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.IMUL_RR) { return "imul " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.IDIV64)  { return "idiv " + x64_reg64_name(inst.dst) }
-    if (k == X64OpKind.IDIV32)  { return "idiv " + x64_reg32_name(inst.dst) }
-    if (k == X64OpKind.MUL64)   { return "mul " + x64_reg64_name(inst.dst) }
-    if (k == X64OpKind.DIV64)   { return "div " + x64_reg64_name(inst.dst) }
-    if (k == X64OpKind.DIV32)   { return "div " + x64_reg32_name(inst.dst) }
-    if (k == X64OpKind.OR_RI)   { return "or " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.XOR_RI)  { return "xor " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.SHL32_I) { return "shl " + x64_reg32_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.SHR32_I) { return "shr " + x64_reg32_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.NEG64)   { return "neg " + x64_reg64_name(inst.dst) }
-    if (k == X64OpKind.NOT64)   { return "not " + x64_reg64_name(inst.dst) }
-    if (k == X64OpKind.AND_RR)  { return "and " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.AND_RI)  { return "and " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.OR_RR)   { return "or " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.XOR_RR)  { return "xor " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-
-    if (k == X64OpKind.SHL_CL)   { return "shl " + x64_reg64_name(inst.dst) + ", cl" }
-    if (k == X64OpKind.SHR_CL)   { return "shr " + x64_reg64_name(inst.dst) + ", cl" }
-    if (k == X64OpKind.SHL32_CL) { return "shl " + x64_reg32_name(inst.dst) + ", cl" }
-    if (k == X64OpKind.SHR32_CL) { return "shr " + x64_reg32_name(inst.dst) + ", cl" }
-    if (k == X64OpKind.SAR_CL)   { return "sar " + x64_reg64_name(inst.dst) + ", cl" }
-    if (k == X64OpKind.SHL_I)    { return "shl " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.SHR_I)    { return "shr " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.SAR_I)    { return "sar " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.ROR32_I)  { return "ror " + x64_reg32_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.ROR32_CL) { return "ror " + x64_reg32_name(inst.dst) + ", cl" }
-    if (k == X64OpKind.BSWAP32)  { return "bswap " + x64_reg32_name(inst.dst) }
-    if (k == X64OpKind.BSR32)    { return "bsr " + x64_reg32_name(inst.dst) + ", " + x64_reg32_name(inst.src) }
-
-    if (k == X64OpKind.CMP_RR)   { return "cmp " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.CMP_RI)   { return "cmp " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }
-    if (k == X64OpKind.TEST_RR)  { return "test " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.SETCC)    { return "set" + x64_cc_name(inst.cc) + " " + x64_reg8_name(inst.dst) }
-    if (k == X64OpKind.CMOVCC)   { return "cmov" + x64_cc_name(inst.cc) + " " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-
-    if (k == X64OpKind.JMP_REL32)    { return "jmp 0x" + x64_hex_u64(inst.target) }
-    if (k == X64OpKind.JCC_REL32)    { return "j" + x64_cc_name(inst.cc) + " 0x" + x64_hex_u64(inst.target) }
-    if (k == X64OpKind.CALL_REL32)   { return "call 0x" + x64_hex_u64(inst.target) }
-    if (k == X64OpKind.CALL_RIP_IND) { return "call qword ptr [rip + " + string(inst.disp) + "] ; 0x" + x64_hex_u64(inst.target) }
-    if (k == X64OpKind.CALL_REG)     { return "call " + x64_reg64_name(inst.dst) }
-
-    if (k == X64OpKind.MOVD_XR)   { return "movd " + x64_xmm_name(inst.dst) + ", " + x64_reg32_name(inst.src) }
-    if (k == X64OpKind.MOVD_RX)   { return "movd " + x64_reg32_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.MOVQ_XR)   { return "movq " + x64_xmm_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.MOVQ_RX)   { return "movq " + x64_reg64_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.ADDSS)     { return "addss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.SUBSS)     { return "subss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.MULSS)     { return "mulss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.DIVSS)     { return "divss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.ADDSD)     { return "addsd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.SUBSD)     { return "subsd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.MULSD)     { return "mulsd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.DIVSD)     { return "divsd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.UCOMISS)   { return "ucomiss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.UCOMISD)   { return "ucomisd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.CVTSI2SS)  { return "cvtsi2ss " + x64_xmm_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.CVTSI2SD)  { return "cvtsi2sd " + x64_xmm_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
-    if (k == X64OpKind.CVTTSS2SI) { return "cvttss2si " + x64_reg64_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.CVTTSD2SI) { return "cvttsd2si " + x64_reg64_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.CVTSS2SD)  { return "cvtss2sd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.CVTSD2SS)  { return "cvtsd2ss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.MOVSS_RR)  { return "movss " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-    if (k == X64OpKind.MOVSD_RR)  { return "movsd " + x64_xmm_name(inst.dst) + ", " + x64_xmm_name(inst.src) }
-
-    return ".byte"
+    return switch (k)
+    {
+        OpKind.NOP => "nop"
+        OpKind.RET => "ret"
+        OpKind.INT3 => "int3"
+        OpKind.MFENCE => "mfence"
+        OpKind.CQO => "cqo"
+        OpKind.CDQ => "cdq"
+        OpKind.PUSH => "push " + reg64_name(inst.dst)
+        OpKind.POP => "pop " + reg64_name(inst.dst)
+        OpKind.MOV_RR => "mov " + reg64_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.MOV_RR32 => "mov " + reg32_name(inst.dst) + ", " + reg32_name(inst.src)
+        OpKind.MOV_RI32Z => "mov " + reg32_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.MOVZX_BR => "movzx " + reg32_name(inst.dst) + ", " + reg8_name(inst.src)
+        OpKind.MOVZX_WR => "movzx " + reg32_name(inst.dst) + ", " + reg16_name(inst.src)
+        OpKind.MOV_RI64 | OpKind.MOV_RI32 => "mov " + reg64_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.MOV_RM64 => "mov " + reg64_name(inst.dst) + ", qword ptr " + format_mem(inst.base, inst.disp)
+        OpKind.MOV_MR64 => "mov qword ptr " + format_mem(inst.base, inst.disp) + ", " + reg64_name(inst.src)
+        OpKind.MOV_RM32 => "mov " + reg32_name(inst.dst) + ", dword ptr " + format_mem(inst.base, inst.disp)
+        OpKind.MOV_MR32 => "mov dword ptr " + format_mem(inst.base, inst.disp) + ", " + reg32_name(inst.src)
+        OpKind.MOV_MR16 => "mov word ptr " + format_mem(inst.base, inst.disp) + ", " + reg16_name(inst.src)
+        OpKind.MOV_MR8 => "mov byte ptr " + format_mem(inst.base, inst.disp) + ", " + reg8_name(inst.src)
+        OpKind.MOVZX_B => "movzx " + reg32_name(inst.dst) + ", byte ptr " + format_mem(inst.base, inst.disp)
+        OpKind.MOVZX_W => "movzx " + reg32_name(inst.dst) + ", word ptr " + format_mem(inst.base, inst.disp)
+        OpKind.MOVSX_B => "movsx " + reg64_name(inst.dst) + ", " + reg8_name(inst.src)
+        OpKind.MOVSX_W => "movsx " + reg64_name(inst.dst) + ", " + reg16_name(inst.src)
+        OpKind.MOVSXD => "movsxd " + reg64_name(inst.dst) + ", " + reg32_name(inst.src)
+        OpKind.MOVSXD_M => "movsxd " + reg64_name(inst.dst) + ", dword ptr " + format_mem(inst.base, inst.disp)
+        OpKind.MOVSX_BM => "movsx " + reg64_name(inst.dst) + ", byte ptr " + format_mem(inst.base, inst.disp)
+        OpKind.MOVSX_WM => "movsx " + reg64_name(inst.dst) + ", word ptr " + format_mem(inst.base, inst.disp)
+        OpKind.LEA_DISP => "lea " + reg64_name(inst.dst) + ", " + format_mem(inst.base, inst.disp)
+        OpKind.MOV_M_RIP => "mov qword ptr [rip + " + string(inst.disp) + "], " + reg64_name(inst.src) + " ; 0x" + hex_u64(inst.target)
+        OpKind.SUB_R_RIP => "sub " + reg64_name(inst.dst) + ", qword ptr [rip + " + string(inst.disp) + "] ; 0x" + hex_u64(inst.target)
+        OpKind.CMP_R_RIP => "cmp " + reg64_name(inst.dst) + ", qword ptr [rip + " + string(inst.disp) + "] ; 0x" + hex_u64(inst.target)
+        OpKind.LEA_RIP => "lea " + reg64_name(inst.dst) + ", [rip + " + string(inst.disp) + "] ; 0x" + hex_u64(inst.target)
+        OpKind.ADD_RR => "add " + reg64_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.ADD_RI => "add " + reg64_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.SUB_RR => "sub " + reg64_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.SUB_RI => "sub " + reg64_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.IMUL_RR => "imul " + reg64_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.IDIV64 => "idiv " + reg64_name(inst.dst)
+        OpKind.IDIV32 => "idiv " + reg32_name(inst.dst)
+        OpKind.MUL64 => "mul " + reg64_name(inst.dst)
+        OpKind.DIV64 => "div " + reg64_name(inst.dst)
+        OpKind.DIV32 => "div " + reg32_name(inst.dst)
+        OpKind.OR_RI => "or " + reg64_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.XOR_RI => "xor " + reg64_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.SHL32_I => "shl " + reg32_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.SHR32_I => "shr " + reg32_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.NEG64 => "neg " + reg64_name(inst.dst)
+        OpKind.NOT64 => "not " + reg64_name(inst.dst)
+        OpKind.AND_RR => "and " + reg64_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.AND_RI => "and " + reg64_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.OR_RR => "or " + reg64_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.XOR_RR => "xor " + reg64_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.SHL_CL => "shl " + reg64_name(inst.dst) + ", cl"
+        OpKind.SHR_CL => "shr " + reg64_name(inst.dst) + ", cl"
+        OpKind.SHL32_CL => "shl " + reg32_name(inst.dst) + ", cl"
+        OpKind.SHR32_CL => "shr " + reg32_name(inst.dst) + ", cl"
+        OpKind.SAR_CL => "sar " + reg64_name(inst.dst) + ", cl"
+        OpKind.SHL_I => "shl " + reg64_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.SHR_I => "shr " + reg64_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.SAR_I => "sar " + reg64_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.ROR32_I => "ror " + reg32_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.ROR32_CL => "ror " + reg32_name(inst.dst) + ", cl"
+        OpKind.BSWAP32 => "bswap " + reg32_name(inst.dst)
+        OpKind.BSR32 => "bsr " + reg32_name(inst.dst) + ", " + reg32_name(inst.src)
+        OpKind.CMP_RR => "cmp " + reg64_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.CMP_RI => "cmp " + reg64_name(inst.dst) + ", " + string(inst.imm)
+        OpKind.TEST_RR => "test " + reg64_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.SETCC => "set" + cc_name(inst.cc) + " " + reg8_name(inst.dst)
+        OpKind.CMOVCC => "cmov" + cc_name(inst.cc) + " " + reg64_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.JMP_REL32 => "jmp 0x" + hex_u64(inst.target)
+        OpKind.JCC_REL32 => "j" + cc_name(inst.cc) + " 0x" + hex_u64(inst.target)
+        OpKind.CALL_REL32 => "call 0x" + hex_u64(inst.target)
+        OpKind.CALL_RIP_IND => "call qword ptr [rip + " + string(inst.disp) + "] ; 0x" + hex_u64(inst.target)
+        OpKind.CALL_REG => "call " + reg64_name(inst.dst)
+        OpKind.MOVD_XR => "movd " + xmm_name(inst.dst) + ", " + reg32_name(inst.src)
+        OpKind.MOVD_RX => "movd " + reg32_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.MOVQ_XR => "movq " + xmm_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.MOVQ_RX => "movq " + reg64_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.ADDSS => "addss " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.SUBSS => "subss " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.MULSS => "mulss " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.DIVSS => "divss " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.ADDSD => "addsd " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.SUBSD => "subsd " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.MULSD => "mulsd " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.DIVSD => "divsd " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.UCOMISS => "ucomiss " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.UCOMISD => "ucomisd " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.CVTSI2SS => "cvtsi2ss " + xmm_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.CVTSI2SD => "cvtsi2sd " + xmm_name(inst.dst) + ", " + reg64_name(inst.src)
+        OpKind.CVTTSS2SI => "cvttss2si " + reg64_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.CVTTSD2SI => "cvttsd2si " + reg64_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.CVTSS2SD => "cvtss2sd " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.CVTSD2SS => "cvtsd2ss " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.MOVSS_RR => "movss " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        OpKind.MOVSD_RR => "movsd " + xmm_name(inst.dst) + ", " + xmm_name(inst.src)
+        _ => ".byte"
+    }
 }
 
-func x64_format_line(bytes: [uint8], off: int, inst: X64Inst) : string
+func format_line(bytes: [uint8], off: int, inst: Inst) : string
 {
     let hex: string = ""
     let i: int = 0
     while (i < inst.len && off + i < bytes.len)
     {
         if (i > 0) { hex = hex + " " }
-        hex = hex + x64_hex2(bytes[off + i])
+        hex = hex + hex2(bytes[off + i])
         i = i + 1
     }
-    return x64_hex_u64(inst.pc) + ": " + hex + "  " + x64_format_inst(inst)
+    return hex_u64(inst.pc) + ": " + hex + "  " + format_inst(inst)
 }
 
-func x64_disasm_bytes(bytes: [uint8], base_pc: uint64) : List<X64Inst>
+func disasm_bytes(bytes: [uint8], base_pc: uint64) : List<Inst>
 {
-    let result: List<X64Inst> = List<X64Inst>->new()
+    let result: List<Inst> = List<Inst>->new()
     let off: int = 0
     while (off < bytes.len)
     {
         let uoff: uint64 = off
-        let inst: X64Inst = x64_decode_one(bytes, off, base_pc + uoff)
+        let inst: Inst = decode_one(bytes, off, base_pc + uoff)
         result->push(inst)
         let step: int = inst.len
         if (step < 1) { step = 1 }
@@ -721,16 +715,16 @@ func x64_disasm_bytes(bytes: [uint8], base_pc: uint64) : List<X64Inst>
     return result
 }
 
-func x64_validate_stream(insts: [X64Inst]) : List<string>
+func validate_stream(insts: [Inst]) : List<string>
 {
     let errors: List<string> = List<string>->new()
     let i: int = 0
     while (i < insts.len)
     {
-        let inst: X64Inst = insts[i]
-        if (inst.kind == X64OpKind.UNKNOWN)
+        let inst: Inst = insts[i]
+        if (inst.kind == OpKind.UNKNOWN)
         {
-            errors->push("0x" + x64_hex_u64(inst.pc) + ": unknown x86-64 opcode byte")
+            errors->push("0x" + hex_u64(inst.pc) + ": unknown x86-64 opcode byte")
         }
         i = i + 1
     }

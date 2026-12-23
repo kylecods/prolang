@@ -1,0 +1,106 @@
+/*
+ * What the compiler says about names it cannot settle, and what it makes of names in object files.
+ */
+
+import "testing"
+import "string"
+import "collections/list"
+import "collections/bytebuf"
+import "prolangc/parser"
+import "prolangc/x64_backend"
+import "prolangc/coff_writer"
+import "prolangc/elf64_writer"
+import "prolangc/pe_writer"
+
+namespace names_tests
+
+func compile(source: string) : string
+{
+    let prog: prolangc::Program = prolangc::parse(source)
+    let errors: List<string> = prog.errors
+    if (errors->len() == 0) { errors = prolangc::compile_to_x64(prog, prolangc::X64Abi.ABI_WIN64, prolangc::X64EmitMode.MODE_OBJ).errors }
+    let out: string = ""
+    let i: int = 0
+    while (i < errors->len())
+    {
+        if (i > 0) { out = out + " | " }
+        out = out + errors->get(i)
+        i = i + 1
+    }
+    return out
+}
+
+func says(name: string, before: string, after: string, expected: string)
+{
+    let declared: string = "namespace a { func f() : int { return 1 } struct S { x: int; } enum E { ONE = 1 } global n: int = 1 attribute Mark(text: string) }\n"
+        + "namespace b { func f() : int { return 2 } func only() : int { return 3 } }\n"
+    t_eq_str(name, compile(before + declared + after), expected)
+}
+
+func holds(bytes: ByteBuffer, text: string) : bool
+{
+    let i: int = 0
+    while (i + text.length() <= bytes->len())
+    {
+        let k: int = 0
+        while (k < text.length() && bytes->read_u8(i + k) as int == text.charCode(k)) { k = k + 1 }
+        if (k == text.length()) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func errors()
+{
+    t_begin_module()
+    says("nothing wrong", "using a\n", "func g() : int { let s: S = S { x: f() + n + E.ONE } return s.x + b::f() }", "")
+
+    // Names that are not there
+    says("in another namespace", "", "func g() : int { return only() }",
+        "line 3: 'only' is not declared here, but 'b::only' is: write that, or add using b")
+    says("a type in another namespace", "", "func g(s: S) { }", "line 3: 'S' is not declared here, but 'a::S' is: write that, or add using a")
+    says("nowhere", "", "func g() : int { return a::g() }", "line 3: namespace 'a' has no 'g'")
+    says("no such namespace", "", "func g() : int { return c::f() }", "line 3: there is no namespace 'c' for 'c::f' (is its module imported?)")
+    says("not outside either", "", "func g() : int { return ::f() }", "line 3: nothing is named 'f' outside of the namespaces")
+    says("in two namespaces", "using a\nusing b\n", "func g() : int {\n return f() }",
+        "line 6: 'f' can be 'a::f' or 'b::f': write the one that is meant")
+    says("one name instead of two namespaces", "using a\nusing b::only\n", "func g() : int { return f() + only() }", "")
+    says("nearest first", "using a\nusing b\n", "namespace b { func g() : int { return f() } }", "")
+
+    // Names of the wrong kind
+    says("a function as a type", "", "func g(s: a::f) { }", "line 3: 'a::f' is a function, but a type is needed here")
+    says("a struct as a function", "", "func g() : int { return a::S(1) }", "line 3: 'a::S' is a type, but a function is needed here")
+    says("a global as an attribute", "", "@[a::n(\"x\")]\nfunc g() { }", "line 3: 'a::n' is a global, but an attribute is needed here")
+    says("a member that is not there", "", "func g() : int { return a::E.TWO }", "unknown enum variant 'a::E.TWO'")
+
+    // `using`
+    says("using nothing", "using c\n", "", "line 1: there is no namespace or declaration 'c' to use (is its module imported?)")
+    says("using a name that is not there", "using a::g\n", "", "line 1: there is no namespace or declaration 'a::g' to use (is its module imported?)")
+    says("another name for a function", "using one = a::f\n", "func g() : int { return one() }", "")
+    says("another name for a namespace", "using z = a\n", "func g() : int { return z::f() }", "")
+    says("the last part of a namespace in use", "using c::d\nnamespace c::d { func h() : int { return 1 } }\n", "func g() : int { return d::h() + h() }", "")
+    says("a namespace in one in use", "using c\nnamespace c::d { func h() : int { return 1 } }\n", "func g() : int { return d::h() }", "")
+    says("a namespace in two in use", "using c\nusing e\nnamespace c::d { func h() : int { return 1 } }\nnamespace e::d { }\n", "func g() : int { return d::h() }",
+        "line 7: 'd' can be the namespace 'c::d' or 'e::d': write the one that is meant")
+    says("that name alone brings nothing in", "using z = a\n", "func g() : int { return f() }",
+        "line 4: 'f' is not declared here, but 'a::f' is: write that, or add using a")
+
+    // Declarations
+    says("twice in one namespace", "", "namespace a { func f() : int { return 3 } }", "line 3: duplicate function 'a::f'")
+    says("an attribute", "", "@[a::Mark(\"x\")]\nfunc g() : string { return attr_get_string(\"g\", \"a::Mark\", \"text\") }", "")
+    t_eq_str("too late for a whole file", compile("func g() { }\nnamespace late\nfunc h() { }"),
+        "line 2: 'namespace late' for a whole file comes before everything the file declares; for a part of it, put braces around that part")
+    t_eq_str("the words are not reserved", compile("func g(namespace: int) : int { let using: int = 2 return namespace + using }"), "")
+
+    // Object files get names that other languages can write
+    let source: string = "namespace geo::flat { struct P { x: int; } imp P { func get(self: P) : int { return self.x } } func area(n: int) : int { return n } }"
+    let out: prolangc::X64Output = prolangc::compile_to_x64(prolangc::parse(source), prolangc::X64Abi.ABI_WIN64, prolangc::X64EmitMode.MODE_OBJ)
+    let coff: ByteBuffer = prolangc::emit_coff64_obj(out)
+    t_true("COFF function", holds(coff, "geo__flat__area"))
+    t_true("COFF method", holds(coff, "geo__flat__P__get"))
+    t_false("COFF without ::", holds(coff, "::"))
+    let elf: ByteBuffer = prolangc::emit_elf64_x64(prolangc::compile_to_x64(prolangc::parse(source), prolangc::X64Abi.ABI_SYSV, prolangc::X64EmitMode.MODE_OBJ))
+    t_true("ELF function", holds(elf, "geo__flat__area"))
+    t_false("ELF without ::", holds(elf, "::"))
+    t_end_module("errors")
+}

@@ -6,9 +6,9 @@
  * pixel metrics (`ascent`, `descent`, `line_height`, `advance`, `measure`).
  *
  * Ownership model:
- *   Each `GfxFont` owns its GDI objects (`HFONT`, memory `HDC`, scratch DIB section)
+ *   Each `Font` owns its GDI objects (`HFONT`, memory `HDC`, scratch DIB section)
  *   and caches per-codepoint integer advances. The GPU glyph atlas and glyph-entry
- *   cache live on `GfxCanvas` (one shared `GL_ALPHA` atlas per canvas, keyed by
+ *   cache live on `Canvas` (one shared `GL_ALPHA` atlas per canvas, keyed by
  *   `(font.id(), codepoint)`), so all fonts and solid rectangles draw in a single
  *   vertex batch without flushing between them.
  *
@@ -29,9 +29,11 @@ import "collections/hashmap"
 import "os/win32"
 import "text/utf8"
 
-global gfx_next_font_id: int = 1
+namespace gfx
 
-struct GfxGlyphBitmap
+global next_font_id: int = 1
+
+struct GlyphBitmap
 {
     x_off: int;
     y_off: int;
@@ -41,7 +43,7 @@ struct GfxGlyphBitmap
     pixels: mut [uint8];
 }
 
-func gfx_encode_cp_utf16(cp: int, buf: mut [uint16]) : int
+func encode_cp_utf16(cp: int, buf: mut [uint16]) : int
 {
     if (cp <= 0xFFFF)
     {
@@ -58,39 +60,39 @@ func gfx_encode_cp_utf16(cp: int, buf: mut [uint16]) : int
 
 // True when GDI maps `face` to a font of that exact family name (ASCII case-insensitive), i.e.
 // the font is installed rather than substituted.
-func gfx_font_face_installed(face: string) : bool
+func font_face_installed(face: string) : bool
 {
     if (face.length() == 0)
     {
         return false
     }
-    let dc: uint64 = win32_create_compatible_dc(0)
+    let dc: uint64 = win32::create_compatible_dc(0)
     if (dc == 0)
     {
         return false
     }
-    let face_w: mut [uint16] = win32_to_wstr(face)
-    let hfont: uint64 = win32_create_font(0 - 16, 0, 0, 0, win32_FW_NORMAL, 0, 0, 0, win32_DEFAULT_CHARSET, win32_OUT_DEFAULT_PRECIS, win32_CLIP_DEFAULT_PRECIS, win32_ANTIALIASED_QUALITY, win32_DEFAULT_PITCH, &mut face_w[0])
+    let face_w: mut [uint16] = win32::to_wstr(face)
+    let hfont: uint64 = win32::create_font(0 - 16, 0, 0, 0, win32::FW_NORMAL, 0, 0, 0, win32::DEFAULT_CHARSET, win32::OUT_DEFAULT_PRECIS, win32::CLIP_DEFAULT_PRECIS, win32::ANTIALIASED_QUALITY, win32::DEFAULT_PITCH, &mut face_w[0])
     if (hfont == 0)
     {
-        win32_delete_dc(dc)
+        win32::delete_dc(dc)
         return false
     }
-    let old: uint64 = win32_select_object(dc, hfont)
+    let old: uint64 = win32::select_object(dc, hfont)
     let buf: mut [uint16] = slice_alloc<uint16>(64)
-    let n: int = win32_get_text_face(dc, 64, &mut buf[0])
-    win32_select_object(dc, old)
-    win32_delete_object(hfont)
-    win32_delete_dc(dc)
+    let n: int = win32::get_text_face(dc, 64, &mut buf[0])
+    win32::select_object(dc, old)
+    win32::delete_object(hfont)
+    win32::delete_dc(dc)
     if (n <= 0)
     {
         return false
     }
-    let got: string = win32_from_wstr(&buf[0])
-    return path_ascii_lower(got) == path_ascii_lower(face)
+    let got: string = win32::from_wstr(&buf[0])
+    return path::ascii_lower(got) == path::ascii_lower(face)
 }
 
-class GfxFont
+class Font
 {
     font_id: int;
     hfont: uint64;
@@ -114,11 +116,11 @@ class GfxFont
     scratch_alpha: mut [uint8];
 }
 
-imp GfxFont
+imp Font
 {
-    func create_invalid() : GfxFont
+    func create_invalid() : Font
     {
-        return GfxFont {
+        return Font {
             font_id: 0,
             hfont: 0,
             mem_dc: 0,
@@ -143,23 +145,23 @@ imp GfxFont
     }
 
     // Creates a GDI font at `pixel_height` physical pixels with grey-scale anti-aliasing.
-    func create(face: string, pixel_height: int, bold: bool, italic: bool) : GfxFont
+    func create(face: string, pixel_height: int, bold: bool, italic: bool) : Font
     {
         if (pixel_height <= 0)
         {
-            return GfxFont->create_invalid()
+            return Font->create_invalid()
         }
 
-        let dc: uint64 = win32_create_compatible_dc(0)
+        let dc: uint64 = win32::create_compatible_dc(0)
         if (dc == 0)
         {
-            return GfxFont->create_invalid()
+            return Font->create_invalid()
         }
 
-        let weight: int = win32_FW_NORMAL
+        let weight: int = win32::FW_NORMAL
         if (bold)
         {
-            weight = win32_FW_BOLD
+            weight = win32::FW_BOLD
         }
         let ital: uint32 = 0
         if (italic)
@@ -167,8 +169,8 @@ imp GfxFont
             ital = 1
         }
 
-        let face_w: mut [uint16] = win32_to_wstr(face)
-        let hfont: uint64 = win32_create_font(
+        let face_w: mut [uint16] = win32::to_wstr(face)
+        let hfont: uint64 = win32::create_font(
             0 - pixel_height,
             0,
             0,
@@ -177,35 +179,35 @@ imp GfxFont
             ital,
             0,
             0,
-            win32_DEFAULT_CHARSET,
-            win32_OUT_DEFAULT_PRECIS,
-            win32_CLIP_DEFAULT_PRECIS,
-            win32_ANTIALIASED_QUALITY,
-            win32_DEFAULT_PITCH,
+            win32::DEFAULT_CHARSET,
+            win32::OUT_DEFAULT_PRECIS,
+            win32::CLIP_DEFAULT_PRECIS,
+            win32::ANTIALIASED_QUALITY,
+            win32::DEFAULT_PITCH,
             &mut face_w[0])
 
         if (hfont == 0)
         {
-            win32_delete_dc(dc)
-            return GfxFont->create_invalid()
+            win32::delete_dc(dc)
+            return Font->create_invalid()
         }
 
-        let old_font: uint64 = win32_select_object(dc, hfont)
+        let old_font: uint64 = win32::select_object(dc, hfont)
 
         let tm: mut [uint8] = slice_alloc<uint8>(60)
-        if (win32_get_text_metrics(dc, &mut tm[0]) == 0)
+        if (win32::get_text_metrics(dc, &mut tm[0]) == 0)
         {
-            win32_select_object(dc, old_font)
-            win32_delete_object(hfont)
-            win32_delete_dc(dc)
-            return GfxFont->create_invalid()
+            win32::select_object(dc, old_font)
+            win32::delete_object(hfont)
+            win32::delete_dc(dc)
+            return Font->create_invalid()
         }
 
-        let lh: int = win32_read_i32(tm, 0)
-        let asc: int = win32_read_i32(tm, 4)
-        let desc: int = win32_read_i32(tm, 8)
-        let max_w: int = win32_read_i32(tm, 24)
-        let overhang: int = win32_read_i32(tm, 32)
+        let lh: int = win32::read_i32(tm, 0)
+        let asc: int = win32::read_i32(tm, 4)
+        let desc: int = win32::read_i32(tm, 8)
+        let max_w: int = win32::read_i32(tm, 24)
+        let overhang: int = win32::read_i32(tm, 32)
         let pitch_family: uint8 = tm[55]
         // In Win32 TEXTMETRICW, bit 0 (TMPF_FIXED_PITCH) is 0 for fixed-pitch and 1 for variable-pitch.
         let is_fixed: bool = (pitch_family & 1) == 0
@@ -231,10 +233,10 @@ imp GfxFont
             init_h = 16
         }
 
-        let fid: int = gfx_next_font_id
-        gfx_next_font_id = gfx_next_font_id + 1
+        let fid: int = next_font_id
+        next_font_id = next_font_id + 1
 
-        let font: GfxFont = GfxFont {
+        let font: Font = Font {
             font_id: fid,
             hfont: hfont,
             mem_dc: dc,
@@ -260,17 +262,17 @@ imp GfxFont
         if (!font->ensure_dib(init_w, init_h))
         {
             font->destroy()
-            return GfxFont->create_invalid()
+            return Font->create_invalid()
         }
 
-        win32_set_bk_mode(dc, win32_OPAQUE)
-        win32_set_bk_color(dc, 0x00000000)
-        win32_set_text_color(dc, 0x00FFFFFF)
+        win32::set_bk_mode(dc, win32::OPAQUE)
+        win32::set_bk_color(dc, 0x00000000)
+        win32::set_text_color(dc, 0x00FFFFFF)
 
         return font
     }
 
-    func ensure_dib(self: GfxFont, need_w: int, need_h: int) : bool
+    func ensure_dib(self: Font, need_w: int, need_h: int) : bool
     {
         if (self.dib_bmp != 0 && self.dib_w >= need_w && self.dib_h >= need_h)
         {
@@ -283,18 +285,18 @@ imp GfxFont
         if (h < self.dib_h) { h = self.dib_h }
 
         let bmi: mut [uint8] = slice_alloc<uint8>(40)
-        win32_write_u32(bmi, 0, 40)
-        win32_write_i32(bmi, 4, w)
-        win32_write_i32(bmi, 8, 0 - h)
-        win32_write_u16(bmi, 12, 1)
-        win32_write_u16(bmi, 14, 32)
-        win32_write_u32(bmi, 16, win32_BI_RGB)
+        win32::write_u32(bmi, 0, 40)
+        win32::write_i32(bmi, 4, w)
+        win32::write_i32(bmi, 8, 0 - h)
+        win32::write_u16(bmi, 12, 1)
+        win32::write_u16(bmi, 14, 32)
+        win32::write_u32(bmi, 16, win32::BI_RGB)
 
         let bits_slot: mut [uint64] = slice_alloc<uint64>(1)
-        let bmp: uint64 = win32_create_dib_section(
+        let bmp: uint64 = win32::create_dib_section(
             self.mem_dc,
             &mut bmi[0],
-            win32_DIB_RGB_COLORS,
+            win32::DIB_RGB_COLORS,
             &mut bits_slot[0],
             0,
             0)
@@ -302,15 +304,15 @@ imp GfxFont
         {
             if (bmp != 0)
             {
-                win32_delete_object(bmp)
+                win32::delete_object(bmp)
             }
             return false
         }
 
-        let prev: uint64 = win32_select_object(self.mem_dc, bmp)
+        let prev: uint64 = win32::select_object(self.mem_dc, bmp)
         if (self.dib_bmp != 0)
         {
-            win32_delete_object(self.dib_bmp)
+            win32::delete_object(self.dib_bmp)
         }
         else
         {
@@ -328,39 +330,39 @@ imp GfxFont
         return true
     }
 
-    func ok(self: GfxFont) : bool
+    func ok(self: Font) : bool
     {
         return self.valid
     }
 
-    func id(self: GfxFont) : int
+    func id(self: Font) : int
     {
         return self.font_id
     }
 
-    func ascent(self: GfxFont) : int
+    func ascent(self: Font) : int
     {
         return self.ascent_val
     }
 
-    func descent(self: GfxFont) : int
+    func descent(self: Font) : int
     {
         return self.descent_val
     }
 
-    func line_height(self: GfxFont) : int
+    func line_height(self: Font) : int
     {
         return self.line_height_val
     }
 
-    func is_fixed_pitch(self: GfxFont) : bool
+    func is_fixed_pitch(self: Font) : bool
     {
         return self.fixed_pitch
     }
 
     // Whole-pixel horizontal advance of Unicode scalar `codepoint`.
     // Control characters (< 32 or 127), including tabs, advance 0.
-    func advance(self: GfxFont, codepoint: int) : int
+    func advance(self: Font, codepoint: int) : int
     {
         if (!self.valid || codepoint < 32 || codepoint == 127)
         {
@@ -373,12 +375,12 @@ imp GfxFont
             return cached
         }
 
-        let u16_len: int = gfx_encode_cp_utf16(codepoint, self.u16_buf)
+        let u16_len: int = encode_cp_utf16(codepoint, self.u16_buf)
         let sz: mut [uint8] = self.size_buf
-        win32_write_i32(sz, 0, 0)
-        win32_write_i32(sz, 4, 0)
-        win32_get_text_extent_point32(self.mem_dc, &mut self.u16_buf[0], u16_len, &mut sz[0])
-        let adv: int = win32_read_i32(sz, 0)
+        win32::write_i32(sz, 0, 0)
+        win32::write_i32(sz, 4, 0)
+        win32::get_text_extent_point32(self.mem_dc, &mut self.u16_buf[0], u16_len, &mut sz[0])
+        let adv: int = win32::read_i32(sz, 0)
         if (adv < 0)
         {
             adv = 0
@@ -389,7 +391,7 @@ imp GfxFont
     }
 
     // Pixel width of UTF-8 string `text`, summing whole-pixel advances per Unicode scalar.
-    func measure(self: GfxFont, text: string) : int
+    func measure(self: Font, text: string) : int
     {
         if (!self.valid)
         {
@@ -400,11 +402,11 @@ imp GfxFont
         let total: int = 0
         while (at < n)
         {
-            let cp: int = utf8_decode(text, at)
-            let step: int = utf8_step(text, at)
+            let cp: int = utf8::decode(text, at)
+            let step: int = utf8::step(text, at)
             if (cp < 0)
             {
-                cp = utf8_replacement()
+                cp = utf8::replacement()
             }
             total = total + self->advance(cp)
             at = at + step
@@ -416,12 +418,12 @@ imp GfxFont
     // tight ink bounding box, and copies only that box into `self.scratch_alpha` (row-major
     // `w x h`) with bearings `(x_off, y_off)` relative to the pen top-left.
     // Glyphs with no ink return `w = 0, h = 0`.
-    func rasterize(self: GfxFont, codepoint: int) : GfxGlyphBitmap
+    func rasterize(self: Font, codepoint: int) : GlyphBitmap
     {
         let adv: int = self->advance(codepoint)
         if (!self.valid || adv <= 0 || codepoint <= 32 || codepoint == 127)
         {
-            return GfxGlyphBitmap {
+            return GlyphBitmap {
                 x_off: 0,
                 y_off: 0,
                 w: 0,
@@ -435,7 +437,7 @@ imp GfxFont
         let cell_h: int = self.line_height_val
         if (cell_h <= 0 || !self->ensure_dib(cell_w, cell_h))
         {
-            return GfxGlyphBitmap {
+            return GlyphBitmap {
                 x_off: 0,
                 y_off: 0,
                 w: 0,
@@ -445,23 +447,23 @@ imp GfxFont
             }
         }
 
-        let u16_len: int = gfx_encode_cp_utf16(codepoint, self.u16_buf)
+        let u16_len: int = encode_cp_utf16(codepoint, self.u16_buf)
         let r: mut [uint8] = self.rect_buf
-        win32_write_i32(r, 0, 0)
-        win32_write_i32(r, 4, 0)
-        win32_write_i32(r, 8, cell_w)
-        win32_write_i32(r, 12, cell_h)
+        win32::write_i32(r, 0, 0)
+        win32::write_i32(r, 4, 0)
+        win32::write_i32(r, 8, cell_w)
+        win32::write_i32(r, 12, cell_h)
 
-        win32_ext_text_out(
+        win32::ext_text_out(
             self.mem_dc,
             self.pad_x,
             0,
-            win32_ETO_OPAQUE,
+            win32::ETO_OPAQUE,
             &mut r[0],
             &mut self.u16_buf[0],
             u16_len as uint32,
             0 as *int)
-        win32_gdi_flush()
+        win32::gdi_flush()
 
         let src: *uint8 = self.dib_bits as *uint8
         let stride: int = self.dib_w * 4
@@ -492,7 +494,7 @@ imp GfxFont
 
         if (min_x > max_x)
         {
-            return GfxGlyphBitmap {
+            return GlyphBitmap {
                 x_off: 0,
                 y_off: 0,
                 w: 0,
@@ -519,7 +521,7 @@ imp GfxFont
             dy = dy + 1
         }
 
-        return GfxGlyphBitmap {
+        return GlyphBitmap {
             x_off: min_x - self.pad_x,
             y_off: min_y,
             w: gw,
@@ -530,34 +532,34 @@ imp GfxFont
     }
 
     // Releases all GDI resources owned by this font.
-    func destroy(self: GfxFont)
+    func destroy(self: Font)
     {
         if (self.mem_dc != 0)
         {
             if (self.old_font != 0)
             {
-                win32_select_object(self.mem_dc, self.old_font)
+                win32::select_object(self.mem_dc, self.old_font)
                 self.old_font = 0
             }
             if (self.old_bmp != 0)
             {
-                win32_select_object(self.mem_dc, self.old_bmp)
+                win32::select_object(self.mem_dc, self.old_bmp)
                 self.old_bmp = 0
             }
         }
         if (self.dib_bmp != 0)
         {
-            win32_delete_object(self.dib_bmp)
+            win32::delete_object(self.dib_bmp)
             self.dib_bmp = 0
         }
         if (self.hfont != 0)
         {
-            win32_delete_object(self.hfont)
+            win32::delete_object(self.hfont)
             self.hfont = 0
         }
         if (self.mem_dc != 0)
         {
-            win32_delete_dc(self.mem_dc)
+            win32::delete_dc(self.mem_dc)
             self.mem_dc = 0
         }
         self.dib_bits = 0

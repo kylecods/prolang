@@ -24,7 +24,7 @@
  *
  * Nothing here ends the program or needs a check before use: a file that could not be opened has
  * `ok == false`, an operation that failed says so in its result, and `code` holds the system's error
- * (`os_fs_error_text` words it). Close every file: the collector does not.
+ * (`error_text` words it). Close every file: the collector does not.
  *
  * To replace a file that others may be reading, write a new one next to it, close that, and `file_move`
  * it into place. Whoever has the old one open reads it to its end.
@@ -36,6 +36,8 @@
 
 import "os/aio"
 import "os/win32"
+
+namespace os
 
 class FileStream
 {
@@ -65,16 +67,16 @@ class FileCall
 }
 
 // What starting an operation came to, besides a byte count.
-global file_FAILED: int = 0 - 1
-global file_PENDING: int = 0 - 2
+global FILE_FAILED: int = 0 - 1
+global FILE_PENDING: int = 0 - 2
 
 // The most bytes moved by one operation, since the system may move them before it returns.
-global file_PIECE: int = 262144
+global FILE_PIECE: int = 262144
 
 // Bytes moved since a task last waited for a file. Data in the system's cache never makes one wait, so
-// past `file_TURN` of them a task steps aside to let the others run.
+// past `FILE_TURN` of them a task steps aside to let the others run.
 global file_unwaited: int = 0
-global file_TURN: int = 1048576
+global FILE_TURN: int = 1048576
 
 // ── On another thread ─────────────────────────────────────────────────────────
 
@@ -83,61 +85,61 @@ global file_TURN: int = 1048576
 func file_do_open(at: uint64)
 {
     let call: FileCall = at as FileCall
-    call.handle = win32_create_file(
+    call.handle = win32::create_file(
         &call.path[0],
         call.access,
         call.share,
         0 as *uint8,
         call.disposition,
-        win32_FILE_ATTRIBUTE_NORMAL | win32_FILE_FLAG_OVERLAPPED,
+        win32::FILE_ATTRIBUTE_NORMAL | win32::FILE_FLAG_OVERLAPPED,
         0)
-    if (call.handle == win32_invalid_handle_value())
+    if (call.handle == win32::invalid_handle_value())
     {
-        call.code = win32_get_last_error()
+        call.code = win32::get_last_error()
         return
     }
     // Names such as CON and NUL open a device, whatever folder they are looked for in
-    if (win32_get_file_type(call.handle) != win32_FILE_TYPE_DISK)
+    if (win32::get_file_type(call.handle) != win32::FILE_TYPE_DISK)
     {
-        win32_close_handle(call.handle)
-        call.code = win32_ERROR_INVALID_NAME
+        win32::close_handle(call.handle)
+        call.code = win32::ERROR_INVALID_NAME
     }
 }
 
 func file_do_close(at: uint64)
 {
     let call: FileCall = at as FileCall
-    win32_close_handle(call.handle)
+    win32::close_handle(call.handle)
 }
 
 func file_do_move(at: uint64)
 {
     let call: FileCall = at as FileCall
-    call.handle = win32_create_file(
+    call.handle = win32::create_file(
         &call.path[0],
-        win32_DELETE | win32_SYNCHRONIZE,
-        win32_FILE_SHARE_READ | win32_FILE_SHARE_WRITE | win32_FILE_SHARE_DELETE,
+        win32::DELETE | win32::SYNCHRONIZE,
+        win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE | win32::FILE_SHARE_DELETE,
         0 as *uint8,
-        win32_OPEN_EXISTING,
-        win32_FILE_FLAG_OPEN_REPARSE_POINT,
+        win32::OPEN_EXISTING,
+        win32::FILE_FLAG_OPEN_REPARSE_POINT,
         0)
-    if (call.handle == win32_invalid_handle_value())
+    if (call.handle == win32::invalid_handle_value())
     {
-        call.code = win32_get_last_error()
+        call.code = win32::get_last_error()
         return
     }
-    if (win32_set_file_information(call.handle, win32_FileRenameInfoEx, (&call.info[0]) as uint64, call.info.len as uint32) == 0)
+    if (win32::set_file_information(call.handle, win32::FileRenameInfoEx, (&call.info[0]) as uint64, call.info.len as uint32) == 0)
     {
-        call.code = win32_get_last_error()
+        call.code = win32::get_last_error()
     }
-    win32_close_handle(call.handle)
-    if (call.code == win32_ERROR_INVALID_PARAMETER || call.code == win32_ERROR_NOT_SUPPORTED || call.code == win32_ERROR_INVALID_FUNCTION)
+    win32::close_handle(call.handle)
+    if (call.code == win32::ERROR_INVALID_PARAMETER || call.code == win32::ERROR_NOT_SUPPORTED || call.code == win32::ERROR_INVALID_FUNCTION)
     {
         // Not every file system can do that
         call.code = 0
-        if (win32_move_file(&call.path[0], &call.new_path[0], win32_MOVEFILE_REPLACE_EXISTING) == 0)
+        if (win32::move_file(&call.path[0], &call.new_path[0], win32::MOVEFILE_REPLACE_EXISTING) == 0)
         {
-            call.code = win32_get_last_error()
+            call.code = win32::get_last_error()
         }
     }
 }
@@ -145,9 +147,9 @@ func file_do_move(at: uint64)
 func file_do_remove(at: uint64)
 {
     let call: FileCall = at as FileCall
-    if (win32_delete_file(&call.path[0]) == 0)
+    if (win32::delete_file(&call.path[0]) == 0)
     {
-        call.code = win32_get_last_error()
+        call.code = win32::get_last_error()
     }
 }
 
@@ -167,7 +169,7 @@ func file_is_name(path: string) : bool
 func file_new_call(path: string) : FileCall
 {
     let none: mut [uint8] = slice_alloc<uint8>(0)
-    let w: mut [uint16] = win32_to_wstr(path)
+    let w: mut [uint16] = win32::to_wstr(path)
     return FileCall {
         op: AioOp->new(), path: w, new_path: w, info: none, access: 0, share: 0, disposition: 0, handle: 0, code: 0
     }
@@ -185,7 +187,7 @@ func file_failed_stream(code: int) : FileStream
 {
     return FileStream {
         ok: false, open: false, code: code, position: 0,
-        handle: win32_invalid_handle_value(), writes: false, skips: false, op: AioOp->new()
+        handle: win32::invalid_handle_value(), writes: false, skips: false, op: AioOp->new()
     }
 }
 
@@ -193,7 +195,7 @@ async func file_open_with(path: string, access: uint32, share: uint32, dispositi
 {
     if (!file_is_name(path))
     {
-        return file_failed_stream(win32_ERROR_INVALID_NAME as int)
+        return file_failed_stream(win32::ERROR_INVALID_NAME as int)
     }
     let call: FileCall = file_new_call(path)
     call.access = access
@@ -206,13 +208,13 @@ async func file_open_with(path: string, access: uint32, share: uint32, dispositi
     }
     if (!aio_attach(call.handle))
     {
-        code = win32_get_last_error() as int
-        win32_close_handle(call.handle)
+        code = win32::get_last_error() as int
+        win32::close_handle(call.handle)
         return file_failed_stream(code)
     }
     return FileStream {
-        ok: true, open: true, code: 0, position: 0, handle: call.handle, writes: access != win32_GENERIC_READ,
-        skips: aio_os_set_completion_modes(call.handle, aio_SKIP_ON_SUCCESS) != 0, op: call.op
+        ok: true, open: true, code: 0, position: 0, handle: call.handle, writes: access != win32::GENERIC_READ,
+        skips: aio_os_set_completion_modes(call.handle, AIO_SKIP_ON_SUCCESS) != 0, op: call.op
     }
 }
 
@@ -221,37 +223,37 @@ async func file_open_with(path: string, access: uint32, share: uint32, dispositi
 // written fails to open.
 func file_open(path: string) : Task<FileStream>
 {
-    return file_open_with(path, win32_GENERIC_READ, win32_FILE_SHARE_READ | win32_FILE_SHARE_DELETE, win32_OPEN_EXISTING)
+    return file_open_with(path, win32::GENERIC_READ, win32::FILE_SHARE_READ | win32::FILE_SHARE_DELETE, win32::OPEN_EXISTING)
 }
 
 // Creates the file `path`, or empties the one there is. Nobody else can open it until it is closed.
 func file_create(path: string) : Task<FileStream>
 {
-    return file_open_with(path, win32_GENERIC_READ | win32_GENERIC_WRITE, 0, win32_CREATE_ALWAYS)
+    return file_open_with(path, win32::GENERIC_READ | win32::GENERIC_WRITE, 0, win32::CREATE_ALWAYS)
 }
 
-// Creates the file `path`, which must not exist (`win32_ERROR_FILE_EXISTS`).
+// Creates the file `path`, which must not exist (`win32::ERROR_FILE_EXISTS`).
 func file_create_new(path: string) : Task<FileStream>
 {
-    return file_open_with(path, win32_GENERIC_READ | win32_GENERIC_WRITE, 0, win32_CREATE_NEW)
+    return file_open_with(path, win32::GENERIC_READ | win32::GENERIC_WRITE, 0, win32::CREATE_NEW)
 }
 
 // Opens the file `path` for reading and writing with what is in it, and creates it if there is none.
 func file_update(path: string) : Task<FileStream>
 {
-    return file_open_with(path, win32_GENERIC_READ | win32_GENERIC_WRITE, 0, win32_OPEN_ALWAYS)
+    return file_open_with(path, win32::GENERIC_READ | win32::GENERIC_WRITE, 0, win32::OPEN_ALWAYS)
 }
 
 // Opens the file `path`, or creates it, for writing at its end, wherever that is by then and whatever
 // `position` says: several tasks or programs can add to one file, each with a stream of its own. What
-// one `write` adds stays together as long as it is no longer than `file_PIECE`.
+// one `write` adds stays together as long as it is no longer than `FILE_PIECE`.
 async func file_append(path: string) : Task<FileStream>
 {
     let file: FileStream = await file_open_with(
         path,
-        win32_FILE_APPEND_DATA | win32_SYNCHRONIZE,
-        win32_FILE_SHARE_READ | win32_FILE_SHARE_WRITE,
-        win32_OPEN_ALWAYS)
+        win32::FILE_APPEND_DATA | win32::SYNCHRONIZE,
+        win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE,
+        win32::OPEN_ALWAYS)
     if (file.ok)
     {
         file.position = file->size()
@@ -262,24 +264,24 @@ async func file_append(path: string) : Task<FileStream>
 // Gives the file `path` the name `new_path`, on the same drive. A file of that name is replaced in one
 // step: there is always the old one or the new one, and whoever has the old one open through `file_open`
 // reads it to its end. Returns 0, or the Win32 error code: a file that is open for writing can neither be
-// moved nor replaced (`win32_ERROR_SHARING_VIOLATION`).
+// moved nor replaced (`win32::ERROR_SHARING_VIOLATION`).
 async func file_move(path: string, new_path: string) : Task<int>
 {
     if (!file_is_name(path) || !file_is_name(new_path))
     {
-        return win32_ERROR_INVALID_NAME as int
+        return win32::ERROR_INVALID_NAME as int
     }
     let call: FileCall = file_new_call(path)
-    let name: mut [uint16] = win32_to_wstr(new_path)
+    let name: mut [uint16] = win32::to_wstr(new_path)
     call.new_path = name
     // The flags are REPLACE_IF_EXISTS and POSIX_SEMANTICS: only the latter replaces a file that is open
     let info: mut [uint8] = slice_alloc<uint8>(24 + name.len * 2)
-    win32_write_u32(info, 0, 3)
-    win32_write_u32(info, 16, ((name.len - 1) * 2) as uint32)
+    win32::write_u32(info, 0, 3)
+    win32::write_u32(info, 16, ((name.len - 1) * 2) as uint32)
     let i: int = 0
     while (i < name.len)
     {
-        win32_write_u16(info, 20 + i * 2, name[i])
+        win32::write_u16(info, 20 + i * 2, name[i])
         i = i + 1
     }
     call.info = info
@@ -292,7 +294,7 @@ async func file_remove(path: string) : Task<int>
 {
     if (!file_is_name(path))
     {
-        return win32_ERROR_INVALID_NAME as int
+        return win32::ERROR_INVALID_NAME as int
     }
     return await file_call(file_new_call(path), file_do_remove)
 }
@@ -310,7 +312,7 @@ imp FileStream
         {
             self.code = code as int
         }
-        return file_FAILED
+        return FILE_FAILED
     }
 
     // Readies the operation for moving bytes to or from `buf` at `position`. False when it cannot be.
@@ -318,13 +320,13 @@ imp FileStream
     {
         if (!self.open)
         {
-            self->fail(win32_ERROR_OPERATION_ABORTED)
+            self->fail(win32::ERROR_OPERATION_ABORTED)
             return false
         }
         if (self.position < 0)
         {
             // The system has meanings of its own for these
-            self->fail(win32_ERROR_NEGATIVE_SEEK)
+            self->fail(win32::ERROR_NEGATIVE_SEEK)
             return false
         }
         self.op->begin(self.handle)
@@ -334,50 +336,50 @@ imp FileStream
     }
 
     // Settles a call that returned `result` (0 is failure): the bytes it moved if it is finished,
-    // `file_PENDING` if a completion will arrive, else `file_FAILED`.
+    // `FILE_PENDING` if a completion will arrive, else `FILE_FAILED`.
     func started(self: FileStream, result: int) : int
     {
         if (result != 0)
         {
             if (!self.skips)
             {
-                return file_PENDING
+                return FILE_PENDING
             }
             let n: int = self.op.internal_high as int
             self.op->end()
             return n
         }
-        let err: uint32 = win32_get_last_error()
-        if (err == win32_ERROR_IO_PENDING)
+        let err: uint32 = win32::get_last_error()
+        if (err == win32::ERROR_IO_PENDING)
         {
-            return file_PENDING
+            return FILE_PENDING
         }
         self.op->end()
-        if (err == win32_ERROR_HANDLE_EOF)
+        if (err == win32::ERROR_HANDLE_EOF)
         {
             return 0
         }
         return self->fail(err)
     }
 
-    // The bytes the finished operation moved, 0 at the end of the file, or `file_FAILED`.
+    // The bytes the finished operation moved, 0 at the end of the file, or `FILE_FAILED`.
     func finished(self: FileStream) : int
     {
         if (!self.open)
         {
-            return self->fail(win32_ERROR_OPERATION_ABORTED)
+            return self->fail(win32::ERROR_OPERATION_ABORTED)
         }
         if (self.op.status == 0)
         {
             return self.op.bytes
         }
         let n: uint32 = 0
-        if (win32_get_overlapped_result(self.handle, self.op->address(), &mut n, 0) != 0)
+        if (win32::get_overlapped_result(self.handle, self.op->address(), &mut n, 0) != 0)
         {
             return self.op.bytes
         }
-        let err: uint32 = win32_get_last_error()
-        if (err == win32_ERROR_HANDLE_EOF)
+        let err: uint32 = win32::get_last_error()
+        if (err == win32::ERROR_HANDLE_EOF)
         {
             return 0
         }
@@ -388,18 +390,18 @@ imp FileStream
     {
         if (!self->begin(buf))
         {
-            return file_FAILED
+            return FILE_FAILED
         }
-        return self->started(win32_read_file(self.handle, &mut buf[from], n as uint32, 0 as *mut uint32, self.op->address() as *uint8))
+        return self->started(win32::read_file(self.handle, &mut buf[from], n as uint32, 0 as *mut uint32, self.op->address() as *uint8))
     }
 
     func start_write(self: FileStream, data: [uint8], from: int, n: int) : int
     {
         if (!self->begin(data))
         {
-            return file_FAILED
+            return FILE_FAILED
         }
-        return self->started(win32_write_file(self.handle, &data[from], n as uint32, 0 as *mut uint32, self.op->address() as *uint8))
+        return self->started(win32::write_file(self.handle, &data[from], n as uint32, 0 as *mut uint32, self.op->address() as *uint8))
     }
 
     // Waits for the operation that `started` settled as `n`, if need be, and moves `position` past what
@@ -407,7 +409,7 @@ imp FileStream
     async func settle(self: FileStream, n: int) : Task<int>
     {
         let moved: int = n
-        if (n == file_PENDING)
+        if (n == FILE_PENDING)
         {
             await self.op->wait(0)
             file_unwaited = 0
@@ -419,7 +421,7 @@ imp FileStream
         }
         self.position = self.position + moved as int64
         file_unwaited = file_unwaited + moved
-        if (file_unwaited >= file_TURN)
+        if (file_unwaited >= FILE_TURN)
         {
             file_unwaited = 0
             await yield_now()
@@ -431,12 +433,12 @@ imp FileStream
     // how many bytes that was, 0 at the end of the file, or -1 when it failed or was closed.
     async func read(self: FileStream, buf: mut [uint8]) : Task<int>
     {
-        assert(buf.len > 0, "FileStream: read into an empty buffer")
+        assert(buf.len > 0, "os::FileStream: read into an empty buffer")
         let filled: int = 0
         while (filled < buf.len)
         {
             let want: int = buf.len - filled
-            if (want > file_PIECE) { want = file_PIECE }
+            if (want > FILE_PIECE) { want = FILE_PIECE }
             let n: int = await self->settle(self->start_read(buf, filled, want))
             if (n < 0)
             {
@@ -460,7 +462,7 @@ imp FileStream
         while (written < data.len)
         {
             let want: int = data.len - written
-            if (want > file_PIECE) { want = file_PIECE }
+            if (want > FILE_PIECE) { want = FILE_PIECE }
             let n: int = await self->settle(self->start_write(data, written, want))
             if (n <= 0)
             {
@@ -477,11 +479,11 @@ imp FileStream
         let n: int64 = 0
         if (!self.open)
         {
-            return self->fail(win32_ERROR_OPERATION_ABORTED) as int64
+            return self->fail(win32::ERROR_OPERATION_ABORTED) as int64
         }
-        if (win32_get_file_size(self.handle, &mut n) == 0)
+        if (win32::get_file_size(self.handle, &mut n) == 0)
         {
-            return self->fail(win32_get_last_error()) as int64
+            return self->fail(win32::get_last_error()) as int64
         }
         return n
     }
@@ -492,11 +494,11 @@ imp FileStream
         let t: int64 = 0
         if (!self.open)
         {
-            return self->fail(win32_ERROR_OPERATION_ABORTED) as int64
+            return self->fail(win32::ERROR_OPERATION_ABORTED) as int64
         }
-        if (win32_get_file_time(self.handle, 0 as *mut int64, 0 as *mut int64, &mut t) == 0)
+        if (win32::get_file_time(self.handle, 0 as *mut int64, 0 as *mut int64, &mut t) == 0)
         {
-            return self->fail(win32_get_last_error()) as int64
+            return self->fail(win32::get_last_error()) as int64
         }
         return t
     }
@@ -508,12 +510,12 @@ imp FileStream
         let p: *mut int64 = &mut n
         if (!self.open)
         {
-            self->fail(win32_ERROR_OPERATION_ABORTED)
+            self->fail(win32::ERROR_OPERATION_ABORTED)
             return false
         }
-        if (win32_set_file_information(self.handle, win32_FileEndOfFileInfo, p as uint64, 8) == 0)
+        if (win32::set_file_information(self.handle, win32::FileEndOfFileInfo, p as uint64, 8) == 0)
         {
-            self->fail(win32_get_last_error())
+            self->fail(win32::get_last_error())
             return false
         }
         return true
@@ -531,7 +533,7 @@ imp FileStream
         self.op->cancel()
         if (!self.writes)
         {
-            win32_close_handle(self.handle)
+            win32::close_handle(self.handle)
             return file_nothing_to_wait_for()
         }
         let call: FileCall = file_new_call("")

@@ -18,7 +18,7 @@ artifacts\prolangc\prolangc-native.exe build path\to\pkg -o app.exe
 .\app.exe
 ```
 
-Before writing **any** binary, `cli_cmd_build` disassembles the entire emitted `.text` buffer (`x64_disasm_bytes` / `mips_disasm_bytes`) and runs the structural stream validator (`x64_validate_stream` / `mips_validate_stream`), aborting if a single unknown or malformed instruction exists.
+Before writing **any** binary, `cli::cmd_build` disassembles the entire emitted `.text` buffer (`x64::disasm_bytes` / `mips::disasm_bytes`) and runs the structural stream validator (`x64::validate_stream` / `mips::validate_stream`), aborting if a single unknown or malformed instruction exists.
 
 ### MIPS32 / Allegrex Objects & Built-in VM
 
@@ -181,7 +181,7 @@ end
 
 | Record | Format | Meaning |
 | --- | --- | --- |
-| `prldbg` | `prldbg 2` | Format version (`sc_dbg_format_version() == 2`). |
+| `prldbg` | `prldbg 2` | Format version (`dbg_format_version() == 2`). |
 | `build` | `build debug\|plain` | Whether `--debug` was active. |
 | `image` | `image <entry_rva> <text_rva> <text_size> <data_rva> <data_size>` | PE section layout (`text_rva = 0x1000`, `data_rva = 0x6000`). |
 | `files` / `file` | `file <abs_normalized_path>` | 1-indexed source file table (`file 0` means runtime/none). |
@@ -252,7 +252,7 @@ artifacts\prolangc\prolangc-native.exe format --stdout --tabs hello.prl
 | **Lowering** | `async functions and Task<T> are supported on the x86_64 target` | Attempting to compile `async`/`Task<T>` with `--target mips`. |
 | **Lowering** | `64-bit integer types are not supported on a 32-bit target` | Using `int64`/`uint64` with `--target mips`. |
 | **Lowering** | `unsupported inline asm instruction '<ins>'` | Instruction not in target's allowed `asm` set (`nop`, `sync`/`mfence`, `int3`/`break`). |
-| **Runtime Trap** | `index out of bounds` / `slice bounds out of range` / `string index out of bounds` / `division by zero` / `arithmetic overflow` / `memory allocation failed` | Triggered at runtime via `__prl_*_fail` (x86-64 stderr + `ExitProcess(1)`) or `break <code>` (MIPS). |
+| **Runtime Trap** | `index out of bounds` / `slice bounds out of range` / `string index out of bounds` / `division by zero` / `arithmetic overflow` / `no arm of the switch fits the value` / `memory allocation failed` | Triggered at runtime via `__prl_*_fail` (x86-64 stderr + `ExitProcess(1)`) or `break <code>` (MIPS). |
 
 ---
 

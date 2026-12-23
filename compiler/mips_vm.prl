@@ -1,7 +1,7 @@
 /*
  * Pure-ProLang MIPS32r1 + PSP Allegrex Instruction-Set Simulator (`compiler/mips_vm.prl`).
  *
- * Uses Milestone 6's `mips_decode` to execute actual machine code emitted by the self-hosted
+ * Uses Milestone 6's `mips::decode` to execute actual machine code emitted by the self-hosted
  * compiler, including MIPS branch delay slots, stack memory, and all 20 PSP Allegrex extensions.
  */
 
@@ -10,7 +10,9 @@ import "collections/hashmap"
 import "mips/inst"
 import "mips/disasm"
 
-struct ScVmResult
+namespace prolangc
+
+struct VmResult
 {
     v0: uint32;
     steps: int;
@@ -18,7 +20,7 @@ struct ScVmResult
     error: string;
 }
 
-class ScMipsVm
+class MipsVm
 {
     regs: mut [uint32];
     ram: mut [uint8];
@@ -35,9 +37,9 @@ class ScMipsVm
     error: string;
 }
 
-imp ScMipsVm
+imp MipsVm
 {
-    func new(code_bytes: [uint8], base_pc: uint32, entry_pc: uint32) : ScMipsVm
+    func new(code_bytes: [uint8], base_pc: uint32, entry_pc: uint32) : MipsVm
     {
         let regs: mut [uint32] = slice_alloc<uint32>(32)
         let ram: mut [uint8] = slice_alloc<uint8>(65536)
@@ -45,7 +47,7 @@ imp ScMipsVm
         regs[29] = 0x0000F000 // $sp
         regs[30] = 0x0000F000 // $fp
         regs[31] = 0xFFFFFFFC // $ra return sentinel
-        return ScMipsVm {
+        return MipsVm {
             regs: regs,
             ram: ram,
             hi: 0,
@@ -62,21 +64,24 @@ imp ScMipsVm
         }
     }
 
-    func byte_to_str(self: ScMipsVm, code: int) : string
+    func byte_to_str(self: MipsVm, code: int) : string
     {
-        if (code == '\t') { return "\t" }
-        if (code == '\n') { return "\n" }
-        if (code == '\r') { return "\r" }
-        if (code >= ' ' && code <= '~')
+        switch (code)
         {
-            let tbl: string = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-            let idx: int = code - ' '
-            return tbl.substring(idx, idx + 1)
+            '\t' => return "\t"
+            '\n' => return "\n"
+            '\r' => return "\r"
+            ' ' to '~' =>
+            {
+                let tbl: string = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+                let idx: int = code - ' '
+                return tbl.substring(idx, idx + 1)
+            }
         }
         return "?"
     }
 
-    func read_rodata_cstr(self: ScMipsVm, addr: uint32) : string
+    func read_rodata_cstr(self: MipsVm, addr: uint32) : string
     {
         let off_u: uint32 = addr - self.rodata_base
         let off: int = off_u
@@ -93,13 +98,13 @@ imp ScMipsVm
         return out
     }
 
-    func fetch_word(self: ScMipsVm, addr: uint32) : uint32
+    func fetch_word(self: MipsVm, addr: uint32) : uint32
     {
         let off_u: uint32 = addr - self.base_pc
         let off: int = off_u
         if (off < 0 || off + 3 >= self.code_bytes.len)
         {
-            self.error = "fetch out of bounds at 0x" + mips_hex8(addr)
+            self.error = "fetch out of bounds at 0x" + mips::hex8(addr)
             self.halted = true
             return 0
         }
@@ -113,32 +118,32 @@ imp ScMipsVm
         return w
     }
 
-    func ram_read_u8(self: ScMipsVm, addr: uint32) : uint8
+    func ram_read_u8(self: MipsVm, addr: uint32) : uint8
     {
         let idx: int = addr & 0xFFFF
         return self.ram[idx]
     }
 
-    func ram_write_u8(self: ScMipsVm, addr: uint32, val: uint8)
+    func ram_write_u8(self: MipsVm, addr: uint32, val: uint8)
     {
         let idx: int = addr & 0xFFFF
         self.ram[idx] = val
     }
 
-    func ram_read_u16(self: ScMipsVm, addr: uint32) : uint32
+    func ram_read_u16(self: MipsVm, addr: uint32) : uint32
     {
         let b0: uint32 = self->ram_read_u8(addr)
         let b1: uint32 = self->ram_read_u8(addr + 1)
         return allegrex_ins(b0, b1, 8, 8)
     }
 
-    func ram_write_u16(self: ScMipsVm, addr: uint32, val: uint32)
+    func ram_write_u16(self: MipsVm, addr: uint32, val: uint32)
     {
         self->ram_write_u8(addr, allegrex_ext(val, 0, 8))
         self->ram_write_u8(addr + 1, allegrex_ext(val, 8, 8))
     }
 
-    func ram_read_u32(self: ScMipsVm, addr: uint32) : uint32
+    func ram_read_u32(self: MipsVm, addr: uint32) : uint32
     {
         let b0: uint32 = self->ram_read_u8(addr)
         let b1: uint32 = self->ram_read_u8(addr + 1)
@@ -150,7 +155,7 @@ imp ScMipsVm
         return w
     }
 
-    func ram_write_u32(self: ScMipsVm, addr: uint32, val: uint32)
+    func ram_write_u32(self: MipsVm, addr: uint32, val: uint32)
     {
         self->ram_write_u8(addr, allegrex_ext(val, 0, 8))
         self->ram_write_u8(addr + 1, allegrex_ext(val, 8, 8))
@@ -158,7 +163,7 @@ imp ScMipsVm
         self->ram_write_u8(addr + 3, allegrex_ext(val, 24, 8))
     }
 
-    func set_reg(self: ScMipsVm, r: int, val: uint32)
+    func set_reg(self: MipsVm, r: int, val: uint32)
     {
         if (r != 0)
         {
@@ -167,7 +172,7 @@ imp ScMipsVm
     }
 
     // Executes one decoded instruction. Returns next_pc if a branch/jump is taken (else 0xFFFFFFFF).
-    func exec_one(self: ScMipsVm, inst: MipsInst) : uint32
+    func exec_one(self: MipsVm, inst: mips::Inst) : uint32
     {
         let k: int = inst.kind
         let rs_v: uint32 = self.regs[inst.rs]
@@ -176,432 +181,458 @@ imp ScMipsVm
         let s_rt: int = rt_v
         let no_branch: uint32 = 0xFFFFFFFF
 
-        if (k == MipsOpKind.NOP || k == MipsOpKind.SYNC) { return no_branch }
-        if (k == MipsOpKind.ADDU || k == MipsOpKind.ADD)
+        switch (k)
         {
-            self->set_reg(inst.rd, rs_v + rt_v)
-            return no_branch
-        }
-        if (k == MipsOpKind.SUBU || k == MipsOpKind.SUB)
-        {
-            self->set_reg(inst.rd, rs_v - rt_v)
-            return no_branch
-        }
-        if (k == MipsOpKind.AND)
-        {
-            self->set_reg(inst.rd, rs_v & rt_v)
-            return no_branch
-        }
-        if (k == MipsOpKind.OR)
-        {
-            self->set_reg(inst.rd, rs_v | rt_v)
-            return no_branch
-        }
-        if (k == MipsOpKind.XOR)
-        {
-            self->set_reg(inst.rd, rs_v ^ rt_v)
-            return no_branch
-        }
-        if (k == MipsOpKind.NOR)
-        {
-            self->set_reg(inst.rd, (rs_v | rt_v) ^ 0xFFFFFFFF)
-            return no_branch
-        }
-
-        if (k == MipsOpKind.SLT)
-        {
-            if (s_rs < s_rt) { self->set_reg(inst.rd, 1) } else { self->set_reg(inst.rd, 0) }
-            return no_branch
-        }
-        if (k == MipsOpKind.SLTU)
-        {
-            if (rs_v < rt_v) { self->set_reg(inst.rd, 1) } else { self->set_reg(inst.rd, 0) }
-            return no_branch
-        }
-
-        if (k == MipsOpKind.SLL)
-        {
-            let sh: int = inst.sa
-            let r: uint32 = rt_v << sh
-            self->set_reg(inst.rd, r)
-            return no_branch
-        }
-        if (k == MipsOpKind.SRL)
-        {
-            let sh: int = inst.sa
-            self->set_reg(inst.rd, allegrex_ext(rt_v, sh, 32 - sh))
-            return no_branch
-        }
-        if (k == MipsOpKind.SRA)
-        {
-            let sh: int = inst.sa
-            let logical: uint32 = allegrex_ext(rt_v, sh, 32 - sh)
-            if (sh > 0 && s_rt < 0)
+            mips::OpKind.NOP | mips::OpKind.SYNC => return no_branch
+            mips::OpKind.ADDU | mips::OpKind.ADD =>
             {
-                let ones: uint32 = 0xFFFFFFFF
-                let mask: uint32 = ones << (32 - sh)
-                logical = logical | mask
+                self->set_reg(inst.rd, rs_v + rt_v)
+                return no_branch
             }
-            self->set_reg(inst.rd, logical)
-            return no_branch
-        }
-        if (k == MipsOpKind.SLLV)
-        {
-            let sh: int = rs_v & 31
-            let r: uint32 = rt_v << sh
-            self->set_reg(inst.rd, r)
-            return no_branch
-        }
-        if (k == MipsOpKind.SRLV)
-        {
-            let sh: int = rs_v & 31
-            self->set_reg(inst.rd, allegrex_ext(rt_v, sh, 32 - sh))
-            return no_branch
-        }
-        if (k == MipsOpKind.SRAV)
-        {
-            let sh: int = rs_v & 31
-            let logical: uint32 = allegrex_ext(rt_v, sh, 32 - sh)
-            if (sh > 0 && s_rt < 0)
+            mips::OpKind.SUBU | mips::OpKind.SUB =>
             {
-                let ones: uint32 = 0xFFFFFFFF
-                let mask: uint32 = ones << (32 - sh)
-                logical = logical | mask
+                self->set_reg(inst.rd, rs_v - rt_v)
+                return no_branch
             }
-            self->set_reg(inst.rd, logical)
-            return no_branch
-        }
-
-        // Immediate ALU
-        if (k == MipsOpKind.ADDIU || k == MipsOpKind.ADDI)
-        {
-            let simm_u: uint32 = inst.imm
-            self->set_reg(inst.rt, rs_v + simm_u)
-            return no_branch
-        }
-        if (k == MipsOpKind.SLTI)
-        {
-            if (s_rs < inst.imm) { self->set_reg(inst.rt, 1) } else { self->set_reg(inst.rt, 0) }
-            return no_branch
-        }
-        if (k == MipsOpKind.SLTIU)
-        {
-            let simm_u: uint32 = inst.imm
-            if (rs_v < simm_u) { self->set_reg(inst.rt, 1) } else { self->set_reg(inst.rt, 0) }
-            return no_branch
-        }
-        if (k == MipsOpKind.ANDI)
-        {
-            let u: uint32 = inst.imm
-            self->set_reg(inst.rt, rs_v & u)
-            return no_branch
-        }
-        if (k == MipsOpKind.ORI)
-        {
-            let u: uint32 = inst.imm
-            self->set_reg(inst.rt, rs_v | u)
-            return no_branch
-        }
-        if (k == MipsOpKind.XORI)
-        {
-            let u: uint32 = inst.imm
-            self->set_reg(inst.rt, rs_v ^ u)
-            return no_branch
-        }
-        if (k == MipsOpKind.LUI)
-        {
-            let u: uint32 = inst.imm
-            self->set_reg(inst.rt, allegrex_ins(0, u, 16, 16))
-            return no_branch
-        }
-
-        // Multiply / Divide / HI-LO
-        if (k == MipsOpKind.MULT)
-        {
-            let a64: int64 = s_rs
-            let b64: int64 = s_rt
-            let prod: int64 = a64 * b64
-            let lo_v: uint32 = prod
-            let shift16: int64 = 65536
-            let hi_v: uint32 = prod / (shift16 * shift16)
-            self.lo = lo_v
-            self.hi = hi_v
-            return no_branch
-        }
-        if (k == MipsOpKind.DIV)
-        {
-            if (s_rt != 0)
+            mips::OpKind.AND =>
             {
-                let q: int = s_rs / s_rt
-                let rem: int = s_rs % s_rt
-                self.lo = q
-                self.hi = rem
+                self->set_reg(inst.rd, rs_v & rt_v)
+                return no_branch
             }
-            return no_branch
-        }
-        if (k == MipsOpKind.DIVU)
-        {
-            if (rt_v != 0)
+            mips::OpKind.OR =>
             {
-                let q: uint32 = rs_v / rt_v
-                let rem: uint32 = rs_v % rt_v
-                self.lo = q
-                self.hi = rem
+                self->set_reg(inst.rd, rs_v | rt_v)
+                return no_branch
             }
-            return no_branch
-        }
-        if (k == MipsOpKind.MFHI)
-        {
-            self->set_reg(inst.rd, self.hi)
-            return no_branch
-        }
-        if (k == MipsOpKind.MFLO)
-        {
-            self->set_reg(inst.rd, self.lo)
-            return no_branch
-        }
-        if (k == MipsOpKind.MTHI)
-        {
-            self.hi = rs_v
-            return no_branch
-        }
-        if (k == MipsOpKind.MTLO)
-        {
-            self.lo = rs_v
-            return no_branch
+            mips::OpKind.XOR =>
+            {
+                self->set_reg(inst.rd, rs_v ^ rt_v)
+                return no_branch
+            }
+            mips::OpKind.NOR =>
+            {
+                self->set_reg(inst.rd, (rs_v | rt_v) ^ 0xFFFFFFFF)
+                return no_branch
+            }
+            mips::OpKind.SLT =>
+            {
+                if (s_rs < s_rt) { self->set_reg(inst.rd, 1) } else { self->set_reg(inst.rd, 0) }
+                return no_branch
+            }
+            mips::OpKind.SLTU =>
+            {
+                if (rs_v < rt_v) { self->set_reg(inst.rd, 1) } else { self->set_reg(inst.rd, 0) }
+                return no_branch
+            }
+            mips::OpKind.SLL =>
+            {
+                let sh: int = inst.sa
+                let r: uint32 = rt_v << sh
+                self->set_reg(inst.rd, r)
+                return no_branch
+            }
+            mips::OpKind.SRL =>
+            {
+                let sh: int = inst.sa
+                self->set_reg(inst.rd, allegrex_ext(rt_v, sh, 32 - sh))
+                return no_branch
+            }
+            mips::OpKind.SRA =>
+            {
+                let sh: int = inst.sa
+                let logical: uint32 = allegrex_ext(rt_v, sh, 32 - sh)
+                if (sh > 0 && s_rt < 0)
+                {
+                    let ones: uint32 = 0xFFFFFFFF
+                    let mask: uint32 = ones << (32 - sh)
+                    logical = logical | mask
+                }
+                self->set_reg(inst.rd, logical)
+                return no_branch
+            }
+            mips::OpKind.SLLV =>
+            {
+                let sh: int = rs_v & 31
+                let r: uint32 = rt_v << sh
+                self->set_reg(inst.rd, r)
+                return no_branch
+            }
+            mips::OpKind.SRLV =>
+            {
+                let sh: int = rs_v & 31
+                self->set_reg(inst.rd, allegrex_ext(rt_v, sh, 32 - sh))
+                return no_branch
+            }
+            mips::OpKind.SRAV =>
+            {
+                let sh: int = rs_v & 31
+                let logical: uint32 = allegrex_ext(rt_v, sh, 32 - sh)
+                if (sh > 0 && s_rt < 0)
+                {
+                    let ones: uint32 = 0xFFFFFFFF
+                    let mask: uint32 = ones << (32 - sh)
+                    logical = logical | mask
+                }
+                self->set_reg(inst.rd, logical)
+                return no_branch
+            }
+            // Immediate ALU
+            mips::OpKind.ADDIU | mips::OpKind.ADDI =>
+            {
+                let simm_u: uint32 = inst.imm
+                self->set_reg(inst.rt, rs_v + simm_u)
+                return no_branch
+            }
+            mips::OpKind.SLTI =>
+            {
+                if (s_rs < inst.imm) { self->set_reg(inst.rt, 1) } else { self->set_reg(inst.rt, 0) }
+                return no_branch
+            }
+            mips::OpKind.SLTIU =>
+            {
+                let simm_u: uint32 = inst.imm
+                if (rs_v < simm_u) { self->set_reg(inst.rt, 1) } else { self->set_reg(inst.rt, 0) }
+                return no_branch
+            }
+            mips::OpKind.ANDI =>
+            {
+                let u: uint32 = inst.imm
+                self->set_reg(inst.rt, rs_v & u)
+                return no_branch
+            }
+            mips::OpKind.ORI =>
+            {
+                let u: uint32 = inst.imm
+                self->set_reg(inst.rt, rs_v | u)
+                return no_branch
+            }
+            mips::OpKind.XORI =>
+            {
+                let u: uint32 = inst.imm
+                self->set_reg(inst.rt, rs_v ^ u)
+                return no_branch
+            }
+            mips::OpKind.LUI =>
+            {
+                let u: uint32 = inst.imm
+                self->set_reg(inst.rt, allegrex_ins(0, u, 16, 16))
+                return no_branch
+            }
+            // Multiply / Divide / HI-LO
+            mips::OpKind.MULT =>
+            {
+                let a64: int64 = s_rs
+                let b64: int64 = s_rt
+                let prod: int64 = a64 * b64
+                let lo_v: uint32 = prod
+                let shift16: int64 = 65536
+                let hi_v: uint32 = prod / (shift16 * shift16)
+                self.lo = lo_v
+                self.hi = hi_v
+                return no_branch
+            }
+            mips::OpKind.DIV =>
+            {
+                if (s_rt != 0)
+                {
+                    let q: int = s_rs / s_rt
+                    let rem: int = s_rs % s_rt
+                    self.lo = q
+                    self.hi = rem
+                }
+                return no_branch
+            }
+            mips::OpKind.DIVU =>
+            {
+                if (rt_v != 0)
+                {
+                    let q: uint32 = rs_v / rt_v
+                    let rem: uint32 = rs_v % rt_v
+                    self.lo = q
+                    self.hi = rem
+                }
+                return no_branch
+            }
+            mips::OpKind.MFHI =>
+            {
+                self->set_reg(inst.rd, self.hi)
+                return no_branch
+            }
+            mips::OpKind.MFLO =>
+            {
+                self->set_reg(inst.rd, self.lo)
+                return no_branch
+            }
+            mips::OpKind.MTHI =>
+            {
+                self.hi = rs_v
+                return no_branch
+            }
+            mips::OpKind.MTLO =>
+            {
+                self.lo = rs_v
+                return no_branch
+            }
         }
 
         // Loads & Stores
         let eff_delta: uint32 = inst.imm
         let eff_addr: uint32 = rs_v + eff_delta
-        if (k == MipsOpKind.LW)
+        switch (k)
         {
-            self->set_reg(inst.rt, self->ram_read_u32(eff_addr))
-            return no_branch
-        }
-        if (k == MipsOpKind.LBU)
-        {
-            self->set_reg(inst.rt, self->ram_read_u8(eff_addr))
-            return no_branch
-        }
-        if (k == MipsOpKind.LB)
-        {
-            self->set_reg(inst.rt, allegrex_seb(self->ram_read_u8(eff_addr)))
-            return no_branch
-        }
-        if (k == MipsOpKind.LHU)
-        {
-            self->set_reg(inst.rt, self->ram_read_u16(eff_addr))
-            return no_branch
-        }
-        if (k == MipsOpKind.LH)
-        {
-            self->set_reg(inst.rt, allegrex_seh(self->ram_read_u16(eff_addr)))
-            return no_branch
-        }
-        if (k == MipsOpKind.SW)
-        {
-            self->ram_write_u32(eff_addr, rt_v)
-            return no_branch
-        }
-        if (k == MipsOpKind.SB)
-        {
-            self->ram_write_u8(eff_addr, allegrex_ext(rt_v, 0, 8))
-            return no_branch
-        }
-        if (k == MipsOpKind.SH)
-        {
-            self->ram_write_u16(eff_addr, rt_v)
-            return no_branch
-        }
-
-        // Unaligned word access (little-endian): the "left" instruction covers the bytes from
-        // `eff_addr` down to its word boundary (the most significant ones), the "right" one the
-        // bytes from `eff_addr` up to the next boundary.
-        if (k == MipsOpKind.LWL || k == MipsOpKind.LWR)
-        {
-            let lw_val: uint32 = rt_v
-            let lw_low: int = eff_addr & 3
-            let lw_i: int = 0
-            if (k == MipsOpKind.LWL)
+            mips::OpKind.LW =>
             {
-                while (lw_i <= lw_low)
-                {
-                    let lw_off: uint32 = lw_i
-                    let lw_b: uint32 = self->ram_read_u8(eff_addr - lw_off)
-                    lw_val = allegrex_ins(lw_val, lw_b, (3 - lw_i) * 8, 8)
-                    lw_i = lw_i + 1
-                }
+                self->set_reg(inst.rt, self->ram_read_u32(eff_addr))
+                return no_branch
             }
-            else
+            mips::OpKind.LBU =>
             {
-                while (lw_i <= 3 - lw_low)
-                {
-                    let lw_off: uint32 = lw_i
-                    let lw_b: uint32 = self->ram_read_u8(eff_addr + lw_off)
-                    lw_val = allegrex_ins(lw_val, lw_b, lw_i * 8, 8)
-                    lw_i = lw_i + 1
-                }
+                self->set_reg(inst.rt, self->ram_read_u8(eff_addr))
+                return no_branch
             }
-            self->set_reg(inst.rt, lw_val)
-            return no_branch
-        }
-        if (k == MipsOpKind.SWL || k == MipsOpKind.SWR)
-        {
-            let sw_low: int = eff_addr & 3
-            let sw_i: int = 0
-            if (k == MipsOpKind.SWL)
+            mips::OpKind.LB =>
             {
-                while (sw_i <= sw_low)
-                {
-                    let sw_off: uint32 = sw_i
-                    self->ram_write_u8(eff_addr - sw_off, allegrex_ext(rt_v, (3 - sw_i) * 8, 8))
-                    sw_i = sw_i + 1
-                }
+                self->set_reg(inst.rt, allegrex_seb(self->ram_read_u8(eff_addr)))
+                return no_branch
             }
-            else
+            mips::OpKind.LHU =>
             {
-                while (sw_i <= 3 - sw_low)
-                {
-                    let sw_off: uint32 = sw_i
-                    self->ram_write_u8(eff_addr + sw_off, allegrex_ext(rt_v, sw_i * 8, 8))
-                    sw_i = sw_i + 1
-                }
+                self->set_reg(inst.rt, self->ram_read_u16(eff_addr))
+                return no_branch
             }
-            return no_branch
+            mips::OpKind.LH =>
+            {
+                self->set_reg(inst.rt, allegrex_seh(self->ram_read_u16(eff_addr)))
+                return no_branch
+            }
+            mips::OpKind.SW =>
+            {
+                self->ram_write_u32(eff_addr, rt_v)
+                return no_branch
+            }
+            mips::OpKind.SB =>
+            {
+                self->ram_write_u8(eff_addr, allegrex_ext(rt_v, 0, 8))
+                return no_branch
+            }
+            mips::OpKind.SH =>
+            {
+                self->ram_write_u16(eff_addr, rt_v)
+                return no_branch
+            }
+            // Unaligned word access (little-endian): the "left" instruction covers the bytes from
+            // `eff_addr` down to its word boundary (the most significant ones), the "right" one the
+            // bytes from `eff_addr` up to the next boundary.
+            mips::OpKind.LWL | mips::OpKind.LWR =>
+            {
+                let lw_val: uint32 = rt_v
+                let lw_low: int = eff_addr & 3
+                let lw_i: int = 0
+                if (k == mips::OpKind.LWL)
+                {
+                    while (lw_i <= lw_low)
+                    {
+                        let lw_off: uint32 = lw_i
+                        let lw_b: uint32 = self->ram_read_u8(eff_addr - lw_off)
+                        lw_val = allegrex_ins(lw_val, lw_b, (3 - lw_i) * 8, 8)
+                        lw_i = lw_i + 1
+                    }
+                }
+                else
+                {
+                    while (lw_i <= 3 - lw_low)
+                    {
+                        let lw_off: uint32 = lw_i
+                        let lw_b: uint32 = self->ram_read_u8(eff_addr + lw_off)
+                        lw_val = allegrex_ins(lw_val, lw_b, lw_i * 8, 8)
+                        lw_i = lw_i + 1
+                    }
+                }
+                self->set_reg(inst.rt, lw_val)
+                return no_branch
+            }
+            mips::OpKind.SWL | mips::OpKind.SWR =>
+            {
+                let sw_low: int = eff_addr & 3
+                let sw_i: int = 0
+                if (k == mips::OpKind.SWL)
+                {
+                    while (sw_i <= sw_low)
+                    {
+                        let sw_off: uint32 = sw_i
+                        self->ram_write_u8(eff_addr - sw_off, allegrex_ext(rt_v, (3 - sw_i) * 8, 8))
+                        sw_i = sw_i + 1
+                    }
+                }
+                else
+                {
+                    while (sw_i <= 3 - sw_low)
+                    {
+                        let sw_off: uint32 = sw_i
+                        self->ram_write_u8(eff_addr + sw_off, allegrex_ext(rt_v, sw_i * 8, 8))
+                        sw_i = sw_i + 1
+                    }
+                }
+                return no_branch
+            }
+            // Runtime checks compiled by `compiler/mips_backend.prl` end in `break <code>`
+            mips::OpKind.BREAK =>
+            {
+                self.error = switch (inst.imm)
+                {
+                    1 => "index out of bounds"
+                    2 => "slice bounds out of range"
+                    3 => "string index out of bounds"
+                    4 => "no arm of the switch fits the value"
+                    7 => "division by zero"
+                    6 => "arithmetic overflow"
+                    _ => "break " + string(inst.imm)
+                }
+                self.halted = true
+                return no_branch
+            }
+            // PSP Allegrex Hardware Extensions
+            mips::OpKind.EXT =>
+            {
+                self->set_reg(inst.rt, allegrex_ext(rs_v, inst.sa, inst.imm))
+                return no_branch
+            }
+            mips::OpKind.INS =>
+            {
+                self->set_reg(inst.rt, allegrex_ins(rt_v, rs_v, inst.sa, inst.imm))
+                return no_branch
+            }
+            mips::OpKind.ROTR =>
+            {
+                self->set_reg(inst.rd, allegrex_rotr(rt_v, inst.sa))
+                return no_branch
+            }
+            mips::OpKind.ROTRV =>
+            {
+                let sh: int = rs_v & 31
+                self->set_reg(inst.rd, allegrex_rotr(rt_v, sh))
+                return no_branch
+            }
+            mips::OpKind.WSBH =>
+            {
+                self->set_reg(inst.rd, allegrex_wsbh(rt_v))
+                return no_branch
+            }
+            mips::OpKind.WSBW =>
+            {
+                self->set_reg(inst.rd, allegrex_wsbw(rt_v))
+                return no_branch
+            }
+            mips::OpKind.SEB =>
+            {
+                self->set_reg(inst.rd, allegrex_seb(s_rt))
+                return no_branch
+            }
+            mips::OpKind.SEH =>
+            {
+                self->set_reg(inst.rd, allegrex_seh(s_rt))
+                return no_branch
+            }
+            mips::OpKind.BITREV =>
+            {
+                self->set_reg(inst.rd, allegrex_bitrev(rt_v))
+                return no_branch
+            }
+            mips::OpKind.CLZ =>
+            {
+                self->set_reg(inst.rd, allegrex_clz(rs_v))
+                return no_branch
+            }
+            mips::OpKind.CLO =>
+            {
+                self->set_reg(inst.rd, allegrex_clo(rs_v))
+                return no_branch
+            }
+            mips::OpKind.MIN =>
+            {
+                self->set_reg(inst.rd, allegrex_min(s_rs, s_rt))
+                return no_branch
+            }
+            mips::OpKind.MAX =>
+            {
+                self->set_reg(inst.rd, allegrex_max(s_rs, s_rt))
+                return no_branch
+            }
+            mips::OpKind.MOVZ =>
+            {
+                if (rt_v == 0) { self->set_reg(inst.rd, rs_v) } return no_branch
+            }
+            mips::OpKind.MOVN =>
+            {
+                if (rt_v != 0) { self->set_reg(inst.rd, rs_v) } return no_branch
+            }
+            mips::OpKind.MADD =>
+            {
+                let acc_lo: int64 = self.lo
+                let acc_hi: int64 = self.hi
+                let shift16: int64 = 65536
+                let acc: int64 = (acc_hi * shift16 * shift16) + acc_lo
+                let res: int64 = allegrex_madd(acc, s_rs, s_rt)
+                self.lo = res
+                self.hi = res / (shift16 * shift16)
+                return no_branch
+            }
+            mips::OpKind.MSUB =>
+            {
+                let acc_lo: int64 = self.lo
+                let acc_hi: int64 = self.hi
+                let shift16: int64 = 65536
+                let acc: int64 = (acc_hi * shift16 * shift16) + acc_lo
+                let res: int64 = allegrex_msub(acc, s_rs, s_rt)
+                self.lo = res
+                self.hi = res / (shift16 * shift16)
+                return no_branch
+            }
+            // Branches & Jumps
+            mips::OpKind.BEQ =>
+            {
+                if (rs_v == rt_v) { return inst.target } return no_branch
+            }
+            mips::OpKind.BNE =>
+            {
+                if (rs_v != rt_v) { return inst.target } return no_branch
+            }
+            mips::OpKind.BLEZ =>
+            {
+                if (s_rs <= 0) { return inst.target } return no_branch
+            }
+            mips::OpKind.BGTZ =>
+            {
+                if (s_rs > 0) { return inst.target } return no_branch
+            }
+            mips::OpKind.BLTZ =>
+            {
+                if (s_rs < 0) { return inst.target } return no_branch
+            }
+            mips::OpKind.BGEZ =>
+            {
+                if (s_rs >= 0) { return inst.target } return no_branch
+            }
+            mips::OpKind.J => return inst.target
+            mips::OpKind.JAL =>
+            {
+                self->set_reg(31, inst.pc + 8)
+                return inst.target
+            }
+            mips::OpKind.JR => return rs_v
+            mips::OpKind.JALR =>
+            {
+                self->set_reg(inst.rd, inst.pc + 8)
+                return rs_v
+            }
         }
 
-        // Runtime checks compiled by `compiler/mips_backend.prl` end in `break <code>`
-        if (k == MipsOpKind.BREAK)
-        {
-            if (inst.imm == 1) { self.error = "index out of bounds" }
-            else if (inst.imm == 2) { self.error = "slice bounds out of range" }
-            else if (inst.imm == 3) { self.error = "string index out of bounds" }
-            else if (inst.imm == 7) { self.error = "division by zero" }
-            else if (inst.imm == 6) { self.error = "arithmetic overflow" }
-            else { self.error = "break " + string(inst.imm) }
-            self.halted = true
-            return no_branch
-        }
-
-        // PSP Allegrex Hardware Extensions
-        if (k == MipsOpKind.EXT)
-        {
-            self->set_reg(inst.rt, allegrex_ext(rs_v, inst.sa, inst.imm))
-            return no_branch
-        }
-        if (k == MipsOpKind.INS)
-        {
-            self->set_reg(inst.rt, allegrex_ins(rt_v, rs_v, inst.sa, inst.imm))
-            return no_branch
-        }
-        if (k == MipsOpKind.ROTR)
-        {
-            self->set_reg(inst.rd, allegrex_rotr(rt_v, inst.sa))
-            return no_branch
-        }
-        if (k == MipsOpKind.ROTRV)
-        {
-            let sh: int = rs_v & 31
-            self->set_reg(inst.rd, allegrex_rotr(rt_v, sh))
-            return no_branch
-        }
-        if (k == MipsOpKind.WSBH)
-        {
-            self->set_reg(inst.rd, allegrex_wsbh(rt_v))
-            return no_branch
-        }
-        if (k == MipsOpKind.WSBW)
-        {
-            self->set_reg(inst.rd, allegrex_wsbw(rt_v))
-            return no_branch
-        }
-        if (k == MipsOpKind.SEB)
-        {
-            self->set_reg(inst.rd, allegrex_seb(s_rt))
-            return no_branch
-        }
-        if (k == MipsOpKind.SEH)
-        {
-            self->set_reg(inst.rd, allegrex_seh(s_rt))
-            return no_branch
-        }
-        if (k == MipsOpKind.BITREV)
-        {
-            self->set_reg(inst.rd, allegrex_bitrev(rt_v))
-            return no_branch
-        }
-        if (k == MipsOpKind.CLZ)
-        {
-            self->set_reg(inst.rd, allegrex_clz(rs_v))
-            return no_branch
-        }
-        if (k == MipsOpKind.CLO)
-        {
-            self->set_reg(inst.rd, allegrex_clo(rs_v))
-            return no_branch
-        }
-        if (k == MipsOpKind.MIN)
-        {
-            self->set_reg(inst.rd, allegrex_min(s_rs, s_rt))
-            return no_branch
-        }
-        if (k == MipsOpKind.MAX)
-        {
-            self->set_reg(inst.rd, allegrex_max(s_rs, s_rt))
-            return no_branch
-        }
-        if (k == MipsOpKind.MOVZ)   { if (rt_v == 0) { self->set_reg(inst.rd, rs_v) } return no_branch }
-        if (k == MipsOpKind.MOVN)   { if (rt_v != 0) { self->set_reg(inst.rd, rs_v) } return no_branch }
-        if (k == MipsOpKind.MADD)
-        {
-            let acc_lo: int64 = self.lo
-            let acc_hi: int64 = self.hi
-            let shift16: int64 = 65536
-            let acc: int64 = (acc_hi * shift16 * shift16) + acc_lo
-            let res: int64 = allegrex_madd(acc, s_rs, s_rt)
-            self.lo = res
-            self.hi = res / (shift16 * shift16)
-            return no_branch
-        }
-        if (k == MipsOpKind.MSUB)
-        {
-            let acc_lo: int64 = self.lo
-            let acc_hi: int64 = self.hi
-            let shift16: int64 = 65536
-            let acc: int64 = (acc_hi * shift16 * shift16) + acc_lo
-            let res: int64 = allegrex_msub(acc, s_rs, s_rt)
-            self.lo = res
-            self.hi = res / (shift16 * shift16)
-            return no_branch
-        }
-
-        // Branches & Jumps
-        if (k == MipsOpKind.BEQ) { if (rs_v == rt_v) { return inst.target } return no_branch }
-        if (k == MipsOpKind.BNE) { if (rs_v != rt_v) { return inst.target } return no_branch }
-        if (k == MipsOpKind.BLEZ) { if (s_rs <= 0) { return inst.target } return no_branch }
-        if (k == MipsOpKind.BGTZ) { if (s_rs > 0) { return inst.target } return no_branch }
-        if (k == MipsOpKind.BLTZ) { if (s_rs < 0) { return inst.target } return no_branch }
-        if (k == MipsOpKind.BGEZ) { if (s_rs >= 0) { return inst.target } return no_branch }
-        if (k == MipsOpKind.J)   { return inst.target }
-        if (k == MipsOpKind.JAL)
-        {
-            self->set_reg(31, inst.pc + 8)
-            return inst.target
-        }
-        if (k == MipsOpKind.JR)  { return rs_v }
-        if (k == MipsOpKind.JALR)
-        {
-            self->set_reg(inst.rd, inst.pc + 8)
-            return rs_v
-        }
-
-        self.error = "unimplemented opcode " + mips_format_inst(inst)
+        self.error = "unimplemented opcode " + mips::format_inst(inst)
         self.halted = true
         return no_branch
     }
 
-    func run(self: ScMipsVm, max_steps: int) : ScVmResult
+    func run(self: MipsVm, max_steps: int) : VmResult
     {
         let sentinel: uint32 = 0xFFFFFFFC
         let no_branch: uint32 = 0xFFFFFFFF
@@ -616,50 +647,53 @@ imp ScMipsVm
 
             let word: uint32 = self->fetch_word(self.pc)
             if (self.halted) { break }
-            let inst: MipsInst = mips_decode(word, self.pc)
-            if (inst.kind == MipsOpKind.JAL)
+            let inst: mips::Inst = mips::decode(word, self.pc)
+            if (inst.kind == mips::OpKind.JAL)
             {
                 let pc_off: int = self.pc - self.base_pc
                 if (self.ext_calls->contains(pc_off))
                 {
                     let sym: string = self.ext_calls->get_or(pc_off, "")
-                    if (sym == "__prl_print_str")
+                    switch (sym)
                     {
-                        print(self->read_rodata_cstr(self.regs[4]))
-                        self.steps = self.steps + 2
-                        self.pc = self.pc + 8
-                        continue
-                    }
-                    else if (sym == "__prl_print_int")
-                    {
-                        let sv: int = self.regs[4]
-                        print(sv)
-                        self.steps = self.steps + 2
-                        self.pc = self.pc + 8
-                        continue
-                    }
-                    else if (sym == "__prl_print_u32")
-                    {
-                        print(self.regs[4])
-                        self.steps = self.steps + 2
-                        self.pc = self.pc + 8
-                        continue
-                    }
-                    else if (sym == "__prl_print_bool")
-                    {
-                        if (self.regs[4] != 0) { print(true) }
-                        else { print(false) }
-                        self.steps = self.steps + 2
-                        self.pc = self.pc + 8
-                        continue
-                    }
-                    else if (sym == "__prl_print_char")
-                    {
-                        let cv: int = self.regs[4]
-                        print(self->byte_to_str(cv))
-                        self.steps = self.steps + 2
-                        self.pc = self.pc + 8
-                        continue
+                        "__prl_print_str" =>
+                        {
+                            print(self->read_rodata_cstr(self.regs[4]))
+                            self.steps = self.steps + 2
+                            self.pc = self.pc + 8
+                            continue
+                        }
+                        "__prl_print_int" =>
+                        {
+                            let sv: int = self.regs[4]
+                            print(sv)
+                            self.steps = self.steps + 2
+                            self.pc = self.pc + 8
+                            continue
+                        }
+                        "__prl_print_u32" =>
+                        {
+                            print(self.regs[4])
+                            self.steps = self.steps + 2
+                            self.pc = self.pc + 8
+                            continue
+                        }
+                        "__prl_print_bool" =>
+                        {
+                            if (self.regs[4] != 0) { print(true) }
+                            else { print(false) }
+                            self.steps = self.steps + 2
+                            self.pc = self.pc + 8
+                            continue
+                        }
+                        "__prl_print_char" =>
+                        {
+                            let cv: int = self.regs[4]
+                            print(self->byte_to_str(cv))
+                            self.steps = self.steps + 2
+                            self.pc = self.pc + 8
+                            continue
+                        }
                     }
                 }
             }
@@ -671,7 +705,7 @@ imp ScMipsVm
                 // Execute MIPS branch delay slot at pc + 4 before taking target!
                 let delay_word: uint32 = self->fetch_word(self.pc + 4)
                 if (self.halted) { break }
-                let delay_inst: MipsInst = mips_decode(delay_word, self.pc + 4)
+                let delay_inst: mips::Inst = mips::decode(delay_word, self.pc + 4)
                 self->exec_one(delay_inst)
                 self.steps = self.steps + 1
                 self.pc = branch_target
@@ -682,7 +716,7 @@ imp ScMipsVm
             }
         }
 
-        return ScVmResult {
+        return VmResult {
             v0: self.regs[2],
             steps: self.steps,
             halted: self.halted,
@@ -691,16 +725,16 @@ imp ScMipsVm
     }
 }
 
-func sc_vm_run(mips_out: ScMipsOutput, max_steps: int) : ScVmResult
+func vm_run(mips_out: MipsOutput, max_steps: int) : VmResult
 {
     let entry_pc: uint32 = mips_out.base_pc + (mips_out.entry_word * 4)
-    let vm: ScMipsVm = ScMipsVm->new(mips_out.code->as_slice(), mips_out.base_pc, entry_pc)
+    let vm: MipsVm = MipsVm->new(mips_out.code->as_slice(), mips_out.base_pc, entry_pc)
     vm.rodata_bytes = mips_out.rodata->as_slice()
     vm.rodata_base = mips_out.rodata_base
     let ri: int = 0
     while (ri < mips_out.relocs->len())
     {
-        let rel: ScRelocInfo = mips_out.relocs->get(ri)
+        let rel: RelocInfo = mips_out.relocs->get(ri)
         vm.ext_calls->set(rel.byte_offset, rel.symbol_name)
         ri = ri + 1
     }

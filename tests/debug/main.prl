@@ -5,7 +5,7 @@
  * directory, which is this program's argument. From the repository root, with a native compiler:
  *
  *   prolangc build tests/debug/targets/flow.prl -o <dir>/flow.exe --debug
- *   (the same for values, split, crash, exit_code, spin and failures)
+ *   (the same for values, split, crash, exit_code, spin, failures and arms)
  *   prolangc build tests/debug -o <dir>/debug-tests.exe
  *   <dir>/debug-tests.exe <dir>
  *
@@ -32,46 +32,46 @@ import "machine.prl"
 import "listing.prl"
 
 @[extern(lib = "kernel32.dll", symbol = "OpenProcess")]
-extern func dt_os_open_process(access: uint32, inherit: int, pid: uint32) : uint64
+extern func os_open_process(access: uint32, inherit: int, pid: uint32) : uint64
 
 @[extern(lib = "kernel32.dll", symbol = "GetProcessHandleCount")]
-extern func dt_os_handle_count(process: uint64, count: *mut uint32) : int
+extern func os_handle_count(process: uint64, count: *mut uint32) : int
 
-global dt_dir: string = ""
+global dir: string = ""
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-func dt_exe(name: string) : string
+func exe(name: string) : string
 {
-    return path_join(dt_dir, name + ".exe")
+    return path::join(dir, name + ".exe")
 }
 
 // The debug information names the source files the way the compiler was given them; the tests
 // only know the target directory's last part, so look a file up by its name.
-func dt_file(s: DbgSession, name: string) : string
+func file(s: debug::Session, name: string) : string
 {
     let i: int = 0
     while (i < s.info.files->len())
     {
-        if (path_file_name(s.info.files->get(i)) == name) { return s.info.files->get(i) }
+        if (path::file_name(s.info.files->get(i)) == name) { return s.info.files->get(i) }
         i = i + 1
     }
     return name
 }
 
-func dt_break(s: DbgSession, name: string, line: int) : DbgBreakpoint
+func break_at(s: debug::Session, name: string, line: int) : debug::Breakpoint
 {
-    return s->set_breakpoint(dt_file(s, name), line)
+    return s->set_breakpoint(file(s, name), line)
 }
 
-func dt_open(name: string) : DbgSession
+func open(name: string) : debug::Session
 {
-    let s: DbgSession = dbg_session_new(dt_exe(name))
+    let s: debug::Session = debug::session_new(exe(name))
     t_eq_str(name + " metadata", s.error, "")
     return s
 }
 
-func dt_start(s: DbgSession, arg: string) : bool
+func start(s: debug::Session, arg: string) : bool
 {
     let args: List<string> = List<string>->new()
     if (arg != "") { args->push(arg) }
@@ -80,121 +80,121 @@ func dt_start(s: DbgSession, arg: string) : bool
     return ok
 }
 
-func dt_state(s: DbgSession) : string
+func state(s: debug::Session) : string
 {
-    if (s.state == DbgState.IDLE) { return "idle" }
-    if (s.state == DbgState.RUNNING) { return "running" }
-    if (s.state == DbgState.EXITED) { return "exited " + string(s.exit_code) }
+    if (s.state == debug::State.IDLE) { return "idle" }
+    if (s.state == debug::State.RUNNING) { return "running" }
+    if (s.state == debug::State.EXITED) { return "exited " + string(s.exit_code) }
     let what: string = "crashed"
-    if (s.state == DbgState.STOPPED) { what = "stopped" }
-    if (s.reason == DbgReason.BREAKPOINT) { what = "breakpoint" }
-    if (s.reason == DbgReason.STEP) { what = "step" }
-    if (s.reason == DbgReason.PAUSE) { what = "pause" }
-    if (s.state == DbgState.FAILED) { what = "failed" }
-    let at: DbgFrame = s->location()
+    if (s.state == debug::State.STOPPED) { what = "stopped" }
+    if (s.reason == debug::Reason.BREAKPOINT) { what = "breakpoint" }
+    if (s.reason == debug::Reason.STEP) { what = "step" }
+    if (s.reason == debug::Reason.PAUSE) { what = "pause" }
+    if (s.state == debug::State.FAILED) { what = "failed" }
+    let at: debug::Frame = s->location()
     if (at == null) { return what + " nowhere" }
-    return what + " " + path_file_name(at.file) + ":" + string(at.line)
+    return what + " " + path::file_name(at.file) + ":" + string(at.line)
 }
 
 // Polls until the program stops or ends and says where; "timeout" after ten seconds.
-func dt_wait(s: DbgSession) : string
+func wait(s: debug::Session) : string
 {
-    let deadline: uint64 = win32_get_tick_count64() + 10000
+    let deadline: uint64 = win32::get_tick_count64() + 10000
     while (s->poll() && !s->is_stopped())
     {
-        if (win32_get_tick_count64() > deadline) { return "timeout" }
-        if (s.poll_events == 0) { win32_sleep(1) }
+        if (win32::get_tick_count64() > deadline) { return "timeout" }
+        if (s.poll_events == 0) { win32::sleep(1) }
     }
-    return dt_state(s)
+    return state(s)
 }
 
 // Polls a program that is expected to keep running for `milliseconds`.
-func dt_run_for(s: DbgSession, milliseconds: int) : string
+func run_for(s: debug::Session, milliseconds: int) : string
 {
-    let deadline: uint64 = win32_get_tick_count64() + (milliseconds as uint64)
-    while (win32_get_tick_count64() < deadline && s->poll() && !s->is_stopped()) { win32_sleep(1) }
-    return dt_state(s)
+    let deadline: uint64 = win32::get_tick_count64() + (milliseconds as uint64)
+    while (win32::get_tick_count64() < deadline && s->poll() && !s->is_stopped()) { win32::sleep(1) }
+    return state(s)
 }
 
-func dt_wait_for_line(s: DbgSession, line: string) : bool
+func wait_for_line(s: debug::Session, line: string) : bool
 {
-    let deadline: uint64 = win32_get_tick_count64() + 10000
-    while (s->poll() && !s->is_stopped() && win32_get_tick_count64() < deadline)
+    let deadline: uint64 = win32::get_tick_count64() + 10000
+    while (s->poll() && !s->is_stopped() && win32::get_tick_count64() < deadline)
     {
         if (s.out_lines->len() > 0) { return s.out_lines->get(0) == line }
-        win32_sleep(1)
+        win32::sleep(1)
     }
     return false
 }
 
-func dt_go(s: DbgSession) : string
+func go(s: debug::Session) : string
 {
     s->resume()
-    return dt_wait(s)
+    return wait(s)
 }
 
-func dt_into(s: DbgSession) : string
+func into(s: debug::Session) : string
 {
     s->step_into()
-    return dt_wait(s)
+    return wait(s)
 }
 
-func dt_over(s: DbgSession) : string
+func over(s: debug::Session) : string
 {
     s->step_over()
-    return dt_wait(s)
+    return wait(s)
 }
 
-func dt_out(s: DbgSession) : string
+func out(s: debug::Session) : string
 {
     s->step_out()
-    return dt_wait(s)
+    return wait(s)
 }
 
 // The whole call stack: "square flow.prl:11, sum_squares flow.prl:21, main flow.prl:49".
-func dt_stack(s: DbgSession) : string
+func stack(s: debug::Session) : string
 {
-    let frames: List<DbgFrame> = s->stack()
+    let frames: List<debug::Frame> = s->stack()
     let res: string = ""
     let i: int = 0
     while (i < frames->len())
     {
-        let f: DbgFrame = frames->get(i)
+        let f: debug::Frame = frames->get(i)
         if (i > 0) { res = res + ", " }
         res = res + f.name
-        if (f.line > 0) { res = res + " " + path_file_name(f.file) + ":" + string(f.line) }
+        if (f.line > 0) { res = res + " " + path::file_name(f.file) + ":" + string(f.line) }
         i = i + 1
     }
     return res
 }
 
-func dt_value(v: DbgValue) : string
+func value(v: debug::Value) : string
 {
     return v.name + ": " + v.type_name + " = " + v.text
 }
 
-func dt_values(list: List<DbgValue>) : string
+func values(list: List<debug::Value>) : string
 {
     let res: string = ""
     let i: int = 0
     while (i < list->len())
     {
         if (i > 0) { res = res + "; " }
-        res = res + dt_value(list->get(i))
+        res = res + value(list->get(i))
         i = i + 1
     }
     return res
 }
 
 // The parameters and locals of frame number `depth`.
-func dt_locals(s: DbgSession, depth: int) : string
+func locals(s: debug::Session, depth: int) : string
 {
-    let frames: List<DbgFrame> = s->stack()
+    let frames: List<debug::Frame> = s->stack()
     if (depth >= frames->len()) { return "no frame" }
-    return dt_values(s->locals(frames->get(depth)))
+    return values(s->locals(frames->get(depth)))
 }
 
-func dt_find(list: List<DbgValue>, name: string) : DbgValue
+func find(list: List<debug::Value>, name: string) : debug::Value
 {
     let i: int = 0
     while (i < list->len())
@@ -202,15 +202,15 @@ func dt_find(list: List<DbgValue>, name: string) : DbgValue
         if (list->get(i).name == name) { return list->get(i) }
         i = i + 1
     }
-    return DbgValue { name: name, type_name: "", text: "(missing)", type_id: 0, addr: 0, readable: false, child_count: 0 }
+    return debug::Value { name: name, type_name: "", text: "(missing)", type_id: 0, addr: 0, readable: false, child_count: 0 }
 }
 
-func dt_children(s: DbgSession, v: DbgValue) : string
+func children(s: debug::Session, v: debug::Value) : string
 {
-    return dt_values(s->children(v, 0, 100))
+    return values(s->children(v, 0, 100))
 }
 
-func dt_join(list: List<string>) : string
+func join(list: List<string>) : string
 {
     let res: string = ""
     let i: int = 0
@@ -223,38 +223,38 @@ func dt_join(list: List<string>) : string
     return res
 }
 
-func dt_handle_count() : uint32
+func handle_count() : uint32
 {
     let count: mut [uint32] = slice_alloc<uint32>(1)
-    dt_os_handle_count(0 as uint64 - 1, &mut count[0])
+    os_handle_count(0 as uint64 - 1, &mut count[0])
     return count[0]
 }
 
-func dt_process_ended(pid: uint32) : bool
+func process_ended(pid: uint32) : bool
 {
-    let h: uint64 = dt_os_open_process(0x00100000, 0, pid)
+    let h: uint64 = os_open_process(0x00100000, 0, pid)
     if (h == 0) { return true }
-    let ended: bool = win32_wait_for_single_object(h, 0) == 0
-    win32_close_handle(h)
+    let ended: bool = win32::wait_for_single_object(h, 0) == 0
+    win32::close_handle(h)
     return ended
 }
 
 // `stop` in the state the session is in now: prompt, and the process is gone.
-func dt_check_stop(s: DbgSession, name: string)
+func check_stop(s: debug::Session, name: string)
 {
     let pid: uint32 = s.event_pid
-    let begun: uint64 = win32_get_tick_count64()
+    let begun: uint64 = win32::get_tick_count64()
     s->stop()
-    let took: uint64 = win32_get_tick_count64() - begun
+    let took: uint64 = win32::get_tick_count64() - begun
     t_true(name + " prompt", took < 1000)
-    t_eq_str(name + " state", dt_state(s), "exited 1")
-    t_true(name + " process gone", dt_process_ended(pid))
+    t_eq_str(name + " state", state(s), "exited 1")
+    t_true(name + " process gone", process_ended(pid))
     t_false(name + " poll", s->poll())
 }
 
 // ── The metadata file ────────────────────────────────────────────────────────
 
-func dt_bytes(text: string) : mut [uint8]
+func bytes(text: string) : mut [uint8]
 {
     let res: mut [uint8] = slice_alloc<uint8>(text.length())
     let i: int = 0
@@ -267,7 +267,7 @@ func dt_bytes(text: string) : mut [uint8]
 }
 
 // `text` with the first `old` in it replaced.
-func dt_replace(text: string, old: string, with_text: string) : string
+func replace(text: string, old: string, with_text: string) : string
 {
     let i: int = 0
     while (i + old.length() <= text.length())
@@ -281,20 +281,20 @@ func dt_replace(text: string, old: string, with_text: string) : string
     return text
 }
 
-func dt_hex(value: int) : string
+func hex(value: int) : string
 {
-    let text: string = dbg_hex(value as uint64)
+    let text: string = debug::hex(value as uint64)
     return text.substring(2, text.length())
 }
 
 // Writes parsed metadata out again in the format of the file.
-func dt_render(info: DbgInfo) : string
+func render(info: debug::Info) : string
 {
     let sb: StringBuilder = StringBuilder->new()
     sb->append("prldbg 2\n")
     if (info.is_debug) { sb->append("build debug\n") }
     else { sb->append("build plain\n") }
-    sb->append("image " + dt_hex(info.entry_rva) + " " + dt_hex(info.text_rva) + " " + dt_hex(info.text_size) + " " + dt_hex(info.data_rva) + " " + dt_hex(info.data_size) + "\n")
+    sb->append("image " + hex(info.entry_rva) + " " + hex(info.text_rva) + " " + hex(info.text_size) + " " + hex(info.data_rva) + " " + hex(info.data_size) + "\n")
     sb->append("files " + string(info.files->len()) + "\n")
     let i: int = 0
     while (i < info.files->len())
@@ -306,12 +306,12 @@ func dt_render(info: DbgInfo) : string
     i = 0
     while (i < info.types->len())
     {
-        let ty: DbgType = info.types->get(i)
+        let ty: debug::Type = info.types->get(i)
         sb->append("type " + ty.kind + " " + string(ty.size) + " " + string(ty.elem) + " " + string(ty.count) + " " + ty.name + "\n")
         let mi: int = 0
         while (mi < ty.members->len())
         {
-            let m: DbgMember = ty.members->get(mi)
+            let m: debug::Member = ty.members->get(mi)
             if (ty.kind == "enum") { sb->append("member " + string(m.offset) + " " + m.name + "\n") }
             else { sb->append("field " + string(m.offset) + " " + string(m.type_id) + " " + m.name + "\n") }
             mi = mi + 1
@@ -322,30 +322,30 @@ func dt_render(info: DbgInfo) : string
     i = 0
     while (i < info.globals->len())
     {
-        let g: DbgGlobal = info.globals->get(i)
-        sb->append("global " + dt_hex(g.rva) + " " + string(g.type_id) + " " + string(g.file) + " " + string(g.line) + " " + g.name + "\n")
+        let g: debug::Global = info.globals->get(i)
+        sb->append("global " + hex(g.rva) + " " + string(g.type_id) + " " + string(g.file) + " " + string(g.line) + " " + g.name + "\n")
         i = i + 1
     }
     sb->append("imports " + string(info.imports->len()) + "\n")
     i = 0
     while (i < info.imports->len())
     {
-        sb->append("import " + dt_hex(info.imports->get(i).rva) + " " + info.imports->get(i).name + "\n")
+        sb->append("import " + hex(info.imports->get(i).rva) + " " + info.imports->get(i).name + "\n")
         i = i + 1
     }
     sb->append("funcs " + string(info.funcs->len()) + "\n")
     i = 0
     while (i < info.funcs->len())
     {
-        let fn: DbgFunc = info.funcs->get(i)
-        sb->append("func " + dt_hex(fn.start) + " " + dt_hex(fn.end) + " " + dt_hex(fn.body) + " " + fn.frame + " " + string(fn.file) + " " + string(fn.line) + " " + string(fn.vars->len()) + " " + fn.name + "\n")
+        let fn: debug::Func = info.funcs->get(i)
+        sb->append("func " + hex(fn.start) + " " + hex(fn.end) + " " + hex(fn.body) + " " + fn.frame + " " + string(fn.file) + " " + string(fn.line) + " " + string(fn.vars->len()) + " " + fn.name + "\n")
         let vi: int = 0
         while (vi < fn.vars->len())
         {
-            let v: DbgVar = fn.vars->get(vi)
+            let v: debug::Var = fn.vars->get(vi)
             let role: string = "local"
             if (v.is_param) { role = "param" }
-            sb->append("var " + role + " " + string(v.disp) + " " + dt_hex(v.from_rva) + " " + dt_hex(v.to_rva) + " " + string(v.type_id) + " " + v.name + "\n")
+            sb->append("var " + role + " " + string(v.disp) + " " + hex(v.from_rva) + " " + hex(v.to_rva) + " " + string(v.type_id) + " " + v.name + "\n")
             vi = vi + 1
         }
         i = i + 1
@@ -354,26 +354,26 @@ func dt_render(info: DbgInfo) : string
     i = 0
     while (i < info.lines->len())
     {
-        let ln: DbgLine = info.lines->get(i)
+        let ln: debug::Line = info.lines->get(i)
         let role: string = "cont"
         if (ln.is_stmt) { role = "stmt" }
         if (ln.file == 0) { role = "none" }
-        sb->append("line " + dt_hex(ln.rva) + " " + role + " " + string(ln.file) + " " + string(ln.line) + "\n")
+        sb->append("line " + hex(ln.rva) + " " + role + " " + string(ln.file) + " " + string(ln.line) + "\n")
         i = i + 1
     }
-    dt_render_ir(sb, info)
+    render_ir(sb, info)
     sb->append("end\n")
     return sb->to_string()
 }
 
-func dt_render_ir(sb: StringBuilder, info: DbgInfo)
+func render_ir(sb: StringBuilder, info: debug::Info)
 {
     let irs: int = 0
     let lives: int = 0
     let i: int = 0
     while (i < info.funcs->len())
     {
-        let map: DbgIrMap = info->ir_of(i)
+        let map: debug::IrMap = info->ir_of(i)
         if (map != null)
         {
             irs = irs + 1
@@ -385,10 +385,10 @@ func dt_render_ir(sb: StringBuilder, info: DbgInfo)
     i = 0
     while (i < info.funcs->len())
     {
-        let map: DbgIrMap = info->ir_of(i)
+        let map: debug::IrMap = info->ir_of(i)
         if (map != null)
         {
-            sb->append("ir " + string(i) + " " + dt_hex(map.rvas[0]) + " " + string(map->count()))
+            sb->append("ir " + string(i) + " " + hex(map.rvas[0]) + " " + string(map->count()))
             let k: int = 0
             while (k < map->count())
             {
@@ -403,14 +403,14 @@ func dt_render_ir(sb: StringBuilder, info: DbgInfo)
     i = 0
     while (i < info.funcs->len())
     {
-        let map: DbgIrMap = info->ir_of(i)
+        let map: debug::IrMap = info->ir_of(i)
         if (map != null && map.lives->len() > 0)
         {
             sb->append("live " + string(i) + " " + string(map.lives->len()))
             let k: int = 0
             while (k < map.lives->len())
             {
-                let lv: DbgLive = map.lives->get(k)
+                let lv: debug::Live = map.lives->get(k)
                 sb->append(" " + string(lv.vreg) + " " + string(lv.where) + " " + string(lv.from_ir) + " " + string(lv.to_ir))
                 k = k + 1
             }
@@ -420,25 +420,25 @@ func dt_render_ir(sb: StringBuilder, info: DbgInfo)
     }
 }
 
-func dt_sample() : string
+func sample() : string
 {
     return "prldbg 2\nbuild debug\nimage 1000 1000 200 2000 40\nfiles 2\nfile C:/a dir/one.prl\nfile C:/a dir/two.prl\ntypes 5\ntype int 4 -1 0 int\ntype enum 4 -1 2 Shade\nmember 1 DARK\nmember 40 LIGHT\ntype struct 8 -1 2 Spot\nfield 0 0 x\nfield 4 1 shade\ntype slice 16 2 0 [Spot]\ntype string 8 -1 0 string\nglobals 1\nglobal 2008 3 2 4 spots\nimports 2\nimport 3010 kernel32.dll!WriteFile\nimport 3018 user32.dll!Beep\nfuncs 3\nfunc 1000 1020 1000 entry 0 0 0 _start\nfunc 1020 1080 1028 rbp 1 3 2 main\nvar param 16 1028 1080 0 count\nvar local -8 1030 1070 4 name\nfunc 1080 10a0 1088 rbp 2 9 0 helper\nlines 5\nline 1028 stmt 1 5\nline 1030 stmt 1 6\nline 1040 cont 1 5\nline 1060 stmt 1 9\nline 1088 stmt 2 11\nirs 1\nir 1 1028 5 8 0 10 0 40\nlives 1\nlive 1 2 3 -16 0 2 4 12 2 4\nend\n"
 }
 
-func dt_parse_error(text: string) : string
+func parse_error(text: string) : string
 {
-    return dbg_info_parse(dt_bytes(text)).error
+    return debug::info_parse(bytes(text)).error
 }
 
-func dt_bound(info: DbgInfo, file: int, line: int) : string
+func bound(info: debug::Info, file: int, line: int) : string
 {
-    let b: DbgBinding = info->bind(file, line)
+    let b: debug::Binding = info->bind(file, line)
     if (b.line == 0) { return "unbound" }
     let res: string = string(b.line)
     let i: int = 0
     while (i < b.rvas->len())
     {
-        res = res + " " + dt_hex(b.rvas->get(i))
+        res = res + " " + hex(b.rvas->get(i))
         i = i + 1
     }
     return res
@@ -446,10 +446,10 @@ func dt_bound(info: DbgInfo, file: int, line: int) : string
 
 func test_debug_info()
 {
-    let sample: string = dt_sample()
-    let info: DbgInfo = dbg_info_parse(dt_bytes(sample))
+    let sample: string = ::sample()
+    let info: debug::Info = debug::info_parse(bytes(sample))
     t_eq_str("sample error", info.error, "")
-    t_eq_str("sample round trip", dt_render(info), sample)
+    t_eq_str("sample round trip", render(info), sample)
 
     // Every target's file, as the compiler wrote it, survives the same trip
     let names: List<string> = List<string>->new()
@@ -462,8 +462,8 @@ func test_debug_info()
     let i: int = 0
     while (i < names->len())
     {
-        let file: string = dbg_info_path(dt_exe(names->get(i)))
-        t_true(names->get(i) + " round trip", dt_render(dbg_info_load(dt_exe(names->get(i)))) == readFile(file))
+        let file: string = debug::info_path(exe(names->get(i)))
+        t_true(names->get(i) + " round trip", render(debug::info_load(exe(names->get(i)))) == readFile(file))
         i = i + 1
     }
 
@@ -483,22 +483,22 @@ func test_debug_info()
     t_eq_int("line in prologue", info->line_at(1, 0x1027), 0 - 1)
     t_eq_int("line exact", info->line_at(1, 0x1030), 1)
     t_eq_int("line inside", info->line_at(1, 0x105f), 2)
-    t_eq_str("bind exact", dt_bound(info, 1, 6), "6 1030")
-    t_eq_str("bind function header", dt_bound(info, 1, 3), "5 1028")
-    t_eq_str("bind next line", dt_bound(info, 1, 7), "9 1060")
-    t_eq_str("bind past the end", dt_bound(info, 1, 10), "unbound")
-    t_eq_str("bind before any function", dt_bound(info, 1, 2), "unbound")
-    t_eq_str("bind other file", dt_bound(info, 2, 9), "11 1088")
+    t_eq_str("bind exact", bound(info, 1, 6), "6 1030")
+    t_eq_str("bind function header", bound(info, 1, 3), "5 1028")
+    t_eq_str("bind next line", bound(info, 1, 7), "9 1060")
+    t_eq_str("bind past the end", bound(info, 1, 10), "unbound")
+    t_eq_str("bind before any function", bound(info, 1, 2), "unbound")
+    t_eq_str("bind other file", bound(info, 2, 9), "11 1088")
 
     // Damaged files
-    t_eq_str("wrong version", dt_parse_error(dt_replace(sample, "prldbg 2", "prldbg 1")), "unsupported debug info version 1 (this debugger reads version 2)")
-    t_eq_str("not debug info", dt_parse_error("MZ something\n"), "not a ProLang debug info file")
-    t_eq_str("empty", dt_parse_error(""), "truncated debug info: the file ends after line 0")
-    t_eq_str("bad number", dt_parse_error(dt_replace(sample, "image 1000", "image 10g0")), "malformed debug info at line 3: '10g0' is not a number")
-    t_eq_str("bad type reference", dt_parse_error(dt_replace(sample, "field 4 1 shade", "field 4 9 shade")), "malformed debug info at line 14: no type 9")
-    t_eq_str("missing name", dt_parse_error(dt_replace(sample, "line 1030 stmt 1 6", "line 1030 stmt 1")), "malformed debug info at line 30: a value is missing")
-    t_eq_str("wrong keyword", dt_parse_error(dt_replace(sample, "files 2", "globals 2")), "malformed debug info at line 4: expected 'files', found 'globals'")
-    t_eq_str("lines out of order", dt_parse_error(dt_replace(sample, "line 1040", "line 1010")), "malformed debug info at line 31: a line is out of order")
+    t_eq_str("wrong version", parse_error(replace(sample, "prldbg 2", "prldbg 1")), "unsupported debug info version 1 (this debugger reads version 2)")
+    t_eq_str("not debug info", parse_error("MZ something\n"), "not a ProLang debug info file")
+    t_eq_str("empty", parse_error(""), "truncated debug info: the file ends after line 0")
+    t_eq_str("bad number", parse_error(replace(sample, "image 1000", "image 10g0")), "malformed debug info at line 3: '10g0' is not a number")
+    t_eq_str("bad type reference", parse_error(replace(sample, "field 4 1 shade", "field 4 9 shade")), "malformed debug info at line 14: no type 9")
+    t_eq_str("missing name", parse_error(replace(sample, "line 1030 stmt 1 6", "line 1030 stmt 1")), "malformed debug info at line 30: a value is missing")
+    t_eq_str("wrong keyword", parse_error(replace(sample, "files 2", "globals 2")), "malformed debug info at line 4: expected 'files', found 'globals'")
+    t_eq_str("lines out of order", parse_error(replace(sample, "line 1040", "line 1010")), "malformed debug info at line 31: a line is out of order")
 
     // Cut anywhere: after every whole line the error counts them, and no prefix is accepted
     let line_no: int = 0
@@ -507,7 +507,7 @@ func test_debug_info()
     i = 0
     while (i < sample.length())
     {
-        let error: string = dt_parse_error(sample.substring(0, i))
+        let error: string = parse_error(sample.substring(0, i))
         if (error == "truncated debug info: the file ends after line " + string(line_no)) { exact = exact + 1 }
         if (error == "") { accepted = accepted + 1 }
         if (sample.charCode(i) == 10) { line_no = line_no + 1 }
@@ -516,20 +516,20 @@ func test_debug_info()
     t_eq_int("cut anywhere", exact, sample.length())
     t_eq_int("cut accepted", accepted, 0)
 
-    let missing: DbgSession = dbg_session_new(dt_exe("missing"))
-    t_eq_str("no file", missing.error, "no debug info: " + dbg_info_path(dt_exe("missing")) + " does not exist (build with prolangc build --debug)")
+    let missing: debug::Session = debug::session_new(exe("missing"))
+    t_eq_str("no file", missing.error, "no debug info: " + debug::info_path(exe("missing")) + " does not exist (build with prolangc build --debug)")
     t_false("no file start", missing->start(List<string>->new(), ""))
-    t_eq_str("no file state", dt_state(missing), "idle")
+    t_eq_str("no file state", state(missing), "idle")
 }
 
 // Every call the compiler emits decodes as one of the three forms the stepper skips, and every
 // return as a return: a linear sweep over a target's code finds no byte it cannot decode.
 func test_debug_calls()
 {
-    let s: DbgSession = dt_open("split")
-    dt_break(s, "split.prl", 10)
-    if (!dt_start(s, "")) { return }
-    t_eq_str("stop", dt_wait(s), "breakpoint split.prl:10")
+    let s: debug::Session = open("split")
+    break_at(s, "split.prl", 10)
+    if (!start(s, "")) { return }
+    t_eq_str("stop", wait(s), "breakpoint split.prl:10")
     let size: int = s.info.text_size
     let code: mut [uint8] = slice_alloc<uint8>(size)
     t_true("read code", s->read_memory(s.target->address(s.info.text_rva), code, size))
@@ -540,11 +540,11 @@ func test_debug_calls()
     let unknown: int = 0
     while (at < size && unknown == 0)
     {
-        let inst: X64Inst = x64_decode_one(code, at, 0)
-        if (inst.kind == X64OpKind.CALL_REL32) { direct = direct + 1 }
-        if (inst.kind == X64OpKind.CALL_RIP_IND) { imported = imported + 1 }
-        if (inst.kind == X64OpKind.CALL_REG) { by_value = by_value + 1 }
-        if (inst.kind == X64OpKind.UNKNOWN || inst.len < 1) { unknown = unknown + 1 }
+        let inst: x64::Inst = x64::decode_one(code, at, 0)
+        if (inst.kind == x64::OpKind.CALL_REL32) { direct = direct + 1 }
+        if (inst.kind == x64::OpKind.CALL_RIP_IND) { imported = imported + 1 }
+        if (inst.kind == x64::OpKind.CALL_REG) { by_value = by_value + 1 }
+        if (inst.kind == x64::OpKind.UNKNOWN || inst.len < 1) { unknown = unknown + 1 }
         at = at + inst.len
     }
     t_eq_int("undecodable", unknown, 0)
@@ -552,7 +552,7 @@ func test_debug_calls()
     t_true("direct calls", direct > 0)
     t_true("import calls", imported > 0)
     t_true("calls by value", by_value > 0)
-    dt_check_stop(s, "stop")
+    check_stop(s, "stop")
 }
 
 // ── Breakpoints ──────────────────────────────────────────────────────────────
@@ -560,79 +560,79 @@ func test_debug_calls()
 func test_debug_breakpoints()
 {
     // In a loop: every hit stops, the original instruction runs each time, and it stays armed
-    let s: DbgSession = dt_open("flow")
-    let bp: DbgBreakpoint = dt_break(s, "flow.prl", 21)
+    let s: debug::Session = open("flow")
+    let bp: debug::Breakpoint = break_at(s, "flow.prl", 21)
     t_eq_int("bound", bp.bound_line, 21)
-    t_eq_str("idle", dt_state(s), "idle")
-    if (!dt_start(s, "")) { return }
-    t_eq_str("loop 1", dt_wait(s), "breakpoint flow.prl:21")
-    t_eq_str("loop 1 locals", dt_locals(s, 0), "limit: int = 4; total: int = 0; i: int = 1")
-    t_eq_str("loop 2", dt_go(s), "breakpoint flow.prl:21")
-    t_eq_str("loop 2 locals", dt_locals(s, 0), "limit: int = 4; total: int = 1; i: int = 2")
-    t_eq_str("loop 3", dt_go(s), "breakpoint flow.prl:21")
-    t_eq_str("loop 3 locals", dt_locals(s, 0), "limit: int = 4; total: int = 5; i: int = 3")
-    t_eq_str("loop 4", dt_go(s), "breakpoint flow.prl:21")
-    t_eq_str("loop 4 locals", dt_locals(s, 0), "limit: int = 4; total: int = 14; i: int = 4")
-    t_eq_str("loop done", dt_go(s), "exited 0")
+    t_eq_str("idle", state(s), "idle")
+    if (!start(s, "")) { return }
+    t_eq_str("loop 1", wait(s), "breakpoint flow.prl:21")
+    t_eq_str("loop 1 locals", locals(s, 0), "limit: int = 4; total: int = 0; i: int = 1")
+    t_eq_str("loop 2", go(s), "breakpoint flow.prl:21")
+    t_eq_str("loop 2 locals", locals(s, 0), "limit: int = 4; total: int = 1; i: int = 2")
+    t_eq_str("loop 3", go(s), "breakpoint flow.prl:21")
+    t_eq_str("loop 3 locals", locals(s, 0), "limit: int = 4; total: int = 5; i: int = 3")
+    t_eq_str("loop 4", go(s), "breakpoint flow.prl:21")
+    t_eq_str("loop 4 locals", locals(s, 0), "limit: int = 4; total: int = 14; i: int = 4")
+    t_eq_str("loop done", go(s), "exited 0")
     t_eq_int("hits", bp.hits, 4)
-    t_eq_str("output", dt_join(s.out_lines), "sum 30|both 13|two10")
+    t_eq_str("output", join(s.out_lines), "sum 30|both 13|two10")
 
     // The session can be run again with the same breakpoints
     s.out_lines->clear()
-    if (!dt_start(s, "")) { return }
-    t_eq_str("again", dt_wait(s), "breakpoint flow.prl:21")
+    if (!start(s, "")) { return }
+    t_eq_str("again", wait(s), "breakpoint flow.prl:21")
     t_eq_int("again hits", bp.hits, 1)
 
     // While stopped: clear the one it is at, set another
-    t_true("clear", s->clear_breakpoint(dt_file(s, "flow.prl"), 21))
-    t_false("clear twice", s->clear_breakpoint(dt_file(s, "flow.prl"), 21))
-    dt_break(s, "flow.prl", 53)
-    t_eq_str("after clear", dt_go(s), "breakpoint flow.prl:53")
-    t_eq_str("after clear exit", dt_go(s), "exited 0")
-    t_eq_str("after clear output", dt_join(s.out_lines), "sum 30|both 13|two10")
+    t_true("clear", s->clear_breakpoint(file(s, "flow.prl"), 21))
+    t_false("clear twice", s->clear_breakpoint(file(s, "flow.prl"), 21))
+    break_at(s, "flow.prl", 53)
+    t_eq_str("after clear", go(s), "breakpoint flow.prl:53")
+    t_eq_str("after clear exit", go(s), "exited 0")
+    t_eq_str("after clear output", join(s.out_lines), "sum 30|both 13|two10")
 
     // Lines without code move down within their function or stay unbound
-    let m: DbgSession = dt_open("flow")
-    t_eq_int("function header", dt_break(m, "flow.prl", 47).bound_line, 49)
-    t_eq_int("comment", dt_break(m, "flow.prl", 55).bound_line, 57)
-    t_eq_int("blank line", dt_break(m, "flow.prl", 12).bound_line, 13)
-    t_eq_int("closing brace", dt_break(m, "flow.prl", 14).bound_line, 0)
-    t_eq_int("between functions", dt_break(m, "flow.prl", 15).bound_line, 0)
-    t_eq_int("past the end", dt_break(m, "flow.prl", 900).bound_line, 0)
-    t_eq_int("unknown file", dt_break(m, "nowhere.prl", 5).bound_line, 0)
+    let m: debug::Session = open("flow")
+    t_eq_int("function header", break_at(m, "flow.prl", 47).bound_line, 49)
+    t_eq_int("comment", break_at(m, "flow.prl", 55).bound_line, 57)
+    t_eq_int("blank line", break_at(m, "flow.prl", 12).bound_line, 13)
+    t_eq_int("closing brace", break_at(m, "flow.prl", 14).bound_line, 0)
+    t_eq_int("between functions", break_at(m, "flow.prl", 15).bound_line, 0)
+    t_eq_int("past the end", break_at(m, "flow.prl", 900).bound_line, 0)
+    t_eq_int("unknown file", break_at(m, "nowhere.prl", 5).bound_line, 0)
     t_eq_int("all kept", m.breakpoints->len(), 7)
-    if (!dt_start(m, "")) { return }
-    t_eq_str("moved 1", dt_wait(m), "breakpoint flow.prl:49")
-    t_eq_str("moved 2", dt_go(m), "breakpoint flow.prl:13")
+    if (!start(m, "")) { return }
+    t_eq_str("moved 1", wait(m), "breakpoint flow.prl:49")
+    t_eq_str("moved 2", go(m), "breakpoint flow.prl:13")
     m->stop()
 
     // A generic function stops in every instance
-    let g: DbgSession = dt_open("flow")
-    let gp: DbgBreakpoint = dt_break(g, "flow.prl", 43)
+    let g: debug::Session = open("flow")
+    let gp: debug::Breakpoint = break_at(g, "flow.prl", 43)
     t_eq_int("generic addresses", gp.rvas->len(), 2)
-    if (!dt_start(g, "")) { return }
-    t_eq_str("generic 1", dt_wait(g), "breakpoint flow.prl:43")
-    t_eq_str("generic 1 locals", dt_locals(g, 0), "first: int = 1; second: int = 2; take_first: bool = true")
-    t_eq_str("generic 2", dt_go(g), "breakpoint flow.prl:43")
-    t_eq_str("generic 2 locals", dt_locals(g, 0), "first: string = \"one\"; second: string = \"two\"; take_first: bool = false")
-    t_eq_str("generic exit", dt_go(g), "exited 0")
+    if (!start(g, "")) { return }
+    t_eq_str("generic 1", wait(g), "breakpoint flow.prl:43")
+    t_eq_str("generic 1 locals", locals(g, 0), "first: int = 1; second: int = 2; take_first: bool = true")
+    t_eq_str("generic 2", go(g), "breakpoint flow.prl:43")
+    t_eq_str("generic 2 locals", locals(g, 0), "first: string = \"one\"; second: string = \"two\"; take_first: bool = false")
+    t_eq_str("generic exit", go(g), "exited 0")
     t_eq_int("generic hits", gp.hits, 2)
 }
 
 // A breakpoint's own byte is never shown, and is really there.
 func test_debug_patch_hidden()
 {
-    let s: DbgSession = dt_open("flow")
-    dt_break(s, "flow.prl", 49)
-    if (!dt_start(s, "")) { return }
-    t_eq_str("stop", dt_wait(s), "breakpoint flow.prl:49")
+    let s: debug::Session = open("flow")
+    break_at(s, "flow.prl", 49)
+    if (!start(s, "")) { return }
+    t_eq_str("stop", wait(s), "breakpoint flow.prl:49")
     let before: mut [uint8] = slice_alloc<uint8>(64)
     let after: mut [uint8] = slice_alloc<uint8>(64)
     let raw: mut [uint8] = slice_alloc<uint8>(64)
-    let bind: DbgBinding = s.info->bind(1, 21)
+    let bind: debug::Binding = s.info->bind(1, 21)
     let addr: uint64 = s.target->address(bind.rvas->get(0))
     t_true("read before", s->read_memory(addr - 8, before, 64))
-    let bp: DbgBreakpoint = dt_break(s, "flow.prl", 21)
+    let bp: debug::Breakpoint = break_at(s, "flow.prl", 21)
     t_true("read after", s->read_memory(addr - 8, after, 64))
     t_true("read raw", s.target->read_raw(addr - 8, raw, 64))
     let same: int = 0
@@ -648,7 +648,7 @@ func test_debug_patch_hidden()
     // Starting inside the range, the patch is still hidden
     t_true("read one", s->read_memory(addr, after, 1))
     t_eq_int("one byte", after[0] as int, before[8] as int)
-    s->clear_breakpoint(dt_file(s, "flow.prl"), 21)
+    s->clear_breakpoint(file(s, "flow.prl"), 21)
     t_true("read cleared", s.target->read_raw(addr - 8, raw, 64))
     t_eq_int("cleared byte", raw[8] as int, before[8] as int)
     t_eq_int("never hit", bp.hits, 0)
@@ -657,47 +657,47 @@ func test_debug_patch_hidden()
 
 func test_debug_two_files()
 {
-    let s: DbgSession = dt_open("split")
-    t_eq_int("line in the other file", dt_break(s, "split_other.prl", 15).bound_line, 15)
-    dt_break(s, "split_other.prl", 9)
-    if (!dt_start(s, "")) { return }
+    let s: debug::Session = open("split")
+    t_eq_int("line in the other file", break_at(s, "split_other.prl", 15).bound_line, 15)
+    break_at(s, "split_other.prl", 9)
+    if (!start(s, "")) { return }
     // The initialiser of a global runs before main
-    t_eq_str("initialiser", dt_wait(s), "breakpoint split_other.prl:9")
-    t_eq_str("initialiser stack", dt_stack(s), "other_seed split_other.prl:9, __prl_init_globals split_other.prl:5")
-    t_eq_str("initialiser globals", dt_values(s->globals()), "other_bias: int = 0")
-    t_eq_str("other file", dt_go(s), "breakpoint split_other.prl:15")
-    t_eq_str("other file stack", dt_stack(s), "other_start split_other.prl:15, main split.prl:10")
-    t_eq_str("other file locals", dt_locals(s, 0), "n: int = 3; scaled: int = 30")
-    t_eq_str("other file caller", dt_locals(s, 1), "")
-    t_eq_str("other file globals", dt_values(s->globals()), "other_bias: int = 100")
-    t_eq_str("back across files", dt_over(s), "step split.prl:10")
-    t_eq_str("next line", dt_over(s), "step split.prl:11")
+    t_eq_str("initialiser", wait(s), "breakpoint split_other.prl:9")
+    t_eq_str("initialiser stack", stack(s), "other_seed split_other.prl:9, __prl_init_globals split_other.prl:5")
+    t_eq_str("initialiser globals", values(s->globals()), "other_bias: int = 0")
+    t_eq_str("other file", go(s), "breakpoint split_other.prl:15")
+    t_eq_str("other file stack", stack(s), "other_start split_other.prl:15, main split.prl:10")
+    t_eq_str("other file locals", locals(s, 0), "n: int = 3; scaled: int = 30")
+    t_eq_str("other file caller", locals(s, 1), "")
+    t_eq_str("other file globals", values(s->globals()), "other_bias: int = 100")
+    t_eq_str("back across files", over(s), "step split.prl:10")
+    t_eq_str("next line", over(s), "step split.prl:11")
 
     // Into a function called through a value
-    dt_break(s, "split.prl", 13)
-    t_eq_str("call by value", dt_go(s), "breakpoint split.prl:13")
-    t_eq_str("into call by value", dt_into(s), "step split_other.prl:14")
-    t_eq_str("into call by value stack", dt_stack(s), "other_start split_other.prl:14, main split.prl:13")
-    t_eq_str("into call by value locals", dt_locals(s, 0), "n: int = 130")
-    t_eq_str("into call by value end", dt_go(s), "breakpoint split_other.prl:15")
-    t_eq_str("exit", dt_go(s), "exited 0")
-    t_eq_str("output", dt_join(s.out_lines), "split 130|again 1400")
+    break_at(s, "split.prl", 13)
+    t_eq_str("call by value", go(s), "breakpoint split.prl:13")
+    t_eq_str("into call by value", into(s), "step split_other.prl:14")
+    t_eq_str("into call by value stack", stack(s), "other_start split_other.prl:14, main split.prl:13")
+    t_eq_str("into call by value locals", locals(s, 0), "n: int = 130")
+    t_eq_str("into call by value end", go(s), "breakpoint split_other.prl:15")
+    t_eq_str("exit", go(s), "exited 0")
+    t_eq_str("output", join(s.out_lines), "split 130|again 1400")
 }
 
 // ── Stepping ─────────────────────────────────────────────────────────────────
 
 // Steps until the program ends and lists the lines it stopped at.
-func dt_trace(s: DbgSession, into: bool, max: int) : string
+func trace(s: debug::Session, into: bool, max: int) : string
 {
     let res: string = ""
     let i: int = 0
     while (i < max && s->is_stopped())
     {
         let at: string = ""
-        if (into) { at = dt_into(s) }
-        else { at = dt_over(s) }
+        if (into) { at = ::into(s) }
+        else { at = over(s) }
         if (i > 0) { res = res + " " }
-        if (at.length() > 14 && at.substring(0, 14) == "step flow.prl:") { at = at.substring(14, at.length()) }
+        if (at.length() > 14 && (at.substring(0, 14) == "step flow.prl:" || at.substring(0, 14) == "step arms.prl:")) { at = at.substring(14, at.length()) }
         res = res + at
         i = i + 1
     }
@@ -706,121 +706,168 @@ func dt_trace(s: DbgSession, into: bool, max: int) : string
 
 func test_debug_step_over()
 {
-    let s: DbgSession = dt_open("flow")
-    dt_break(s, "flow.prl", 49)
-    if (!dt_start(s, "")) { return }
-    t_eq_str("start of main", dt_wait(s), "breakpoint flow.prl:49")
-    t_eq_str("all of main", dt_trace(s, false, 100), "50 51 52 53 57 58 60 61 62 58 60 61 58 60 61 62 58 64 65 66 exited 0")
-    t_eq_str("output", dt_join(s.out_lines), "sum 30|both 13|two10")
+    let s: debug::Session = open("flow")
+    break_at(s, "flow.prl", 49)
+    if (!start(s, "")) { return }
+    t_eq_str("start of main", wait(s), "breakpoint flow.prl:49")
+    t_eq_str("all of main", trace(s, false, 100), "50 51 52 53 57 58 60 61 62 58 60 61 58 60 61 62 58 64 65 66 exited 0")
+    t_eq_str("output", join(s.out_lines), "sum 30|both 13|two10")
 }
 
 func test_debug_step_into()
 {
-    let s: DbgSession = dt_open("flow")
-    dt_break(s, "flow.prl", 49)
-    if (!dt_start(s, "")) { return }
-    t_eq_str("start of main", dt_wait(s), "breakpoint flow.prl:49")
-    t_eq_str("into sum_squares", dt_trace(s, true, 8), "18 19 21 11 13 21 19 21")
-    t_eq_str("into square", dt_into(s), "step flow.prl:11")
-    t_eq_str("stack", dt_stack(s), "square flow.prl:11, sum_squares flow.prl:21, main flow.prl:49")
-    t_eq_str("locals", dt_locals(s, 0), "n: int = 2")
-    t_eq_str("caller's locals", dt_locals(s, 1), "limit: int = 4; total: int = 1; i: int = 2")
-    t_eq_str("out", dt_out(s), "step flow.prl:21")
-    t_eq_str("out again", dt_out(s), "step flow.prl:49")
-    t_eq_str("out stack", dt_stack(s), "main flow.prl:49")
+    let s: debug::Session = open("flow")
+    break_at(s, "flow.prl", 49)
+    if (!start(s, "")) { return }
+    t_eq_str("start of main", wait(s), "breakpoint flow.prl:49")
+    t_eq_str("into sum_squares", trace(s, true, 8), "18 19 21 11 13 21 19 21")
+    t_eq_str("into square", into(s), "step flow.prl:11")
+    t_eq_str("stack", stack(s), "square flow.prl:11, sum_squares flow.prl:21, main flow.prl:49")
+    t_eq_str("locals", locals(s, 0), "n: int = 2")
+    t_eq_str("caller's locals", locals(s, 1), "limit: int = 4; total: int = 1; i: int = 2")
+    t_eq_str("out", out(s), "step flow.prl:21")
+    t_eq_str("out again", out(s), "step flow.prl:49")
+    t_eq_str("out stack", stack(s), "main flow.prl:49")
 
     // `print` and `string` have no source lines, so a line that only calls them is stepped over
-    t_eq_str("rest of the line", dt_into(s), "step flow.prl:50")
-    t_eq_str("library calls", dt_into(s), "step flow.prl:51")
+    t_eq_str("rest of the line", into(s), "step flow.prl:50")
+    t_eq_str("library calls", into(s), "step flow.prl:51")
 
     // Two calls in one expression, then a generic function
-    dt_break(s, "flow.prl", 52)
-    t_eq_str("next breakpoint", dt_go(s), "breakpoint flow.prl:52")
-    t_eq_str("two calls", dt_trace(s, true, 9), "38 11 13 38 11 13 38 52 53")
-    dt_break(s, "flow.prl", 64)
-    t_eq_str("generic call", dt_go(s), "breakpoint flow.prl:64")
-    t_eq_str("into generics", dt_trace(s, true, 100), "43 64 65 43 44 65 66 exited 0")
+    break_at(s, "flow.prl", 52)
+    t_eq_str("next breakpoint", go(s), "breakpoint flow.prl:52")
+    t_eq_str("two calls", trace(s, true, 9), "38 11 13 38 11 13 38 52 53")
+    break_at(s, "flow.prl", 64)
+    t_eq_str("generic call", go(s), "breakpoint flow.prl:64")
+    t_eq_str("into generics", trace(s, true, 100), "43 64 65 43 44 65 66 exited 0")
+}
+
+// Arms of a `switch`, the variables of its patterns, and names in a namespace.
+func test_debug_arms()
+{
+    let s: debug::Session = open("arms")
+    break_at(s, "arms.prl", 23)
+    if (!start(s, "")) { return }
+    t_eq_str("first call", wait(s), "breakpoint arms.prl:23")
+    t_eq_str("full names", stack(s), "shapes::measure arms.prl:23, main arms.prl:86")
+    t_eq_str("a value of a type in a namespace", locals(s, 0), "s: shapes::Shape = {...}")
+    t_eq_str("a global of a namespace", value(find(s->globals(), "shapes::seen")), "shapes::seen: int = 0")
+    t_eq_str("the first arm", trace(s, false, 4), "24 26 24 86")
+
+    t_eq_str("second call", go(s), "breakpoint arms.prl:23")
+    t_eq_str("an arm with a block", trace(s, false, 3), "24 29 30")
+    t_eq_str("the variables of a pattern", locals(s, 0), "s: shapes::Shape = {...}; size: int = 200; half: int = 100")
+
+    t_eq_str("third call", go(s), "breakpoint arms.prl:23")
+    t_eq_str("past a condition", trace(s, false, 2), "24 32")
+    t_eq_str("renamed variables", locals(s, 0), "s: shapes::Shape = {...}; kind: int = 2; length: int = 7")
+
+    break_at(s, "arms.prl", 48)
+    t_eq_str("a statement", go(s), "breakpoint arms.prl:48")
+    t_eq_str("its arm, and what follows", trace(s, false, 3), "53 54 58")
+    t_eq_str("no arm", go(s), "breakpoint arms.prl:48")
+    t_eq_str("goes on", trace(s, false, 1), "58")
+    t_eq_str("an arm that leaves", go(s), "breakpoint arms.prl:48")
+    t_eq_str("back to the caller", trace(s, false, 3), "56 92 93")
+
+    // Arms that are searched for
+    break_at(s, "arms.prl", 64)
+    t_eq_str("many arms", go(s), "breakpoint arms.prl:64")
+    t_eq_str("the fourth, twice", trace(s, false, 5), "69 72 73 78 73")
+    t_eq_str("many arms again", go(s), "breakpoint arms.prl:64")
+    t_eq_str("none, and the last", trace(s, false, 4), "72 73 80 73")
+    t_eq_str("the end", go(s), "exited 0")
+    t_eq_str("output", join(s.out_lines), "total 2110 seen 223|5|10")
+
+    let failing: debug::Session = open("arms")
+    if (!start(failing, "one")) { return }
+    t_eq_str("a value without an arm", wait(failing), "failed arms.prl:39")
+    t_eq_int("that kind", failing.failure, debug::Failure.NO_ARM)
+    t_eq_str("that text", failing.failure_text, "no arm of the switch fits the value")
+    t_eq_str("there", locals(failing, 0), "kind: int = 3; extra: int = 6")
+    t_eq_str("exit code", go(failing), "exited 1")
+    t_eq_str("message", join(failing.err_lines), "no arm of the switch fits the value")
 }
 
 func test_debug_recursion()
 {
-    let s: DbgSession = dt_open("flow")
-    dt_break(s, "flow.prl", 32)
-    if (!dt_start(s, "")) { return }
-    t_eq_str("first call", dt_wait(s), "breakpoint flow.prl:32")
-    t_eq_str("first call locals", dt_locals(s, 0), "n: int = 5")
-    t_true("clear", s->clear_breakpoint(dt_file(s, "flow.prl"), 32))
+    let s: debug::Session = open("flow")
+    break_at(s, "flow.prl", 32)
+    if (!start(s, "")) { return }
+    t_eq_str("first call", wait(s), "breakpoint flow.prl:32")
+    t_eq_str("first call locals", locals(s, 0), "n: int = 5")
+    t_true("clear", s->clear_breakpoint(file(s, "flow.prl"), 32))
 
     // Every deeper call passes line 33 first; the step must end in the frame it began in
-    t_eq_str("over the recursion", dt_over(s), "step flow.prl:33")
-    t_eq_str("over the recursion stack", dt_stack(s), "descend flow.prl:33, main flow.prl:51")
-    t_eq_str("over the recursion locals", dt_locals(s, 0), "n: int = 5; below: int = 4")
+    t_eq_str("over the recursion", over(s), "step flow.prl:33")
+    t_eq_str("over the recursion stack", stack(s), "descend flow.prl:33, main flow.prl:51")
+    t_eq_str("over the recursion locals", locals(s, 0), "n: int = 5; below: int = 4")
     s->stop()
 
-    if (!dt_start(s, "")) { return }
-    dt_break(s, "flow.prl", 30)
-    t_eq_str("deepest", dt_wait(s), "breakpoint flow.prl:30")
-    t_eq_str("deepest stack", dt_stack(s), "descend flow.prl:30, descend flow.prl:32, descend flow.prl:32, descend flow.prl:32, descend flow.prl:32, descend flow.prl:32, main flow.prl:51")
-    t_eq_str("deepest locals", dt_locals(s, 0), "n: int = 0")
-    t_eq_str("locals two up", dt_locals(s, 2), "n: int = 2")
-    t_eq_str("out one frame", dt_out(s), "step flow.prl:32")
-    t_eq_str("out one frame locals", dt_locals(s, 0), "n: int = 1")
-    t_eq_str("over in that frame", dt_over(s), "step flow.prl:33")
-    t_eq_str("over in that frame locals", dt_locals(s, 0), "n: int = 1; below: int = 0")
-    t_eq_str("out two frames", dt_out(s), "step flow.prl:32")
-    t_eq_str("out two frames locals", dt_locals(s, 0), "n: int = 2")
+    if (!start(s, "")) { return }
+    break_at(s, "flow.prl", 30)
+    t_eq_str("deepest", wait(s), "breakpoint flow.prl:30")
+    t_eq_str("deepest stack", stack(s), "descend flow.prl:30, descend flow.prl:32, descend flow.prl:32, descend flow.prl:32, descend flow.prl:32, descend flow.prl:32, main flow.prl:51")
+    t_eq_str("deepest locals", locals(s, 0), "n: int = 0")
+    t_eq_str("locals two up", locals(s, 2), "n: int = 2")
+    t_eq_str("out one frame", out(s), "step flow.prl:32")
+    t_eq_str("out one frame locals", locals(s, 0), "n: int = 1")
+    t_eq_str("over in that frame", over(s), "step flow.prl:33")
+    t_eq_str("over in that frame locals", locals(s, 0), "n: int = 1; below: int = 0")
+    t_eq_str("out two frames", out(s), "step flow.prl:32")
+    t_eq_str("out two frames locals", locals(s, 0), "n: int = 2")
     s->stop()
 
     // Out of the outermost call, past the returns of all the deeper ones
-    t_true("clear deepest", s->clear_breakpoint(dt_file(s, "flow.prl"), 30))
-    dt_break(s, "flow.prl", 28)
-    if (!dt_start(s, "")) { return }
-    t_eq_str("outermost", dt_wait(s), "breakpoint flow.prl:28")
-    s->clear_breakpoint(dt_file(s, "flow.prl"), 28)
-    t_eq_str("out of all", dt_out(s), "step flow.prl:51")
-    t_eq_str("out of all stack", dt_stack(s), "main flow.prl:51")
+    t_true("clear deepest", s->clear_breakpoint(file(s, "flow.prl"), 30))
+    break_at(s, "flow.prl", 28)
+    if (!start(s, "")) { return }
+    t_eq_str("outermost", wait(s), "breakpoint flow.prl:28")
+    s->clear_breakpoint(file(s, "flow.prl"), 28)
+    t_eq_str("out of all", out(s), "step flow.prl:51")
+    t_eq_str("out of all stack", stack(s), "main flow.prl:51")
 
     // Out of main there is no source left to stop in
-    t_eq_str("out of main", dt_out(s), "exited 0")
+    t_eq_str("out of main", out(s), "exited 0")
 }
 
 func test_debug_step_breakpoint()
 {
-    let s: DbgSession = dt_open("flow")
-    dt_break(s, "flow.prl", 49)
-    let inner: DbgBreakpoint = dt_break(s, "flow.prl", 13)
-    if (!dt_start(s, "")) { return }
-    t_eq_str("start of main", dt_wait(s), "breakpoint flow.prl:49")
-    t_eq_str("over ends inside", dt_over(s), "breakpoint flow.prl:13")
-    t_eq_str("over ends inside stack", dt_stack(s), "square flow.prl:13, sum_squares flow.prl:21, main flow.prl:49")
+    let s: debug::Session = open("flow")
+    break_at(s, "flow.prl", 49)
+    let inner: debug::Breakpoint = break_at(s, "flow.prl", 13)
+    if (!start(s, "")) { return }
+    t_eq_str("start of main", wait(s), "breakpoint flow.prl:49")
+    t_eq_str("over ends inside", over(s), "breakpoint flow.prl:13")
+    t_eq_str("over ends inside stack", stack(s), "square flow.prl:13, sum_squares flow.prl:21, main flow.prl:49")
     t_eq_int("over ends inside hits", inner.hits, 1)
 
     // The abandoned step leaves nothing behind: the program does not stop where it was going
-    s->clear_breakpoint(dt_file(s, "flow.prl"), 13)
-    dt_break(s, "flow.prl", 51)
-    t_eq_str("no leftover stop", dt_go(s), "breakpoint flow.prl:51")
+    s->clear_breakpoint(file(s, "flow.prl"), 13)
+    break_at(s, "flow.prl", 51)
+    t_eq_str("no leftover stop", go(s), "breakpoint flow.prl:51")
 
     // Out of `outer` with a breakpoint on the way
-    dt_break(s, "flow.prl", 38)
-    dt_break(s, "flow.prl", 11)
-    t_eq_str("in outer", dt_go(s), "breakpoint flow.prl:38")
-    t_eq_str("out ends inside", dt_out(s), "breakpoint flow.prl:11")
-    s->clear_breakpoint(dt_file(s, "flow.prl"), 11)
-    t_eq_str("out", dt_out(s), "step flow.prl:38")
+    break_at(s, "flow.prl", 38)
+    break_at(s, "flow.prl", 11)
+    t_eq_str("in outer", go(s), "breakpoint flow.prl:38")
+    t_eq_str("out ends inside", out(s), "breakpoint flow.prl:11")
+    s->clear_breakpoint(file(s, "flow.prl"), 11)
+    t_eq_str("out", out(s), "step flow.prl:38")
 
     // Stepping onto a line with a breakpoint is one stop and one hit
-    let next: DbgBreakpoint = dt_break(s, "flow.prl", 53)
-    t_eq_str("return to main", dt_out(s), "step flow.prl:52")
-    t_eq_str("onto a breakpoint", dt_over(s), "breakpoint flow.prl:53")
+    let next: debug::Breakpoint = break_at(s, "flow.prl", 53)
+    t_eq_str("return to main", out(s), "step flow.prl:52")
+    t_eq_str("onto a breakpoint", over(s), "breakpoint flow.prl:53")
     t_eq_int("onto a breakpoint hits", next.hits, 1)
-    t_eq_str("off a breakpoint", dt_over(s), "step flow.prl:57")
+    t_eq_str("off a breakpoint", over(s), "step flow.prl:57")
     t_eq_int("off a breakpoint hits", next.hits, 1)
     s->stop()
 }
 
 // ── Values ───────────────────────────────────────────────────────────────────
 
-func dt_repeat(text: string, count: int) : string
+func repeat(text: string, count: int) : string
 {
     let res: string = ""
     let i: int = 0
@@ -833,133 +880,133 @@ func dt_repeat(text: string, count: int) : string
 }
 
 // The one-line form of a variable that is not a plain address.
-func dt_expect(list: List<DbgValue>, name: string, expected: string)
+func expect(list: List<debug::Value>, name: string, expected: string)
 {
-    t_eq_str(name, dt_value(dt_find(list, name)), name + ": " + expected)
+    t_eq_str(name, value(find(list, name)), name + ": " + expected)
 }
 
 func test_debug_values()
 {
-    let s: DbgSession = dt_open("values")
-    dt_break(s, "values.prl", 70)
-    dt_break(s, "values.prl", 75)
-    dt_break(s, "values.prl", 85)
-    dt_break(s, "values.prl", 87)
-    dt_break(s, "values.prl", 142)
-    if (!dt_start(s, "")) { return }
+    let s: debug::Session = open("values")
+    break_at(s, "values.prl", 70)
+    break_at(s, "values.prl", 75)
+    break_at(s, "values.prl", 85)
+    break_at(s, "values.prl", 87)
+    break_at(s, "values.prl", 142)
+    if (!start(s, "")) { return }
 
     // Parameters
-    t_eq_str("integers", dt_wait(s), "breakpoint values.prl:70")
-    t_eq_str("integer parameters", dt_locals(s, 0), "i8: int8 = -5; u8: uint8 = 250; i16: int16 = -30000; u16: uint16 = 60000; i32: int = -2000000000; u32: uint32 = 4000000000; i64: int64 = -5000000000; u64: uint64 = 18000000000000000000")
-    t_eq_str("others", dt_go(s), "breakpoint values.prl:75")
-    let main_i32: DbgValue = dt_find(s->locals(s->stack()->get(1)), "i32")
-    let i32_text: string = dbg_hex(main_i32.addr)
-    t_eq_str("other parameters", dt_locals(s, 0), "yes: bool = true; letter: char = 'q'; single: float32 = 1.5; double: float64 = 0.1; text: string = \"say \\\"hi\\\"\\n\"; at: Point = {...}; node: Node = {...}; items: [int] = [2]; ptr: *int = " + i32_text + "; call: func(int) : int = twice")
-    let params: List<DbgValue> = s->locals(s->stack()->get(0))
-    t_eq_str("struct parameter", dt_children(s, dt_find(params, "at")), "x: int = 3; y: int = -4")
-    t_eq_str("class parameter", dt_children(s, dt_find(params, "node")), "name: string = \"a\"; next: Node = {...}")
-    t_eq_str("slice parameter", dt_children(s, dt_find(params, "items")), "[0]: int = 10; [1]: int = 20")
-    t_eq_str("pointer parameter", dt_children(s, dt_find(params, "ptr")), "*: int = -2000000000")
+    t_eq_str("integers", wait(s), "breakpoint values.prl:70")
+    t_eq_str("integer parameters", locals(s, 0), "i8: int8 = -5; u8: uint8 = 250; i16: int16 = -30000; u16: uint16 = 60000; i32: int = -2000000000; u32: uint32 = 4000000000; i64: int64 = -5000000000; u64: uint64 = 18000000000000000000")
+    t_eq_str("others", go(s), "breakpoint values.prl:75")
+    let main_i32: debug::Value = find(s->locals(s->stack()->get(1)), "i32")
+    let i32_text: string = debug::hex(main_i32.addr)
+    t_eq_str("other parameters", locals(s, 0), "yes: bool = true; letter: char = 'q'; single: float32 = 1.5; double: float64 = 0.1; text: string = \"say \\\"hi\\\"\\n\"; at: Point = {...}; node: Node = {...}; items: [int] = [2]; ptr: *int = " + i32_text + "; call: func(int) : int = twice")
+    let params: List<debug::Value> = s->locals(s->stack()->get(0))
+    t_eq_str("struct parameter", children(s, find(params, "at")), "x: int = 3; y: int = -4")
+    t_eq_str("class parameter", children(s, find(params, "node")), "name: string = \"a\"; next: Node = {...}")
+    t_eq_str("slice parameter", children(s, find(params, "items")), "[0]: int = 10; [1]: int = 20")
+    t_eq_str("pointer parameter", children(s, find(params, "ptr")), "*: int = -2000000000")
 
     // Scopes: an inner variable hides an outer one of the same name until its block ends
-    t_eq_str("inner scope", dt_go(s), "breakpoint values.prl:85")
-    t_eq_str("inner scope locals", dt_locals(s, 0), "n: int = 2; v: string = \"inner\"; w: int = 5")
-    t_eq_str("outer scope", dt_go(s), "breakpoint values.prl:87")
-    t_eq_str("outer scope locals", dt_locals(s, 0), "n: int = 7; v: int = 1")
+    t_eq_str("inner scope", go(s), "breakpoint values.prl:85")
+    t_eq_str("inner scope locals", locals(s, 0), "n: int = 2; v: string = \"inner\"; w: int = 5")
+    t_eq_str("outer scope", go(s), "breakpoint values.prl:87")
+    t_eq_str("outer scope locals", locals(s, 0), "n: int = 7; v: int = 1")
 
     // Locals
-    t_eq_str("end of main", dt_go(s), "breakpoint values.prl:142")
-    let list: List<DbgValue> = s->locals(s->stack()->get(0))
-    dt_expect(list, "i8", "int8 = -5")
-    dt_expect(list, "u8", "uint8 = 250")
-    dt_expect(list, "i16", "int16 = -30000")
-    dt_expect(list, "u16", "uint16 = 60000")
-    dt_expect(list, "i32", "int = -2000000000")
-    dt_expect(list, "u32", "uint32 = 4000000000")
-    dt_expect(list, "i64", "int64 = -5000000000")
-    dt_expect(list, "u64", "uint64 = 18000000000000000000")
-    dt_expect(list, "yes", "bool = true")
-    dt_expect(list, "letter", "char = 'q'")
-    dt_expect(list, "quote", "char = '\\''")
-    dt_expect(list, "single", "float32 = 1.5")
-    dt_expect(list, "double", "float64 = 0.1")
-    dt_expect(list, "text", "string = \"say \\\"hi\\\"\\n\"")
-    dt_expect(list, "empty", "string = \"\"")
-    dt_expect(list, "color", "Color = GREEN")
-    dt_expect(list, "odd", "Color = 3")
-    dt_expect(list, "at", "Point = {...}")
-    dt_expect(list, "node", "Node = {...}")
-    dt_expect(list, "nothing", "Node = null")
-    dt_expect(list, "fixed", "[int; 3] = [3]")
-    dt_expect(list, "items", "[int] = [2]")
-    dt_expect(list, "ptr", "*int = " + i32_text)
-    dt_expect(list, "no_ptr", "*int = null")
-    dt_expect(list, "wild", "*int = <unreadable 0x1000>")
-    dt_expect(list, "call", "func(int) : int = twice")
-    dt_expect(list, "no_call", "func(int) : int = null")
-    dt_expect(list, "pair", "Pair = {...}")
-    dt_expect(list, "points", "List<Point> = {...}")
-    dt_expect(list, "long_text", "string = \"" + dt_repeat("0123456789", 20) + "\"...")
-    dt_expect(list, "n", "int = 5")
-    dt_expect(list, "big", "[int] = [1000]")
-    dt_expect(list, "holder", "Holder = {...}")
-    dt_expect(list, "r", "int = 294967307")
+    t_eq_str("end of main", go(s), "breakpoint values.prl:142")
+    let list: List<debug::Value> = s->locals(s->stack()->get(0))
+    expect(list, "i8", "int8 = -5")
+    expect(list, "u8", "uint8 = 250")
+    expect(list, "i16", "int16 = -30000")
+    expect(list, "u16", "uint16 = 60000")
+    expect(list, "i32", "int = -2000000000")
+    expect(list, "u32", "uint32 = 4000000000")
+    expect(list, "i64", "int64 = -5000000000")
+    expect(list, "u64", "uint64 = 18000000000000000000")
+    expect(list, "yes", "bool = true")
+    expect(list, "letter", "char = 'q'")
+    expect(list, "quote", "char = '\\''")
+    expect(list, "single", "float32 = 1.5")
+    expect(list, "double", "float64 = 0.1")
+    expect(list, "text", "string = \"say \\\"hi\\\"\\n\"")
+    expect(list, "empty", "string = \"\"")
+    expect(list, "color", "Color = GREEN")
+    expect(list, "odd", "Color = 3")
+    expect(list, "at", "Point = {...}")
+    expect(list, "node", "Node = {...}")
+    expect(list, "nothing", "Node = null")
+    expect(list, "fixed", "[int; 3] = [3]")
+    expect(list, "items", "[int] = [2]")
+    expect(list, "ptr", "*int = " + i32_text)
+    expect(list, "no_ptr", "*int = null")
+    expect(list, "wild", "*int = <unreadable 0x1000>")
+    expect(list, "call", "func(int) : int = twice")
+    expect(list, "no_call", "func(int) : int = null")
+    expect(list, "pair", "Pair = {...}")
+    expect(list, "points", "List<Point> = {...}")
+    expect(list, "long_text", "string = \"" + repeat("0123456789", 20) + "\"...")
+    expect(list, "n", "int = 5")
+    expect(list, "big", "[int] = [1000]")
+    expect(list, "holder", "Holder = {...}")
+    expect(list, "r", "int = 294967307")
     t_eq_int("number of locals", list->len(), 34)
 
     // Fields
-    let holder: DbgValue = dt_find(list, "holder")
+    let holder: debug::Value = find(list, "holder")
     t_eq_int("fields", holder.child_count, 19)
-    t_eq_str("field values", dt_children(s, holder), "i8: int8 = -5; u8: uint8 = 250; i16: int16 = -30000; u16: uint16 = 60000; i32: int = -2000000000; u32: uint32 = 4000000000; i64: int64 = -5000000000; u64: uint64 = 18000000000000000000; yes: bool = true; letter: char = 'q'; single: float32 = 1.5; double: float64 = 0.1; text: string = \"say \\\"hi\\\"\\n\"; at: Point = {...}; node: Node = {...}; items: [int] = [2]; fixed: [int; 3] = [3]; ptr: *int = " + i32_text + "; call: func(int) : int = twice")
-    let fields: List<DbgValue> = s->children(holder, 0, 100)
-    t_eq_str("field of a field", dt_children(s, dt_find(fields, "at")), "x: int = 3; y: int = -4")
-    t_eq_str("array field", dt_children(s, dt_find(fields, "fixed")), "[0]: int = 10; [1]: int = 20; [2]: int = 30")
-    t_eq_str("some fields", dt_values(s->children(holder, 8, 2)), "yes: bool = true; letter: char = 'q'")
-    t_eq_str("struct fields", dt_children(s, dt_find(list, "pair")), "small: int8 = -1; tag: char = 'z'; weight: float64 = 2.25")
+    t_eq_str("field values", children(s, holder), "i8: int8 = -5; u8: uint8 = 250; i16: int16 = -30000; u16: uint16 = 60000; i32: int = -2000000000; u32: uint32 = 4000000000; i64: int64 = -5000000000; u64: uint64 = 18000000000000000000; yes: bool = true; letter: char = 'q'; single: float32 = 1.5; double: float64 = 0.1; text: string = \"say \\\"hi\\\"\\n\"; at: Point = {...}; node: Node = {...}; items: [int] = [2]; fixed: [int; 3] = [3]; ptr: *int = " + i32_text + "; call: func(int) : int = twice")
+    let fields: List<debug::Value> = s->children(holder, 0, 100)
+    t_eq_str("field of a field", children(s, find(fields, "at")), "x: int = 3; y: int = -4")
+    t_eq_str("array field", children(s, find(fields, "fixed")), "[0]: int = 10; [1]: int = 20; [2]: int = 30")
+    t_eq_str("some fields", values(s->children(holder, 8, 2)), "yes: bool = true; letter: char = 'q'")
+    t_eq_str("struct fields", children(s, find(list, "pair")), "small: int8 = -1; tag: char = 'z'; weight: float64 = 2.25")
 
     // Elements, a few at a time and never more than the cap
-    let points: DbgValue = dt_find(list, "points")
-    let point_fields: List<DbgValue> = s->children(points, 0, 100)
-    t_eq_str("list size", dt_value(dt_find(point_fields, "size")), "size: int = 2")
-    let elements: List<DbgValue> = s->children(dt_find(point_fields, "data"), 0, 2)
-    t_eq_str("list elements", dt_values(elements), "[0]: Point = {...}; [1]: Point = {...}")
-    t_eq_str("list element", dt_children(s, elements->get(1)), "x: int = 5; y: int = 6")
-    let big: DbgValue = dt_find(list, "big")
+    let points: debug::Value = find(list, "points")
+    let point_fields: List<debug::Value> = s->children(points, 0, 100)
+    t_eq_str("list size", value(find(point_fields, "size")), "size: int = 2")
+    let elements: List<debug::Value> = s->children(find(point_fields, "data"), 0, 2)
+    t_eq_str("list elements", values(elements), "[0]: Point = {...}; [1]: Point = {...}")
+    t_eq_str("list element", children(s, elements->get(1)), "x: int = 5; y: int = 6")
+    let big: debug::Value = find(list, "big")
     t_eq_int("cap", s->children(big, 0, 5000)->len(), 256)
-    t_eq_str("last elements", dt_values(s->children(big, 998, 100)), "[998]: int = 0; [999]: int = 77")
+    t_eq_str("last elements", values(s->children(big, 998, 100)), "[998]: int = 0; [999]: int = 77")
     t_eq_int("past the end", s->children(big, 1000, 10)->len(), 0)
     t_eq_int("before the start", s->children(big, 0 - 1, 10)->len(), 0)
 
     // A cycle is followed one request at a time
-    let node: DbgValue = dt_find(list, "node")
+    let node: debug::Value = find(list, "node")
     let path: string = ""
     let i: int = 0
     while (i < 6)
     {
-        let parts: List<DbgValue> = s->children(node, 0, 100)
-        path = path + dt_find(parts, "name").text
-        node = dt_find(parts, "next")
+        let parts: List<debug::Value> = s->children(node, 0, 100)
+        path = path + find(parts, "name").text
+        node = find(parts, "next")
         i = i + 1
     }
     t_eq_str("cycle", path, "\"a\"\"b\"\"a\"\"b\"\"a\"\"b\"")
 
     // Nothing to follow
-    t_eq_int("null class children", s->children(dt_find(list, "nothing"), 0, 10)->len(), 0)
-    t_eq_int("null pointer children", s->children(dt_find(list, "no_ptr"), 0, 10)->len(), 0)
-    t_eq_int("wild pointer children", s->children(dt_find(list, "wild"), 0, 10)->len(), 0)
-    t_false("wild pointer readable", dt_find(list, "wild").readable)
-    t_eq_int("int children", s->children(dt_find(list, "i32"), 0, 10)->len(), 0)
+    t_eq_int("null class children", s->children(find(list, "nothing"), 0, 10)->len(), 0)
+    t_eq_int("null pointer children", s->children(find(list, "no_ptr"), 0, 10)->len(), 0)
+    t_eq_int("wild pointer children", s->children(find(list, "wild"), 0, 10)->len(), 0)
+    t_false("wild pointer readable", find(list, "wild").readable)
+    t_eq_int("int children", s->children(find(list, "i32"), 0, 10)->len(), 0)
 
     // Globals
-    let globals: List<DbgValue> = s->globals()
-    dt_expect(globals, "g_count", "int = 41")
-    dt_expect(globals, "g_name", "string = \"global text\"")
-    dt_expect(globals, "g_color", "Color = BLUE")
-    dt_expect(globals, "g_point", "Point = {...}")
+    let globals: List<debug::Value> = s->globals()
+    expect(globals, "g_count", "int = 41")
+    expect(globals, "g_name", "string = \"global text\"")
+    expect(globals, "g_color", "Color = BLUE")
+    expect(globals, "g_point", "Point = {...}")
     t_eq_int("number of globals", globals->len(), 4)
-    t_eq_str("global struct", dt_children(s, dt_find(globals, "g_point")), "x: int = 7; y: int = -8")
+    t_eq_str("global struct", children(s, find(globals, "g_point")), "x: int = 7; y: int = -8")
 
-    t_eq_str("exit", dt_go(s), "exited 0")
-    t_eq_str("output", dt_join(s.out_lines), "294967348")
+    t_eq_str("exit", go(s), "exited 0")
+    t_eq_str("output", join(s.out_lines), "294967348")
     t_eq_int("no stack afterwards", s->stack()->len(), 0)
     t_eq_int("no globals afterwards", s->globals()->len(), 0)
 }
@@ -968,24 +1015,24 @@ func test_debug_values()
 
 func test_debug_output()
 {
-    let s: DbgSession = dt_open("exit_code")
-    dt_break(s, "exit_code.prl", 22)
-    dt_break(s, "exit_code.prl", 23)
-    dt_break(s, "exit_code.prl", 41)
-    if (!dt_start(s, "")) { return }
+    let s: debug::Session = open("exit_code")
+    break_at(s, "exit_code.prl", 22)
+    break_at(s, "exit_code.prl", 23)
+    break_at(s, "exit_code.prl", 41)
+    if (!start(s, "")) { return }
     // Output arrives while the program is still there
-    t_eq_str("after one", dt_wait(s), "breakpoint exit_code.prl:22")
-    t_eq_str("after one output", dt_join(s.out_lines), "one")
-    t_eq_str("after one debug output", dt_join(s.debug_lines), "to the debugger")
-    t_eq_str("after stderr", dt_go(s), "breakpoint exit_code.prl:23")
-    t_eq_str("after stderr output", dt_join(s.err_lines), "to stderr")
+    t_eq_str("after one", wait(s), "breakpoint exit_code.prl:22")
+    t_eq_str("after one output", join(s.out_lines), "one")
+    t_eq_str("after one debug output", join(s.debug_lines), "to the debugger")
+    t_eq_str("after stderr", go(s), "breakpoint exit_code.prl:23")
+    t_eq_str("after stderr output", join(s.err_lines), "to stderr")
     // Its own exception goes to its own handler. Windows calls that, so the stack ends there
-    t_eq_str("handler", dt_go(s), "breakpoint exit_code.prl:41")
-    t_eq_str("handler stack", dt_stack(s), "on_exception exit_code.prl:41")
-    t_eq_str("handler step", dt_over(s), "step exit_code.prl:42")
-    t_eq_str("exit code", dt_go(s), "exited 7")
-    t_eq_str("all output", dt_join(s.out_lines), "one|two|handled 1")
-    t_eq_str("all stderr", dt_join(s.err_lines), "to stderr")
+    t_eq_str("handler", go(s), "breakpoint exit_code.prl:41")
+    t_eq_str("handler stack", stack(s), "on_exception exit_code.prl:41")
+    t_eq_str("handler step", over(s), "step exit_code.prl:42")
+    t_eq_str("exit code", go(s), "exited 7")
+    t_eq_str("all output", join(s.out_lines), "one|two|handled 1")
+    t_eq_str("all stderr", join(s.err_lines), "to stderr")
     t_false("poll after the end", s->poll())
     t_false("resume after the end", s->resume())
     t_false("step after the end", s->step_over())
@@ -994,144 +1041,144 @@ func test_debug_output()
 
 func test_debug_crash()
 {
-    let s: DbgSession = dt_open("crash")
-    if (!dt_start(s, "")) { return }
-    t_eq_str("crash", dt_wait(s), "crashed crash.prl:16")
-    t_eq_str("code", dbg_hex(s.crash_code as uint64), "0xc0000005")
+    let s: debug::Session = open("crash")
+    if (!start(s, "")) { return }
+    t_eq_str("crash", wait(s), "crashed crash.prl:16")
+    t_eq_str("code", debug::hex(s.crash_code as uint64), "0xc0000005")
     t_true("address", s.crash_addr == s->stack()->get(0).pc)
-    t_eq_str("stack", dt_stack(s), "open crash.prl:16, main crash.prl:23")
-    t_eq_str("locals", dt_locals(s, 0), "box: Box = {...}; depth: int = 2; inner: Box = null")
-    t_eq_str("fields", dt_children(s, s->locals(s->stack()->get(0))->get(0)), "value: int = 1; inner: Box = null")
-    t_eq_str("output", dt_join(s.out_lines), "before")
+    t_eq_str("stack", stack(s), "open crash.prl:16, main crash.prl:23")
+    t_eq_str("locals", locals(s, 0), "box: Box = {...}; depth: int = 2; inner: Box = null")
+    t_eq_str("fields", children(s, s->locals(s->stack()->get(0))->get(0)), "value: int = 1; inner: Box = null")
+    t_eq_str("output", join(s.out_lines), "before")
     t_false("no step from a crash", s->step_over())
-    t_eq_str("still crashed", dt_state(s), "crashed crash.prl:16")
+    t_eq_str("still crashed", state(s), "crashed crash.prl:16")
     // Letting it go on ends it the way it ends without a debugger
-    t_eq_str("exit code", dt_go(s), "exited -1073741819")
+    t_eq_str("exit code", go(s), "exited -1073741819")
 
-    if (!dt_start(s, "")) { return }
-    t_eq_str("crash again", dt_wait(s), "crashed crash.prl:16")
-    dt_check_stop(s, "stop crashed")
+    if (!start(s, "")) { return }
+    t_eq_str("crash again", wait(s), "crashed crash.prl:16")
+    check_stop(s, "stop crashed")
 }
 
 // Runs the `failures` target into the failure `arg` names and checks everything about the stop.
-func dt_failure(s: DbgSession, arg: string, kind: int, text: string, at: string, main_line: int, locals: string)
+func failure(s: debug::Session, arg: string, kind: int, text: string, at: string, main_line: int, locals: string)
 {
-    if (!dt_start(s, arg)) { return }
-    t_eq_str(arg + " state", dt_wait(s), "failed failures.prl:" + at.substring(at.indexOf(":") + 1, at.length()))
-    t_eq_int(arg + " reason", s.reason, DbgReason.FAILURE)
+    if (!start(s, arg)) { return }
+    t_eq_str(arg + " state", wait(s), "failed failures.prl:" + at.substring(at.indexOf(":") + 1, at.length()))
+    t_eq_int(arg + " reason", s.reason, debug::Reason.FAILURE)
     t_eq_int(arg + " kind", s.failure, kind)
     t_eq_str(arg + " text", s.failure_text, text)
-    t_eq_str(arg + " stack", dt_stack(s), at.substring(0, at.indexOf(":")) + " failures.prl:"
+    t_eq_str(arg + " stack", stack(s), at.substring(0, at.indexOf(":")) + " failures.prl:"
         + at.substring(at.indexOf(":") + 1, at.length()) + ", main failures.prl:" + string(main_line))
-    t_eq_str(arg + " locals", dt_locals(s, 0), locals)
-    t_eq_str(arg + " output", dt_join(s.out_lines) + "/" + dt_join(s.err_lines), "start/")
+    t_eq_str(arg + " locals", ::locals(s, 0), locals)
+    t_eq_str(arg + " output", join(s.out_lines) + "/" + join(s.err_lines), "start/")
     t_false(arg + " no step", s->step_over())
     t_true(arg + " still stopped", s->is_stopped())
 }
 
 // The program ends as it would have without a debugger.
-func dt_failure_ends(s: DbgSession, arg: string, message: string)
+func failure_ends(s: debug::Session, arg: string, message: string)
 {
-    t_eq_str(arg + " exit code", dt_go(s), "exited 1")
-    t_eq_str(arg + " message", dt_join(s.out_lines) + "/" + dt_join(s.err_lines), "start/" + message)
+    t_eq_str(arg + " exit code", go(s), "exited 1")
+    t_eq_str(arg + " message", join(s.out_lines) + "/" + join(s.err_lines), "start/" + message)
     s.out_lines->clear()
     s.err_lines->clear()
 }
 
 func test_debug_failures()
 {
-    let s: DbgSession = dt_open("failures")
-    t_eq_str("no failure name", dbg_failure_name(DbgFailure.NO_FAILURE), "")
+    let s: debug::Session = open("failures")
+    t_eq_str("no failure name", debug::failure_name(debug::Failure.NO_FAILURE), "")
 
     // The failing check is neither the first of its kind in the function nor on its first line
-    dt_failure(s, "index", DbgFailure.BOUNDS, "index out of range", "at_index:15", 92,
+    failure(s, "index", debug::Failure.BOUNDS, "index out of range", "at_index:15", 92,
         "items: [int] = [3]; index: int = 3; first: int = 0; second: int = 0")
-    dt_failure_ends(s, "index", "index out of bounds")
-    dt_failure(s, "array", DbgFailure.BOUNDS, "index out of range", "in_array:23", 93,
+    failure_ends(s, "index", "index out of bounds")
+    failure(s, "array", debug::Failure.BOUNDS, "index out of range", "in_array:23", 93,
         "index: int = 4; seen: int = 3; cells: [int; 4] = [4]")
-    dt_failure_ends(s, "array", "index out of bounds")
-    dt_failure(s, "slice", DbgFailure.SLICE_BOUNDS, "slice bounds out of range", "part_of:30", 94,
+    failure_ends(s, "array", "index out of bounds")
+    failure(s, "slice", debug::Failure.SLICE_BOUNDS, "slice bounds out of range", "part_of:30", 94,
         "items: [int] = [3]; high: int = 4; whole: [int] = [2]")
-    dt_failure_ends(s, "slice", "slice bounds out of range")
-    dt_failure(s, "string", DbgFailure.STRING_INDEX, "string index out of range", "letter:37", 95,
+    failure_ends(s, "slice", "slice bounds out of range")
+    failure(s, "string", debug::Failure.STRING_INDEX, "string index out of range", "letter:37", 95,
         "word: string = \"abc\"; index: int = 1; i: int = 3")
-    dt_failure_ends(s, "string", "string index out of bounds")
-    dt_failure(s, "divide", DbgFailure.DIVISION_BY_ZERO, "division by zero", "divide:46", 96,
+    failure_ends(s, "string", "string index out of bounds")
+    failure(s, "divide", debug::Failure.DIVISION_BY_ZERO, "division by zero", "divide:46", 96,
         "a: int = 7; b: int = 2; half: int = 4; i: int = 2")
-    dt_failure_ends(s, "divide", "division by zero")
-    dt_failure(s, "overflow", DbgFailure.DIVISION_OVERFLOW, "arithmetic overflow", "overflow:55", 97,
+    failure_ends(s, "divide", "division by zero")
+    failure(s, "overflow", debug::Failure.DIVISION_OVERFLOW, "arithmetic overflow", "overflow:55", 97,
         "low: int = -2147483648; by: int = -1; copy: int = -2147483648")
-    dt_failure_ends(s, "overflow", "arithmetic overflow")
-    dt_failure(s, "assert", DbgFailure.ASSERTION, "assertion failed: nothing left of 5", "check:63", 98,
+    failure_ends(s, "overflow", "arithmetic overflow")
+    failure(s, "assert", debug::Failure.ASSERTION, "assertion failed: nothing left of 5", "check:63", 98,
         "count: int = 5; left: int = 0")
-    t_eq_str("global", dt_value(dt_find(s->globals(), "checks")), "checks: int = 1")
-    dt_failure_ends(s, "assert", "nothing left of 5")
-    dt_failure(s, "plain", DbgFailure.ASSERTION, "assertion failed", "check_plain:70", 99, "count: int = 4; twice: int = 8")
-    dt_failure_ends(s, "plain", "assertion failed")
-    dt_failure(s, "memory", DbgFailure.RUNTIME, "memory allocation failed", "too_much:76", 100,
+    t_eq_str("global", value(find(s->globals(), "checks")), "checks: int = 1")
+    failure_ends(s, "assert", "nothing left of 5")
+    failure(s, "plain", debug::Failure.ASSERTION, "assertion failed", "check_plain:70", 99, "count: int = 4; twice: int = 8")
+    failure_ends(s, "plain", "assertion failed")
+    failure(s, "memory", debug::Failure.RUNTIME, "memory allocation failed", "too_much:76", 100,
         "count: int = 2000000; size: int = 2000000000")
-    dt_failure_ends(s, "memory", "memory allocation failed")
-    dt_failure(s, "file", DbgFailure.RUNTIME, "failed to read file: no such file.txt", "read:83", 101,
+    failure_ends(s, "memory", "memory allocation failed")
+    failure(s, "file", debug::Failure.RUNTIME, "failed to read file: no such file.txt", "read:83", 101,
         "name: string = \"no such file\"; file: string = \"no such file.txt\"")
-    dt_failure_ends(s, "file", "failed to read file: no such file.txt")
+    failure_ends(s, "file", "failed to read file: no such file.txt")
 
     // A program that does nothing wrong is not stopped, and the failure before it is forgotten
-    if (!dt_start(s, "none")) { return }
-    t_eq_str("no failure", dt_wait(s), "exited 0")
-    t_eq_int("no kind", s.failure, DbgFailure.NO_FAILURE)
+    if (!start(s, "none")) { return }
+    t_eq_str("no failure", wait(s), "exited 0")
+    t_eq_int("no kind", s.failure, debug::Failure.NO_FAILURE)
     t_eq_str("no text", s.failure_text, "")
     s.out_lines->clear()
 
     // Stepping into the failure finds it too, and it is not a breakpoint
-    let bp: DbgBreakpoint = dt_break(s, "failures.prl", 15)
-    if (!dt_start(s, "index")) { return }
-    t_eq_str("before the failure", dt_wait(s), "breakpoint failures.prl:15")
-    t_eq_str("step into it", dt_over(s), "failed failures.prl:15")
+    let bp: debug::Breakpoint = break_at(s, "failures.prl", 15)
+    if (!start(s, "index")) { return }
+    t_eq_str("before the failure", wait(s), "breakpoint failures.prl:15")
+    t_eq_str("step into it", over(s), "failed failures.prl:15")
     t_eq_int("breakpoint hits", bp.hits, 1)
-    dt_check_stop(s, "stop failed")
+    check_stop(s, "stop failed")
 }
 
 func test_debug_pause()
 {
-    let s: DbgSession = dt_open("spin")
-    if (!dt_start(s, "")) { return }
-    t_true("started", dt_wait_for_line(s, "started"))
-    t_eq_str("runs on", dt_run_for(s, 50), "running")
+    let s: debug::Session = open("spin")
+    if (!start(s, "")) { return }
+    t_true("started", wait_for_line(s, "started"))
+    t_eq_str("runs on", run_for(s, 50), "running")
     t_true("pause", s->pause())
     t_true("pause twice", s->pause())
-    t_eq_str("paused", dt_wait(s), "pause spin.prl:18")
-    t_eq_str("stack", dt_stack(s), "spin_forever spin.prl:18, main spin.prl:53")
-    t_eq_str("locals", dt_locals(s, 1), "args: [string] = [0]; mode: string = \"\"")
-    let before: string = dt_values(s->globals())
-    t_eq_str("nothing moves", dt_values(s->globals()), before)
+    t_eq_str("paused", wait(s), "pause spin.prl:18")
+    t_eq_str("stack", stack(s), "spin_forever spin.prl:18, main spin.prl:53")
+    t_eq_str("locals", locals(s, 1), "args: [string] = [0]; mode: string = \"\"")
+    let before: string = values(s->globals())
+    t_eq_str("nothing moves", values(s->globals()), before)
 
     // Breakpoints can come and go while the program runs
     s->resume()
-    t_eq_str("runs again", dt_run_for(s, 50), "running")
-    let bp: DbgBreakpoint = dt_break(s, "spin.prl", 18)
-    t_eq_str("set while running", dt_wait(s), "breakpoint spin.prl:18")
-    t_eq_str("hit again", dt_go(s), "breakpoint spin.prl:18")
+    t_eq_str("runs again", run_for(s, 50), "running")
+    let bp: debug::Breakpoint = break_at(s, "spin.prl", 18)
+    t_eq_str("set while running", wait(s), "breakpoint spin.prl:18")
+    t_eq_str("hit again", go(s), "breakpoint spin.prl:18")
     t_eq_int("hits", bp.hits, 2)
     s->resume()
-    s->clear_breakpoint(dt_file(s, "spin.prl"), 18)
-    dt_run_for(s, 20)
+    s->clear_breakpoint(file(s, "spin.prl"), 18)
+    run_for(s, 20)
     if (s->is_stopped()) { s->resume() }
-    t_eq_str("cleared while running", dt_run_for(s, 100), "running")
-    dt_check_stop(s, "stop running")
+    t_eq_str("cleared while running", run_for(s, 100), "running")
+    check_stop(s, "stop running")
 
     // Waiting inside the system
     s.out_lines->clear()
-    if (!dt_start(s, "sleep")) { return }
-    t_true("sleep started", dt_wait_for_line(s, "started"))
-    dt_run_for(s, 100)
+    if (!start(s, "sleep")) { return }
+    t_true("sleep started", wait_for_line(s, "started"))
+    run_for(s, 100)
     s->pause()
-    t_eq_str("sleep paused", dt_wait(s), "pause spin.prl:25")
-    t_eq_str("sleep stack", dt_stack(s), "[external code], __prl_thread_sleep, sleep_forever spin.prl:25, main spin.prl:50")
-    t_eq_str("sleep locals", dt_locals(s, 3), "args: [string] = [1]; mode: string = \"sleep\"")
+    t_eq_str("sleep paused", wait(s), "pause spin.prl:25")
+    t_eq_str("sleep stack", stack(s), "[external code], __prl_thread_sleep, sleep_forever spin.prl:25, main spin.prl:50")
+    t_eq_str("sleep locals", locals(s, 3), "args: [string] = [1]; mode: string = \"sleep\"")
     // A step from there first returns to the program
-    t_eq_str("sleep step", dt_over(s), "step spin.prl:23")
-    t_eq_str("sleep step stack", dt_stack(s), "sleep_forever spin.prl:23, main spin.prl:50")
-    dt_check_stop(s, "stop stopped")
+    t_eq_str("sleep step", over(s), "step spin.prl:23")
+    t_eq_str("sleep step stack", stack(s), "sleep_forever spin.prl:23, main spin.prl:50")
+    check_stop(s, "stop stopped")
 }
 
 // Sessions close what they open: threads, pipes, the process, and the file handles that come with
@@ -1142,68 +1189,68 @@ func test_debug_handles()
     let i: int = 0
     while (i < 6)
     {
-        let s: DbgSession = dt_open("exit_code")
-        if (!dt_start(s, "")) { return }
-        t_eq_str("run", dt_wait(s), "exited 7")
-        if (!dt_start(s, "")) { return }
+        let s: debug::Session = open("exit_code")
+        if (!start(s, "")) { return }
+        t_eq_str("run", wait(s), "exited 7")
+        if (!start(s, "")) { return }
         s->poll()
         s->stop()
         i = i + 1
         // The first round loads what Windows itself keeps open
-        if (i == 1) { first = dt_handle_count() }
+        if (i == 1) { first = handle_count() }
     }
-    t_eq_int("open handles", dt_handle_count() as int, first as int)
+    t_eq_int("open handles", handle_count() as int, first as int)
 }
 
 func test_debug_stop()
 {
-    let s: DbgSession = dt_open("spin")
+    let s: debug::Session = open("spin")
     s->stop()
-    t_eq_str("stop idle", dt_state(s), "idle")
+    t_eq_str("stop idle", state(s), "idle")
 
     // Before the first event has been handled
-    if (!dt_start(s, "")) { return }
-    let deadline: uint64 = win32_get_tick_count64() + 5000
-    while (s.event_pid == 0 && win32_get_tick_count64() < deadline) { s->poll() }
-    dt_check_stop(s, "stop at once")
+    if (!start(s, "")) { return }
+    let deadline: uint64 = win32::get_tick_count64() + 5000
+    while (s.event_pid == 0 && win32::get_tick_count64() < deadline) { s->poll() }
+    check_stop(s, "stop at once")
 
     // In the middle of a step over a call that never returns
-    dt_break(s, "spin.prl", 53)
-    if (!dt_start(s, "")) { return }
-    t_eq_str("before the call", dt_wait(s), "breakpoint spin.prl:53")
+    break_at(s, "spin.prl", 53)
+    if (!start(s, "")) { return }
+    t_eq_str("before the call", wait(s), "breakpoint spin.prl:53")
     t_true("step", s->step_over())
-    t_eq_str("step goes on", dt_run_for(s, 50), "running")
+    t_eq_str("step goes on", run_for(s, 50), "running")
     t_true("pause mid-step", s->pause())
-    t_eq_str("paused mid-step", dt_wait(s), "pause spin.prl:18")
+    t_eq_str("paused mid-step", wait(s), "pause spin.prl:18")
     t_true("step from a pause", s->step_out())
-    t_eq_str("step out goes on", dt_run_for(s, 50), "running")
-    dt_check_stop(s, "stop mid-step")
+    t_eq_str("step out goes on", run_for(s, 50), "running")
+    check_stop(s, "stop mid-step")
 
     // At a breakpoint
-    if (!dt_start(s, "")) { return }
-    t_eq_str("at a breakpoint", dt_wait(s), "breakpoint spin.prl:53")
-    dt_check_stop(s, "stop at a breakpoint")
-    s->clear_breakpoint(dt_file(s, "spin.prl"), 53)
+    if (!start(s, "")) { return }
+    t_eq_str("at a breakpoint", wait(s), "breakpoint spin.prl:53")
+    check_stop(s, "stop at a breakpoint")
+    s->clear_breakpoint(file(s, "spin.prl"), 53)
 
     // While it raises debug events without end: one poll handles a limited number
-    if (!dt_start(s, "flood")) { return }
-    t_true("flood started", dt_wait_for_line(s, "started"))
+    if (!start(s, "flood")) { return }
+    t_true("flood started", wait_for_line(s, "started"))
     let most: int = 0
-    deadline = win32_get_tick_count64() + 10000
-    while (s.debug_lines->len() < 2000 && s->poll() && win32_get_tick_count64() < deadline)
+    deadline = win32::get_tick_count64() + 10000
+    while (s.debug_lines->len() < 2000 && s->poll() && win32::get_tick_count64() < deadline)
     {
         if (s.poll_events > most) { most = s.poll_events }
     }
     t_true("flood events arrive", s.debug_lines->len() >= 2000)
     t_eq_str("flood text", s.debug_lines->get(0), "tick")
-    t_true("flood events bounded", most <= dbg_poll_max_events())
-    dt_check_stop(s, "stop flooding")
+    t_true("flood events bounded", most <= debug::poll_max_events())
+    check_stop(s, "stop flooding")
 
     // While it prints without end
-    if (!dt_start(s, "print")) { return }
-    t_true("print started", dt_wait_for_line(s, "started"))
-    t_eq_str("print goes on", dt_run_for(s, 50), "running")
-    dt_check_stop(s, "stop printing")
+    if (!start(s, "print")) { return }
+    t_true("print started", wait_for_line(s, "started"))
+    t_eq_str("print goes on", run_for(s, 50), "running")
+    check_stop(s, "stop printing")
 }
 
 func main(args: [string])
@@ -1213,7 +1260,7 @@ func main(args: [string])
         print("usage: debug-tests <directory with the targets>")
         assert(false, "no target directory")
     }
-    dt_dir = args[0]
+    dir = args[0]
     t_reset()
 
     t_begin_module()
@@ -1233,6 +1280,7 @@ func main(args: [string])
     t_begin_module()
     test_debug_step_over()
     test_debug_step_into()
+    test_debug_arms()
     test_debug_recursion()
     test_debug_step_breakpoint()
     t_end_module("debug/stepping")
@@ -1257,22 +1305,22 @@ func main(args: [string])
     t_end_module("debug/pause-stop")
 
     t_begin_module()
-    test_machine_info()
-    test_machine_step()
-    test_machine_runtime()
-    test_machine_breakpoint()
-    test_machine_registers()
-    test_machine_failure()
-    test_machine_ir()
+    machine_tests::test_info()
+    machine_tests::test_step()
+    machine_tests::test_runtime()
+    machine_tests::test_breakpoint()
+    machine_tests::test_registers()
+    machine_tests::test_failure()
+    machine_tests::test_ir()
     t_end_module("debug/machine")
 
     t_begin_module()
-    test_listing_rip()
-    test_listing_assembly()
-    test_listing_names()
-    test_listing_ir()
-    test_listing_lookup()
-    test_listing_errors()
+    listing_tests::test_rip()
+    listing_tests::test_assembly()
+    listing_tests::test_names()
+    listing_tests::test_ir()
+    listing_tests::test_lookup()
+    listing_tests::test_errors()
     t_end_module("debug/listing")
 
     t_report()

@@ -6,7 +6,7 @@
 
 ## 6.1 Attribute Syntax & Built-in Compiler Attributes
 
-Attributes are attached before declarations using `@[...]` syntax (multiple attributes can be stacked or comma-separated inside one `@[A, B]` bracket). Both positional and named (`key = expr`) arguments are parsed into `ScAttr.args: List<ScAttrArg>` (`compiler/parser.prl`).
+Attributes are attached before declarations using `@[...]` syntax (multiple attributes can be stacked or comma-separated inside one `@[A, B]` bracket). Both positional and named (`key = expr`) arguments are parsed into `Attr.args: List<AttrArg>` (`compiler/parser.prl`).
 
 Attributes may appear on:
 - `func`, `async func`, `extern func`, and `imp` methods
@@ -21,7 +21,7 @@ Attributes may appear on:
 
 | Attribute | Target | Effect in `prolangc` |
 | --- | --- | --- |
-| `@[packed]` | `struct` | Disables inter-field alignment and tail padding (`ScStructDecl.is_packed = true`). |
+| `@[packed]` | `struct` | Disables inter-field alignment and tail padding (`StructDecl.is_packed = true`). |
 | `@[extern(lib = "...", symbol = "...")]` | `extern func` | Binds foreign DLL/library name (`str_arg1`) and exported symbol (`str_arg2`). Positional `(lib, symbol)` is also accepted. |
 | `@[psp_import(module = "...", nid = 0x...)]` | `extern func` | Declares a PlayStation Portable firmware NID import (`u32_arg = nid`), emitting a `.sceNid.table` entry on MIPS and a local no-op stub on x86-64. |
 | `@[gc_root]` | `global` | In a `runtime/` module only: has the garbage collector scan the global, which it otherwise does not do there (`global_is_gc_root` in `compiler/ir_lower.prl`). Globals of all other modules are always scanned. |
@@ -46,9 +46,9 @@ attribute Tag(name: string)
 
 - **Allowed parameter types:** `int`, `int8`, `int16`, `int64`, `uint8`, `uint16`, `uint32`, `uint64`, `bool`, `string`, `char`, `float32`/`f32`, `float64`/`f64`. (Enum values are passed as `int`.)
 - **Defaults:** Optional parameters specify `= <const_expr>`. Required parameters must precede optional parameters.
-- **Target bitmasks (`ScAttrTarget`):** If `@[attribute_usage]` is omitted, `valid_targets` defaults to `AT_ALL` (`511`) and `repeatable` defaults to `false`. The `targets` string accepts comma- or pipe-separated tokens:
+- **Target bitmasks (`AttrTarget`):** If `@[attribute_usage]` is omitted, `valid_targets` defaults to `AT_ALL` (`511`) and `repeatable` defaults to `false`. The `targets` string accepts comma- or pipe-separated tokens:
 
-| Token | `ScAttrTarget` Constant | Bit Value |
+| Token | `AttrTarget` Constant | Bit Value |
 | --- | --- | --- |
 | `func` / `function` | `AT_FUNC` | `1` |
 | `struct` | `AT_STRUCT` | `2` |
@@ -62,9 +62,9 @@ attribute Tag(name: string)
 | `attribute` | `AT_ATTRIBUTE` | `512` |
 | `all` | `AT_ALL` | `511` |
 
-### Compile-Time Validation & Constant Evaluation (`sc_validate_and_collect_attrs`)
+### Compile-Time Validation & Constant Evaluation (`validate_and_collect_attrs`)
 
-Before IR lowering begins (`ScIrLower.lower_program`), `sc_validate_and_collect_attrs(prog, errors)` runs in two phases:
+Before IR lowering begins (`IrLower.lower_program`), `validate_and_collect_attrs(prog, errors)` runs in two phases:
 1. **Schema registration:** Checks duplicate `attribute` names, validates `@[attribute_usage]` on each `attribute` declaration, checks parameter types and default-value constant evaluation.
 2. **Application checking & metadata collection:** Walks every declaration in `prog` (enums + items, structs/classes + fields, globals, `imp` blocks, attributes, functions + params). For each applied `@[Name(...)]`:
    - Undeclared ad-hoc attributes are still collected (preserving backward compatibility).
@@ -72,10 +72,10 @@ Before IR lowering begins (`ScIrLower.lower_program`), `sc_validate_and_collect_
      - **Target legality** (`(decl.valid_targets & target_mask) != 0`),
      - **Repeatability** (error on 2nd application when `decl.repeatable == false`),
      - **Argument binding** (positional before named, unknown parameter names, duplicate parameter assignments, too many positional arguments),
-     - **Constant expression evaluation (`sc_eval_attr_const`)** supporting integer/bool/string/char/float literals, unary `+`/`-`/`!`, binary `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, string concatenation, and `EnumName.Member`,
-     - **Type compatibility** and **default materialization** (recording every parameter's final value in `prog.attr_meta` as `ScAttrMeta` rows, with zero cascading "missing required" diagnostics when a parameter was already supplied with a mismatched type).
+     - **Constant expression evaluation (`eval_attr_const`)** supporting integer/bool/string/char/float literals, unary `+`/`-`/`!`, binary `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, string concatenation, and `EnumName.Member`,
+     - **Type compatibility** and **default materialization** (recording every parameter's final value in `prog.attr_meta` as `AttrMeta` rows, with zero cascading "missing required" diagnostics when a parameter was already supplied with a mismatched type).
 
-### Target Key Naming Convention (`ScAttrMeta.target_key`)
+### Target Key Naming Convention (`AttrMeta.target_key`)
 
 | Target Kind | `target_key` Format | Example |
 | --- | --- | --- |
@@ -91,7 +91,7 @@ Before IR lowering begins (`ScIrLower.lower_program`), `sc_validate_and_collect_
 
 ## 6.3 Reflection-Free Metadata Query Builtins
 
-`prolangc` exposes six reflection-free metadata query builtins (`ScBuiltinKind.BI_HAS_ATTR = 41` .. `BI_ATTR_GET_BOOL = 46`), lowered in `lower_attr_query` (`compiler/ir_lower_call.prl`):
+`prolangc` exposes six reflection-free metadata query builtins (`BuiltinKind.BI_HAS_ATTR = 41` .. `BI_ATTR_GET_BOOL = 46`), lowered in `lower_attr_query` (`compiler/ir_lower_call.prl`):
 
 | Builtin | Signature | Return Type |
 | --- | --- | --- |
@@ -107,7 +107,7 @@ When the optional `index` argument is omitted, it defaults to `0` (first occurre
 ### Two Lowering Strategies: Constant Folding vs. Generated Static Dispatchers
 
 1. **Compile-time constant folding:** When **all** arguments to a query builtin are string/integer literals, `lower_attr_query` looks up `prog.attr_meta` directly at compile time and emits a single **`const`** or **`lea_str`** instruction — zero runtime cost, zero table emitted!
-   This includes `f.key` in a loop over fields ([Chapter 5](05-functions-methods-generics-and-ffi.md)), so `if (has_attr(f.key, "JsonIgnore")) { continue }` leaves nothing behind in the program, and a value that is joined to other literal text becomes one literal with it.
+   This includes `f.key` in a loop over fields ([Chapter 5](05-functions-methods-generics-and-ffi.md)), so `if (has_attr(f.key, "json::Ignore")) { continue }` (the full name of the attribute, with its namespace) leaves nothing behind in the program, and a value that is joined to other literal text becomes one literal with it.
 2. **On-demand static IR dispatchers:** When any argument is a runtime expression (such as `fn_name` or `idx`), `lower_attr_query` sets one of five flags (`need_attr_has`, `need_attr_count`, `need_attr_get_str`, `need_attr_get_int`, `need_attr_get_bool`) and calls the corresponding synthetic helper (`__prl_attr_has`, `__prl_attr_count`, `__prl_attr_get_str`, `__prl_attr_get_int`, `__prl_attr_get_bool`). At the end of `lower_program`, `emit_attr_helpers()` emits **only the helpers actually needed**, lowering the collected `prog.attr_meta` records into pure linear branch chains using `__prl_str_eq` — 100% reflection-free and AOT-clean.
 
 ---

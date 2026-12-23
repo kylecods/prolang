@@ -7,45 +7,47 @@ import "collections/bytebuf"
 import "http/message"
 import "http/parse"
 
-func thp_bytes(text: string) : [uint8]
+namespace parse_tests
+
+func bytes(text: string) : [uint8]
 {
     let out: ByteBuffer = ByteBuffer->new()
-    http_append(out, text)
+    http::append(out, text)
     return out->as_slice()
 }
 
 // Parses the request `text`, which must be a header section and nothing else.
-func thp_head(text: string) : HttpHead
+func head(text: string) : http::Head
 {
-    let raw: [uint8] = thp_bytes(text)
-    let stop: int = http_find_head_end(raw, 0, 0, raw.len)
+    let raw: [uint8] = bytes(text)
+    let stop: int = http::find_head_end(raw, 0, 0, raw.len)
     if (stop < 0)
     {
-        return http_refused(400)
+        return http::refused(400)
     }
     if (stop != raw.len)
     {
-        return http_refused(0 - 1)
+        return http::refused(0 - 1)
     }
-    return http_parse_head(raw, 20)
+    return http::parse_head(raw, 20)
 }
 
-func thp_status(name: string, text: string, status: int)
+func status(name: string, text: string, status: int)
 {
-    t_eq_int(name, thp_head(text).status, status)
+    t_eq_int(name, head(text).status, status)
 }
 
 // A GET request with the header lines `lines`, and a Host.
-func thp_with(lines: string) : string
+func with(lines: string) : string
 {
     return "GET / HTTP/1.1\r\nHost: x\r\n" + lines + "\r\n"
 }
 
 func test_parse_requests()
 {
-    let h: HttpHead = thp_head("POST /a/b%20c?x=1&y=two+words&z HTTP/1.1\r\nHost: example.com:80\r\nContent-Length: 12\r\nX-Empty:\r\nx-list: a\r\nX-List:  b , c\t\r\n\r\n")
+    let h: http::Head = head("POST /a/b%20c?x=1&y=two+words&z HTTP/1.1\r\nHost: example.com:80\r\nContent-Length: 12\r\nX-Empty:\r\nx-list: a\r\nX-List:  b , c\t\r\n\r\n")
     t_eq_int("accepted", h.status, 0)
-    let r: HttpRequest = h.request
+    let r: http::Request = h.request
     t_eq_str("method", r.method, "POST")
     t_eq_str("target", r.target, "/a/b%20c?x=1&y=two+words&z")
     t_eq_str("path", r.path, "/a/b%20c")
@@ -64,64 +66,64 @@ func test_parse_requests()
     t_eq_str("query value without =", r->query_value("z"), "")
     t_eq_str("query value missing", r->query_value("w"), "")
 
-    let p: HttpRequest = thp_head("GET http://example.com?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n").request
+    let p: http::Request = head("GET http://example.com?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n").request
     t_eq_str("absolute target path", p.path, "/")
     t_eq_str("absolute target query", p.query, "q=1")
-    t_eq_str("absolute target with path", thp_head("GET HTTP://e/a/b HTTP/1.1\r\nHost: e\r\n\r\n").request.path, "/a/b")
-    t_eq_str("OPTIONS *", thp_head("OPTIONS * HTTP/1.1\r\nHost: e\r\n\r\n").request.path, "*")
+    t_eq_str("absolute target with path", head("GET HTTP://e/a/b HTTP/1.1\r\nHost: e\r\n\r\n").request.path, "/a/b")
+    t_eq_str("OPTIONS *", head("OPTIONS * HTTP/1.1\r\nHost: e\r\n\r\n").request.path, "*")
 
-    t_true("HTTP/1.0 without Host", thp_head("GET / HTTP/1.0\r\n\r\n").status == 0)
-    t_false("HTTP/1.0 is not persistent", thp_head("GET / HTTP/1.0\r\n\r\n").keep_alive)
-    t_true("HTTP/1.0 keep-alive", thp_head("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n").keep_alive)
-    t_false("Connection: close", thp_head(thp_with("Connection: foo, Close\r\n")).keep_alive)
-    t_false("close beats keep-alive", thp_head(thp_with("Connection: close\r\nConnection: keep-alive\r\n")).keep_alive)
-    t_true("chunked", thp_head(thp_with("Transfer-Encoding: Chunked\r\n")).length < 0)
-    t_true("expects 100", thp_head(thp_with("Expect: 100-Continue\r\n")).expects_continue)
+    t_true("HTTP/1.0 without Host", head("GET / HTTP/1.0\r\n\r\n").status == 0)
+    t_false("HTTP/1.0 is not persistent", head("GET / HTTP/1.0\r\n\r\n").keep_alive)
+    t_true("HTTP/1.0 keep-alive", head("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n").keep_alive)
+    t_false("Connection: close", head(with("Connection: foo, Close\r\n")).keep_alive)
+    t_false("close beats keep-alive", head(with("Connection: close\r\nConnection: keep-alive\r\n")).keep_alive)
+    t_true("chunked", head(with("Transfer-Encoding: Chunked\r\n")).length < 0)
+    t_true("expects 100", head(with("Expect: 100-Continue\r\n")).expects_continue)
 }
 
 func test_parse_refusals()
 {
-    thp_status("no method", " / HTTP/1.1\r\nHost: x\r\n\r\n", 400)
-    thp_status("bad method", "G@T / HTTP/1.1\r\nHost: x\r\n\r\n", 400)
-    thp_status("no target", "GET HTTP/1.1\r\nHost: x\r\n\r\n", 400)
-    thp_status("empty target", "GET  HTTP/1.1\r\nHost: x\r\n\r\n", 400)
-    thp_status("space in target", "GET /a b HTTP/1.1\r\nHost: x\r\n\r\n", 400)
-    thp_status("no version", "GET /\r\nHost: x\r\n\r\n", 400)
-    thp_status("lower-case version", "GET / http/1.1\r\nHost: x\r\n\r\n", 400)
-    thp_status("text after version", "GET / HTTP/1.1 \r\nHost: x\r\n\r\n", 400)
-    thp_status("version cut short", "GET / HTTP/1\r\n\r\n", 400)
-    thp_status("HTTP/2.0", "GET / HTTP/2.0\r\nHost: x\r\n\r\n", 505)
-    thp_status("relative target", "GET index.html HTTP/1.1\r\nHost: x\r\n\r\n", 400)
-    thp_status("CONNECT", "CONNECT x:443 HTTP/1.1\r\nHost: x\r\n\r\n", 501)
+    status("no method", " / HTTP/1.1\r\nHost: x\r\n\r\n", 400)
+    status("bad method", "G@T / HTTP/1.1\r\nHost: x\r\n\r\n", 400)
+    status("no target", "GET HTTP/1.1\r\nHost: x\r\n\r\n", 400)
+    status("empty target", "GET  HTTP/1.1\r\nHost: x\r\n\r\n", 400)
+    status("space in target", "GET /a b HTTP/1.1\r\nHost: x\r\n\r\n", 400)
+    status("no version", "GET /\r\nHost: x\r\n\r\n", 400)
+    status("lower-case version", "GET / http/1.1\r\nHost: x\r\n\r\n", 400)
+    status("text after version", "GET / HTTP/1.1 \r\nHost: x\r\n\r\n", 400)
+    status("version cut short", "GET / HTTP/1\r\n\r\n", 400)
+    status("HTTP/2.0", "GET / HTTP/2.0\r\nHost: x\r\n\r\n", 505)
+    status("relative target", "GET index.html HTTP/1.1\r\nHost: x\r\n\r\n", 400)
+    status("CONNECT", "CONNECT x:443 HTTP/1.1\r\nHost: x\r\n\r\n", 501)
 
-    thp_status("no Host", "GET / HTTP/1.1\r\n\r\n", 400)
-    thp_status("two Hosts", thp_with("Host: y\r\n"), 400)
-    thp_status("space before colon", thp_with("X : y\r\n"), 400)
-    thp_status("folded line", thp_with("X: y\r\n z\r\n"), 400)
-    thp_status("no colon", thp_with("Xy\r\n"), 400)
-    thp_status("empty field name", thp_with(": y\r\n"), 400)
-    thp_status("bare LF", "GET / HTTP/1.1\nHost: x\n\n", 400)
-    thp_status("bare CR in a value", thp_with("X: a\rb\r\n"), 400)
-    thp_status("bare CR at a line's start", thp_with("\rX: a\r\n"), 400)
-    thp_status("control character in a value", thp_with("X: a" + http_percent_decode("%00", false) + "\r\n"), 400)
+    status("no Host", "GET / HTTP/1.1\r\n\r\n", 400)
+    status("two Hosts", with("Host: y\r\n"), 400)
+    status("space before colon", with("X : y\r\n"), 400)
+    status("folded line", with("X: y\r\n z\r\n"), 400)
+    status("no colon", with("Xy\r\n"), 400)
+    status("empty field name", with(": y\r\n"), 400)
+    status("bare LF", "GET / HTTP/1.1\nHost: x\n\n", 400)
+    status("bare CR in a value", with("X: a\rb\r\n"), 400)
+    status("bare CR at a line's start", with("\rX: a\r\n"), 400)
+    status("control character in a value", with("X: a" + http::percent_decode("%00", false) + "\r\n"), 400)
 
-    thp_status("length and coding", thp_with("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n"), 400)
-    thp_status("coding and length", thp_with("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n"), 400)
-    thp_status("two lengths", thp_with("Content-Length: 5\r\nContent-Length: 5\r\n"), 400)
-    thp_status("signed length", thp_with("Content-Length: +5\r\n"), 400)
-    thp_status("length list", thp_with("Content-Length: 5, 5\r\n"), 400)
-    thp_status("empty length", thp_with("Content-Length:\r\n"), 400)
-    thp_status("hexadecimal length", thp_with("Content-Length: 0x5\r\n"), 400)
-    thp_status("length at the limit", thp_with("Content-Length: 1000\r\n"), 0)
-    t_eq_str("a length of more than 32 bits", string(thp_head(thp_with("Content-Length: 5000000000\r\n")).length), "5000000000")
-    t_eq_str("the largest length", string(thp_head(thp_with("Content-Length: 9223372036854775807\r\n")).length), "9223372036854775807")
-    thp_status("one more", thp_with("Content-Length: 9223372036854775808\r\n"), 413)
-    thp_status("length that overflows", thp_with("Content-Length: 18446744073709551621\r\n"), 413)
-    thp_status("length that overflows and is none", thp_with("Content-Length: 99999999999999999999x\r\n"), 400)
-    thp_status("unknown coding", thp_with("Transfer-Encoding: gzip, chunked\r\n"), 501)
-    thp_status("coding named twice", thp_with("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n"), 501)
-    thp_status("coding in HTTP/1.0", "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 400)
-    thp_status("unknown expectation", thp_with("Expect: more\r\n"), 417)
+    status("length and coding", with("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n"), 400)
+    status("coding and length", with("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n"), 400)
+    status("two lengths", with("Content-Length: 5\r\nContent-Length: 5\r\n"), 400)
+    status("signed length", with("Content-Length: +5\r\n"), 400)
+    status("length list", with("Content-Length: 5, 5\r\n"), 400)
+    status("empty length", with("Content-Length:\r\n"), 400)
+    status("hexadecimal length", with("Content-Length: 0x5\r\n"), 400)
+    status("length at the limit", with("Content-Length: 1000\r\n"), 0)
+    t_eq_str("a length of more than 32 bits", string(head(with("Content-Length: 5000000000\r\n")).length), "5000000000")
+    t_eq_str("the largest length", string(head(with("Content-Length: 9223372036854775807\r\n")).length), "9223372036854775807")
+    status("one more", with("Content-Length: 9223372036854775808\r\n"), 413)
+    status("length that overflows", with("Content-Length: 18446744073709551621\r\n"), 413)
+    status("length that overflows and is none", with("Content-Length: 99999999999999999999x\r\n"), 400)
+    status("unknown coding", with("Transfer-Encoding: gzip, chunked\r\n"), 501)
+    status("coding named twice", with("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n"), 501)
+    status("coding in HTTP/1.0", "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 400)
+    status("unknown expectation", with("Expect: more\r\n"), 417)
 
     let many: string = ""
     let i: int = 0
@@ -130,14 +132,14 @@ func test_parse_refusals()
         many = many + "X: y\r\n"
         i = i + 1
     }
-    thp_status("as many fields as allowed", thp_with(many), 0)
-    thp_status("one field too many", thp_with(many + "X: y\r\n"), 431)
+    status("as many fields as allowed", with(many), 0)
+    status("one field too many", with(many + "X: y\r\n"), 431)
 }
 
 // Every prefix of a request must be "not all there yet", from whatever point it is resumed.
 func test_parse_incremental()
 {
-    let raw: [uint8] = thp_bytes("GET / HTTP/1.1\r\nHost: x\r\n\r\nGET")
+    let raw: [uint8] = bytes("GET / HTTP/1.1\r\nHost: x\r\n\r\nGET")
     let head_len: int = raw.len - 3
     let wrong: int = 0
     let size: int = 0
@@ -146,7 +148,7 @@ func test_parse_incremental()
         let from: int = 0
         while (from <= size && from < head_len)
         {
-            let got: int = http_find_head_end(raw, 0, from, size)
+            let got: int = http::find_head_end(raw, 0, from, size)
             let want: int = 0
             if (size >= head_len) { want = head_len }
             if (got != want) { wrong = wrong + 1 }
@@ -159,10 +161,10 @@ func test_parse_incremental()
 
 // Decodes `text` in pieces of `step` bytes into a buffer of `room`: "<body>|<bytes used>", or the
 // status of a refusal.
-func thp_chunked(text: string, step: int, room: int, most: int) : string
+func chunked(text: string, step: int, room: int, most: int) : string
 {
-    let src: [uint8] = thp_bytes(text)
-    let c: HttpChunks = HttpChunks->new(most as int64)
+    let src: [uint8] = bytes(text)
+    let c: http::Chunks = http::Chunks->new(most as int64)
     let out: mut [uint8] = slice_alloc<uint8>(room)
     let body: string = ""
     let i: int = 0
@@ -171,7 +173,7 @@ func thp_chunked(text: string, step: int, room: int, most: int) : string
         let stop: int = i + step
         if (stop > src.len) { stop = src.len }
         i = i + c->feed(src[i..stop], out)
-        body = body + http_text(out, 0, c.put)
+        body = body + http::text(out, 0, c.put)
     }
     if (c.status == 0 && c.size != body.length() as int64)
     {
@@ -188,7 +190,7 @@ func thp_chunked(text: string, step: int, room: int, most: int) : string
     return body + "|" + string(i)
 }
 
-func thp_chunked_all(name: string, text: string, want: string)
+func chunked_all(name: string, text: string, want: string)
 {
     let step: int = 1
     while (step <= text.length())
@@ -196,7 +198,7 @@ func thp_chunked_all(name: string, text: string, want: string)
         let room: int = 1
         while (room < 20)
         {
-            let got: string = thp_chunked(text, step, room, 1000)
+            let got: string = chunked(text, step, room, 1000)
             if (got != want)
             {
                 t_fail(name, "in pieces of " + string(step) + " to " + string(room) + ": expected " + want + " but got " + got)
@@ -211,31 +213,31 @@ func thp_chunked_all(name: string, text: string, want: string)
 
 func test_parse_chunks()
 {
-    thp_chunked_all("chunks", "4\r\nWiki\r\n6\r\npedia \r\nC\r\nin \r\n\r\nchunk\r\n0\r\n\r\nNEXT", "Wikipedia in \r\n\r\nchunk|42")
-    thp_chunked_all("empty body", "0\r\n\r\n", "|5")
-    thp_chunked_all("size zeros and case", "00a\r\n0123456789\r\n000\r\n\r\n", "0123456789|24")
-    thp_chunked_all("extension", "1;a=b\r\nx\r\n0;c\r\n\r\n", "x|17")
-    thp_chunked_all("space after the size", "1 \t;a\r\nx\r\n0 \r\n\r\n", "x|16")
-    thp_chunked_all("text after the size", "1 x\r\nx\r\n0\r\n\r\n", "400")
-    thp_chunked_all("trailer", "1\r\nx\r\n0\r\nA: b\r\nC: d\r\n\r\n", "x|23")
-    thp_chunked_all("no size", "\r\n", "400")
-    thp_chunked_all("bad size", "x\r\n", "400")
-    thp_chunked_all("negative size", "-1\r\n", "400")
-    thp_chunked_all("prefixed size", "0x1\r\na\r\n0\r\n\r\n", "400")
-    thp_chunked_all("bare LF after a size", "1\nx\r\n0\r\n\r\n", "400")
-    thp_chunked_all("bare LF in an extension", "1;a\nx\r\n0\r\n\r\n", "400")
-    thp_chunked_all("chunk longer than its size", "1\r\nxy\r\n0\r\n\r\n", "400")
-    thp_chunked_all("no LF after a chunk", "1\r\nx\rx", "400")
-    thp_chunked_all("bare LF in the trailer", "0\r\nA: b\n\r\n", "400")
-    thp_chunked_all("size that overflows", "FFFFFFFFFFFFFFFF1\r\n", "413")
-    thp_chunked_all("cut short", "5\r\nab", "incomplete")
-    t_eq_str("body at the limit", thp_chunked("5\r\nabcde\r\n0\r\n\r\n", 100, 100, 5), "abcde|15")
-    t_eq_str("body over the limit", thp_chunked("3\r\nabc\r\n3\r\nabc\r\n0\r\n\r\n", 100, 100, 5), "413")
-    t_eq_str("size over a tiny limit", thp_chunked("5\r\nabcde\r\n0\r\n\r\n", 100, 100, 2), "413")
-    t_eq_str("endless zeros", thp_chunked("000000000000000000001\r\n", 100, 100, 5), "400")
+    chunked_all("chunks", "4\r\nWiki\r\n6\r\npedia \r\nC\r\nin \r\n\r\nchunk\r\n0\r\n\r\nNEXT", "Wikipedia in \r\n\r\nchunk|42")
+    chunked_all("empty body", "0\r\n\r\n", "|5")
+    chunked_all("size zeros and case", "00a\r\n0123456789\r\n000\r\n\r\n", "0123456789|24")
+    chunked_all("extension", "1;a=b\r\nx\r\n0;c\r\n\r\n", "x|17")
+    chunked_all("space after the size", "1 \t;a\r\nx\r\n0 \r\n\r\n", "x|16")
+    chunked_all("text after the size", "1 x\r\nx\r\n0\r\n\r\n", "400")
+    chunked_all("trailer", "1\r\nx\r\n0\r\nA: b\r\nC: d\r\n\r\n", "x|23")
+    chunked_all("no size", "\r\n", "400")
+    chunked_all("bad size", "x\r\n", "400")
+    chunked_all("negative size", "-1\r\n", "400")
+    chunked_all("prefixed size", "0x1\r\na\r\n0\r\n\r\n", "400")
+    chunked_all("bare LF after a size", "1\nx\r\n0\r\n\r\n", "400")
+    chunked_all("bare LF in an extension", "1;a\nx\r\n0\r\n\r\n", "400")
+    chunked_all("chunk longer than its size", "1\r\nxy\r\n0\r\n\r\n", "400")
+    chunked_all("no LF after a chunk", "1\r\nx\rx", "400")
+    chunked_all("bare LF in the trailer", "0\r\nA: b\n\r\n", "400")
+    chunked_all("size that overflows", "FFFFFFFFFFFFFFFF1\r\n", "413")
+    chunked_all("cut short", "5\r\nab", "incomplete")
+    t_eq_str("body at the limit", chunked("5\r\nabcde\r\n0\r\n\r\n", 100, 100, 5), "abcde|15")
+    t_eq_str("body over the limit", chunked("3\r\nabc\r\n3\r\nabc\r\n0\r\n\r\n", 100, 100, 5), "413")
+    t_eq_str("size over a tiny limit", chunked("5\r\nabcde\r\n0\r\n\r\n", 100, 100, 2), "413")
+    t_eq_str("endless zeros", chunked("000000000000000000001\r\n", 100, 100, 5), "400")
 }
 
-func test_http_parse()
+func test_parse()
 {
     test_parse_requests()
     test_parse_refusals()
@@ -243,24 +245,24 @@ func test_http_parse()
     test_parse_chunks()
 }
 
-func test_http_message()
+func test_message()
 {
-    t_eq_str("percent decoding", http_percent_decode("a%2Fb%2fc+d", false), "a/b/c+d")
-    t_eq_str("percent decoding with plus", http_percent_decode("c+d%2B", true), "c d+")
-    t_eq_str("not an escape", http_percent_decode("100%", false) + http_percent_decode("%zz%4", false), "100%%zz%4")
+    t_eq_str("percent decoding", http::percent_decode("a%2Fb%2fc+d", false), "a/b/c+d")
+    t_eq_str("percent decoding with plus", http::percent_decode("c+d%2B", true), "c d+")
+    t_eq_str("not an escape", http::percent_decode("100%", false) + http::percent_decode("%zz%4", false), "100%%zz%4")
 
     let type: string = " text/xml ; charset=utf-8;Action = \"a;b \\\"c\\\"\" ; empty=; x"
-    t_eq_str("a value without its parameters", http_without_parameters(type), "text/xml")
-    t_eq_str("a parameter", http_parameter(type, "Charset"), "utf-8")
-    t_eq_str("a quoted one", http_parameter(type, "action"), "a;b \"c\"")
-    t_eq_str("an empty one", http_parameter(type, "empty"), "")
-    t_eq_str("a name alone", http_parameter(type, "x"), "")
-    t_eq_str("none", http_parameter("text/xml", "charset") + http_parameter("", "charset"), "")
-    t_eq_str("a quote that is not closed", http_parameter("a; b=\"c; d=e", "d") + http_parameter("a; b=\"c", "b"), "\"c")
-    t_eq_str("not the value itself", http_parameter("charset=x; charset=y", "charset"), "y")
-    t_eq_str("quotes", http_unquoted("\"\"") + http_unquoted("\"") + http_unquoted("a") + http_unquoted("\"a\\\\\""), "\"aa\\")
+    t_eq_str("a value without its parameters", http::without_parameters(type), "text/xml")
+    t_eq_str("a parameter", http::parameter(type, "Charset"), "utf-8")
+    t_eq_str("a quoted one", http::parameter(type, "action"), "a;b \"c\"")
+    t_eq_str("an empty one", http::parameter(type, "empty"), "")
+    t_eq_str("a name alone", http::parameter(type, "x"), "")
+    t_eq_str("none", http::parameter("text/xml", "charset") + http::parameter("", "charset"), "")
+    t_eq_str("a quote that is not closed", http::parameter("a; b=\"c; d=e", "d") + http::parameter("a; b=\"c", "b"), "\"c")
+    t_eq_str("not the value itself", http::parameter("charset=x; charset=y", "charset"), "y")
+    t_eq_str("quotes", http::unquoted("\"\"") + http::unquoted("\"") + http::unquoted("a") + http::unquoted("\"a\\\\\""), "\"aa\\")
 
-    let r: HttpResponse = HttpResponse->new()
+    let r: http::Response = http::Response->new()
     t_true("a header field", r->header("X-A", "1"))
     t_true("no field is smuggled in", r->header("X-B", "2\r\nSet-Cookie: x=y"))
     t_false("a name that is not one", r->header("X B", "1"))
@@ -270,12 +272,12 @@ func test_http_message()
     t_false("the coding is the server's", r->header("Transfer-Encoding", "chunked"))
     t_true("content type", r->header("content-type", "text/css"))
     t_eq_str("content type kept", r.content_type, "text/css")
-    t_eq_str("fields as sent", http_text(r.fields->as_slice(), 0, r.fields->len()), "X-A: 1\r\nX-B: 2  Set-Cookie: x=y\r\n")
+    t_eq_str("fields as sent", http::text(r.fields->as_slice(), 0, r.fields->len()), "X-A: 1\r\nX-B: 2  Set-Cookie: x=y\r\n")
     r->write("abc")
-    r->write_bytes(thp_bytes("def"))
-    t_eq_str("body", http_text(r.body->as_slice(), 0, r.body->len()), "abcdef")
+    r->write_bytes(bytes("def"))
+    t_eq_str("body", http::text(r.body->as_slice(), 0, r.body->len()), "abcdef")
     r->fail(404)
-    t_eq_str("fail replaces the body", http_text(r.body->as_slice(), 0, r.body->len()), "404 Not Found\n")
+    t_eq_str("fail replaces the body", http::text(r.body->as_slice(), 0, r.body->len()), "404 Not Found\n")
     t_eq_int("fail drops the fields", r.fields->len(), 0)
     r->reset()
     t_eq_int("reset status", r.status, 200)

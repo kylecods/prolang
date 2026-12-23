@@ -9,17 +9,17 @@ How a native ProLang program waits for many things at once, and what `std/net`, 
 | [`os/aio`](../../std/os/aio.prl) | the one place a program waits: timers, an I/O completion port, and system calls made on another thread |
 | [`async`](../../std/async.prl) | `sleep_async`, `AsyncEvent`, joining tasks |
 | [`net/winsock`](../../std/net/winsock.prl), [`net/addr`](../../std/net/addr.prl) | Winsock externs and constants; addresses, name lookup, error texts |
-| [`net/tcp`](../../std/net/tcp.prl) | `TcpStream`, `TcpListener`, `tcp_connect` |
+| [`net/tcp`](../../std/net/tcp.prl) | `net::TcpStream`, `net::TcpListener`, `net::tcp_connect` |
 | [`net/workers`](../../std/net/workers.prl), [`net/share`](../../std/net/share.prl) | a server in several processes; how they share the connections |
-| [`os/file`](../../std/os/file.prl) | `FileStream`, files read and written in pieces; moving and removing files |
+| [`os/file`](../../std/os/file.prl) | `os::FileStream`, files read and written in pieces; moving and removing files |
 | [`http/transfer`](../../std/http/transfer.prl) | bodies on a connection: reading one in pieces, the chunked coding, how far a reply has got |
 | [`http/message`](../../std/http/message.prl), [`http/parse`](../../std/http/parse.prl) | requests and responses; the parser, which has no I/O in it |
 | [`http/conditional`](../../std/http/conditional.prl) | entity tags, dates and ranges: what a client has already and which part it wants; no I/O either |
-| [`http/server`](../../std/http/server.prl), [`http/workers`](../../std/http/workers.prl) | `HttpServer`, in one process or several |
-| [`xml/reader`](../../std/xml/reader.prl), [`xml/writer`](../../std/xml/writer.prl) | `XmlReader` and `XmlWriter`, for the bodies of SOAP requests and replies; have no I/O in them and need none of the above |
+| [`http/server`](../../std/http/server.prl), [`http/workers`](../../std/http/workers.prl) | `http::Server`, in one process or several |
+| [`xml/reader`](../../std/xml/reader.prl), [`xml/writer`](../../std/xml/writer.prl) | `xml::Reader` and `xml::Writer`, for the bodies of SOAP requests and replies; have no I/O in them and need none of the above |
 | [`soap/message`](../../std/soap/message.prl), [`soap/envelope`](../../std/soap/envelope.prl) | requests and replies in SOAP 1.1 and 1.2; reading and checking envelopes |
-| [`soap/wsdl`](../../std/soap/wsdl.prl) | `WsdlDescription`, made into a WSDL 1.1 document; checking one written by hand |
-| [`soap/service`](../../std/soap/service.prl) | `SoapService`: operations and their WSDL, served by a handler of `HttpServer` |
+| [`soap/wsdl`](../../std/soap/wsdl.prl) | `soap::WsdlDescription`, made into a WSDL 1.1 document; checking one written by hand |
+| [`soap/service`](../../std/soap/service.prl) | `soap::Service`: operations and their WSDL, served by a handler of `http::Server` |
 
 Runnable: [examples/34-tcp-sockets](../../examples/34-tcp-sockets/tcp_sockets.prl),
 [examples/35-http-server](../../examples/35-http-server/http_server.prl),
@@ -51,13 +51,13 @@ ends with `async deadlock: every task is waiting and nothing can wake one` inste
 
 An overlapped operation is an address the operating system writes to later. Two rules keep that safe:
 
-- The collector does not move objects, so the address of an `AioOp`, whose first four fields *are*
+- The collector does not move objects, so the address of an `os::AioOp`, whose first four fields *are*
   the `OVERLAPPED` structure, stays valid.
 - From `begin` until the system reports the operation finished, it is on the pending list, which
   holds the operation and its buffer. That is so even when the task that started it is gone, or its
   timeout has run out: a cancelled operation is still the system's until its completion arrives.
 
-Some system calls block and have no overlapped form. `AioOp.run` has one made by a thread of the
+Some system calls block and have no overlapped form. `os::AioOp.run` has one made by a thread of the
 system's pool, which posts to the completion port when it is done, so the task that waits for it is woken
 like any other. That is the one place where a second thread runs compiled code, and it holds because
 of what the code there leaves alone: it makes system calls and touches the fields of one object, which
@@ -79,22 +79,22 @@ be kept in a *class field*; the collector does not look inside slices and lists 
 
 ## Files
 
-`FileStream` is to files what `TcpStream` is to connections: overlapped operations, one at a time, and
+`os::FileStream` is to files what `net::TcpStream` is to connections: overlapped operations, one at a time, and
 failure as a result. `read` fills its buffer unless the file ends first, and both `read` and `write` go on
 from `position`, a plain field: to go elsewhere, set it.
 
-- **Opening, closing, moving and removing** are made on another thread (`AioOp.run`). They look
+- **Opening, closing, moving and removing** are made on another thread (`os::AioOp.run`). They look
   harmless, but security software looks through a new file while they last: closing and moving uploads
   of 60 to 800 MB took up to half a second on one machine, in which a server with one thread would have
   served nobody. Closing begins with the call even if it is not awaited. Await it before the file is
   opened again or moved.
 - **Data that is in the system's cache** does not make a task wait, so a task that reads a lot of it
   steps aside after each megabyte.
-- **Sharing** is strict, to keep contents of one piece. While a file is open through `file_open` nobody can
-  write to it, so its size is a safe `HttpResponse.length`; while it is open for writing nobody else can
-  open it. The exception is `file_append`: many can add to one file, and each `write` of up to 256 KB
+- **Sharing** is strict, to keep contents of one piece. While a file is open through `os::file_open` nobody can
+  write to it, so its size is a safe `http::Response.length`; while it is open for writing nobody else can
+  open it. The exception is `os::file_append`: many can add to one file, and each `write` of up to 256 KB
   stays together.
-- **To replace a file** that may be in use, write another one next to it, close it, and `file_move` it into
+- **To replace a file** that may be in use, write another one next to it, close it, and `os::file_move` it into
   place. That is one step, with the old file or the new one there at any time, and downloads of the old one go on
   to its end. It uses the rename with POSIX semantics that Windows 10 brought to NTFS. Where a file
   system lacks it, moving a file onto one that is open fails.
@@ -111,7 +111,7 @@ repeated `Host` are all refused with a 4xx, and the connection is closed, since 
 request would begin is then unknown.
 
 The server takes care of persistent and pipelined connections, fixed-length and chunked bodies,
-`Expect: 100-continue`, `HEAD`, `Date`, and these limits, all fields of `HttpServer`:
+`Expect: 100-continue`, `HEAD`, `Date`, and these limits, all fields of `http::Server`:
 
 | Field | Default | When exceeded |
 | --- | --- | --- |
@@ -128,12 +128,12 @@ The server takes care of persistent and pipelined connections, fixed-length and 
 ### Bodies in pieces
 
 There are two kinds of route. The handler of a `route` starts when the request's body is there, in
-`HttpRequest.body`, which is what most of them want. That of a `route_stream` starts right after the
+`http::Request.body`, which is what most of them want. That of a `route_stream` starts right after the
 header, before the server has asked for the body, and has these to choose from:
 
 | Call | What it does |
 | --- | --- |
-| `limit_body` | sets how large this body may be, in place of `max_body_bytes`; `http_NO_LIMIT` for any size |
+| `limit_body` | sets how large this body may be, in place of `max_body_bytes`; `http::NO_LIMIT` for any size |
 | `read` | the next piece, into the handler's own buffer; 0 at the end, -1 when the rest cannot be had |
 | `read_all` | the rest at once, into `body`; false when that cannot be had |
 | none of them | the server drops the body, or closes the connection when there is much of it |
@@ -141,9 +141,9 @@ header, before the server has asked for the body, and has these to choose from:
 They work on an ordinary route too, and on a request made from memory, so code that is given a request
 need not know how it was routed. A layer above, one with its own routing for example, can take
 everything with one `route_stream("", "/*", ...)`, look at the header, and only then decide whether to
-read the body, how much of it, and in which way. `SoapService.answer` can be called from either.
+read the body, how much of it, and in which way. `soap::Service.answer` can be called from either.
 
-On any route a reply can be sent as it is made: `HttpResponse.send` sends a piece, and `flush` what has
+On any route a reply can be sent as it is made: `http::Response.send` sends a piece, and `flush` what has
 been written to `body` since the last one. The header goes out with the first. Without a `length` set
 before, the reply is chunked, or ends with the connection for an HTTP/1.0 client.
 
@@ -167,9 +167,9 @@ one.
 - One task at a time may read, and one send. Both are over once the handler has returned. A task it
   left behind is told so, by the -1 and the false they return, and cannot get into the next request on
   the connection. If it was in the middle of one of them, the connection is closed.
-- A handler that goes on for ever, sending events say, keeps `HttpServer.run` from returning after
+- A handler that goes on for ever, sending events say, keeps `http::Server.run` from returning after
   `stop`. It should look at `stopping`.
-- An `XmlWriter` looks back at what it has written, so nothing may be flushed before its document is
+- An `xml::Writer` looks back at what it has written, so nothing may be flushed before its document is
   finished. The same goes for SOAP replies.
 
 ### Not sending what the client has
@@ -178,11 +178,11 @@ one.
 
 | Call | What it does |
 | --- | --- |
-| `http_precondition` | compares `If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since` with an entity tag and a time, in the order RFC 9110 gives: 0 to go on, 304, or 412 |
-| `http_range` | which bytes a `Range` asks for, given that `If-Range` holds: 200 for all, 206, or 416. Several ranges at a time are answered with everything, which is allowed |
-| `http_date_of`, `http_date_read` | the dates in fields, all three forms of them |
+| `http::precondition` | compares `If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since` with an entity tag and a time, in the order RFC 9110 gives: 0 to go on, 304, or 412 |
+| `http::range` | which bytes a `Range` asks for, given that `If-Range` holds: 200 for all, 206, or 416. Several ranges at a time are answered with everything, which is allowed |
+| `http::date_of`, `http::date_read` | the dates in fields, all three forms of them |
 
-`web/static` does this for files, and `WebContext.check_version` for what a handler makes.
+`web/static` does this for files, and `web::Context.check_version` for what a handler makes.
 
 ### Memory of a request
 
@@ -192,10 +192,10 @@ kept. Nothing has to be done or avoided for that. [memory.md](memory.md) says ho
 
 ## Several processes
 
-`HttpServer.run_workers(host, port, count)`, and `WebApp.run_workers` with it, runs the program several
+`http::Server.run_workers(host, port, count)`, and `web::App.run_workers` with it, runs the program several
 times over, with one thread each; `count` is 0 for as many as there are processors. The first process
 listens, starts the workers and serves nobody. Each worker is the same program with the same arguments, which
-gets to `run_workers` in its turn and serves there. `workers_index()` is 0 in the first and tells the
+gets to `run_workers` in its turn and serves there. `net::workers_index()` is 0 in the first and tells the
 others apart.
 
 - **Sharing.** Workers have only the port in common. A list in memory exists once in each of them, and a
@@ -210,15 +210,15 @@ others apart.
   and are not refused. When no worker ever gets as far as serving, `run_workers` returns false, and
   `error` says how they ended.
 - **Stopping.** `stop`, in any of the processes, stops all of them. Each finishes the requests it is on,
-  for up to `WorkerGroup.stop_timeout_ms` (10 seconds). When the first process is killed the workers end with it.
+  for up to `net::WorkerGroup.stop_timeout_ms` (10 seconds). When the first process is killed the workers end with it.
 
-`net/workers` has the same for servers of other kinds: `WorkerGroup` for the first process, and
-`workers_listener`, `workers_ready` and `workers_stopped` for the others. A worker tells its listener
+`net/workers` has the same for servers of other kinds: `net::WorkerGroup` for the first process, and
+`net::workers_listener`, `net::workers_ready` and `net::workers_stopped` for the others. A worker tells its listener
 when a connection is over (`one_is_over`); the HTTP server does that itself.
 
 ## XML
 
-`XmlReader` is a pull parser over the bytes of the body. It holds positions, not copies: the names of
+`xml::Reader` is a pull parser over the bytes of the body. It holds positions, not copies: the names of
 open elements, the attributes of the current tag and the namespace declarations in force. A name or
 value becomes a string when it is asked for, and comparing one (`is`, `find_attr`) makes none.
 
@@ -227,7 +227,7 @@ It accepts what XML 1.0 (fifth edition) and Namespaces in XML 1.0 call well-form
 - **Document type declarations are errors.** SOAP forbids them, and without them there are no entities
   to expand or fetch, so no input expands into something larger.
 - **Encodings** are UTF-8, and UTF-16 with a byte order mark: those a SOAP receiver has to know.
-- **Limits**, fields of `XmlReader`: `max_depth` 100, `max_attributes` 100, `max_namespaces` 200. They
+- **Limits**, fields of `xml::Reader`: `max_depth` 100, `max_attributes` 100, `max_namespaces` 200. They
   bound the searches among attributes and prefixes, and so the time a hostile document can take.
 
 Text comes in pieces, split by comments and CDATA sections, and `read_text` joins them: taking the
@@ -235,7 +235,7 @@ first piece for the whole has let forged names past signature checks in other SO
 Comments and processing instructions are checked and skipped; `instructions` counts the latter,
 since SOAP does not want them.
 
-`XmlWriter` writes into a `ByteBuffer`, such as the body of a response, as it is told: `start`, `attr`,
+`xml::Writer` writes into a `ByteBuffer`, such as the body of a response, as it is told: `start`, `attr`,
 `text`, `end`. Names are a namespace and a name in it, as the reader reports them, and prefixes are
 found or declared by the writer:
 
@@ -254,14 +254,14 @@ handler has to clear it before it replies with something else.
 
 ## SOAP
 
-A `SoapService` has operations: async functions with a `SoapRequest` and a `SoapResponse`, as HTTP
+A `soap::Service` has operations: async functions with a `soap::Request` and a `soap::Response`, as HTTP
 handlers have theirs. It speaks SOAP 1.1 and SOAP 1.2 at the same address. A request is answered in
 the version of its envelope; an operation need not know which that is.
 
 **Reading.** An operation gets a request once all of it has been checked: well-formed to the last
 byte, nothing in the envelope that does not belong there, every mandatory header block understood.
 So it can act on what it reads as it reads it. That costs a second pass over the body, done by a copy
-of the reader (`XmlReader.copy`). The operation's own reader stands at the body's first element.
+of the reader (`xml::Reader.copy`). The operation's own reader stands at the body's first element.
 
 **Dispatch** is by the name of that element, and by the action (`SOAPAction`, or the `action`
 parameter in SOAP 1.2) only when no operation is registered for it. The action is a hint that nothing
@@ -270,29 +270,29 @@ gateway in front of it has checked.
 
 **Header blocks.** `understand` is a promise that the operations heed a block. A mandatory block
 nobody made that promise for is a `MustUnderstand` fault, as long as it is meant for this service:
-for the last receiver, for the next node, or for one of `roles`. `SoapRequest.header` finds only
+for the last receiver, for the next node, or for one of `roles`. `soap::Request.header` finds only
 blocks that are meant for it.
 
-**Replying.** `SoapResponse.body` gives a writer in the envelope's body, `header` one in its header.
-Neither can end the elements it was put into (`XmlWriter.floor`). `fault` drops what has been
+**Replying.** `soap::Response.body` gives a writer in the envelope's body, `header` one in its header.
+Neither can end the elements it was put into (`xml::Writer.floor`). `fault` drops what has been
 written, so an operation can change its mind at any time. An operation that does neither has no
 reply, and the client gets 202.
 
 | Fault | SOAP 1.1 | SOAP 1.2 |
 | --- | --- | --- |
-| The message is wrong (`SoapCode.SENDER`) | `Client`, 500 | `Sender`, 400 |
-| The service failed (`SoapCode.RECEIVER`) | `Server`, 500 | `Receiver`, 500 |
+| The message is wrong (`soap::Code.SENDER`) | `Client`, 500 | `Sender`, 400 |
+| The service failed (`soap::Code.RECEIVER`) | `Server`, 500 | `Receiver`, 500 |
 | A header block is not understood | `MustUnderstand`, 500 | the same, with `NotUnderstood` header blocks |
 | Another kind of envelope, or none | `VersionMismatch`, 500 | the same, with an `Upgrade` header block |
 | An unknown `encodingStyle` | not checked | `DataEncodingUnknown`, 500 |
 | A code of the service's own (`fault_as`) | in place of `Client` or `Server` | as `Subcode` |
 
 What an operation gets wrong becomes a fault too, not a malformed reply: a character that XML does not
-allow, an element that was not ended. The reason of a fault may contain anything (`xml_clean`).
+allow, an element that was not ended. The reason of a fault may contain anything (`xml::clean`).
 
 The 400 is what SOAP 1.2 asks for, but the WCF client of the .NET Framework does not look into a reply
 with that status: its caller gets a `WebException` instead of the fault. For such clients set
-`SoapService.sender_status` to 500. WCF's SOAP 1.1 binding and the older ASMX proxies (`wsdl.exe`,
+`soap::Service.sender_status` to 500. WCF's SOAP 1.1 binding and the older ASMX proxies (`wsdl.exe`,
 `New-WebServiceProxy`) read the faults as they are.
 
 Stricter or laxer than the specifications:
@@ -309,12 +309,12 @@ forbids; attachments (MTOM); WS-Addressing and WS-Security; being an intermediar
 
 ### WSDL
 
-Client generators want a description of the service. Once `SoapService` has one, it answers a GET
+Client generators want a description of the service. Once `soap::Service` has one, it answers a GET
 for its path with `?wsdl` added, in any case. The route has to be for any method, `""`, then.
 
 | | Where it comes from |
 | --- | --- |
-| `describe` | a `WsdlDescription` made by the program: types, elements, operations |
+| `describe` | a `soap::WsdlDescription` made by the program: types, elements, operations |
 | `use_wsdl` | the bytes of a document written by hand, WSDL 1.1 in UTF-8 |
 
 **Described.** Every operation has a request element of its name, and a reply element with
@@ -322,7 +322,7 @@ for its path with `?wsdl` added, in any case. The route has to be for any method
 elements are in the description's one namespace. `describe` refuses what does not hold together, such
 as an unknown type or a name that is there twice, and also what the service would not keep: an
 operation that is not registered, a header block of requests that is not understood. Then
-`SoapService.error` says what it is. The description is not derived from the program's classes, since
+`soap::Service.error` says what it is. The description is not derived from the program's classes, since
 they do not say which element a field is read from. Nor does the service check requests against it:
 elements that a request lacks are for the operation to notice.
 
@@ -332,12 +332,12 @@ attributes, choices, more than one namespace: write the document by hand for tho
 **Addresses.** A description does not know where the service will run. Where the `location` of a SOAP
 `address` is empty, the service fills in the address the client used: `http://`, the `Host` of the
 request, the path. Behind a proxy that has TLS, or renames the host or the path, that is not the
-address clients need, so set `SoapService.address`. A `location` that is not empty stays as it is. The
+address clients need, so set `soap::Service.address`. A `location` that is not empty stays as it is. The
 rest of a document written by hand is sent byte for byte.
 
 ## Limits of what there is
 
-- One thread in each process, as above. Name lookup (`net_resolve`, so `tcp_connect` by name) blocks it.
+- One thread in each process, as above. Name lookup (`net::resolve`, so `net::tcp_connect` by name) blocks it.
 - No TLS. Put a proxy that has it in front to face the internet. No UDP, no HTTP client.
 - SOAP requests and replies are held in memory whole. An operation starts when all of its request
   has been checked, and a fault can take the place of a reply that is half written; bodies in pieces

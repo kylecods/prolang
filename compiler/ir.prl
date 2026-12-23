@@ -17,7 +17,9 @@ import "collections/list"
 import "collections/bytebuf"
 import "debug_info.prl"
 
-enum ScIrOp
+namespace prolangc
+
+enum IrOp
 {
     IR_NOP = 0,
     IR_LABEL = 1,       // aux2 = label id
@@ -44,7 +46,7 @@ enum ScIrOp
     IR_REMU = 22,
     IR_NEG = 23,        // dst = -a
     IR_NOT = 24,        // dst = ~a
-    IR_EXT = 25,        // dst = extend(a), aux = ScIrExt
+    IR_EXT = 25,        // dst = extend(a), aux = IrExt
     IR_SETCC = 26,      // dst = (a <aux:cc> b|imm) ? 1 : 0
     IR_LOAD = 27,       // dst = mem[a + imm], aux = size in bytes, aux2 = 1 when sign-extending
     IR_STORE = 28,      // mem[a + imm] = b, aux = size in bytes; aux2 = 1 when an arena must know (`ir_arena`)
@@ -54,10 +56,10 @@ enum ScIrOp
     IR_ZERO = 32,       // zero imm bytes at address a
     IR_CALL = 33,       // dst (and aux2 as second result, or -1) = call calls[aux]
     IR_RET = 34,        // return a (and b as second result); a = -1 returns zero
-    IR_TRAP = 35,       // aux = ScIrTrap; never returns
-    IR_INTRIN = 36,     // dst = intrinsic aux (ScBuiltinKind) over the imm vregs args[aux2 ..];
+    IR_TRAP = 35,       // aux = IrTrap; never returns
+    IR_INTRIN = 36,     // dst = intrinsic aux (BuiltinKind) over the imm vregs args[aux2 ..];
                         // b = literal operands the instruction encodes, or -1 (not a vreg)
-    IR_ASM = 37,        // aux = ScIrAsm
+    IR_ASM = 37,        // aux = IrAsm
     IR_CONST64 = 38,    // dst = mod.const64s[aux]
     IR_LEA_FUNC = 39,   // dst = address of function mod.func_refs[aux]
     IR_CALL_IND = 40,   // dst (and aux2, or -1) = call indirect vreg a, calls[aux]
@@ -72,10 +74,10 @@ enum ScIrOp
     IR_F2I = 49,        // dst = (int64)(f32/f64)a (aux = 1 for f32, 2 for f64)
     IR_F32_TO_F64 = 50, // dst = (f64)a
     IR_F64_TO_F32 = 51, // dst = (f32)a
-    IR_DBG = 52         // debug marker (aux = ScIrDbg), only in `--debug` builds; computes nothing
+    IR_DBG = 52         // debug marker (aux = IrDbg), only in `--debug` builds; computes nothing
 }
 
-enum ScIrCc
+enum IrCc
 {
     CC_EQ = 0,
     CC_NE = 1,
@@ -89,7 +91,7 @@ enum ScIrCc
     CC_UGE = 9
 }
 
-enum ScIrExt
+enum IrExt
 {
     EXT_SX8 = 1,
     EXT_SX16 = 2,
@@ -99,16 +101,17 @@ enum ScIrExt
     EXT_ZX32 = 6
 }
 
-enum ScIrTrap
+enum IrTrap
 {
     TRAP_BOUNDS = 1,
     TRAP_SLICE = 2,
     TRAP_DIV_ZERO = 3,
     TRAP_DIV_OVERFLOW = 4,
-    TRAP_STR_INDEX = 5
+    TRAP_STR_INDEX = 5,
+    TRAP_NO_ARM = 6         // a `switch` used as a value met one that is no member of its enum
 }
 
-enum ScIrAsm
+enum IrAsm
 {
     ASM_NOP = 1,
     ASM_SYNC = 2,
@@ -117,7 +120,7 @@ enum ScIrAsm
 
 // Markers that place debug information in the instruction stream; each takes effect at the code
 // offset reached when it is met.
-enum ScIrDbg
+enum IrDbg
 {
     DBG_LINE = 1,       // a statement of file aux2, line imm starts here
     DBG_CONT = 2,       // code belonging to file aux2, line imm resumes here
@@ -126,13 +129,13 @@ enum ScIrDbg
     DBG_VAR_OFF = 5     // variable aux2 of the function goes out of scope
 }
 
-enum ScIrCallKind
+enum IrCallKind
 {
     CALL_INTERNAL = 0,  // a function defined in this module, or a `__prl_*` runtime helper, by name
-    CALL_EXTERN = 1     // an imported function: `import_idx` indexes ScIrModule.externs
+    CALL_EXTERN = 1     // an imported function: `import_idx` indexes IrModule.externs
 }
 
-struct ScIrInst
+struct IrInst
 {
     op: int;
     dst: int;
@@ -143,17 +146,17 @@ struct ScIrInst
     aux2: int;
 }
 
-struct ScIrCall
+struct IrCall
 {
     name: string;
     kind: int;
     import_idx: int;
-    arg_start: int;     // index of the first argument vreg in ScIrFunc.args
+    arg_start: int;     // index of the first argument vreg in IrFunc.args
     arg_count: int;
     ret_kind: int;      // 0 = int/ptr, 1 = f32, 2 = f64
 }
 
-struct ScIrExtern
+struct IrExtern
 {
     name: string;       // ProLang-visible function name
     lib: string;        // `@[extern(lib = ...)]` library, or PSP module for `@[psp_import]`
@@ -162,16 +165,16 @@ struct ScIrExtern
     nid: uint32;
 }
 
-class ScIrFunc
+class IrFunc
 {
     name: string;
     is_global: bool;
-    insts: List<ScIrInst>;
+    insts: List<IrInst>;
     inst_files: List<int>;      // parallel to insts: the source position each came from (file 0 =
     inst_lines: List<int>;      // none); only listings and debug information read it
     cur_file: int;              // the position `emit` records
     cur_line: int;
-    calls: List<ScIrCall>;
+    calls: List<IrCall>;
     args: List<int>;
     arg_kinds: List<int>;       // parallel to args: 0 = int/ptr, 1 = f32, 2 = f64
     param_kinds: List<int>;     // per incoming parameter slot: 0 = int/ptr, 1 = f32, 2 = f64
@@ -182,19 +185,19 @@ class ScIrFunc
     param_slots: int;           // number of incoming argument slots
 }
 
-imp ScIrFunc
+imp IrFunc
 {
-    func new(name: string, is_global: bool) : ScIrFunc
+    func new(name: string, is_global: bool) : IrFunc
     {
-        return ScIrFunc {
+        return IrFunc {
             name: name,
             is_global: is_global,
-            insts: List<ScIrInst>->new(),
+            insts: List<IrInst>->new(),
             inst_files: List<int>->new(),
             inst_lines: List<int>->new(),
             cur_file: 0,
             cur_line: 0,
-            calls: List<ScIrCall>->new(),
+            calls: List<IrCall>->new(),
             args: List<int>->new(),
             arg_kinds: List<int>->new(),
             param_kinds: List<int>->new(),
@@ -206,14 +209,14 @@ imp ScIrFunc
         }
     }
 
-    func new_vreg(self: ScIrFunc) : int
+    func new_vreg(self: IrFunc) : int
     {
         let v: int = self.vreg_count
         self.vreg_count = v + 1
         return v
     }
 
-    func new_label(self: ScIrFunc) : int
+    func new_label(self: IrFunc) : int
     {
         let l: int = self.label_count
         self.label_count = l + 1
@@ -221,7 +224,7 @@ imp ScIrFunc
     }
 
     // Reserves a frame object of `byte_size` bytes (rounded up to 8) and returns its id.
-    func new_frame_object(self: ScIrFunc, byte_size: int) : int
+    func new_frame_object(self: IrFunc, byte_size: int) : int
     {
         let sz: int = byte_size
         if (sz < 8) { sz = 8 }
@@ -232,16 +235,16 @@ imp ScIrFunc
         return id
     }
 
-    func emit(self: ScIrFunc, op: int, dst: int, a: int, b: int, imm: int, aux: int, aux2: int)
+    func emit(self: IrFunc, op: int, dst: int, a: int, b: int, imm: int, aux: int, aux2: int)
     {
-        self.insts->push(ScIrInst { op: op, dst: dst, a: a, b: b, imm: imm, aux: aux, aux2: aux2 })
+        self.insts->push(IrInst { op: op, dst: dst, a: a, b: b, imm: imm, aux: aux, aux2: aux2 })
         self.inst_files->push(self.cur_file)
         self.inst_lines->push(self.cur_line)
     }
 
     // The instructions emitted from here on come from line `line` of file `file`; file 0 is for
     // code that belongs to no line.
-    func set_position(self: ScIrFunc, file: int, line: int)
+    func set_position(self: IrFunc, file: int, line: int)
     {
         self.cur_file = file
         self.cur_line = line
@@ -249,69 +252,64 @@ imp ScIrFunc
     }
 }
 
-class ScIrModule
+class IrModule
 {
-    funcs: List<ScIrFunc>;
+    funcs: List<IrFunc>;
     strings: List<string>;      // string literal table (raw source text, escapes undecoded)
     const64s: List<uint64>;     // 64-bit constant table (float64/float32 bit patterns)
     func_refs: List<string>;    // referenced function symbols (for IR_LEA_FUNC)
-    externs: List<ScIrExtern>;
+    externs: List<IrExtern>;
     data_size: int;             // bytes of global data, including any reserved prefix
     user_data_end: int;         // end offset of user globals (GC root range end)
     has_init_globals: bool;     // module defines `__prl_init_globals`
     main_takes_args: bool;
     errors: List<string>;
-    dbg: ScDebugInfo;           // debug metadata; stays empty unless `dbg.enabled`
+    dbg: DebugInfo;             // debug metadata; stays empty unless `dbg.enabled`
 }
 
-imp ScIrModule
+imp IrModule
 {
-    func new() : ScIrModule
+    func new() : IrModule
     {
-        return ScIrModule {
-            funcs: List<ScIrFunc>->new(),
+        return IrModule {
+            funcs: List<IrFunc>->new(),
             strings: List<string>->new(),
             const64s: List<uint64>->new(),
             func_refs: List<string>->new(),
-            externs: List<ScIrExtern>->new(),
+            externs: List<IrExtern>->new(),
             data_size: 0,
             user_data_end: 0,
             has_init_globals: false,
             main_takes_args: false,
             errors: List<string>->new(),
-            dbg: ScDebugInfo->new()
+            dbg: DebugInfo->new()
         }
     }
 }
 
 // True when `op` reads `a` as a virtual register.
-func sc_ir_reads_a(op: int) : bool
+func ir_reads_a(op: int) : bool
 {
-    if (op == ScIrOp.IR_MOV || op == ScIrOp.IR_BR || op == ScIrOp.IR_SETCC || op == ScIrOp.IR_EXT
-        || op == ScIrOp.IR_NEG || op == ScIrOp.IR_NOT || op == ScIrOp.IR_LOAD || op == ScIrOp.IR_STORE
-        || op == ScIrOp.IR_COPY || op == ScIrOp.IR_ZERO || op == ScIrOp.IR_RET
-        || op == ScIrOp.IR_CALL_IND)
+    return switch (op)
     {
-        return true
+        IrOp.IR_MOV | IrOp.IR_BR | IrOp.IR_SETCC | IrOp.IR_EXT | IrOp.IR_NEG | IrOp.IR_NOT
+            | IrOp.IR_LOAD | IrOp.IR_STORE | IrOp.IR_COPY | IrOp.IR_ZERO | IrOp.IR_RET | IrOp.IR_CALL_IND
+            | IrOp.IR_FADD to IrOp.IR_F64_TO_F32
+            | IrOp.IR_ADD to IrOp.IR_REMU => true
+        _ => false
     }
-    if (op >= ScIrOp.IR_FADD && op <= ScIrOp.IR_F64_TO_F32)
-    {
-        return true
-    }
-    return op >= ScIrOp.IR_ADD && op <= ScIrOp.IR_REMU
 }
 
 // True when `op` reads `b` as a virtual register (when `b` is not -1).
-func sc_ir_reads_b(op: int) : bool
+func ir_reads_b(op: int) : bool
 {
-    if (op == ScIrOp.IR_BR || op == ScIrOp.IR_SETCC || op == ScIrOp.IR_STORE || op == ScIrOp.IR_STOREF
-        || op == ScIrOp.IR_COPY || op == ScIrOp.IR_RET
-        || op == ScIrOp.IR_FADD || op == ScIrOp.IR_FSUB || op == ScIrOp.IR_FMUL
-        || op == ScIrOp.IR_FDIV || op == ScIrOp.IR_FCMP)
+    return switch (op)
     {
-        return true
+        IrOp.IR_BR | IrOp.IR_SETCC | IrOp.IR_STORE | IrOp.IR_STOREF | IrOp.IR_COPY | IrOp.IR_RET
+            | IrOp.IR_FADD | IrOp.IR_FSUB | IrOp.IR_FMUL | IrOp.IR_FDIV | IrOp.IR_FCMP
+            | IrOp.IR_ADD to IrOp.IR_REMU => true
+        _ => false
     }
-    return op >= ScIrOp.IR_ADD && op <= ScIrOp.IR_REMU
 }
 
 // ── Textual dump (`prolangc build --emit-ir` and `--listing`) ─────────────────
@@ -322,194 +320,231 @@ func sc_ir_reads_b(op: int) : bool
 // function that is not a comment is its n-th instruction, which is what the `ir` records of a
 // `.prldbg` file count.
 
-func sc_ir_op_name(op: int) : string
+func ir_op_name(op: int) : string
 {
-    if (op == ScIrOp.IR_NOP) { return "nop" }
-    if (op == ScIrOp.IR_LABEL) { return "label" }
-    if (op == ScIrOp.IR_JMP) { return "jmp" }
-    if (op == ScIrOp.IR_BR) { return "br" }
-    if (op == ScIrOp.IR_CONST) { return "const" }
-    if (op == ScIrOp.IR_MOV) { return "mov" }
-    if (op == ScIrOp.IR_PARAM) { return "param" }
-    if (op == ScIrOp.IR_LEA_FRAME) { return "lea_frame" }
-    if (op == ScIrOp.IR_LEA_STR) { return "lea_str" }
-    if (op == ScIrOp.IR_LEA_DATA) { return "lea_data" }
-    if (op == ScIrOp.IR_ADD) { return "add" }
-    if (op == ScIrOp.IR_SUB) { return "sub" }
-    if (op == ScIrOp.IR_MUL) { return "mul" }
-    if (op == ScIrOp.IR_AND) { return "and" }
-    if (op == ScIrOp.IR_OR) { return "or" }
-    if (op == ScIrOp.IR_XOR) { return "xor" }
-    if (op == ScIrOp.IR_SHL) { return "shl" }
-    if (op == ScIrOp.IR_SHR) { return "shr" }
-    if (op == ScIrOp.IR_SAR) { return "sar" }
-    if (op == ScIrOp.IR_DIVS) { return "divs" }
-    if (op == ScIrOp.IR_DIVU) { return "divu" }
-    if (op == ScIrOp.IR_REMS) { return "rems" }
-    if (op == ScIrOp.IR_REMU) { return "remu" }
-    if (op == ScIrOp.IR_NEG) { return "neg" }
-    if (op == ScIrOp.IR_NOT) { return "not" }
-    if (op == ScIrOp.IR_EXT) { return "ext" }
-    if (op == ScIrOp.IR_SETCC) { return "setcc" }
-    if (op == ScIrOp.IR_LOAD) { return "load" }
-    if (op == ScIrOp.IR_STORE) { return "store" }
-    if (op == ScIrOp.IR_LOADF) { return "loadf" }
-    if (op == ScIrOp.IR_STOREF) { return "storef" }
-    if (op == ScIrOp.IR_COPY) { return "copy" }
-    if (op == ScIrOp.IR_ZERO) { return "zero" }
-    if (op == ScIrOp.IR_CALL) { return "call" }
-    if (op == ScIrOp.IR_RET) { return "ret" }
-    if (op == ScIrOp.IR_TRAP) { return "trap" }
-    if (op == ScIrOp.IR_INTRIN) { return "intrin" }
-    if (op == ScIrOp.IR_ASM) { return "asm" }
-    if (op == ScIrOp.IR_CONST64) { return "const64" }
-    if (op == ScIrOp.IR_DBG) { return "dbg" }
-    if (op == ScIrOp.IR_LEA_FUNC) { return "lea_func" }
-    if (op == ScIrOp.IR_CALL_IND) { return "call_ind" }
-    if (op == ScIrOp.IR_FADD) { return "fadd" }
-    if (op == ScIrOp.IR_FSUB) { return "fsub" }
-    if (op == ScIrOp.IR_FMUL) { return "fmul" }
-    if (op == ScIrOp.IR_FDIV) { return "fdiv" }
-    if (op == ScIrOp.IR_FNEG) { return "fneg" }
-    if (op == ScIrOp.IR_FCMP) { return "fcmp" }
-    if (op == ScIrOp.IR_I2F) { return "i2f" }
-    if (op == ScIrOp.IR_U2F) { return "u2f" }
-    if (op == ScIrOp.IR_F2I) { return "f2i" }
-    if (op == ScIrOp.IR_F32_TO_F64) { return "f32_to_f64" }
-    if (op == ScIrOp.IR_F64_TO_F32) { return "f64_to_f32" }
-    return "?"
+    return switch (op)
+    {
+        IrOp.IR_NOP => "nop"
+        IrOp.IR_LABEL => "label"
+        IrOp.IR_JMP => "jmp"
+        IrOp.IR_BR => "br"
+        IrOp.IR_CONST => "const"
+        IrOp.IR_MOV => "mov"
+        IrOp.IR_PARAM => "param"
+        IrOp.IR_LEA_FRAME => "lea_frame"
+        IrOp.IR_LEA_STR => "lea_str"
+        IrOp.IR_LEA_DATA => "lea_data"
+        IrOp.IR_ADD => "add"
+        IrOp.IR_SUB => "sub"
+        IrOp.IR_MUL => "mul"
+        IrOp.IR_AND => "and"
+        IrOp.IR_OR => "or"
+        IrOp.IR_XOR => "xor"
+        IrOp.IR_SHL => "shl"
+        IrOp.IR_SHR => "shr"
+        IrOp.IR_SAR => "sar"
+        IrOp.IR_DIVS => "divs"
+        IrOp.IR_DIVU => "divu"
+        IrOp.IR_REMS => "rems"
+        IrOp.IR_REMU => "remu"
+        IrOp.IR_NEG => "neg"
+        IrOp.IR_NOT => "not"
+        IrOp.IR_EXT => "ext"
+        IrOp.IR_SETCC => "setcc"
+        IrOp.IR_LOAD => "load"
+        IrOp.IR_STORE => "store"
+        IrOp.IR_LOADF => "loadf"
+        IrOp.IR_STOREF => "storef"
+        IrOp.IR_COPY => "copy"
+        IrOp.IR_ZERO => "zero"
+        IrOp.IR_CALL => "call"
+        IrOp.IR_RET => "ret"
+        IrOp.IR_TRAP => "trap"
+        IrOp.IR_INTRIN => "intrin"
+        IrOp.IR_ASM => "asm"
+        IrOp.IR_CONST64 => "const64"
+        IrOp.IR_DBG => "dbg"
+        IrOp.IR_LEA_FUNC => "lea_func"
+        IrOp.IR_CALL_IND => "call_ind"
+        IrOp.IR_FADD => "fadd"
+        IrOp.IR_FSUB => "fsub"
+        IrOp.IR_FMUL => "fmul"
+        IrOp.IR_FDIV => "fdiv"
+        IrOp.IR_FNEG => "fneg"
+        IrOp.IR_FCMP => "fcmp"
+        IrOp.IR_I2F => "i2f"
+        IrOp.IR_U2F => "u2f"
+        IrOp.IR_F2I => "f2i"
+        IrOp.IR_F32_TO_F64 => "f32_to_f64"
+        IrOp.IR_F64_TO_F32 => "f64_to_f32"
+        _ => "?"
+    }
 }
 
-func sc_ir_cc_name(cc: int) : string
+func ir_cc_name(cc: int) : string
 {
-    if (cc == ScIrCc.CC_EQ) { return "eq" }
-    if (cc == ScIrCc.CC_NE) { return "ne" }
-    if (cc == ScIrCc.CC_LT) { return "lt" }
-    if (cc == ScIrCc.CC_LE) { return "le" }
-    if (cc == ScIrCc.CC_GT) { return "gt" }
-    if (cc == ScIrCc.CC_GE) { return "ge" }
-    if (cc == ScIrCc.CC_ULT) { return "ult" }
-    if (cc == ScIrCc.CC_ULE) { return "ule" }
-    if (cc == ScIrCc.CC_UGT) { return "ugt" }
-    return "uge"
+    return switch (cc)
+    {
+        IrCc.CC_EQ => "eq"
+        IrCc.CC_NE => "ne"
+        IrCc.CC_LT => "lt"
+        IrCc.CC_LE => "le"
+        IrCc.CC_GT => "gt"
+        IrCc.CC_GE => "ge"
+        IrCc.CC_ULT => "ult"
+        IrCc.CC_ULE => "ule"
+        IrCc.CC_UGT => "ugt"
+        _ => "uge"
+    }
 }
 
-func sc_ir_vreg_text(v: int) : string
+func ir_vreg_text(v: int) : string
 {
     if (v < 0) { return "_" }
     return "v" + string(v)
 }
 
-func sc_ir_ext_name(ext: int) : string
+func ir_ext_name(ext: int) : string
 {
-    if (ext == ScIrExt.EXT_SX8) { return "sx8" }
-    if (ext == ScIrExt.EXT_SX16) { return "sx16" }
-    if (ext == ScIrExt.EXT_SX32) { return "sx32" }
-    if (ext == ScIrExt.EXT_ZX8) { return "zx8" }
-    if (ext == ScIrExt.EXT_ZX16) { return "zx16" }
-    return "zx32"
+    return switch (ext)
+    {
+        IrExt.EXT_SX8 => "sx8"
+        IrExt.EXT_SX16 => "sx16"
+        IrExt.EXT_SX32 => "sx32"
+        IrExt.EXT_ZX8 => "zx8"
+        IrExt.EXT_ZX16 => "zx16"
+        _ => "zx32"
+    }
 }
 
-func sc_ir_trap_name(trap: int) : string
+// The symbol an object file has for the function `name`: `json__parse` for `json::parse`, which other
+// languages can write too.
+func ir_symbol_name(name: string) : string
 {
-    if (trap == ScIrTrap.TRAP_BOUNDS) { return "bounds" }
-    if (trap == ScIrTrap.TRAP_SLICE) { return "slice" }
-    if (trap == ScIrTrap.TRAP_DIV_ZERO) { return "div_zero" }
-    if (trap == ScIrTrap.TRAP_DIV_OVERFLOW) { return "div_overflow" }
-    return "str_index"
+    let out: string = ""
+    let from: int = 0
+    let i: int = 0
+    while (i + 1 < name.length())
+    {
+        if (name.charCode(i) == ':' && name.charCode(i + 1) == ':')
+        {
+            out = out + name.substring(from, i) + "__"
+            i = i + 1
+            from = i + 1
+        }
+        i = i + 1
+    }
+    if (from == 0) { return name }
+    return out + name.substring(from, name.length())
 }
 
-func sc_ir_format_inst(mod: ScIrModule, fn: ScIrFunc, ins: ScIrInst) : string
+func ir_trap_name(trap: int) : string
+{
+    return switch (trap)
+    {
+        IrTrap.TRAP_BOUNDS => "bounds"
+        IrTrap.TRAP_SLICE => "slice"
+        IrTrap.TRAP_DIV_ZERO => "div_zero"
+        IrTrap.TRAP_DIV_OVERFLOW => "div_overflow"
+        IrTrap.TRAP_NO_ARM => "no_arm"
+        _ => "str_index"
+    }
+}
+
+func ir_format_inst(mod: IrModule, fn: IrFunc, ins: IrInst) : string
 {
     let op: int = ins.op
-    if (op == ScIrOp.IR_LABEL) { return "L" + string(ins.aux2) + ":" }
-    let s: string = "    " + sc_ir_op_name(op)
-    if (op == ScIrOp.IR_JMP) { return s + " L" + string(ins.aux2) }
-    if (op == ScIrOp.IR_BR || op == ScIrOp.IR_SETCC)
+    if (op == IrOp.IR_LABEL) { return "L" + string(ins.aux2) + ":" }
+    let s: string = "    " + ir_op_name(op)
+    switch (op)
     {
-        if (op == ScIrOp.IR_SETCC) { s = s + " " + sc_ir_vreg_text(ins.dst) + " =" }
-        s = s + " " + sc_ir_vreg_text(ins.a) + " " + sc_ir_cc_name(ins.aux) + " "
-        if (ins.b >= 0) { s = s + sc_ir_vreg_text(ins.b) }
-        else { s = s + "#" + string(ins.imm) }
-        if (op == ScIrOp.IR_BR) { s = s + " -> L" + string(ins.aux2) }
-        return s
-    }
-    if (op == ScIrOp.IR_CALL || op == ScIrOp.IR_CALL_IND)
-    {
-        let c: ScIrCall = fn.calls->get(ins.aux)
-        s = s + " " + sc_ir_vreg_text(ins.dst)
-        if (ins.aux2 >= 0) { s = s + ", " + sc_ir_vreg_text(ins.aux2) }
-        if (op == ScIrOp.IR_CALL_IND) { s = s + " = (" + sc_ir_vreg_text(ins.a) + ")(" }
-        else { s = s + " = " + c.name + "(" }
-        let i: int = 0
-        while (i < c.arg_count)
+        IrOp.IR_JMP => return s + " L" + string(ins.aux2)
+        IrOp.IR_BR | IrOp.IR_SETCC =>
         {
-            if (i > 0) { s = s + ", " }
-            s = s + sc_ir_vreg_text(fn.args->get(c.arg_start + i))
-            i = i + 1
+            if (op == IrOp.IR_SETCC) { s = s + " " + ir_vreg_text(ins.dst) + " =" }
+            s = s + " " + ir_vreg_text(ins.a) + " " + ir_cc_name(ins.aux) + " "
+            if (ins.b >= 0) { s = s + ir_vreg_text(ins.b) }
+            else { s = s + "#" + string(ins.imm) }
+            if (op == IrOp.IR_BR) { s = s + " -> L" + string(ins.aux2) }
+            return s
         }
-        return s + ")"
-    }
-    if (op == ScIrOp.IR_LOADF || op == ScIrOp.IR_STOREF || op == ScIrOp.IR_LEA_FRAME)
-    {
-        if (op == ScIrOp.IR_STOREF)
+        IrOp.IR_CALL | IrOp.IR_CALL_IND =>
         {
-            return s + " frame" + string(ins.a) + "+" + string(ins.imm) + " = " + sc_ir_vreg_text(ins.b) + " (" + string(ins.aux) + ")"
+            let c: IrCall = fn.calls->get(ins.aux)
+            s = s + " " + ir_vreg_text(ins.dst)
+            if (ins.aux2 >= 0) { s = s + ", " + ir_vreg_text(ins.aux2) }
+            if (op == IrOp.IR_CALL_IND) { s = s + " = (" + ir_vreg_text(ins.a) + ")(" }
+            else { s = s + " = " + c.name + "(" }
+            let i: int = 0
+            while (i < c.arg_count)
+            {
+                if (i > 0) { s = s + ", " }
+                s = s + ir_vreg_text(fn.args->get(c.arg_start + i))
+                i = i + 1
+            }
+            return s + ")"
         }
-        if (op == ScIrOp.IR_LOADF)
+        IrOp.IR_LOADF | IrOp.IR_STOREF | IrOp.IR_LEA_FRAME =>
         {
-            return s + " " + sc_ir_vreg_text(ins.dst) + " = frame" + string(ins.a) + "+" + string(ins.imm) + " (" + string(ins.aux) + ")"
+            if (op == IrOp.IR_STOREF)
+            {
+                return s + " frame" + string(ins.a) + "+" + string(ins.imm) + " = " + ir_vreg_text(ins.b) + " (" + string(ins.aux) + ")"
+            }
+            if (op == IrOp.IR_LOADF)
+            {
+                return s + " " + ir_vreg_text(ins.dst) + " = frame" + string(ins.a) + "+" + string(ins.imm) + " (" + string(ins.aux) + ")"
+            }
+            return s + " " + ir_vreg_text(ins.dst) + " = &frame" + string(ins.aux) + "+" + string(ins.imm)
         }
-        return s + " " + sc_ir_vreg_text(ins.dst) + " = &frame" + string(ins.aux) + "+" + string(ins.imm)
+        IrOp.IR_TRAP => return s + " " + ir_trap_name(ins.aux)
+        IrOp.IR_STORE =>
+        {
+            s = s + " [" + ir_vreg_text(ins.a) + "+" + string(ins.imm) + "] = " + ir_vreg_text(ins.b) + " (" + string(ins.aux) + ")"
+            if (ins.aux2 != 0) { s = s + " guarded" }
+            return s
+        }
     }
-    if (op == ScIrOp.IR_TRAP) { return s + " " + sc_ir_trap_name(ins.aux) }
-    if (op == ScIrOp.IR_STORE)
+    if (ins.dst >= 0) { s = s + " " + ir_vreg_text(ins.dst) + " =" }
+    switch (op)
     {
-        s = s + " [" + sc_ir_vreg_text(ins.a) + "+" + string(ins.imm) + "] = " + sc_ir_vreg_text(ins.b) + " (" + string(ins.aux) + ")"
-        if (ins.aux2 != 0) { s = s + " guarded" }
-        return s
+        IrOp.IR_LOAD => return s + " [" + ir_vreg_text(ins.a) + "+" + string(ins.imm) + "] (" + string(ins.aux) + ")"
+        IrOp.IR_EXT => return s + " " + ir_vreg_text(ins.a) + " " + ir_ext_name(ins.aux)
+        IrOp.IR_LEA_STR => return s + " \"" + ir_one_line(mod.strings->get(ins.aux)) + "\""
+        IrOp.IR_LEA_FUNC => return s + " &" + mod.func_refs->get(ins.aux)
+        IrOp.IR_LEA_DATA => return s + " &data+" + string(ins.imm)
+        IrOp.IR_MOV | IrOp.IR_NEG | IrOp.IR_NOT => return s + " " + ir_vreg_text(ins.a)
+        IrOp.IR_RET =>
+        {
+            if (ins.a >= 0) { s = s + " " + ir_vreg_text(ins.a) }
+            if (ins.b >= 0) { s = s + ", " + ir_vreg_text(ins.b) }
+            return s
+        }
+        IrOp.IR_COPY =>
+        {
+            s = s + " [" + ir_vreg_text(ins.a) + "] = [" + ir_vreg_text(ins.b) + "] (" + string(ins.imm) + ")"
+            if (ins.aux2 != 0) { s = s + " guarded" }
+            return s
+        }
+        IrOp.IR_ZERO => return s + " [" + ir_vreg_text(ins.a) + "] (" + string(ins.imm) + ")"
+        IrOp.IR_ADD to IrOp.IR_REMU =>
+        {
+            s = s + " " + ir_vreg_text(ins.a) + ", "
+            if (ins.b >= 0) { s = s + ir_vreg_text(ins.b) }
+            else { s = s + "#" + string(ins.imm) }
+            // Shifts and divisions depend on the width of their operands
+            if (ins.aux != 0) { s = s + " (" + string(ins.aux) + ")" }
+            return s
+        }
     }
-    if (ins.dst >= 0) { s = s + " " + sc_ir_vreg_text(ins.dst) + " =" }
-    if (op == ScIrOp.IR_LOAD)
-    {
-        return s + " [" + sc_ir_vreg_text(ins.a) + "+" + string(ins.imm) + "] (" + string(ins.aux) + ")"
-    }
-    if (op == ScIrOp.IR_EXT) { return s + " " + sc_ir_vreg_text(ins.a) + " " + sc_ir_ext_name(ins.aux) }
-    if (op == ScIrOp.IR_LEA_STR) { return s + " \"" + sc_ir_one_line(mod.strings->get(ins.aux)) + "\"" }
-    if (op == ScIrOp.IR_LEA_FUNC) { return s + " &" + mod.func_refs->get(ins.aux) }
-    if (op == ScIrOp.IR_LEA_DATA) { return s + " &data+" + string(ins.imm) }
-    if (op == ScIrOp.IR_MOV || op == ScIrOp.IR_NEG || op == ScIrOp.IR_NOT) { return s + " " + sc_ir_vreg_text(ins.a) }
-    if (op == ScIrOp.IR_RET)
-    {
-        if (ins.a >= 0) { s = s + " " + sc_ir_vreg_text(ins.a) }
-        if (ins.b >= 0) { s = s + ", " + sc_ir_vreg_text(ins.b) }
-        return s
-    }
-    if (op == ScIrOp.IR_COPY)
-    {
-        s = s + " [" + sc_ir_vreg_text(ins.a) + "] = [" + sc_ir_vreg_text(ins.b) + "] (" + string(ins.imm) + ")"
-        if (ins.aux2 != 0) { s = s + " guarded" }
-        return s
-    }
-    if (op == ScIrOp.IR_ZERO) { return s + " [" + sc_ir_vreg_text(ins.a) + "] (" + string(ins.imm) + ")" }
-    if (op >= ScIrOp.IR_ADD && op <= ScIrOp.IR_REMU)
-    {
-        s = s + " " + sc_ir_vreg_text(ins.a) + ", "
-        if (ins.b >= 0) { s = s + sc_ir_vreg_text(ins.b) }
-        else { s = s + "#" + string(ins.imm) }
-        // Shifts and divisions depend on the width of their operands
-        if (ins.aux != 0) { s = s + " (" + string(ins.aux) + ")" }
-        return s
-    }
-    if (ins.a >= 0) { s = s + " " + sc_ir_vreg_text(ins.a) }
-    if (ins.b >= 0) { s = s + ", " + sc_ir_vreg_text(ins.b) }
+    if (ins.a >= 0) { s = s + " " + ir_vreg_text(ins.a) }
+    if (ins.b >= 0) { s = s + ", " + ir_vreg_text(ins.b) }
     s = s + " #" + string(ins.imm)
     if (ins.aux != 0 || ins.aux2 != 0) { s = s + " [" + string(ins.aux) + ", " + string(ins.aux2) + "]" }
     return s
 }
 
 // `main.prl:12` for a position, naming the file without its directory.
-func sc_ir_position_text(files: List<string>, file: int, line: int) : string
+func ir_position_text(files: List<string>, file: int, line: int) : string
 {
     if (file < 1 || file > files->len()) { return "?:" + string(line) }
     let path: string = files->get(file - 1)
@@ -525,7 +560,7 @@ func sc_ir_position_text(files: List<string>, file: int, line: int) : string
 
 // The string literal `text`, which has its escapes still, for between two quotes on one line: every
 // control character is a space, and a quote that is not escaped (from a triple-quoted literal) is.
-func sc_ir_one_line(text: string) : string
+func ir_one_line(text: string) : string
 {
     let out: string = ""
     let from: int = 0
@@ -550,46 +585,46 @@ func sc_ir_one_line(text: string) : string
     return out + text.substring(from, text.length())
 }
 
-// What a debug marker says to a reader, or "" for one that `sc_ir_dump_module` shows otherwise.
-func sc_ir_marker_text(mod: ScIrModule, fn: ScIrFunc, ins: ScIrInst) : string
+// What a debug marker says to a reader, or "" for one that `ir_dump_module` shows otherwise.
+func ir_marker_text(mod: IrModule, fn: IrFunc, ins: IrInst) : string
 {
-    if (ins.aux == ScIrDbg.DBG_BODY) { return "; parameters are in place" }
-    if (ins.aux != ScIrDbg.DBG_VAR_ON && ins.aux != ScIrDbg.DBG_VAR_OFF) { return "" }
+    if (ins.aux == IrDbg.DBG_BODY) { return "; parameters are in place" }
+    if (ins.aux != IrDbg.DBG_VAR_ON && ins.aux != IrDbg.DBG_VAR_OFF) { return "" }
     let id: int = mod.dbg.func_ids->get_or(fn.name, 0 - 1)
     if (id < 0) { return "" }
     let name: string = mod.dbg.funcs->get(id).vars->get(ins.aux2).name
-    if (ins.aux == ScIrDbg.DBG_VAR_OFF) { return "; " + name + " goes out of scope" }
+    if (ins.aux == IrDbg.DBG_VAR_OFF) { return "; " + name + " goes out of scope" }
     return "; " + name + " is in frame" + string(ins.imm)
 }
 
 // The IR of every function. `files` names the source files positions refer to.
-func sc_ir_dump_module(mod: ScIrModule, files: List<string>) : List<string>
+func ir_dump_module(mod: IrModule, files: List<string>) : List<string>
 {
     let lines: List<string> = List<string>->new()
     let fi: int = 0
     while (fi < mod.funcs->len())
     {
-        let fn: ScIrFunc = mod.funcs->get(fi)
+        let fn: IrFunc = mod.funcs->get(fi)
         lines->push("func " + fn.name + " (params " + string(fn.param_slots) + ", vregs " + string(fn.vreg_count) + ", frame objects " + string(fn.frame_sizes->len()) + ")")
         let file: int = 0
         let line: int = 0
         let ii: int = 0
         while (ii < fn.insts->len())
         {
-            let ins: ScIrInst = fn.insts->get(ii)
+            let ins: IrInst = fn.insts->get(ii)
             if (fn.inst_files->get(ii) != file || fn.inst_lines->get(ii) != line)
             {
                 file = fn.inst_files->get(ii)
                 line = fn.inst_lines->get(ii)
-                if (file > 0) { lines->push("    ; " + sc_ir_position_text(files, file, line)) }
+                if (file > 0) { lines->push("    ; " + ir_position_text(files, file, line)) }
                 else { lines->push("    ; no source line") }
             }
-            if (ins.op == ScIrOp.IR_DBG)
+            if (ins.op == IrOp.IR_DBG)
             {
-                let note: string = sc_ir_marker_text(mod, fn, ins)
+                let note: string = ir_marker_text(mod, fn, ins)
                 if (note != "") { lines->push("    " + note) }
             }
-            else { lines->push(sc_ir_format_inst(mod, fn, ins)) }
+            else { lines->push(ir_format_inst(mod, fn, ins)) }
             ii = ii + 1
         }
         lines->push("")
@@ -606,14 +641,14 @@ func sc_ir_dump_module(mod: ScIrModule, files: List<string>) : List<string>
 
 // True when this compiler is itself running on a host whose strings are UTF-16 code units
 // rather than UTF-8 bytes. The probe is U+00E9: one code unit there, two bytes natively.
-func sc_host_strings_are_utf16() : bool
+func host_strings_are_utf16() : bool
 {
     let probe: string = "é"
     return probe.length() == 1
 }
 
 // Appends the UTF-8 encoding of code point `cp` (already known to be a scalar value).
-func sc_push_utf8(buf: ByteBuffer, cp: int)
+func push_utf8(buf: ByteBuffer, cp: int)
 {
     if (cp < 0x80)
     {
@@ -642,9 +677,9 @@ func sc_push_utf8(buf: ByteBuffer, cp: int)
 // Appends the bytes the string literal `text` denotes: the escapes `\n`, `\r`, `\t` and `\0`
 // decoded (any other escaped character stands for itself) and everything else as UTF-8. On a
 // UTF-16 host a surrogate pair becomes its one code point and an unpaired surrogate U+FFFD.
-func sc_push_literal_bytes(buf: ByteBuffer, text: string)
+func push_literal_bytes(buf: ByteBuffer, text: string)
 {
-    let utf16: bool = sc_host_strings_are_utf16()
+    let utf16: bool = host_strings_are_utf16()
     let n: int = text.length()
     let i: int = 0
     while (i < n)
@@ -657,10 +692,13 @@ func sc_push_literal_bytes(buf: ByteBuffer, text: string)
             {
                 ch = text.charCode(i)
                 i = i + 1
-                if (ch == 'n') { ch = '\n' }
-                else if (ch == 'r') { ch = '\r' }
-                else if (ch == 't') { ch = '\t' }
-                else if (ch == '0') { ch = '\0' }
+                switch (ch)
+                {
+                    'n' => ch = '\n'
+                    'r' => ch = '\r'
+                    't' => ch = '\t'
+                    '0' => ch = '\0'
+                }
             }
         }
         if (ch < 0x80)
@@ -691,7 +729,7 @@ func sc_push_literal_bytes(buf: ByteBuffer, text: string)
             {
                 cp = 0xFFFD
             }
-            sc_push_utf8(buf, cp)
+            push_utf8(buf, cp)
         }
     }
 }

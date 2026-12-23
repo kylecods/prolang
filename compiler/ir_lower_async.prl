@@ -3,7 +3,7 @@
  *
  * Lowers `async func` declarations, `await` expressions, `Task<T>` handles, `async main()`,
  * and the task builtins (`block_on`, `spawn`, `yield_now`, `task_ready`, `task_is_ready`) into
- * target-independent `ScIrModule` IR. The scheduler that runs the state machines is ordinary
+ * target-independent `IrModule` IR. The scheduler that runs the state machines is ordinary
  * ProLang in the standard library, `std/runtime/async.prl`, which the loader adds to every x86-64
  * program that uses async; the code generated here calls it by name (`__prl_async_await`,
  * `__prl_async_spawn`, `__prl_async_block_on`, `__prl_async_yield_poll`).
@@ -26,60 +26,62 @@ import "token.prl"
 import "ast.prl"
 import "ir.prl"
 
-imp ScIrLower
+namespace prolangc
+
+imp IrLower
 {
     // ── Task<T> type helpers ──────────────────────────────────────────────────
 
-    func is_task_type(self: ScIrLower, tid: int) : bool
+    func is_task_type(self: IrLower, tid: int) : bool
     {
         let r: int = self->resolve_type(tid)
         if (r < 0) { return false }
-        let tn: ScTypeNode = self.prog.types->get(r)
-        return tn.kind == ScTypeKind.TY_NAMED && tn.name == "Task"
+        let tn: TypeNode = self.prog.types->get(r)
+        return tn.kind == TypeKind.TY_NAMED && tn.name == "Task"
     }
 
-    func task_inner_type(self: ScIrLower, tid: int) : int
+    func task_inner_type(self: IrLower, tid: int) : int
     {
         let r: int = self->resolve_type(tid)
         if (r < 0) { return self.ty_void }
-        let tn: ScTypeNode = self.prog.types->get(r)
-        if (tn.kind == ScTypeKind.TY_NAMED && tn.name == "Task" && tn.type_arg >= 0)
+        let tn: TypeNode = self.prog.types->get(r)
+        if (tn.kind == TypeKind.TY_NAMED && tn.name == "Task" && tn.type_arg >= 0)
         {
             return self->resolve_type(tn.type_arg)
         }
         return self.ty_void
     }
 
-    func make_task_type(self: ScIrLower, inner_tid: int) : int
+    func make_task_type(self: IrLower, inner_tid: int) : int
     {
-        return self.prog->add_type(ScTypeNode {
-            kind: ScTypeKind.TY_NAMED, name: "Task", elem_type: 0 - 1, fixed_len: 0,
+        return self.prog->add_type(TypeNode {
+            kind: TypeKind.TY_NAMED, name: "Task", elem_type: 0 - 1, fixed_len: 0,
             is_mut: false, type_arg: inner_tid, type_arg2: 0 - 1
         })
     }
 
-    func async_result_off(self: ScIrLower) : int
+    func async_result_off(self: IrLower) : int
     {
         return self.tgt.ptr_size * 2 + 8
     }
 
-    func async_state_off(self: ScIrLower) : int
+    func async_state_off(self: IrLower) : int
     {
         return self.tgt.ptr_size
     }
 
-    func async_sched_off(self: ScIrLower) : int
+    func async_sched_off(self: IrLower) : int
     {
         return self.tgt.ptr_size + 4
     }
 
-    func async_link_off(self: ScIrLower) : int
+    func async_link_off(self: IrLower) : int
     {
         return self.tgt.ptr_size + 8
     }
 
     // A new task's header: its poll function, state `state`, not scheduled, awaited by nobody.
-    func async_init_header(self: ScIrLower, task_v: int, poll_v: int, state: int)
+    func async_init_header(self: IrLower, task_v: int, poll_v: int, state: int)
     {
         self->store_sized(self->addr_vreg(task_v, 0), poll_v, self.tgt.ptr_size)
         self->store_sized(self->addr_vreg(task_v, self->async_state_off()), self->e_const(state), 4)
@@ -88,7 +90,7 @@ imp ScIrLower
     }
 
     // Allocates an 8-byte aligned field inside the current async function's heap frame.
-    func async_alloc_field(self: ScIrLower, byte_size: int) : int
+    func async_alloc_field(self: IrLower, byte_size: int) : int
     {
         let sz: int = byte_size
         if (sz < 8) { sz = 8 }
@@ -105,7 +107,7 @@ imp ScIrLower
     // short-circuit `&&`/`||` semantics) into prelude `let` statements so that no
     // temporary virtual register is ever live across a suspension point.
 
-    func async_expr_has_await(self: ScIrLower, expr_idx: int) : bool
+    func async_expr_has_await(self: IrLower, expr_idx: int) : bool
     {
         if (expr_idx < 0) { return false }
         let work: List<int> = List<int>->new()
@@ -114,75 +116,63 @@ imp ScIrLower
         {
             let cur: int = work->pop()
             if (cur < 0) { continue }
-            let e: ScExprNode = self.prog.exprs->get(cur)
-            if (e.kind == ScExprKind.EX_AWAIT)
+            let e: ExprNode = self.prog.exprs->get(cur)
+            if (e.kind == ExprKind.EX_AWAIT)
             {
                 return true
             }
-            if (e.lhs >= 0) { work->push(e.lhs) }
-            if (e.rhs >= 0) { work->push(e.rhs) }
-            if ((e.kind == ScExprKind.EX_INDEX_ASSIGN || e.kind == ScExprKind.EX_SLICE) && e.extra >= 0)
-            {
-                work->push(e.extra)
-            }
-            if (e.list_idx >= 0)
-            {
-                let items: List<int> = self.prog->get_expr_list(e.list_idx)
-                let i: int = 0
-                while (i < items->len())
-                {
-                    work->push(items->get(i))
-                    i = i + 1
-                }
-            }
+            self.prog->push_operands(cur, work)
         }
         return false
     }
 
-    func async_is_trivial_expr(self: ScIrLower, expr_idx: int) : bool
+    func async_is_trivial_expr(self: IrLower, expr_idx: int) : bool
     {
         if (expr_idx < 0) { return true }
-        let e: ScExprNode = self.prog.exprs->get(expr_idx)
-        return e.kind == ScExprKind.EX_INT || e.kind == ScExprKind.EX_BOOL
-            || e.kind == ScExprKind.EX_CHAR || e.kind == ScExprKind.EX_FLOAT
-            || e.kind == ScExprKind.EX_STR || e.kind == ScExprKind.EX_NULL
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        return switch (e.kind)
+        {
+            ExprKind.EX_INT | ExprKind.EX_BOOL | ExprKind.EX_CHAR | ExprKind.EX_FLOAT
+                | ExprKind.EX_STR | ExprKind.EX_NULL => true
+            _ => false
+        }
     }
 
-    func async_next_temp(self: ScIrLower, prefix: string) : string
+    func async_next_temp(self: IrLower, prefix: string) : string
     {
         let id: int = self.async_tmp_counter
         self.async_tmp_counter = id + 1
         return prefix + string(id)
     }
 
-    func async_spill_expr(self: ScIrLower, expr_idx: int, out_stmts: List<int>) : int
+    func async_spill_expr(self: IrLower, expr_idx: int, out_stmts: List<int>) : int
     {
         if (self->async_is_trivial_expr(expr_idx))
         {
             return expr_idx
         }
         let nm: string = self->async_next_temp("__at_")
-        let let_s: int = self.prog->add_stmt(ScStmtNode {
-            kind: ScStmtKind.ST_LET, text: nm, type_idx: 0 - 1,
+        let let_s: int = self.prog->add_stmt(StmtNode {
+            kind: StmtKind.ST_LET, text: nm, type_idx: 0 - 1,
             expr1: expr_idx, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
         })
         out_stmts->push(let_s)
-        return self.prog->add_expr(ScExprNode {
-            kind: ScExprKind.EX_IDENT, op: 0, u32_val: 0, text: nm,
+        return self.prog->add_expr(ExprNode {
+            kind: ExprKind.EX_IDENT, op: 0, u32_val: 0, text: nm,
             lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
         })
     }
 
-    func async_make_block(self: ScIrLower, stmts: List<int>) : int
+    func async_make_block(self: IrLower, stmts: List<int>) : int
     {
         let lid: int = self.prog->add_stmt_list(stmts)
-        return self.prog->add_stmt(ScStmtNode {
-            kind: ScStmtKind.ST_BLOCK, text: "", type_idx: 0 - 1,
+        return self.prog->add_stmt(StmtNode {
+            kind: StmtKind.ST_BLOCK, text: "", type_idx: 0 - 1,
             expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: lid
         })
     }
 
-    func async_hoist_expr_list(self: ScIrLower, list_idx: int, out_stmts: List<int>) : int
+    func async_hoist_expr_list(self: IrLower, list_idx: int, out_stmts: List<int>) : int
     {
         let orig: List<int> = self.prog->get_expr_list(list_idx)
         let n: int = orig->len()
@@ -220,426 +210,426 @@ imp ScIrLower
         return self.prog->add_expr_list(res)
     }
 
-    func async_hoist_expr(self: ScIrLower, expr_idx: int, out_stmts: List<int>) : int
+    func async_hoist_expr(self: IrLower, expr_idx: int, out_stmts: List<int>) : int
     {
         if (expr_idx < 0 || !self->async_expr_has_await(expr_idx))
         {
             return expr_idx
         }
-        let e: ScExprNode = self.prog.exprs->get(expr_idx)
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
 
-        if (e.kind == ScExprKind.EX_AWAIT)
+        switch (e.kind)
         {
-            let inner: int = self->async_hoist_expr(e.lhs, out_stmts)
-            let aw_node: int = self.prog->add_expr(ScExprNode {
-                kind: ScExprKind.EX_AWAIT, op: 0, u32_val: 0, text: "",
-                lhs: inner, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
-            })
-            let nm: string = self->async_next_temp("__aw_")
-            let let_s: int = self.prog->add_stmt(ScStmtNode {
-                kind: ScStmtKind.ST_LET, text: nm, type_idx: 0 - 1,
-                expr1: aw_node, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
-            })
-            out_stmts->push(let_s)
-            return self.prog->add_expr(ScExprNode {
-                kind: ScExprKind.EX_IDENT, op: 0, u32_val: 0, text: nm,
-                lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
-            })
-        }
-
-        if (e.kind == ScExprKind.EX_BINARY)
-        {
-            if ((e.op == TokKind.ANDAND || e.op == TokKind.OROR) && self->async_expr_has_await(e.rhs))
+            ExprKind.EX_AWAIT =>
             {
-                // Preserve short-circuit evaluation when RHS contains `await`
-                let lhs_h: int = self->async_hoist_expr(e.lhs, out_stmts)
-                let nm: string = self->async_next_temp("__sc_")
-                let init_bv: uint32 = 0
-                if (e.op == TokKind.OROR) { init_bv = 1 }
-                let init_e: int = self.prog->add_expr(ScExprNode {
-                    kind: ScExprKind.EX_BOOL, op: 0, u32_val: init_bv, text: "",
+                let inner: int = self->async_hoist_expr(e.lhs, out_stmts)
+                let aw_node: int = self.prog->add_expr(ExprNode {
+                    kind: ExprKind.EX_AWAIT, op: 0, u32_val: 0, text: "",
+                    lhs: inner, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                })
+                let nm: string = self->async_next_temp("__aw_")
+                let let_s: int = self.prog->add_stmt(StmtNode {
+                    kind: StmtKind.ST_LET, text: nm, type_idx: 0 - 1,
+                    expr1: aw_node, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+                })
+                out_stmts->push(let_s)
+                return self.prog->add_expr(ExprNode {
+                    kind: ExprKind.EX_IDENT, op: 0, u32_val: 0, text: nm,
                     lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
                 })
-                out_stmts->push(self.prog->add_stmt(ScStmtNode {
-                    kind: ScStmtKind.ST_LET, text: nm, type_idx: self.ty_bool,
-                    expr1: init_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
-                }))
-
-                let cond_e: int = lhs_h
-                if (e.op == TokKind.OROR)
+            }
+            ExprKind.EX_BINARY =>
+            {
+                if ((e.op == TokKind.ANDAND || e.op == TokKind.OROR) && self->async_expr_has_await(e.rhs))
                 {
-                    cond_e = self.prog->add_expr(ScExprNode {
-                        kind: ScExprKind.EX_UNARY, op: TokKind.BANG, u32_val: 0, text: "",
-                        lhs: lhs_h, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    // Preserve short-circuit evaluation when RHS contains `await`
+                    let lhs_h: int = self->async_hoist_expr(e.lhs, out_stmts)
+                    let nm: string = self->async_next_temp("__sc_")
+                    let init_bv: uint32 = 0
+                    if (e.op == TokKind.OROR) { init_bv = 1 }
+                    let init_e: int = self.prog->add_expr(ExprNode {
+                        kind: ExprKind.EX_BOOL, op: 0, u32_val: init_bv, text: "",
+                        lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                    out_stmts->push(self.prog->add_stmt(StmtNode {
+                        kind: StmtKind.ST_LET, text: nm, type_idx: self.ty_bool,
+                        expr1: init_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+                    }))
+
+                    let cond_e: int = lhs_h
+                    if (e.op == TokKind.OROR)
+                    {
+                        cond_e = self.prog->add_expr(ExprNode {
+                            kind: ExprKind.EX_UNARY, op: TokKind.BANG, u32_val: 0, text: "",
+                            lhs: lhs_h, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                        })
+                    }
+                    let then_stmts: List<int> = List<int>->new()
+                    let rhs_h: int = self->async_hoist_expr(e.rhs, then_stmts)
+                    let id_lhs: int = self.prog->add_expr(ExprNode {
+                        kind: ExprKind.EX_IDENT, op: 0, u32_val: 0, text: nm,
+                        lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                    let asgn: int = self.prog->add_expr(ExprNode {
+                        kind: ExprKind.EX_ASSIGN, op: TokKind.EQ, u32_val: 0, text: nm,
+                        lhs: id_lhs, rhs: rhs_h, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                    then_stmts->push(self.prog->add_stmt(StmtNode {
+                        kind: StmtKind.ST_EXPR, text: "", type_idx: 0 - 1,
+                        expr1: asgn, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+                    }))
+                    out_stmts->push(self.prog->add_stmt(StmtNode {
+                        kind: StmtKind.ST_IF, text: "", type_idx: 0 - 1,
+                        expr1: cond_e, expr2: 0 - 1, body1: self->async_make_block(then_stmts), body2: 0 - 1, list_idx: 0 - 1
+                    }))
+                    return self.prog->add_expr(ExprNode {
+                        kind: ExprKind.EX_IDENT, op: 0, u32_val: 0, text: nm,
+                        lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
                     })
                 }
-                let then_stmts: List<int> = List<int>->new()
-                let rhs_h: int = self->async_hoist_expr(e.rhs, then_stmts)
-                let id_lhs: int = self.prog->add_expr(ScExprNode {
-                    kind: ScExprKind.EX_IDENT, op: 0, u32_val: 0, text: nm,
-                    lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
-                })
-                let asgn: int = self.prog->add_expr(ScExprNode {
-                    kind: ScExprKind.EX_ASSIGN, op: TokKind.EQ, u32_val: 0, text: nm,
-                    lhs: id_lhs, rhs: rhs_h, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
-                })
-                then_stmts->push(self.prog->add_stmt(ScStmtNode {
-                    kind: ScStmtKind.ST_EXPR, text: "", type_idx: 0 - 1,
-                    expr1: asgn, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
-                }))
-                out_stmts->push(self.prog->add_stmt(ScStmtNode {
-                    kind: ScStmtKind.ST_IF, text: "", type_idx: 0 - 1,
-                    expr1: cond_e, expr2: 0 - 1, body1: self->async_make_block(then_stmts), body2: 0 - 1, list_idx: 0 - 1
-                }))
-                return self.prog->add_expr(ScExprNode {
-                    kind: ScExprKind.EX_IDENT, op: 0, u32_val: 0, text: nm,
-                    lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
-                })
-            }
 
-            let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
-            if (self->async_expr_has_await(e.rhs))
-            {
-                lh = self->async_spill_expr(lh, out_stmts)
-            }
-            let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
-            return self.prog->add_expr(ScExprNode {
-                kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
-                lhs: lh, rhs: rh, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
-            })
-        }
-
-        if (e.kind == ScExprKind.EX_UNARY || e.kind == ScExprKind.EX_CAST || e.kind == ScExprKind.EX_DEREF
-            || e.kind == ScExprKind.EX_FIELD || e.kind == ScExprKind.EX_LEN || e.kind == ScExprKind.EX_ADDR_OF
-            || e.kind == ScExprKind.EX_ARRAY_REPEAT)
-        {
-            let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
-            return self.prog->add_expr(ScExprNode {
-                kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
-                lhs: lh, rhs: e.rhs, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
-            })
-        }
-
-        if (e.kind == ScExprKind.EX_INDEX)
-        {
-            let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
-            if (self->async_expr_has_await(e.rhs))
-            {
-                lh = self->async_spill_expr(lh, out_stmts)
-            }
-            let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
-            return self.prog->add_expr(ScExprNode {
-                kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
-                lhs: lh, rhs: rh, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
-            })
-        }
-
-        if (e.kind == ScExprKind.EX_SLICE)
-        {
-            let rhs_aw: bool = self->async_expr_has_await(e.rhs)
-            let ext_aw: bool = self->async_expr_has_await(e.extra)
-            let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
-            if (rhs_aw || ext_aw) { lh = self->async_spill_expr(lh, out_stmts) }
-            let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
-            if (ext_aw && rh >= 0) { rh = self->async_spill_expr(rh, out_stmts) }
-            let eh: int = self->async_hoist_expr(e.extra, out_stmts)
-            return self.prog->add_expr(ScExprNode {
-                kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
-                lhs: lh, rhs: rh, extra: eh, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
-            })
-        }
-
-        if (e.kind == ScExprKind.EX_ASSIGN)
-        {
-            let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
-            return self.prog->add_expr(ScExprNode {
-                kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
-                lhs: e.lhs, rhs: rh, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
-            })
-        }
-
-        if (e.kind == ScExprKind.EX_FIELD_ASSIGN || e.kind == ScExprKind.EX_DEREF_ASSIGN)
-        {
-            let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
-            if (self->async_expr_has_await(e.rhs))
-            {
-                if (e.kind == ScExprKind.EX_DEREF_ASSIGN)
+                let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
+                if (self->async_expr_has_await(e.rhs))
                 {
                     lh = self->async_spill_expr(lh, out_stmts)
                 }
+                let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
+                return self.prog->add_expr(ExprNode {
+                    kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
+                    lhs: lh, rhs: rh, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
+                })
             }
-            let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
-            return self.prog->add_expr(ScExprNode {
-                kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
-                lhs: lh, rhs: rh, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
-            })
-        }
-
-        if (e.kind == ScExprKind.EX_INDEX_ASSIGN)
-        {
-            let rhs_aw: bool = self->async_expr_has_await(e.rhs)
-            let ext_aw: bool = self->async_expr_has_await(e.extra)
-            let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
-            if (rhs_aw || ext_aw)
+            ExprKind.EX_UNARY | ExprKind.EX_CAST | ExprKind.EX_DEREF | ExprKind.EX_FIELD
+                | ExprKind.EX_LEN | ExprKind.EX_ADDR_OF | ExprKind.EX_ARRAY_REPEAT =>
             {
-                let lnode: ScExprNode = self.prog.exprs->get(lh)
-                if (lnode.kind != ScExprKind.EX_IDENT && lnode.kind != ScExprKind.EX_FIELD)
+                let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
+                return self.prog->add_expr(ExprNode {
+                    kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
+                    lhs: lh, rhs: e.rhs, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
+                })
+            }
+            ExprKind.EX_INDEX =>
+            {
+                let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
+                if (self->async_expr_has_await(e.rhs))
                 {
                     lh = self->async_spill_expr(lh, out_stmts)
                 }
+                let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
+                return self.prog->add_expr(ExprNode {
+                    kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
+                    lhs: lh, rhs: rh, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
+                })
             }
-            let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
-            if (ext_aw) { rh = self->async_spill_expr(rh, out_stmts) }
-            let eh: int = self->async_hoist_expr(e.extra, out_stmts)
-            return self.prog->add_expr(ScExprNode {
-                kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
-                lhs: lh, rhs: rh, extra: eh, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
-            })
-        }
-
-        if (e.kind == ScExprKind.EX_CALL || e.kind == ScExprKind.EX_STATIC_CALL || e.kind == ScExprKind.EX_METHOD_CALL
-            || e.kind == ScExprKind.EX_DOT_CALL || e.kind == ScExprKind.EX_CALL_EXPR
-            || e.kind == ScExprKind.EX_STRUCT_LIT || e.kind == ScExprKind.EX_ARRAY_LIT)
-        {
-            let lh: int = e.lhs
-            let args_have_aw: bool = false
-            if (e.list_idx >= 0)
+            ExprKind.EX_SLICE =>
             {
-                let aitems: List<int> = self.prog->get_expr_list(e.list_idx)
-                let ai: int = 0
-                while (ai < aitems->len())
-                {
-                    if (self->async_expr_has_await(aitems->get(ai)))
-                    {
-                        args_have_aw = true
-                        break
-                    }
-                    ai = ai + 1
-                }
+                let rhs_aw: bool = self->async_expr_has_await(e.rhs)
+                let ext_aw: bool = self->async_expr_has_await(e.extra)
+                let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
+                if (rhs_aw || ext_aw) { lh = self->async_spill_expr(lh, out_stmts) }
+                let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
+                if (ext_aw && rh >= 0) { rh = self->async_spill_expr(rh, out_stmts) }
+                let eh: int = self->async_hoist_expr(e.extra, out_stmts)
+                return self.prog->add_expr(ExprNode {
+                    kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
+                    lhs: lh, rhs: rh, extra: eh, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
+                })
             }
-            if (lh >= 0)
+            ExprKind.EX_ASSIGN =>
             {
-                lh = self->async_hoist_expr(lh, out_stmts)
-                if (args_have_aw)
+                let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
+                return self.prog->add_expr(ExprNode {
+                    kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
+                    lhs: e.lhs, rhs: rh, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
+                })
+            }
+            ExprKind.EX_FIELD_ASSIGN | ExprKind.EX_DEREF_ASSIGN =>
+            {
+                let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
+                if (self->async_expr_has_await(e.rhs))
                 {
-                    // Do not spill bare type-name identifiers on static calls `Type->method(...)`
-                    let lnode: ScExprNode = self.prog.exprs->get(lh)
-                    let is_type_ident: bool = (e.kind == ScExprKind.EX_METHOD_CALL && self->is_type_receiver(lnode))
-                    if (!is_type_ident)
+                    if (e.kind == ExprKind.EX_DEREF_ASSIGN)
                     {
                         lh = self->async_spill_expr(lh, out_stmts)
                     }
                 }
+                let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
+                return self.prog->add_expr(ExprNode {
+                    kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
+                    lhs: lh, rhs: rh, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
+                })
             }
-            let nlist: int = e.list_idx
-            if (e.list_idx >= 0)
+            ExprKind.EX_INDEX_ASSIGN =>
             {
-                nlist = self->async_hoist_expr_list(e.list_idx, out_stmts)
+                let rhs_aw: bool = self->async_expr_has_await(e.rhs)
+                let ext_aw: bool = self->async_expr_has_await(e.extra)
+                let lh: int = self->async_hoist_expr(e.lhs, out_stmts)
+                if (rhs_aw || ext_aw)
+                {
+                    let lnode: ExprNode = self.prog.exprs->get(lh)
+                    if (lnode.kind != ExprKind.EX_IDENT && lnode.kind != ExprKind.EX_FIELD)
+                    {
+                        lh = self->async_spill_expr(lh, out_stmts)
+                    }
+                }
+                let rh: int = self->async_hoist_expr(e.rhs, out_stmts)
+                if (ext_aw) { rh = self->async_spill_expr(rh, out_stmts) }
+                let eh: int = self->async_hoist_expr(e.extra, out_stmts)
+                return self.prog->add_expr(ExprNode {
+                    kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
+                    lhs: lh, rhs: rh, extra: eh, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: e.list_idx
+                })
             }
-            return self.prog->add_expr(ScExprNode {
-                kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
-                lhs: lh, rhs: e.rhs, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: nlist
-            })
+            ExprKind.EX_CALL | ExprKind.EX_STATIC_CALL | ExprKind.EX_METHOD_CALL | ExprKind.EX_DOT_CALL
+                | ExprKind.EX_CALL_EXPR | ExprKind.EX_STRUCT_LIT | ExprKind.EX_ARRAY_LIT =>
+            {
+                let lh: int = e.lhs
+                let args_have_aw: bool = false
+                if (e.list_idx >= 0)
+                {
+                    let aitems: List<int> = self.prog->get_expr_list(e.list_idx)
+                    let ai: int = 0
+                    while (ai < aitems->len())
+                    {
+                        if (self->async_expr_has_await(aitems->get(ai)))
+                        {
+                            args_have_aw = true
+                            break
+                        }
+                        ai = ai + 1
+                    }
+                }
+                if (lh >= 0)
+                {
+                    lh = self->async_hoist_expr(lh, out_stmts)
+                    if (args_have_aw)
+                    {
+                        // Do not spill bare type-name identifiers on static calls `Type->method(...)`
+                        let lnode: ExprNode = self.prog.exprs->get(lh)
+                        let is_type_ident: bool = (e.kind == ExprKind.EX_METHOD_CALL && self->is_type_receiver(lnode))
+                        if (!is_type_ident)
+                        {
+                            lh = self->async_spill_expr(lh, out_stmts)
+                        }
+                    }
+                }
+                let nlist: int = e.list_idx
+                if (e.list_idx >= 0)
+                {
+                    nlist = self->async_hoist_expr_list(e.list_idx, out_stmts)
+                }
+                return self.prog->add_expr(ExprNode {
+                    kind: e.kind, op: e.op, u32_val: e.u32_val, text: e.text,
+                    lhs: lh, rhs: e.rhs, extra: e.extra, type_idx: e.type_idx, is_mut: e.is_mut, list_idx: nlist
+                })
+            }
+            // A `switch` with an `await` in its arms becomes the value of a variable of its own
+            ExprKind.EX_SWITCH => return self->async_spill_expr(self->async_hoist_root(expr_idx, out_stmts), out_stmts)
         }
 
         return expr_idx
     }
 
-    func async_hoist_stmt_into(self: ScIrLower, stmt_idx: int, out: List<int>)
+    func async_hoist_stmt_into(self: IrLower, stmt_idx: int, out: List<int>)
     {
         if (stmt_idx < 0)
         {
             return
         }
-        let st: ScStmtNode = self.prog.stmts->get(stmt_idx)
+        let st: StmtNode = self.prog.stmts->get(stmt_idx)
         let sline: int = self.prog.stmt_lines->get(stmt_idx)
 
-        if (st.kind == ScStmtKind.ST_BLOCK)
+        switch (st.kind)
         {
-            let items: List<int> = self.prog->get_stmt_list(st.list_idx)
-            let nitems: List<int> = List<int>->new()
-            let i: int = 0
-            while (i < items->len())
+            StmtKind.ST_BLOCK =>
             {
-                self->async_hoist_stmt_into(items->get(i), nitems)
-                i = i + 1
-            }
-            let nb: int = self->async_make_block(nitems)
-            self.prog.stmt_lines->set(nb, sline)
-            out->push(nb)
-            return
-        }
-
-        if (st.kind == ScStmtKind.ST_LET)
-        {
-            let e: ScExprNode = self.prog.exprs->get(st.expr1)
-            let new_e: int = st.expr1
-            if (e.kind == ScExprKind.EX_AWAIT)
-            {
-                let inner: int = self->async_hoist_expr(e.lhs, out)
-                new_e = self.prog->add_expr(ScExprNode {
-                    kind: ScExprKind.EX_AWAIT, op: 0, u32_val: 0, text: "",
-                    lhs: inner, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
-                })
-            }
-            else
-            {
-                new_e = self->async_hoist_expr(st.expr1, out)
-            }
-            let ns: int = self.prog->add_stmt(ScStmtNode {
-                kind: ScStmtKind.ST_LET, text: st.text, type_idx: st.type_idx,
-                expr1: new_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
-            })
-            self.prog.stmt_lines->set(ns, sline)
-            out->push(ns)
-            return
-        }
-
-        if (st.kind == ScStmtKind.ST_EXPR)
-        {
-            let e: ScExprNode = self.prog.exprs->get(st.expr1)
-            let new_e: int = st.expr1
-            if (e.kind == ScExprKind.EX_AWAIT)
-            {
-                let inner: int = self->async_hoist_expr(e.lhs, out)
-                new_e = self.prog->add_expr(ScExprNode {
-                    kind: ScExprKind.EX_AWAIT, op: 0, u32_val: 0, text: "",
-                    lhs: inner, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
-                })
-            }
-            else
-            {
-                new_e = self->async_hoist_expr(st.expr1, out)
-            }
-            let ns: int = self.prog->add_stmt(ScStmtNode {
-                kind: ScStmtKind.ST_EXPR, text: "", type_idx: 0 - 1,
-                expr1: new_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
-            })
-            self.prog.stmt_lines->set(ns, sline)
-            out->push(ns)
-            return
-        }
-
-        if (st.kind == ScStmtKind.ST_RETURN)
-        {
-            let new_e: int = st.expr1
-            if (new_e >= 0)
-            {
-                new_e = self->async_hoist_expr(new_e, out)
-            }
-            let ns: int = self.prog->add_stmt(ScStmtNode {
-                kind: ScStmtKind.ST_RETURN, text: "", type_idx: 0 - 1,
-                expr1: new_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
-            })
-            self.prog.stmt_lines->set(ns, sline)
-            out->push(ns)
-            return
-        }
-
-        if (st.kind == ScStmtKind.ST_IF)
-        {
-            let cond_h: int = self->async_hoist_expr(st.expr1, out)
-            let b1: int = self->async_hoist_stmt(st.body1)
-            let b2: int = 0 - 1
-            if (st.body2 >= 0)
-            {
-                b2 = self->async_hoist_stmt(st.body2)
-            }
-            let ns: int = self.prog->add_stmt(ScStmtNode {
-                kind: ScStmtKind.ST_IF, text: "", type_idx: 0 - 1,
-                expr1: cond_h, expr2: 0 - 1, body1: b1, body2: b2, list_idx: 0 - 1
-            })
-            self.prog.stmt_lines->set(ns, sline)
-            out->push(ns)
-            return
-        }
-
-        if (st.kind == ScStmtKind.ST_WHILE)
-        {
-            let b1: int = self->async_hoist_stmt(st.body1)
-            if (self->async_expr_has_await(st.expr1))
-            {
-                // Rewrite `while (cond_with_await) { body }` -> `while (true) { <hoist cond>; if (!c) { break }; body }`
-                let wstmts: List<int> = List<int>->new()
-                let cond_h: int = self->async_hoist_expr(st.expr1, wstmts)
-                let not_c: int = self.prog->add_expr(ScExprNode {
-                    kind: ScExprKind.EX_UNARY, op: TokKind.BANG, u32_val: 0, text: "",
-                    lhs: cond_h, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
-                })
-                let brk: int = self.prog->add_stmt(ScStmtNode {
-                    kind: ScStmtKind.ST_BREAK, text: "", type_idx: 0 - 1,
-                    expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
-                })
-                let brk_list: List<int> = List<int>->new()
-                brk_list->push(brk)
-                wstmts->push(self.prog->add_stmt(ScStmtNode {
-                    kind: ScStmtKind.ST_IF, text: "", type_idx: 0 - 1,
-                    expr1: not_c, expr2: 0 - 1, body1: self->async_make_block(brk_list), body2: 0 - 1, list_idx: 0 - 1
-                }))
-                wstmts->push(b1)
-                let true_e: int = self.prog->add_expr(ScExprNode {
-                    kind: ScExprKind.EX_BOOL, op: 0, u32_val: 1, text: "true",
-                    lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
-                })
-                let nw: int = self.prog->add_stmt(ScStmtNode {
-                    kind: ScStmtKind.ST_WHILE, text: "", type_idx: 0 - 1,
-                    expr1: true_e, expr2: 0 - 1, body1: self->async_make_block(wstmts), body2: 0 - 1, list_idx: 0 - 1
-                })
-                self.prog.stmt_lines->set(nw, sline)
-                out->push(nw)
+                let items: List<int> = self.prog->get_stmt_list(st.list_idx)
+                let nitems: List<int> = List<int>->new()
+                let i: int = 0
+                while (i < items->len())
+                {
+                    self->async_hoist_stmt_into(items->get(i), nitems)
+                    i = i + 1
+                }
+                let nb: int = self->async_make_block(nitems)
+                self.prog.stmt_lines->set(nb, sline)
+                out->push(nb)
                 return
             }
-            let ns: int = self.prog->add_stmt(ScStmtNode {
-                kind: ScStmtKind.ST_WHILE, text: "", type_idx: 0 - 1,
-                expr1: st.expr1, expr2: 0 - 1, body1: b1, body2: 0 - 1, list_idx: 0 - 1
-            })
-            self.prog.stmt_lines->set(ns, sline)
-            out->push(ns)
-            return
-        }
-
-        if (st.kind == ScStmtKind.ST_FOR && st.expr2 < 0)
-        {
-            // A loop over fields is written out first: what is hoisted names the field
-            let bodies: List<int> = self->expand_field_loop(st)
-            let hoisted: List<int> = List<int>->new()
-            let bi: int = 0
-            while (bi < bodies->len())
+            StmtKind.ST_LET =>
             {
-                hoisted->push(self->async_hoist_stmt(bodies->get(bi)))
-                bi = bi + 1
+                let e: ExprNode = self.prog.exprs->get(st.expr1)
+                let new_e: int = st.expr1
+                if (e.kind == ExprKind.EX_AWAIT)
+                {
+                    let inner: int = self->async_hoist_expr(e.lhs, out)
+                    new_e = self.prog->add_expr(ExprNode {
+                        kind: ExprKind.EX_AWAIT, op: 0, u32_val: 0, text: "",
+                        lhs: inner, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                }
+                else
+                {
+                    new_e = self->async_hoist_root(st.expr1, out)
+                }
+                let ns: int = self.prog->add_stmt(StmtNode {
+                    kind: StmtKind.ST_LET, text: st.text, type_idx: st.type_idx,
+                    expr1: new_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+                })
+                self.prog.stmt_lines->set(ns, sline)
+                out->push(ns)
+                return
             }
-            let fs: int = self.prog->add_stmt(ScStmtNode {
-                kind: ScStmtKind.ST_FOR, text: st.text, type_idx: st.type_idx,
-                expr1: st.expr1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: self.prog->add_stmt_list(hoisted)
-            })
-            self.prog.stmt_lines->set(fs, sline)
-            out->push(fs)
-            return
-        }
-
-        if (st.kind == ScStmtKind.ST_FOR)
-        {
-            let e1: int = self->async_hoist_expr(st.expr1, out)
-            if (self->async_expr_has_await(st.expr2))
+            StmtKind.ST_EXPR =>
             {
-                e1 = self->async_spill_expr(e1, out)
+                let e: ExprNode = self.prog.exprs->get(st.expr1)
+                let new_e: int = st.expr1
+                if (e.kind == ExprKind.EX_AWAIT)
+                {
+                    let inner: int = self->async_hoist_expr(e.lhs, out)
+                    new_e = self.prog->add_expr(ExprNode {
+                        kind: ExprKind.EX_AWAIT, op: 0, u32_val: 0, text: "",
+                        lhs: inner, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                }
+                else
+                {
+                    new_e = self->async_hoist_root(st.expr1, out)
+                }
+                let ns: int = self.prog->add_stmt(StmtNode {
+                    kind: StmtKind.ST_EXPR, text: "", type_idx: 0 - 1,
+                    expr1: new_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+                })
+                self.prog.stmt_lines->set(ns, sline)
+                out->push(ns)
+                return
             }
-            let e2: int = self->async_hoist_expr(st.expr2, out)
-            let b1: int = self->async_hoist_stmt(st.body1)
-            let ns: int = self.prog->add_stmt(ScStmtNode {
-                kind: ScStmtKind.ST_FOR, text: st.text, type_idx: st.type_idx,
-                expr1: e1, expr2: e2, body1: b1, body2: 0 - 1, list_idx: 0 - 1
-            })
-            self.prog.stmt_lines->set(ns, sline)
-            out->push(ns)
-            return
+            StmtKind.ST_RETURN =>
+            {
+                let new_e: int = st.expr1
+                if (new_e >= 0)
+                {
+                    new_e = self->async_hoist_root(new_e, out)
+                }
+                let ns: int = self.prog->add_stmt(StmtNode {
+                    kind: StmtKind.ST_RETURN, text: "", type_idx: 0 - 1,
+                    expr1: new_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+                })
+                self.prog.stmt_lines->set(ns, sline)
+                out->push(ns)
+                return
+            }
+            StmtKind.ST_IF =>
+            {
+                let cond_h: int = self->async_hoist_expr(st.expr1, out)
+                let b1: int = self->async_hoist_stmt(st.body1)
+                let b2: int = 0 - 1
+                if (st.body2 >= 0)
+                {
+                    b2 = self->async_hoist_stmt(st.body2)
+                }
+                let ns: int = self.prog->add_stmt(StmtNode {
+                    kind: StmtKind.ST_IF, text: "", type_idx: 0 - 1,
+                    expr1: cond_h, expr2: 0 - 1, body1: b1, body2: b2, list_idx: 0 - 1
+                })
+                self.prog.stmt_lines->set(ns, sline)
+                out->push(ns)
+                return
+            }
+            StmtKind.ST_WHILE =>
+            {
+                let b1: int = self->async_hoist_stmt(st.body1)
+                if (self->async_expr_has_await(st.expr1))
+                {
+                    // Rewrite `while (cond_with_await) { body }` -> `while (true) { <hoist cond>; if (!c) { break }; body }`
+                    let wstmts: List<int> = List<int>->new()
+                    let cond_h: int = self->async_hoist_expr(st.expr1, wstmts)
+                    let not_c: int = self.prog->add_expr(ExprNode {
+                        kind: ExprKind.EX_UNARY, op: TokKind.BANG, u32_val: 0, text: "",
+                        lhs: cond_h, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                    let brk: int = self.prog->add_stmt(StmtNode {
+                        kind: StmtKind.ST_BREAK, text: "", type_idx: 0 - 1,
+                        expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
+                    })
+                    let brk_list: List<int> = List<int>->new()
+                    brk_list->push(brk)
+                    wstmts->push(self.prog->add_stmt(StmtNode {
+                        kind: StmtKind.ST_IF, text: "", type_idx: 0 - 1,
+                        expr1: not_c, expr2: 0 - 1, body1: self->async_make_block(brk_list), body2: 0 - 1, list_idx: 0 - 1
+                    }))
+                    wstmts->push(b1)
+                    let true_e: int = self.prog->add_expr(ExprNode {
+                        kind: ExprKind.EX_BOOL, op: 0, u32_val: 1, text: "true",
+                        lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                    })
+                    let nw: int = self.prog->add_stmt(StmtNode {
+                        kind: StmtKind.ST_WHILE, text: "", type_idx: 0 - 1,
+                        expr1: true_e, expr2: 0 - 1, body1: self->async_make_block(wstmts), body2: 0 - 1, list_idx: 0 - 1
+                    })
+                    self.prog.stmt_lines->set(nw, sline)
+                    out->push(nw)
+                    return
+                }
+                let ns: int = self.prog->add_stmt(StmtNode {
+                    kind: StmtKind.ST_WHILE, text: "", type_idx: 0 - 1,
+                    expr1: st.expr1, expr2: 0 - 1, body1: b1, body2: 0 - 1, list_idx: 0 - 1
+                })
+                self.prog.stmt_lines->set(ns, sline)
+                out->push(ns)
+                return
+            }
+            StmtKind.ST_FOR if (st.expr2 < 0) =>
+            {
+                // A loop over fields is written out first: what is hoisted names the field
+                let bodies: List<int> = self->expand_field_loop(st)
+                let hoisted: List<int> = List<int>->new()
+                let bi: int = 0
+                while (bi < bodies->len())
+                {
+                    hoisted->push(self->async_hoist_stmt(bodies->get(bi)))
+                    bi = bi + 1
+                }
+                let fs: int = self.prog->add_stmt(StmtNode {
+                    kind: StmtKind.ST_FOR, text: st.text, type_idx: st.type_idx,
+                    expr1: st.expr1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: self.prog->add_stmt_list(hoisted)
+                })
+                self.prog.stmt_lines->set(fs, sline)
+                out->push(fs)
+                return
+            }
+            StmtKind.ST_FOR =>
+            {
+                let e1: int = self->async_hoist_expr(st.expr1, out)
+                if (self->async_expr_has_await(st.expr2))
+                {
+                    e1 = self->async_spill_expr(e1, out)
+                }
+                let e2: int = self->async_hoist_expr(st.expr2, out)
+                let b1: int = self->async_hoist_stmt(st.body1)
+                let ns: int = self.prog->add_stmt(StmtNode {
+                    kind: StmtKind.ST_FOR, text: st.text, type_idx: st.type_idx,
+                    expr1: e1, expr2: e2, body1: b1, body2: 0 - 1, list_idx: 0 - 1
+                })
+                self.prog.stmt_lines->set(ns, sline)
+                out->push(ns)
+                return
+            }
+            StmtKind.ST_SWITCH =>
+            {
+                st.expr1 = self->async_hoist_expr(st.expr1, out)
+                st.list_idx = self->async_hoist_arms(st.list_idx)
+                let ns: int = self.prog->add_stmt(st)
+                self.prog.stmt_lines->set(ns, sline)
+                out->push(ns)
+                return
+            }
         }
 
         out->push(stmt_idx)
     }
 
-    func async_hoist_stmt(self: ScIrLower, stmt_idx: int) : int
+    func async_hoist_stmt(self: IrLower, stmt_idx: int) : int
     {
         if (stmt_idx < 0) { return stmt_idx }
         let items: List<int> = List<int>->new()
@@ -650,7 +640,7 @@ imp ScIrLower
 
     // ── Lowering an `async func` into `<name>` (constructor) + `<name>$poll` ──
 
-    func lower_async_function(self: ScIrLower, fn: ScFuncDecl, emit_name: string, tp1: string, c1: int, tp2: string, c2: int)
+    func lower_async_function(self: IrLower, fn: FuncDecl, emit_name: string, tp1: string, c1: int, tp2: string, c2: int)
     {
         self.cur_tp1 = tp1
         self.cur_c1 = c1
@@ -685,7 +675,7 @@ imp ScIrLower
         // 1. Lay out Task<R> prefix + parameter fields in the heap frame
         let res_off: int = self->async_result_off()
         let res_sz: int = 0
-        if (self->type_kind(inner_ret) != ScTypeKind.TY_VOID)
+        if (self->type_kind(inner_ret) != TypeKind.TY_VOID)
         {
             res_sz = self->type_byte_size(inner_ret)
         }
@@ -699,7 +689,7 @@ imp ScIrLower
         let pi: int = 0
         while (pi < fn.params->len())
         {
-            let p: ScParam = fn.params->get(pi)
+            let p: Param = fn.params->get(pi)
             let ptid: int = self->resolve_type(p.type_idx)
             let psz: int = self->type_byte_size(ptid)
             let poff: int = self->async_alloc_field(psz)
@@ -718,16 +708,16 @@ imp ScIrLower
         self.async_frame_vreg = frame_v
         self.fn.param_kinds->push(0)
         self.fn.param_slots = 1
-        self.fn->emit(ScIrOp.IR_PARAM, frame_v, 0 - 1, 0 - 1, 0, 0, 0)
+        self.fn->emit(IrOp.IR_PARAM, frame_v, 0 - 1, 0 - 1, 0, 0, 0)
 
         // Bind parameter locals to their heap-frame offsets
         pi = 0
         while (pi < fn.params->len())
         {
-            let p: ScParam = fn.params->get(pi)
+            let p: Param = fn.params->get(pi)
             let ptid: int = param_tids->get(pi)
             let poff: int = param_offs->get(pi)
-            self->push_local(ScIrLocal { name: p.name, type_idx: ptid, vreg: 0 - 1, vreg2: 0 - 1, slot: 0 - 1, async_off: poff }, ptid, true)
+            self->push_local(IrLocal { name: p.name, type_idx: ptid, vreg: 0 - 1, vreg2: 0 - 1, slot: 0 - 1, async_off: poff }, ptid, true)
             pi = pi + 1
         }
 
@@ -746,25 +736,25 @@ imp ScIrLower
 
         // Fallthrough completion: frame.__state = -1; return 1 (READY)
         self->store_sized(self->addr_vreg(frame_v, self->async_state_off()), self->e_const(0 - 1), 4)
-        self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(1), 0 - 1, 0, 0, 0)
+        self.fn->emit(IrOp.IR_RET, 0 - 1, self->e_const(1), 0 - 1, 0, 0, 0)
         self->emit_traps()
 
         // Splice forward-only state dispatcher right after `IR_PARAM 0` so every dispatch branch is forward!
-        let disp_insts: List<ScIrInst> = List<ScIrInst>->new()
+        let disp_insts: List<IrInst> = List<IrInst>->new()
         let v_st: int = self->nv()
-        disp_insts->push(ScIrInst { op: ScIrOp.IR_LOAD, dst: v_st, a: frame_v, b: 0 - 1, imm: self->async_state_off(), aux: 4, aux2: 1 })
-        disp_insts->push(ScIrInst { op: ScIrOp.IR_BR, dst: 0 - 1, a: v_st, b: 0 - 1, imm: 0, aux: ScIrCc.CC_EQ, aux2: lbl_s0 })
+        disp_insts->push(IrInst { op: IrOp.IR_LOAD, dst: v_st, a: frame_v, b: 0 - 1, imm: self->async_state_off(), aux: 4, aux2: 1 })
+        disp_insts->push(IrInst { op: IrOp.IR_BR, dst: 0 - 1, a: v_st, b: 0 - 1, imm: 0, aux: IrCc.CC_EQ, aux2: lbl_s0 })
         let ri: int = 0
         while (ri < self.async_resume_labels->len())
         {
-            disp_insts->push(ScIrInst { op: ScIrOp.IR_BR, dst: 0 - 1, a: v_st, b: 0 - 1, imm: ri + 1, aux: ScIrCc.CC_EQ, aux2: self.async_resume_labels->get(ri) })
+            disp_insts->push(IrInst { op: IrOp.IR_BR, dst: 0 - 1, a: v_st, b: 0 - 1, imm: ri + 1, aux: IrCc.CC_EQ, aux2: self.async_resume_labels->get(ri) })
             ri = ri + 1
         }
         let v_done: int = self->nv()
-        disp_insts->push(ScIrInst { op: ScIrOp.IR_CONST, dst: v_done, a: 0 - 1, b: 0 - 1, imm: 1, aux: 0, aux2: 0 })
-        disp_insts->push(ScIrInst { op: ScIrOp.IR_RET, dst: 0 - 1, a: v_done, b: 0 - 1, imm: 0, aux: 0, aux2: 0 })
+        disp_insts->push(IrInst { op: IrOp.IR_CONST, dst: v_done, a: 0 - 1, b: 0 - 1, imm: 1, aux: 0, aux2: 0 })
+        disp_insts->push(IrInst { op: IrOp.IR_RET, dst: 0 - 1, a: v_done, b: 0 - 1, imm: 0, aux: 0, aux2: 0 })
 
-        let new_insts: List<ScIrInst> = List<ScIrInst>->new()
+        let new_insts: List<IrInst> = List<IrInst>->new()
         let new_files: List<int> = List<int>->new()
         let new_lines: List<int> = List<int>->new()
         // Keep instruction 0 (`IR_PARAM 0`)
@@ -814,8 +804,8 @@ imp ScIrLower
                 let pb: int = self->new_raw_var()
                 self.fn.param_kinds->push(0)
                 self.fn.param_kinds->push(0)
-                self.fn->emit(ScIrOp.IR_PARAM, pa, 0 - 1, 0 - 1, slot, 0, 0)
-                self.fn->emit(ScIrOp.IR_PARAM, pb, 0 - 1, 0 - 1, slot + 1, 0, 0)
+                self.fn->emit(IrOp.IR_PARAM, pa, 0 - 1, 0 - 1, slot, 0, 0)
+                self.fn->emit(IrOp.IR_PARAM, pb, 0 - 1, 0 - 1, slot + 1, 0, 0)
                 slot = slot + 2
                 in_a->push(pa)
                 in_b->push(pb)
@@ -824,7 +814,7 @@ imp ScIrLower
             {
                 let pv: int = self->new_raw_var()
                 self.fn.param_kinds->push(self->float_abi_kind(tid))
-                self.fn->emit(ScIrOp.IR_PARAM, pv, 0 - 1, 0 - 1, slot, 0, 0)
+                self.fn->emit(IrOp.IR_PARAM, pv, 0 - 1, 0 - 1, slot, 0, 0)
                 slot = slot + 1
                 in_a->push(pv)
                 in_b->push(0 - 1)
@@ -842,14 +832,14 @@ imp ScIrLower
         {
             let tid: int = param_tids->get(pi)
             let poff: int = param_offs->get(pi)
-            let dest: ScIrAddr = self->addr_vreg(fptr, poff)
+            let dest: IrAddr = self->addr_vreg(fptr, poff)
             if (self->is_aggregate_type(tid))
             {
                 self->copy_bytes(dest, in_a->get(pi), self->type_byte_size(tid))
             }
             else if (self->is_slice_type(tid))
             {
-                self->store_slice(dest, ScIrPair { a: in_a->get(pi), b: in_b->get(pi) })
+                self->store_slice(dest, IrPair { a: in_a->get(pi), b: in_b->get(pi) })
             }
             else
             {
@@ -858,7 +848,7 @@ imp ScIrLower
             pi = pi + 1
         }
 
-        self.fn->emit(ScIrOp.IR_RET, 0 - 1, fptr, 0 - 1, 0, 0, 0)
+        self.fn->emit(IrOp.IR_RET, 0 - 1, fptr, 0 - 1, 0, 0, 0)
         self->emit_traps()
         self.mod.funcs->push(self.fn)
 
@@ -875,12 +865,12 @@ imp ScIrLower
                 self.fn.param_kinds->push(0)
                 self.fn.param_kinds->push(0)
                 self.fn.param_slots = 2
-                self.fn->emit(ScIrOp.IR_PARAM, a0, 0 - 1, 0 - 1, 0, 0, 0)
-                self.fn->emit(ScIrOp.IR_PARAM, a1, 0 - 1, 0 - 1, 1, 0, 0)
+                self.fn->emit(IrOp.IR_PARAM, a0, 0 - 1, 0 - 1, 0, 0, 0)
+                self.fn->emit(IrOp.IR_PARAM, a1, 0 - 1, 0 - 1, 1, 0, 0)
                 mvals->push(a0)
                 mvals->push(a1)
             }
-            let root_task: int = self->emit_call_inst(ctor_name, ScIrCallKind.CALL_INTERNAL, 0 - 1, mvals, false)
+            let root_task: int = self->emit_call_inst(ctor_name, IrCallKind.CALL_INTERNAL, 0 - 1, mvals, false)
             self->rt_call1("__prl_async_block_on", root_task)
             self->end_function()
         }
@@ -888,7 +878,7 @@ imp ScIrLower
 
     // ── Lowering `await expr` inside an async poll function ───────────────────
 
-    func lower_await(self: ScIrLower, e: ScExprNode) : int
+    func lower_await(self: IrLower, e: ExprNode) : int
     {
         if (!self.in_async)
         {
@@ -915,15 +905,15 @@ imp ScIrLower
         let c_ptr: int = self->load_sized(self->addr_vreg(self.async_frame_vreg, child_off), self.tgt.ptr_size, 0)
         let c_st: int = self->load_sized(self->addr_vreg(c_ptr, self->async_state_off()), 4, 1)
         let lbl_ready: int = self.fn->new_label()
-        self->e_bri(ScIrCc.CC_LT, c_st, 0, lbl_ready)
+        self->e_bri(IrCc.CC_LT, c_st, 0, lbl_ready)
 
         // Not finished: let the scheduler poll it for this task, or register this task as waiting
         let poll_res: int = self->rt_call1("__prl_async_await", c_ptr)
-        self->e_bri(ScIrCc.CC_NE, poll_res, 0, lbl_ready)
-        self.fn->emit(ScIrOp.IR_RET, 0 - 1, self->e_const(0), 0 - 1, 0, 0, 0)
+        self->e_bri(IrCc.CC_NE, poll_res, 0, lbl_ready)
+        self.fn->emit(IrOp.IR_RET, 0 - 1, self->e_const(0), 0 - 1, 0, 0, 0)
 
         self->e_label(lbl_ready)
-        if (self->type_kind(res_ty) == ScTypeKind.TY_VOID)
+        if (self->type_kind(res_ty) == TypeKind.TY_VOID)
         {
             return self->e_const(0)
         }
@@ -931,20 +921,20 @@ imp ScIrLower
         return self->async_load_task_result(c_done, res_ty)
     }
 
-    func async_load_task_result(self: ScIrLower, task_v: int, res_ty: int) : int
+    func async_load_task_result(self: IrLower, task_v: int, res_ty: int) : int
     {
-        if (self->type_kind(res_ty) == ScTypeKind.TY_VOID)
+        if (self->type_kind(res_ty) == TypeKind.TY_VOID)
         {
             return self->e_const(0)
         }
-        let place: ScIrAddr = self->addr_vreg(task_v, self->async_result_off())
+        let place: IrAddr = self->addr_vreg(task_v, self->async_result_off())
         if (self->is_aggregate_type(res_ty))
         {
             return self->addr_value(place)
         }
         if (self->is_slice_type(res_ty))
         {
-            let pair: ScIrPair = self->load_slice(place)
+            let pair: IrPair = self->load_slice(place)
             self.pair_b = pair.b
             return pair.a
         }
@@ -953,100 +943,99 @@ imp ScIrLower
 
     // ── Async Builtins: block_on, spawn, yield_now, task_ready, task_is_ready ─
 
-    func lower_async_builtin(self: ScIrLower, bi: int, name: string, args: List<int>, type_arg: int) : int
+    func lower_async_builtin(self: IrLower, bi: int, name: string, args: List<int>, type_arg: int) : int
     {
-        if (bi == ScBuiltinKind.BI_BLOCK_ON)
+        switch (bi)
         {
-            if (args->len() != 1)
+            BuiltinKind.BI_BLOCK_ON =>
             {
-                self->report("builtin 'block_on' expects 1 argument, got " + string(args->len()))
-                return self->e_const(0)
+                if (args->len() != 1)
+                {
+                    self->report("builtin 'block_on' expects 1 argument, got " + string(args->len()))
+                    return self->e_const(0)
+                }
+                let ty: int = self->resolve_type(self->infer_expr_type(args->get(0)))
+                if (!self->is_task_type(ty))
+                {
+                    self->report("builtin 'block_on' expects a 'Task<T>' argument, got '" + self->type_display_name(ty) + "'")
+                    return self->e_const(0)
+                }
+                let res_ty: int = self->task_inner_type(ty)
+                let tv: int = self->lower_expr(args->get(0))
+                let tv_hold: int = self->new_raw_var()
+                self->e_mov(tv_hold, tv)
+                self->rt_call1("__prl_async_block_on", tv_hold)
+                return self->async_load_task_result(tv_hold, res_ty)
             }
-            let ty: int = self->resolve_type(self->infer_expr_type(args->get(0)))
-            if (!self->is_task_type(ty))
+            BuiltinKind.BI_SPAWN =>
             {
-                self->report("builtin 'block_on' expects a 'Task<T>' argument, got '" + self->type_display_name(ty) + "'")
-                return self->e_const(0)
+                if (args->len() != 1)
+                {
+                    self->report("builtin 'spawn' expects 1 argument, got " + string(args->len()))
+                    return self->e_const(0)
+                }
+                let ty: int = self->resolve_type(self->infer_expr_type(args->get(0)))
+                if (!self->is_task_type(ty))
+                {
+                    self->report("builtin 'spawn' expects a 'Task<T>' argument, got '" + self->type_display_name(ty) + "'")
+                    return self->e_const(0)
+                }
+                return self->rt_call1("__prl_async_spawn", self->lower_expr(args->get(0)))
             }
-            let res_ty: int = self->task_inner_type(ty)
-            let tv: int = self->lower_expr(args->get(0))
-            let tv_hold: int = self->new_raw_var()
-            self->e_mov(tv_hold, tv)
-            self->rt_call1("__prl_async_block_on", tv_hold)
-            return self->async_load_task_result(tv_hold, res_ty)
-        }
-
-        if (bi == ScBuiltinKind.BI_SPAWN)
-        {
-            if (args->len() != 1)
+            BuiltinKind.BI_YIELD_NOW =>
             {
-                self->report("builtin 'spawn' expects 1 argument, got " + string(args->len()))
-                return self->e_const(0)
+                if (args->len() != 0)
+                {
+                    self->report("builtin 'yield_now' expects 0 arguments, got " + string(args->len()))
+                    return self->e_const(0)
+                }
+                let tptr: int = self->rt_call1("__prl_alloc", self->e_const(self->async_result_off() + 8))
+                self->async_init_header(tptr, self->e_lea_func("__prl_async_yield_poll"), 0)
+                return tptr
             }
-            let ty: int = self->resolve_type(self->infer_expr_type(args->get(0)))
-            if (!self->is_task_type(ty))
+            BuiltinKind.BI_TASK_READY =>
             {
-                self->report("builtin 'spawn' expects a 'Task<T>' argument, got '" + self->type_display_name(ty) + "'")
-                return self->e_const(0)
+                if (args->len() != 1)
+                {
+                    self->report("builtin 'task_ready' expects 1 argument, got " + string(args->len()))
+                    return self->e_const(0)
+                }
+                let val_ty: int = self->resolve_type(type_arg)
+                if (val_ty < 0) { val_ty = self->resolve_type(self->infer_expr_type(args->get(0))) }
+                let total: int = self->async_result_off() + self->type_byte_size(val_ty)
+                let rem: int = total & 7
+                if (rem != 0) { total = total + (8 - rem) }
+                let tptr: int = self->rt_call1("__prl_alloc", self->e_const(total))
+                self->async_init_header(tptr, self->e_const(0), 0 - 1)
+                let dest: IrAddr = self->addr_vreg(tptr, self->async_result_off())
+                if (self->is_aggregate_type(val_ty))
+                {
+                    self->lower_aggregate_into(args->get(0), dest, val_ty, true)
+                }
+                else if (self->is_slice_type(val_ty))
+                {
+                    let pair: IrPair = self->lower_slice_pair(args->get(0))
+                    self->store_slice(dest, pair)
+                }
+                else
+                {
+                    let src_ty: int = self->infer_expr_type(args->get(0))
+                    let vv: int = self->coerce_typed(self->lower_expr(args->get(0)), src_ty, val_ty)
+                    self->store_typed(dest, vv, val_ty)
+                }
+                return tptr
             }
-            return self->rt_call1("__prl_async_spawn", self->lower_expr(args->get(0)))
-        }
-
-        if (bi == ScBuiltinKind.BI_YIELD_NOW)
-        {
-            if (args->len() != 0)
+            BuiltinKind.BI_TASK_IS_READY =>
             {
-                self->report("builtin 'yield_now' expects 0 arguments, got " + string(args->len()))
-                return self->e_const(0)
+                if (args->len() != 1)
+                {
+                    self->report("builtin 'task_is_ready' expects 1 argument, got " + string(args->len()))
+                    return self->e_const(0)
+                }
+                let tv: int = self->lower_expr(args->get(0))
+                let st: int = self->load_sized(self->addr_vreg(tv, self->async_state_off()), 4, 1)
+                return self->e_setcc(IrCc.CC_LT, st, 0 - 1, 0)
             }
-            let tptr: int = self->rt_call1("__prl_alloc", self->e_const(self->async_result_off() + 8))
-            self->async_init_header(tptr, self->e_lea_func("__prl_async_yield_poll"), 0)
-            return tptr
-        }
-
-        if (bi == ScBuiltinKind.BI_TASK_READY)
-        {
-            if (args->len() != 1)
-            {
-                self->report("builtin 'task_ready' expects 1 argument, got " + string(args->len()))
-                return self->e_const(0)
-            }
-            let val_ty: int = self->resolve_type(type_arg)
-            if (val_ty < 0) { val_ty = self->resolve_type(self->infer_expr_type(args->get(0))) }
-            let total: int = self->async_result_off() + self->type_byte_size(val_ty)
-            let rem: int = total & 7
-            if (rem != 0) { total = total + (8 - rem) }
-            let tptr: int = self->rt_call1("__prl_alloc", self->e_const(total))
-            self->async_init_header(tptr, self->e_const(0), 0 - 1)
-            let dest: ScIrAddr = self->addr_vreg(tptr, self->async_result_off())
-            if (self->is_aggregate_type(val_ty))
-            {
-                self->lower_aggregate_into(args->get(0), dest, val_ty, true)
-            }
-            else if (self->is_slice_type(val_ty))
-            {
-                let pair: ScIrPair = self->lower_slice_pair(args->get(0))
-                self->store_slice(dest, pair)
-            }
-            else
-            {
-                let src_ty: int = self->infer_expr_type(args->get(0))
-                let vv: int = self->coerce_typed(self->lower_expr(args->get(0)), src_ty, val_ty)
-                self->store_typed(dest, vv, val_ty)
-            }
-            return tptr
-        }
-
-        if (bi == ScBuiltinKind.BI_TASK_IS_READY)
-        {
-            if (args->len() != 1)
-            {
-                self->report("builtin 'task_is_ready' expects 1 argument, got " + string(args->len()))
-                return self->e_const(0)
-            }
-            let tv: int = self->lower_expr(args->get(0))
-            let st: int = self->load_sized(self->addr_vreg(tv, self->async_state_off()), 4, 1)
-            return self->e_setcc(ScIrCc.CC_LT, st, 0 - 1, 0)
         }
 
         return self->e_const(0)

@@ -81,6 +81,8 @@ Installs the native `prolangc.exe`, `mips-disasm.exe`, and `std\` into `%LOCALAP
 
 ## Language Highlights (Native `prolangc`)
 
+- **Namespaces:** `namespace web` for a file or a block, `web::App` for a name in it, `using` to leave the prefix out; undefined names are reported with the namespace that has them.
+- **Pattern Matching:** `switch` as a statement and as an expression, with constants, ranges (`'a' to 'z'`), alternatives (`1 | 2`), struct and class patterns (`Point { x: 0, y }`), guards, a check that every value is covered, and constants searched for by halves.
 - **Types & Memory:** Sized integers (`int8`..`uint64`), deterministic IEEE-754 floats (`f32`, `f64`, `f32_bits`/`f64_bits`), `bool`, UTF-8 single-byte `char`, length-prefixed NUL-terminated `string`, value `struct` (`@[packed]` supported), GC-managed reference `class`, `enum`, fixed arrays `[T; N]`, slices `[T]` / `mut [T]` (`slice_alloc<T>`), raw pointers `*T` / `*mut T`, and non-capturing function values `func(T1, ...) : R` (usable directly as Win32 callbacks).
 - **Generics & Methods:** `imp Type` / `imp<T> Box<T>` / `imp<K, V> Map<K, V>` with demand-driven monomorphization, structural `prolang_hash` / `prolang_equals`.
 - **Declarative Custom Attributes:** `attribute Route(path: string, version: int = 1)` with `@[attribute_usage(targets = "...", repeatable = ...)]`, compile-time validation, and reflection-free `has_attr` / `attr_count` / `attr_get*` queries.

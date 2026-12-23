@@ -121,8 +121,10 @@ to add it to. A dependency whose name would shadow a standard library module act
 (`collections/list` with a dependency called `collections`) is reported as ambiguous rather than
 resolved one way or the other.
 
-All packages of a program still share one flat global namespace, as all files always have. A
-package should prefix its names (`textkit_wrap`, not `wrap`).
+A package is what is built and depended on; a namespace is what its names are in. The two are
+declared apart, but a library package does well to put its modules in a namespace of its own name
+(`namespace textkit`), so that a program writes `textkit::wrap` and nothing of it can collide with the
+program's own names.
 
 ## Native libraries
 
@@ -167,7 +169,7 @@ acceptable:
 
 ```json
 "dependencies": {
-  "std": { "path": "../std", "version": "^0.2.0" }
+  "std": { "path": "../std", "version": "^0.3.0" }
 }
 ```
 
@@ -189,7 +191,7 @@ graph too when it has a manifest. Either way its modules are imported without a 
   "entry": "cli.prl",
   "target": "x86_64",
   "dependencies": {
-    "std": { "path": "../std", "version": "^0.2.0" },
+    "std": { "path": "../std", "version": "^0.3.0" },
     "kernel32": { "native": "kernel32.dll" }
   }
 }
@@ -210,22 +212,19 @@ modules and its own files. That is all a package needs to remain compilable by b
 
 | Module | |
 |---|---|
-| [`std/json.prl`](../../std/json.prl) | Strict RFC 8259 parser into a node arena (`JsonDoc`); positions on every node. |
+| [`std/json.prl`](../../std/json.prl) | Strict RFC 8259 parser into a node arena (`json::Doc`); positions on every node. |
 | [`std/path.prl`](../../std/path.prl) | Path text operations: normalize, join, directory, file name, extension, containment. |
 | [`std/semver.prl`](../../std/semver.prl) | Versions, their ordering, and constraints. |
-| [`std/pkg/manifest.prl`](../../std/pkg/manifest.prl) | Reads and validates one `prolang.json` (`PkgManifest`, `PkgDep`). |
-| [`std/pkg/graph.prl`](../../std/pkg/graph.prl) | Resolves a manifest and everything it depends on (`PkgGraph`). |
+| [`std/pkg/manifest.prl`](../../std/pkg/manifest.prl) | Reads and validates one `prolang.json` (`pkg::Manifest`, `pkg::Dep`). |
+| [`std/pkg/graph.prl`](../../std/pkg/graph.prl) | Resolves a manifest and everything it depends on (`pkg::Graph`). |
 | [`compiler/loader.prl`](../../compiler/loader.prl) | Package-aware import resolution; binds `@[extern]` functions to native dependencies. |
 | [`compiler/cli.prl`](../../compiler/cli.prl) | `build` for packages, `deps`, output defaults, shipping native libraries. |
 
 The five `std` modules are ordinary library code: any program can `import "json"` or
-`import "pkg/graph"`. They run unchanged on .NET and natively, which the bootstrap depends on —
-Stage-1 resolves the compiler's manifest under .NET, Stage-2 resolves it again as native code.
-
-They are tested from `tests/std/` (`test_json`, `test_path`, `test_semver`, `test_manifest`, run
-on .NET by `run_tests.prl` and natively by the xUnit suite), and the build system as a whole by
-`src/ProLang.Tests/Compiler/PackageBuildTests.cs`, which runs the real compiler against package
-directories on disk.
+`import "pkg/graph"`. They are tested by the package `tests/std` (`native.prl` runs `test_json`,
+`test_path`, `test_semver` and `test_manifest`), which `compiler/verify.ps1` builds and runs with the
+other suites. The frozen .NET compiler cannot build them any more, as they use `switch` and
+`namespace`; what it still builds is run by `tests/std/run_tests.prl`.
 
 ## Limits
 

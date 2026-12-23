@@ -10,42 +10,44 @@ import "http/message"
 import "soap/message"
 import "soap/envelope"
 
-func tse_bytes(text: string) : [uint8]
+namespace envelope_tests
+
+func bytes(text: string) : [uint8]
 {
     let out: ByteBuffer = ByteBuffer->new()
-    http_append(out, text)
+    http::append(out, text)
     return out->as_slice()
 }
 
 // An envelope that has `inside` in it, with the prefix "e" for the namespace of `version`.
-func tse_envelope(version: int, inside: string) : string
+func envelope(version: int, inside: string) : string
 {
-    return "<e:Envelope xmlns:e=\"" + soap_uri(version) + "\">" + inside + "</e:Envelope>"
+    return "<e:Envelope xmlns:e=\"" + soap::uri(version) + "\">" + inside + "</e:Envelope>"
 }
 
 // Reads `document` as a service would that heeds the header block "known" in "urn:h" and also plays
 // the role "urn:role". It expects SOAP 1.2, as it would by the media type.
-func tse_read(document: string) : SoapRequest
+func read(document: string) : soap::Request
 {
     let understood: List<string> = List<string>->new()
     understood->push("urn:h")
     understood->push("known")
     let roles: List<string> = List<string>->new()
     roles->push("urn:role")
-    return soap_read(tse_bytes(document), SoapVersion.SOAP_12, understood, roles)
+    return soap::read(bytes(document), soap::Version.SOAP_12, understood, roles)
 }
 
 // Checks in both versions that an envelope with `inside` in it is refused with `code`, for a reason
 // that contains `why`; for the code NONE that it is accepted.
-func tse_both(name: string, inside: string, code: int, why: string)
+func both(name: string, inside: string, code: int, why: string)
 {
-    tse_one(name, SoapVersion.SOAP_11, inside, code, why)
-    tse_one(name, SoapVersion.SOAP_12, inside, code, why)
+    one(name, soap::Version.SOAP_11, inside, code, why)
+    one(name, soap::Version.SOAP_12, inside, code, why)
 }
 
-func tse_one(name: string, version: int, inside: string, code: int, why: string)
+func one(name: string, version: int, inside: string, code: int, why: string)
 {
-    let r: SoapRequest = tse_read(tse_envelope(version, inside))
+    let r: soap::Request = read(envelope(version, inside))
     if (r.code != code || r.version != version || r.reason.indexOf(why) < 0)
     {
         t_fail(name, "version " + string(r.version) + ", code " + string(r.code) + ": " + r.reason)
@@ -54,119 +56,119 @@ func tse_one(name: string, version: int, inside: string, code: int, why: string)
     t_pass()
 }
 
-func test_soap_envelopes()
+func test_envelopes()
 {
-    let r: SoapRequest = tse_read(tse_envelope(SoapVersion.SOAP_11, "<e:Body><a xmlns='urn:a'>x</a></e:Body>"))
-    t_eq_int("SOAP 1.1", r.version, SoapVersion.SOAP_11)
-    t_eq_int("accepted", r.code, SoapCode.NONE)
-    t_true("at the operation's element", r.body->is("urn:a", "a") && r.body.kind == XmlKind.ELEMENT)
+    let r: soap::Request = read(envelope(soap::Version.SOAP_11, "<e:Body><a xmlns='urn:a'>x</a></e:Body>"))
+    t_eq_int("SOAP 1.1", r.version, soap::Version.SOAP_11)
+    t_eq_int("accepted", r.code, soap::Code.NONE)
+    t_true("at the operation's element", r.body->is("urn:a", "a") && r.body.kind == xml::Kind.ELEMENT)
     t_eq_str("that can be read", r.body->read_text(), "x")
     t_true("no header blocks", r->header("urn:h", "known") == null)
 
-    r = tse_read("<?xml version='1.0'?>\n<!-- c --><e:Envelope xmlns:e='" + soap_12_URI
+    r = read("<?xml version='1.0'?>\n<!-- c --><e:Envelope xmlns:e='" + soap::URI_12
         + "' e:x='1'>\n <e:Header/>\n <!-- c -->\n <e:Body>\n  <a><b/></a>\n <c/> </e:Body>\n</e:Envelope>\n")
-    t_eq_int("SOAP 1.2, white space, comments", r.version, SoapVersion.SOAP_12)
+    t_eq_int("SOAP 1.2, white space, comments", r.version, soap::Version.SOAP_12)
     t_eq_str("accepted too", r.reason, "")
     t_true("the first of two elements", r.body->is("", "a"))
     t_true("and then", r.body->next_child(2))
     t_true("the second", r.body->is("", "c"))
     t_false("and no more", r.body->next_child(2))
 
-    r = tse_read("<Envelope xmlns='" + soap_11_URI + "'><Body/></Envelope>")
-    t_eq_int("an empty body", r.code, SoapCode.NONE)
-    t_true("the reader is at its end", r.body.kind == XmlKind.END_ELEMENT && r.body.depth == 2)
+    r = read("<Envelope xmlns='" + soap::URI_11 + "'><Body/></Envelope>")
+    t_eq_int("an empty body", r.code, soap::Code.NONE)
+    t_true("the reader is at its end", r.body.kind == xml::Kind.END_ELEMENT && r.body.depth == 2)
     t_false("nothing in it", r.body->next_child(2))
 
     // Everything after what an operation gets to see has been read already
-    tse_both("an error later on", "<e:Body><a>x</a><b></c></e:Body>", SoapCode.SENDER, "the end tag does not match <b>")
-    t_eq_str("the reason says where", tse_read(tse_envelope(SoapVersion.SOAP_12, "\n<e:Body>&x;</e:Body>")).reason.substring(0, 17), "line 2, column 9:")
+    both("an error later on", "<e:Body><a>x</a><b></c></e:Body>", soap::Code.SENDER, "the end tag does not match <b>")
+    t_eq_str("the reason says where", read(envelope(soap::Version.SOAP_12, "\n<e:Body>&x;</e:Body>")).reason.substring(0, 17), "line 2, column 9:")
 
     // Not an envelope. The version is the one that was expected
-    r = tse_read("<a xmlns='urn:a'/>")
-    t_eq_int("another document", r.code, SoapCode.VERSION_MISMATCH)
-    t_eq_int("in the version expected", r.version, SoapVersion.SOAP_12)
+    r = read("<a xmlns='urn:a'/>")
+    t_eq_int("another document", r.code, soap::Code.VERSION_MISMATCH)
+    t_eq_int("in the version expected", r.version, soap::Version.SOAP_12)
     t_eq_str("says what it is", r.reason, "expected a SOAP 1.1 or SOAP 1.2 envelope, not 'a' in the namespace 'urn:a'")
-    t_eq_int("no namespace", tse_read("<Envelope><Body/></Envelope>").code, SoapCode.VERSION_MISMATCH)
-    t_eq_int("another namespace", tse_read("<Envelope xmlns='http://www.w3.org/2002/06/soap-envelope'><Body/></Envelope>").code, SoapCode.VERSION_MISMATCH)
-    t_eq_int("another name in the right one", tse_read("<Body xmlns='" + soap_12_URI + "'/>").code, SoapCode.VERSION_MISMATCH)
-    t_eq_int("nothing", tse_read("").code, SoapCode.SENDER)
-    t_eq_int("no XML", tse_read("{\"a\": 1}").code, SoapCode.SENDER)
-    t_eq_int("a document type", tse_read("<!DOCTYPE a><e:Envelope xmlns:e='" + soap_12_URI + "'><e:Body/></e:Envelope>").code, SoapCode.SENDER)
+    t_eq_int("no namespace", read("<Envelope><Body/></Envelope>").code, soap::Code.VERSION_MISMATCH)
+    t_eq_int("another namespace", read("<Envelope xmlns='http://www.w3.org/2002/06/soap-envelope'><Body/></Envelope>").code, soap::Code.VERSION_MISMATCH)
+    t_eq_int("another name in the right one", read("<Body xmlns='" + soap::URI_12 + "'/>").code, soap::Code.VERSION_MISMATCH)
+    t_eq_int("nothing", read("").code, soap::Code.SENDER)
+    t_eq_int("no XML", read("{\"a\": 1}").code, soap::Code.SENDER)
+    t_eq_int("a document type", read("<!DOCTYPE a><e:Envelope xmlns:e='" + soap::URI_12 + "'><e:Body/></e:Envelope>").code, soap::Code.SENDER)
 }
 
-func test_soap_structure()
+func test_structure()
 {
-    let ok: int = SoapCode.NONE
-    let bad: int = SoapCode.SENDER
-    tse_both("no body", "", bad, "expected the envelope's Body")
-    tse_both("a header only", "<e:Header/>", bad, "expected the envelope's Body")
-    tse_both("another element first", "<a/><e:Body/>", bad, "expected the envelope's Body")
-    tse_both("a body in no namespace", "<Body/>", bad, "expected the envelope's Body")
-    tse_both("two headers", "<e:Header/><e:Header/><e:Body/>", bad, "expected the envelope's Body")
-    tse_both("the header last", "<e:Body/><e:Header/>", bad, "nothing can follow the envelope's Body")
-    tse_both("two bodies", "<e:Body/><e:Body/>", bad, "nothing can follow the envelope's Body")
-    tse_both("a trailer", "<e:Body/><t:a xmlns:t='urn:t'/>", bad, "nothing can follow the envelope's Body")
-    tse_both("text before the body", "x<e:Body/>", bad, "text where the envelope can only have elements")
-    tse_both("text after the body", "<e:Body/>x", bad, "text where the envelope can only have elements")
-    tse_both("text in the header", "<e:Header>x</e:Header><e:Body/>", bad, "text where the envelope can only have elements")
-    tse_both("text in the body", "<e:Body>x</e:Body>", bad, "text where the envelope can only have elements")
-    tse_both("text after the first element", "<e:Body><a/>x</e:Body>", bad, "text where the envelope can only have elements")
-    tse_both("CDATA counts as text", "<e:Body><![CDATA[x]]></e:Body>", bad, "text where the envelope can only have elements")
-    tse_both("white space written as a reference", "&#32;<e:Body>&#x9;</e:Body>", ok, "")
-    tse_both("a processing instruction", "<e:Body><a><?p?></a></e:Body>", bad, "a processing instruction")
-    tse_both("one before everything else in it", "<?p?><e:Body/>", bad, "a processing instruction")
-    tse_both("a header block in no namespace", "<e:Header><a/></e:Header><e:Body/>", bad, "'a' is in no namespace")
+    let ok: int = soap::Code.NONE
+    let bad: int = soap::Code.SENDER
+    both("no body", "", bad, "expected the envelope's Body")
+    both("a header only", "<e:Header/>", bad, "expected the envelope's Body")
+    both("another element first", "<a/><e:Body/>", bad, "expected the envelope's Body")
+    both("a body in no namespace", "<Body/>", bad, "expected the envelope's Body")
+    both("two headers", "<e:Header/><e:Header/><e:Body/>", bad, "expected the envelope's Body")
+    both("the header last", "<e:Body/><e:Header/>", bad, "nothing can follow the envelope's Body")
+    both("two bodies", "<e:Body/><e:Body/>", bad, "nothing can follow the envelope's Body")
+    both("a trailer", "<e:Body/><t:a xmlns:t='urn:t'/>", bad, "nothing can follow the envelope's Body")
+    both("text before the body", "x<e:Body/>", bad, "text where the envelope can only have elements")
+    both("text after the body", "<e:Body/>x", bad, "text where the envelope can only have elements")
+    both("text in the header", "<e:Header>x</e:Header><e:Body/>", bad, "text where the envelope can only have elements")
+    both("text in the body", "<e:Body>x</e:Body>", bad, "text where the envelope can only have elements")
+    both("text after the first element", "<e:Body><a/>x</e:Body>", bad, "text where the envelope can only have elements")
+    both("CDATA counts as text", "<e:Body><![CDATA[x]]></e:Body>", bad, "text where the envelope can only have elements")
+    both("white space written as a reference", "&#32;<e:Body>&#x9;</e:Body>", ok, "")
+    both("a processing instruction", "<e:Body><a><?p?></a></e:Body>", bad, "a processing instruction")
+    both("one before everything else in it", "<?p?><e:Body/>", bad, "a processing instruction")
+    both("a header block in no namespace", "<e:Header><a/></e:Header><e:Body/>", bad, "'a' is in no namespace")
 
     // Only SOAP 1.2 is strict about attributes
-    let v11: int = SoapVersion.SOAP_11
-    let v12: int = SoapVersion.SOAP_12
-    tse_one("an attribute", v12, "<e:Body a='1'/>", bad, "the attribute 'a' is not allowed on the Body")
-    tse_one("an attribute of the header", v12, "<e:Header a='1'/><e:Body/>", bad, "the attribute 'a' is not allowed on the Header")
-    tse_one("an encoding for the whole body", v12, "<e:Body e:encodingStyle='urn:x'/>", bad, "the attribute 'encodingStyle' is not allowed on the Body")
-    tse_one("as SOAP 1.1 has it", v11, "<e:Body e:encodingStyle='urn:x' a='1'/>", ok, "")
-    tse_one("an unknown encoding", v12, "<e:Body><a e:encodingStyle='urn:x'/></e:Body>", SoapCode.DATA_ENCODING, "encoding")
-    tse_one("no encoding", v12, "<e:Body><a e:encodingStyle='http://www.w3.org/2003/05/soap-envelope/encoding/none'/></e:Body>", ok, "")
-    tse_one("the encoding of SOAP 1.2", v12, "<e:Body><a e:encodingStyle=' http://www.w3.org/2003/05/soap-encoding '/></e:Body>", ok, "")
-    tse_one("any encoding", v11, "<e:Body><a e:encodingStyle='urn:x'/></e:Body>", ok, "")
+    let v11: int = soap::Version.SOAP_11
+    let v12: int = soap::Version.SOAP_12
+    one("an attribute", v12, "<e:Body a='1'/>", bad, "the attribute 'a' is not allowed on the Body")
+    one("an attribute of the header", v12, "<e:Header a='1'/><e:Body/>", bad, "the attribute 'a' is not allowed on the Header")
+    one("an encoding for the whole body", v12, "<e:Body e:encodingStyle='urn:x'/>", bad, "the attribute 'encodingStyle' is not allowed on the Body")
+    one("as SOAP 1.1 has it", v11, "<e:Body e:encodingStyle='urn:x' a='1'/>", ok, "")
+    one("an unknown encoding", v12, "<e:Body><a e:encodingStyle='urn:x'/></e:Body>", soap::Code.DATA_ENCODING, "encoding")
+    one("no encoding", v12, "<e:Body><a e:encodingStyle='http://www.w3.org/2003/05/soap-envelope/encoding/none'/></e:Body>", ok, "")
+    one("the encoding of SOAP 1.2", v12, "<e:Body><a e:encodingStyle=' http://www.w3.org/2003/05/soap-encoding '/></e:Body>", ok, "")
+    one("any encoding", v11, "<e:Body><a e:encodingStyle='urn:x'/></e:Body>", ok, "")
 }
 
-func tse_header(version: int, attributes: string) : SoapRequest
+func header(version: int, attributes: string) : soap::Request
 {
-    return tse_read(tse_envelope(version, "<e:Header><h:known xmlns:h='urn:h'>theirs?</h:known><h:other xmlns:h='urn:h' "
+    return read(envelope(version, "<e:Header><h:known xmlns:h='urn:h'>theirs?</h:known><h:other xmlns:h='urn:h' "
         + attributes + ">text</h:other></e:Header><e:Body/>"))
 }
 
-func tse_role(name: string, version: int, attributes: string, ours: bool)
+func role(name: string, version: int, attributes: string, ours: bool)
 {
-    let r: SoapRequest = tse_header(version, attributes)
+    let r: soap::Request = header(version, attributes)
     t_eq_bool(name, r->header("urn:h", "other") != null, ours)
     // What is mandatory and not known only matters when it is for us
-    r = tse_header(version, attributes + " e:mustUnderstand='1'")
-    t_eq_bool(name + ", mandatory", r.code == SoapCode.MUST_UNDERSTAND, ours)
+    r = header(version, attributes + " e:mustUnderstand='1'")
+    t_eq_bool(name + ", mandatory", r.code == soap::Code.MUST_UNDERSTAND, ours)
 }
 
-func test_soap_roles()
+func test_roles()
 {
-    let v11: int = SoapVersion.SOAP_11
-    let v12: int = SoapVersion.SOAP_12
-    tse_role("no actor", v11, "", true)
-    tse_role("an empty actor", v11, "e:actor=''", true)
-    tse_role("the next actor", v11, "e:actor=' http://schemas.xmlsoap.org/soap/actor/next '", true)
-    tse_role("our actor", v11, "e:actor='urn:role'", true)
-    tse_role("another actor", v11, "e:actor='urn:other'", false)
-    tse_role("role means nothing in SOAP 1.1", v11, "e:role='urn:other'", true)
-    tse_role("no role", v12, "", true)
-    tse_role("an empty role", v12, "e:role=''", true)
-    tse_role("the last receiver", v12, "e:role='http://www.w3.org/2003/05/soap-envelope/role/ultimateReceiver'", true)
-    tse_role("the next node", v12, "e:role='http://www.w3.org/2003/05/soap-envelope/role/next'", true)
-    tse_role("nobody", v12, "e:role='http://www.w3.org/2003/05/soap-envelope/role/none'", false)
-    tse_role("our role", v12, "e:role='urn:role'", true)
-    tse_role("another role", v12, "e:role='urn:other'", false)
-    tse_role("an attribute in no namespace", v12, "role='urn:other'", true)
+    let v11: int = soap::Version.SOAP_11
+    let v12: int = soap::Version.SOAP_12
+    role("no actor", v11, "", true)
+    role("an empty actor", v11, "e:actor=''", true)
+    role("the next actor", v11, "e:actor=' http://schemas.xmlsoap.org/soap/actor/next '", true)
+    role("our actor", v11, "e:actor='urn:role'", true)
+    role("another actor", v11, "e:actor='urn:other'", false)
+    role("role means nothing in SOAP 1.1", v11, "e:role='urn:other'", true)
+    role("no role", v12, "", true)
+    role("an empty role", v12, "e:role=''", true)
+    role("the last receiver", v12, "e:role='http://www.w3.org/2003/05/soap-envelope/role/ultimateReceiver'", true)
+    role("the next node", v12, "e:role='http://www.w3.org/2003/05/soap-envelope/role/next'", true)
+    role("nobody", v12, "e:role='http://www.w3.org/2003/05/soap-envelope/role/none'", false)
+    role("our role", v12, "e:role='urn:role'", true)
+    role("another role", v12, "e:role='urn:other'", false)
+    role("an attribute in no namespace", v12, "role='urn:other'", true)
 
-    let r: SoapRequest = tse_read(tse_envelope(v12, "<e:Header><h:b xmlns:h='urn:h' e:role='urn:other'>1</h:b>"
+    let r: soap::Request = read(envelope(v12, "<e:Header><h:b xmlns:h='urn:h' e:role='urn:other'>1</h:b>"
         + "<b xmlns='urn:h'>2</b><b xmlns='urn:h'>3</b></e:Header><e:Body><b xmlns='urn:h'>4</b></e:Body>"))
-    let x: XmlReader = r->header("urn:h", "b")
+    let x: xml::Reader = r->header("urn:h", "b")
     t_eq_str("the first that is for us", x->read_text(), "2")
     t_eq_str("any number of times", r->header("urn:h", "b")->read_text(), "2")
     x = r->header("urn:h", "b")
@@ -177,26 +179,26 @@ func test_soap_roles()
     t_eq_str("the body is still to be read", r.body->read_text(), "4")
 }
 
-func tse_mandatory(name: string, value: string, code: int)
+func mandatory(name: string, value: string, code: int)
 {
-    tse_both(name, "<e:Header><h:a xmlns:h='urn:h' e:mustUnderstand='" + value + "'/></e:Header><e:Body/>", code, "")
+    both(name, "<e:Header><h:a xmlns:h='urn:h' e:mustUnderstand='" + value + "'/></e:Header><e:Body/>", code, "")
 }
 
-func test_soap_understanding()
+func test_understanding()
 {
-    tse_mandatory("1", "1", SoapCode.MUST_UNDERSTAND)
-    tse_mandatory("true", " true\n", SoapCode.MUST_UNDERSTAND)
-    tse_mandatory("0", "0", SoapCode.NONE)
-    tse_mandatory("false", "false", SoapCode.NONE)
-    tse_mandatory("neither", "wrong", SoapCode.SENDER)
-    tse_mandatory("nothing", "", SoapCode.SENDER)
-    tse_both("a known one", "<e:Header><known xmlns='urn:h' e:mustUnderstand='1'/></e:Header><e:Body/>", SoapCode.NONE, "")
-    tse_both("one of that name elsewhere", "<e:Header><known xmlns='urn:i' e:mustUnderstand='1'/></e:Header><e:Body/>", SoapCode.MUST_UNDERSTAND, "'known' in the namespace 'urn:i'")
-    tse_both("the attribute further in", "<e:Header><a xmlns='urn:h'><b e:mustUnderstand='1'/></a></e:Header><e:Body><c e:mustUnderstand='1'/></e:Body>", SoapCode.NONE, "")
-    tse_both("the attribute in no namespace", "<e:Header><a xmlns='urn:h' mustUnderstand='1'/></e:Header><e:Body/>", SoapCode.NONE, "")
-    tse_one("the attribute of SOAP 1.1", SoapVersion.SOAP_12, "<e:Header><a xmlns='urn:h' xmlns:f='" + soap_11_URI + "' f:mustUnderstand='1'/></e:Header><e:Body/>", SoapCode.NONE, "")
-    tse_both("a malformed body matters more", "<e:Header><a xmlns='urn:h' e:mustUnderstand='1'/></e:Header><e:Body>", SoapCode.SENDER, "")
-    let r: SoapRequest = tse_read(tse_envelope(SoapVersion.SOAP_12, "<e:Header><a xmlns='urn:h' e:mustUnderstand='1'/>"
+    mandatory("1", "1", soap::Code.MUST_UNDERSTAND)
+    mandatory("true", " true\n", soap::Code.MUST_UNDERSTAND)
+    mandatory("0", "0", soap::Code.NONE)
+    mandatory("false", "false", soap::Code.NONE)
+    mandatory("neither", "wrong", soap::Code.SENDER)
+    mandatory("nothing", "", soap::Code.SENDER)
+    both("a known one", "<e:Header><known xmlns='urn:h' e:mustUnderstand='1'/></e:Header><e:Body/>", soap::Code.NONE, "")
+    both("one of that name elsewhere", "<e:Header><known xmlns='urn:i' e:mustUnderstand='1'/></e:Header><e:Body/>", soap::Code.MUST_UNDERSTAND, "'known' in the namespace 'urn:i'")
+    both("the attribute further in", "<e:Header><a xmlns='urn:h'><b e:mustUnderstand='1'/></a></e:Header><e:Body><c e:mustUnderstand='1'/></e:Body>", soap::Code.NONE, "")
+    both("the attribute in no namespace", "<e:Header><a xmlns='urn:h' mustUnderstand='1'/></e:Header><e:Body/>", soap::Code.NONE, "")
+    one("the attribute of SOAP 1.1", soap::Version.SOAP_12, "<e:Header><a xmlns='urn:h' xmlns:f='" + soap::URI_11 + "' f:mustUnderstand='1'/></e:Header><e:Body/>", soap::Code.NONE, "")
+    both("a malformed body matters more", "<e:Header><a xmlns='urn:h' e:mustUnderstand='1'/></e:Header><e:Body>", soap::Code.SENDER, "")
+    let r: soap::Request = read(envelope(soap::Version.SOAP_12, "<e:Header><a xmlns='urn:h' e:mustUnderstand='1'/>"
         + "<known xmlns='urn:h' e:mustUnderstand='1'/><b xmlns='urn:i' e:mustUnderstand='1'/></e:Header><e:Body/>"))
     t_eq_int("both of them are told", r.unknown->len(), 4)
     t_eq_str("in order", r.unknown->get(0) + " " + r.unknown->get(1) + " " + r.unknown->get(2) + " " + r.unknown->get(3), "urn:h a urn:i b")
@@ -207,6 +209,6 @@ func test_soap_understanding()
         many = many + many
         i = i + 1
     }
-    r = tse_read(tse_envelope(SoapVersion.SOAP_12, "<e:Header>" + many + "</e:Header><e:Body/>"))
+    r = read(envelope(soap::Version.SOAP_12, "<e:Header>" + many + "</e:Header><e:Body/>"))
     t_eq_int("but not hundreds", r.unknown->len(), 32)
 }

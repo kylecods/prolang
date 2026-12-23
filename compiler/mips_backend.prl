@@ -34,7 +34,9 @@ import "ir.prl"
 import "ir_lower.prl"
 import "ir_regalloc.prl"
 
-struct ScSymbolInfo
+namespace prolangc
+
+struct SymbolInfo
 {
     name: string;
     word_offset: int;
@@ -46,44 +48,44 @@ struct ScSymbolInfo
     nid: uint32;
 }
 
-struct ScRelocInfo
+struct RelocInfo
 {
     byte_offset: int;
     symbol_name: string;
     reloc_type: int;    // 4 = R_MIPS_26
 }
 
-struct ScPatch
+struct Patch
 {
     word_index: int;
     label_id: int;
     call_symbol: string; // non-empty for a `jal` to a function, empty for a branch to a label
 }
 
-class ScMipsOutput
+class MipsOutput
 {
     code: ByteBuffer;
     words: List<uint32>;
     rodata: ByteBuffer;
     rodata_base: uint32;
-    symbols: List<ScSymbolInfo>;
-    relocs: List<ScRelocInfo>;
+    symbols: List<SymbolInfo>;
+    relocs: List<RelocInfo>;
     errors: List<string>;
     base_pc: uint32;
     entry_word: int;
 }
 
-imp ScMipsOutput
+imp MipsOutput
 {
-    func new(base_pc: uint32) : ScMipsOutput
+    func new(base_pc: uint32) : MipsOutput
     {
-        return ScMipsOutput {
+        return MipsOutput {
             code: ByteBuffer->new(),
             words: List<uint32>->new(),
             rodata: ByteBuffer->new(),
             rodata_base: base_pc + 0x00100000,
-            symbols: List<ScSymbolInfo>->new(),
-            relocs: List<ScRelocInfo>->new(),
+            symbols: List<SymbolInfo>->new(),
+            relocs: List<RelocInfo>->new(),
             errors: List<string>->new(),
             base_pc: base_pc,
             entry_word: 0
@@ -91,7 +93,7 @@ imp ScMipsOutput
     }
 }
 
-enum ScMipsReg
+enum MipsReg
 {
     MR_ZERO = 0,
     MR_AT = 1,
@@ -106,30 +108,31 @@ enum ScMipsReg
     MR_RA = 31
 }
 
-enum ScMipsBreak
+enum MipsBreak
 {
     BRK_ASM = 0,
     BRK_BOUNDS = 1,
     BRK_SLICE = 2,
     BRK_STR_INDEX = 3,
+    BRK_NO_ARM = 4,
     BRK_DIV_OVERFLOW = 6,
     BRK_DIV_ZERO = 7
 }
 
-func sc_mips_fits_simm16(val: int) : bool
+func mips_fits_simm16(val: int) : bool
 {
     if (val < 0 - 32768) { return false }
     return val <= 32767
 }
 
-func sc_mips_fits_uimm16(val: int) : bool
+func mips_fits_uimm16(val: int) : bool
 {
     if (val < 0) { return false }
     return val <= 65535
 }
 
 // Returns k when `val` is 2^k (1 <= k <= 30), otherwise -1.
-func sc_mips_log2(val: int) : int
+func mips_log2(val: int) : int
 {
     let k: int = 1
     let p: int = 2
@@ -142,14 +145,14 @@ func sc_mips_log2(val: int) : int
     return 0 - 1
 }
 
-class ScMipsBackend
+class MipsBackend
 {
-    out: ScMipsOutput;
-    mod: ScIrModule;
-    alloc: ScIrRegAlloc;                // $t0-$t7 as call-clobbered pool, $s0-$s7 for the rest
-    fn: ScIrFunc;
+    out: MipsOutput;
+    mod: IrModule;
+    alloc: IrRegAlloc;                  // $t0-$t7 as call-clobbered pool, $s0-$s7 for the rest
+    fn: IrFunc;
     labels: List<int>;                  // label id -> word index (-1 until bound)
-    patches: List<ScPatch>;
+    patches: List<Patch>;
     func_word_map: HashMap<string, int>;
     extern_set: HashMap<string, int>;
     str_offs: List<int>;                // module string id -> .rodata offset, -1 until first use
@@ -167,26 +170,26 @@ class ScMipsBackend
     wide_reported: bool;
 }
 
-imp ScMipsBackend
+imp MipsBackend
 {
-    func new(base_pc: uint32) : ScMipsBackend
+    func new(base_pc: uint32) : MipsBackend
     {
         let temps: List<int> = List<int>->new()
         let saved: List<int> = List<int>->new()
         let i: int = 0
         while (i < 8)
         {
-            temps->push(ScMipsReg.MR_T0 + i)
-            saved->push(ScMipsReg.MR_S0 + i)
+            temps->push(MipsReg.MR_T0 + i)
+            saved->push(MipsReg.MR_S0 + i)
             i = i + 1
         }
-        return ScMipsBackend {
-            out: ScMipsOutput->new(base_pc),
-            mod: ScIrModule->new(),
-            alloc: ScIrRegAlloc->new(temps, saved, 32),
-            fn: ScIrFunc->new("", false),
+        return MipsBackend {
+            out: MipsOutput->new(base_pc),
+            mod: IrModule->new(),
+            alloc: IrRegAlloc->new(temps, saved, 32),
+            fn: IrFunc->new("", false),
             labels: List<int>->new(),
-            patches: List<ScPatch>->new(),
+            patches: List<Patch>->new(),
             func_word_map: HashMap<string, int>->new(),
             extern_set: HashMap<string, int>->new(),
             str_offs: List<int>->new(),
@@ -207,50 +210,50 @@ imp ScMipsBackend
 
     // ── Words, labels, patches ────────────────────────────────────────────────
 
-    func emit_word(self: ScMipsBackend, w: uint32) : int
+    func emit_word(self: MipsBackend, w: uint32) : int
     {
         let idx: int = self.out.words->len()
         self.out.words->push(w)
         return idx
     }
 
-    func new_label(self: ScMipsBackend) : int
+    func new_label(self: MipsBackend) : int
     {
         let id: int = self.labels->len()
         self.labels->push(0 - 1)
         return id
     }
 
-    func bind_label(self: ScMipsBackend, label_id: int)
+    func bind_label(self: MipsBackend, label_id: int)
     {
         self.labels->set(label_id, self.out.words->len())
     }
 
     // Emits branch word `w` (offset field zero) to `label_id`, followed by its delay slot.
-    func emit_branch(self: ScMipsBackend, w: uint32, label_id: int)
+    func emit_branch(self: MipsBackend, w: uint32, label_id: int)
     {
         let idx: int = self->emit_word(w)
-        self->emit_word(mips_nop())
-        self.patches->push(ScPatch { word_index: idx, label_id: label_id, call_symbol: "" })
+        self->emit_word(mips::nop())
+        self.patches->push(Patch { word_index: idx, label_id: label_id, call_symbol: "" })
     }
 
     // Unconditional, position-independent jump inside the function.
-    func emit_jmp(self: ScMipsBackend, label_id: int)
+    func emit_jmp(self: MipsBackend, label_id: int)
     {
-        self->emit_branch(mips_beq(ScMipsReg.MR_ZERO, ScMipsReg.MR_ZERO, 0), label_id)
+        self->emit_branch(mips::beq(MipsReg.MR_ZERO, MipsReg.MR_ZERO, 0), label_id)
     }
 
-    func emit_move(self: ScMipsBackend, rd: int, rs: int)
+    func emit_move(self: MipsBackend, rd: int, rs: int)
     {
-        if (rd != rs) { self->emit_word(mips_addu(rd, rs, ScMipsReg.MR_ZERO)) }
+        if (rd != rs) { self->emit_word(mips::addu(rd, rs, MipsReg.MR_ZERO)) }
     }
 
     // Loads a 32-bit constant with the shortest sequence (1 or 2 instructions).
-    func load_imm(self: ScMipsBackend, reg: int, val: int)
+    func load_imm(self: MipsBackend, reg: int, val: int)
     {
-        if (sc_mips_fits_simm16(val))
+        if (mips_fits_simm16(val))
         {
-            self->emit_word(mips_addiu(reg, ScMipsReg.MR_ZERO, val))
+            self->emit_word(mips::addiu(reg, MipsReg.MR_ZERO, val))
             return
         }
         let u: uint32 = val
@@ -258,56 +261,56 @@ imp ScMipsBackend
         let lo: int = allegrex_ext(u, 0, 16)
         if (hi == 0)
         {
-            self->emit_word(mips_ori(reg, ScMipsReg.MR_ZERO, lo))
+            self->emit_word(mips::ori(reg, MipsReg.MR_ZERO, lo))
             return
         }
-        self->emit_word(mips_lui(reg, hi))
-        if (lo != 0) { self->emit_word(mips_ori(reg, reg, lo)) }
+        self->emit_word(mips::lui(reg, hi))
+        if (lo != 0) { self->emit_word(mips::ori(reg, reg, lo)) }
     }
 
     // The base register for `disp(base)`; the displacement to encode is left in `mem_disp`.
     // A displacement outside the signed 16-bit range is folded into $at.
-    func mem_base(self: ScMipsBackend, base: int, disp: int) : int
+    func mem_base(self: MipsBackend, base: int, disp: int) : int
     {
-        if (sc_mips_fits_simm16(disp))
+        if (mips_fits_simm16(disp))
         {
             self.mem_disp = disp
             return base
         }
-        self->load_imm(ScMipsReg.MR_AT, disp)
-        self->emit_word(mips_addu(ScMipsReg.MR_AT, ScMipsReg.MR_AT, base))
+        self->load_imm(MipsReg.MR_AT, disp)
+        self->emit_word(mips::addu(MipsReg.MR_AT, MipsReg.MR_AT, base))
         self.mem_disp = 0
-        return ScMipsReg.MR_AT
+        return MipsReg.MR_AT
     }
 
-    func emit_lw(self: ScMipsBackend, rt: int, base: int, disp: int)
+    func emit_lw(self: MipsBackend, rt: int, base: int, disp: int)
     {
         let b: int = self->mem_base(base, disp)
-        self->emit_word(mips_lw(rt, self.mem_disp, b))
+        self->emit_word(mips::lw(rt, self.mem_disp, b))
     }
 
-    func emit_sw(self: ScMipsBackend, rt: int, base: int, disp: int)
+    func emit_sw(self: MipsBackend, rt: int, base: int, disp: int)
     {
         let b: int = self->mem_base(base, disp)
-        self->emit_word(mips_sw(rt, self.mem_disp, b))
+        self->emit_word(mips::sw(rt, self.mem_disp, b))
     }
 
-    func add_rodata_string(self: ScMipsBackend, text: string) : int
+    func add_rodata_string(self: MipsBackend, text: string) : int
     {
         let ro: ByteBuffer = self.out.rodata
         ro->align_to(4)
         let off: int = ro->len()
-        sc_push_literal_bytes(ro, text)
+        push_literal_bytes(ro, text)
         ro->push_u8(0)
         return off
     }
 
-    func ensure_runtime_extern(self: ScMipsBackend, sym: string)
+    func ensure_runtime_extern(self: MipsBackend, sym: string)
     {
         if (!self.extern_set->contains(sym))
         {
             self.extern_set->set(sym, 1)
-            self.out.symbols->push(ScSymbolInfo {
+            self.out.symbols->push(SymbolInfo {
                 name: sym,
                 word_offset: 0,
                 byte_size: 0,
@@ -320,7 +323,7 @@ imp ScMipsBackend
         }
     }
 
-    func report_wide(self: ScMipsBackend)
+    func report_wide(self: MipsBackend)
     {
         if (self.wide_reported)
         {
@@ -344,14 +347,14 @@ imp ScMipsBackend
     // ── Whole module ──────────────────────────────────────────────────────────
 
     // Front half: IR lowering. Leaves the module in `self.mod`.
-    func lower(self: ScMipsBackend, prog: ScProgram)
+    func lower(self: MipsBackend, prog: Program)
     {
-        sc_validate_program_types(prog, self.out.errors)
+        validate_program_types(prog, self.out.errors)
         if (prog.globals->len() > 0)
         {
             self.out.errors->push("global variables are not supported on the mips target")
         }
-        let lw: ScIrLower = ScIrLower->new(prog, ScIrTarget {
+        let lw: IrLower = IrLower->new(prog, IrTarget {
             ptr_size: 4, managed_strings: false, is_exe: false, data_base: 0, psp_stubs: false, is_mips: true
         })
         lw->layout_globals(prog.globals->len())
@@ -360,22 +363,22 @@ imp ScMipsBackend
     }
 
     // Back half: machine code for every IR function, then branch and call resolution.
-    func emit_module(self: ScMipsBackend)
+    func emit_module(self: MipsBackend)
     {
-        let mod: ScIrModule = self.mod
+        let mod: IrModule = self.mod
 
         // Imports: PSP NID stubs are code, everything else is an undefined ELF symbol
         let ei: int = 0
         while (ei < mod.externs->len())
         {
-            let ext: ScIrExtern = mod.externs->get(ei)
+            let ext: IrExtern = mod.externs->get(ei)
             if (ext.is_psp)
             {
                 // `jr $ra; nop`, patched by the PSP module manager at load time
-                let stub_word: int = self->emit_word(mips_jr(ScMipsReg.MR_RA))
-                self->emit_word(mips_nop())
+                let stub_word: int = self->emit_word(mips::jr(MipsReg.MR_RA))
+                self->emit_word(mips::nop())
                 self.func_word_map->set(ext.name, stub_word)
-                self.out.symbols->push(ScSymbolInfo {
+                self.out.symbols->push(SymbolInfo {
                     name: ext.name, word_offset: stub_word, byte_size: 8,
                     is_extern: true, is_psp_import: true,
                     module_or_lib: ext.lib, external_symbol: ext.name, nid: ext.nid
@@ -384,7 +387,7 @@ imp ScMipsBackend
             else
             {
                 self.extern_set->set(ext.name, 1)
-                self.out.symbols->push(ScSymbolInfo {
+                self.out.symbols->push(SymbolInfo {
                     name: ext.name, word_offset: 0, byte_size: 0,
                     is_extern: true, is_psp_import: false,
                     module_or_lib: ext.lib, external_symbol: ext.symbol, nid: 0
@@ -392,7 +395,7 @@ imp ScMipsBackend
             }
             ei = ei + 1
         }
-        sc_ir_fill(self.str_offs, mod.strings->len(), 0 - 1)
+        ir_fill(self.str_offs, mod.strings->len(), 0 - 1)
 
         let fi: int = 0
         while (fi < mod.funcs->len())
@@ -423,13 +426,13 @@ imp ScMipsBackend
         }
     }
 
-    func resolve_patch(self: ScMipsBackend, p: ScPatch)
+    func resolve_patch(self: MipsBackend, p: Patch)
     {
         if (p.call_symbol == "")
         {
             let target_word: int = self.labels->get(p.label_id)
             let delta: int = target_word - (p.word_index + 1)
-            if (!sc_mips_fits_simm16(delta))
+            if (!mips_fits_simm16(delta))
             {
                 self.out.errors->push("branch target out of range (" + string(delta) + " instructions)")
                 return
@@ -443,7 +446,7 @@ imp ScMipsBackend
         {
             let target_word: int = self.func_word_map->get_or(p.call_symbol, 0)
             let target_addr: uint32 = self.out.base_pc + (target_word * 4)
-            self.out.words->set(p.word_index, mips_jal(allegrex_ext(target_addr, 2, 26)))
+            self.out.words->set(p.word_index, mips::jal(allegrex_ext(target_addr, 2, 26)))
             return
         }
 
@@ -465,8 +468,8 @@ imp ScMipsBackend
         }
 
         // `jal 0` with an R_MIPS_26 relocation for the linker
-        self.out.words->set(p.word_index, mips_jal(0))
-        self.out.relocs->push(ScRelocInfo {
+        self.out.words->set(p.word_index, mips::jal(0))
+        self.out.relocs->push(RelocInfo {
             byte_offset: p.word_index * 4,
             symbol_name: p.call_symbol,
             reloc_type: 4
@@ -477,16 +480,16 @@ imp ScMipsBackend
 
     // Frame, from $sp upward: outgoing argument area, spill slots, frame objects, saved
     // callee-saved registers, saved $ra. Incoming stack arguments sit above the frame.
-    func layout_frame(self: ScMipsBackend)
+    func layout_frame(self: MipsBackend)
     {
-        let fn: ScIrFunc = self.fn
+        let fn: IrFunc = self.fn
         let max_args: int = 0
         self.has_call = false
         let i: int = 0
         while (i < fn.insts->len())
         {
-            let ins: ScIrInst = fn.insts->get(i)
-            if (ins.op == ScIrOp.IR_CALL)
+            let ins: IrInst = fn.insts->get(i)
+            if (ins.op == IrOp.IR_CALL)
             {
                 self.has_call = true
                 let argc: int = fn.calls->get(ins.aux).arg_count
@@ -534,34 +537,34 @@ imp ScMipsBackend
         self.frame_size = off
     }
 
-    func slot_disp(self: ScMipsBackend, v: int) : int
+    func slot_disp(self: MipsBackend, v: int) : int
     {
         return self.spill_base + 4 * self.alloc.v_slot->get(v)
     }
 
     // The register holding `v`; a value in the frame is loaded into `scratch` first.
-    func use_reg(self: ScMipsBackend, v: int, scratch: int) : int
+    func use_reg(self: MipsBackend, v: int, scratch: int) : int
     {
         let r: int = self.alloc.v_reg->get(v)
         if (r >= 0) { return r }
-        self->emit_lw(scratch, ScMipsReg.MR_SP, self->slot_disp(v))
+        self->emit_lw(scratch, MipsReg.MR_SP, self->slot_disp(v))
         return scratch
     }
 
     // Copies `v` into register `r` (nothing when it already lives there).
-    func load_into(self: ScMipsBackend, r: int, v: int)
+    func load_into(self: MipsBackend, r: int, v: int)
     {
         let vr: int = self.alloc.v_reg->get(v)
         if (vr < 0)
         {
-            self->emit_lw(r, ScMipsReg.MR_SP, self->slot_disp(v))
+            self->emit_lw(r, MipsReg.MR_SP, self->slot_disp(v))
             return
         }
         self->emit_move(r, vr)
     }
 
     // The register to compute `v` into: its own, or `scratch` when it lives in the frame.
-    func def_reg(self: ScMipsBackend, v: int, scratch: int) : int
+    func def_reg(self: MipsBackend, v: int, scratch: int) : int
     {
         let r: int = self.alloc.v_reg->get(v)
         if (r >= 0) { return r }
@@ -569,16 +572,16 @@ imp ScMipsBackend
     }
 
     // Completes a definition computed into `r` (stores it when `v` lives in the frame).
-    func def_done(self: ScMipsBackend, v: int, r: int)
+    func def_done(self: MipsBackend, v: int, r: int)
     {
         if (self.alloc.v_reg->get(v) < 0)
         {
-            self->emit_sw(r, ScMipsReg.MR_SP, self->slot_disp(v))
+            self->emit_sw(r, MipsReg.MR_SP, self->slot_disp(v))
         }
     }
 
     // Stores register `r` (a scratch or argument register) as the new value of `v`.
-    func store_from(self: ScMipsBackend, v: int, r: int)
+    func store_from(self: MipsBackend, v: int, r: int)
     {
         let vr: int = self.alloc.v_reg->get(v)
         if (vr >= 0)
@@ -586,12 +589,12 @@ imp ScMipsBackend
             self->emit_move(vr, r)
             return
         }
-        self->emit_sw(r, ScMipsReg.MR_SP, self->slot_disp(v))
+        self->emit_sw(r, MipsReg.MR_SP, self->slot_disp(v))
     }
 
     // ── Functions ─────────────────────────────────────────────────────────────
 
-    func emit_function(self: ScMipsBackend, fn: ScIrFunc)
+    func emit_function(self: MipsBackend, fn: IrFunc)
     {
         self.fn = fn
         self.alloc->run(fn)
@@ -613,21 +616,21 @@ imp ScMipsBackend
         // Prologue
         if (self.frame_size > 0)
         {
-            if (sc_mips_fits_simm16(0 - self.frame_size))
+            if (mips_fits_simm16(0 - self.frame_size))
             {
-                self->emit_word(mips_addiu(ScMipsReg.MR_SP, ScMipsReg.MR_SP, 0 - self.frame_size))
+                self->emit_word(mips::addiu(MipsReg.MR_SP, MipsReg.MR_SP, 0 - self.frame_size))
             }
             else
             {
-                self->load_imm(ScMipsReg.MR_AT, self.frame_size)
-                self->emit_word(mips_subu(ScMipsReg.MR_SP, ScMipsReg.MR_SP, ScMipsReg.MR_AT))
+                self->load_imm(MipsReg.MR_AT, self.frame_size)
+                self->emit_word(mips::subu(MipsReg.MR_SP, MipsReg.MR_SP, MipsReg.MR_AT))
             }
         }
-        if (self.has_call) { self->emit_sw(ScMipsReg.MR_RA, ScMipsReg.MR_SP, self.ra_off) }
+        if (self.has_call) { self->emit_sw(MipsReg.MR_RA, MipsReg.MR_SP, self.ra_off) }
         let si: int = 0
         while (si < self.saved_regs->len())
         {
-            self->emit_sw(self.saved_regs->get(si), ScMipsReg.MR_SP, self.saved_base + 4 * si)
+            self->emit_sw(self.saved_regs->get(si), MipsReg.MR_SP, self.saved_base + 4 * si)
             si = si + 1
         }
 
@@ -636,7 +639,7 @@ imp ScMipsBackend
         let p: int = n - 1
         while (p >= 0)
         {
-            if (fn.insts->get(p).op == ScIrOp.IR_RET)
+            if (fn.insts->get(p).op == IrOp.IR_RET)
             {
                 final_ret = p
                 break
@@ -652,505 +655,494 @@ imp ScMipsBackend
             p = p + 1
         }
 
-        self.out.symbols->push(ScSymbolInfo {
+        self.out.symbols->push(SymbolInfo {
             name: fn.name,
             word_offset: start_word,
             byte_size: (self.out.words->len() - start_word) * 4,
             is_extern: false,
             is_psp_import: false,
             module_or_lib: "",
-            external_symbol: fn.name,
+            external_symbol: ir_symbol_name(fn.name),
             nid: 0
         })
     }
 
-    func emit_epilogue(self: ScMipsBackend)
+    func emit_epilogue(self: MipsBackend)
     {
-        if (self.has_call) { self->emit_lw(ScMipsReg.MR_RA, ScMipsReg.MR_SP, self.ra_off) }
+        if (self.has_call) { self->emit_lw(MipsReg.MR_RA, MipsReg.MR_SP, self.ra_off) }
         let si: int = self.saved_regs->len() - 1
         while (si >= 0)
         {
-            self->emit_lw(self.saved_regs->get(si), ScMipsReg.MR_SP, self.saved_base + 4 * si)
+            self->emit_lw(self.saved_regs->get(si), MipsReg.MR_SP, self.saved_base + 4 * si)
             si = si - 1
         }
         if (self.frame_size == 0)
         {
-            self->emit_word(mips_jr(ScMipsReg.MR_RA))
-            self->emit_word(mips_nop())
+            self->emit_word(mips::jr(MipsReg.MR_RA))
+            self->emit_word(mips::nop())
             return
         }
-        if (sc_mips_fits_simm16(self.frame_size))
+        if (mips_fits_simm16(self.frame_size))
         {
             // The delay slot releases the frame
-            self->emit_word(mips_jr(ScMipsReg.MR_RA))
-            self->emit_word(mips_addiu(ScMipsReg.MR_SP, ScMipsReg.MR_SP, self.frame_size))
+            self->emit_word(mips::jr(MipsReg.MR_RA))
+            self->emit_word(mips::addiu(MipsReg.MR_SP, MipsReg.MR_SP, self.frame_size))
             return
         }
-        self->load_imm(ScMipsReg.MR_AT, self.frame_size)
-        self->emit_word(mips_jr(ScMipsReg.MR_RA))
-        self->emit_word(mips_addu(ScMipsReg.MR_SP, ScMipsReg.MR_SP, ScMipsReg.MR_AT))
+        self->load_imm(MipsReg.MR_AT, self.frame_size)
+        self->emit_word(mips::jr(MipsReg.MR_RA))
+        self->emit_word(mips::addu(MipsReg.MR_SP, MipsReg.MR_SP, MipsReg.MR_AT))
     }
 
     // ── Instruction selection ─────────────────────────────────────────────────
 
-    func emit_inst(self: ScMipsBackend, p: int, final_ret: int)
+    func emit_inst(self: MipsBackend, p: int, final_ret: int)
     {
-        let fn: ScIrFunc = self.fn
-        let ins: ScIrInst = fn.insts->get(p)
+        let fn: IrFunc = self.fn
+        let ins: IrInst = fn.insts->get(p)
         let op: int = ins.op
         let was_terminator: bool = self.last_was_terminator
         self.last_was_terminator = false
 
-        if (op == ScIrOp.IR_NOP)
+        switch (op)
         {
-            return
-        }
-
-        if (op == ScIrOp.IR_LABEL)
-        {
-            self->bind_label(self.label_base + ins.aux2)
-            return
-        }
-
-        if (op == ScIrOp.IR_JMP)
-        {
-            self.last_was_terminator = true
-            if (p + 1 < fn.insts->len())
+            IrOp.IR_NOP => return
+            IrOp.IR_LABEL =>
             {
-                let nxt: ScIrInst = fn.insts->get(p + 1)
-                if (nxt.op == ScIrOp.IR_LABEL)
+                self->bind_label(self.label_base + ins.aux2)
+                return
+            }
+            IrOp.IR_JMP =>
+            {
+                self.last_was_terminator = true
+                if (p + 1 < fn.insts->len())
                 {
-                    if (nxt.aux2 == ins.aux2)
+                    let nxt: IrInst = fn.insts->get(p + 1)
+                    if (nxt.op == IrOp.IR_LABEL)
                     {
-                        return
+                        if (nxt.aux2 == ins.aux2)
+                        {
+                            return
+                        }
                     }
                 }
-            }
-            self->emit_jmp(self.label_base + ins.aux2)
-            return
-        }
-
-        if (op == ScIrOp.IR_BR)
-        {
-            self->emit_cond_branch(ins)
-            return
-        }
-
-        if (op == ScIrOp.IR_RET)
-        {
-            // Falling into the function's last return from another return: the value is set
-            let value_set: bool = false
-            if (p == final_ret) { value_set = was_terminator }
-            if (!value_set)
-            {
-                if (ins.b >= 0) { self->load_into(ScMipsReg.MR_V1, ins.b) }
-                if (ins.a >= 0) { self->load_into(ScMipsReg.MR_V0, ins.a) }
-                else { self->emit_word(mips_addu(ScMipsReg.MR_V0, ScMipsReg.MR_ZERO, ScMipsReg.MR_ZERO)) }
-            }
-            if (p == final_ret)
-            {
-                self->bind_label(self.ret_label)
-                self->emit_epilogue()
-            }
-            else if (p + 1 != final_ret)
-            {
-                self->emit_jmp(self.ret_label)
-            }
-            self.last_was_terminator = true
-            return
-        }
-
-        if (op == ScIrOp.IR_TRAP)
-        {
-            self.last_was_terminator = true
-            if (ins.aux == ScIrTrap.TRAP_BOUNDS) { self->emit_word(mips_break(ScMipsBreak.BRK_BOUNDS)) }
-            else if (ins.aux == ScIrTrap.TRAP_SLICE) { self->emit_word(mips_break(ScMipsBreak.BRK_SLICE)) }
-            else if (ins.aux == ScIrTrap.TRAP_STR_INDEX) { self->emit_word(mips_break(ScMipsBreak.BRK_STR_INDEX)) }
-            else if (ins.aux == ScIrTrap.TRAP_DIV_ZERO) { self->emit_word(mips_break(ScMipsBreak.BRK_DIV_ZERO)) }
-            else { self->emit_word(mips_break(ScMipsBreak.BRK_DIV_OVERFLOW)) }
-            return
-        }
-
-        if (op == ScIrOp.IR_ASM)
-        {
-            if (ins.aux == ScIrAsm.ASM_NOP) { self->emit_word(mips_nop()) }
-            else if (ins.aux == ScIrAsm.ASM_SYNC) { self->emit_word(mips_sync()) }
-            else { self->emit_word(mips_break(ScMipsBreak.BRK_ASM)) }
-            return
-        }
-
-        if (op == ScIrOp.IR_CONST)
-        {
-            let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            let cv: int = ins.imm
-            if (ins.aux == 1) { cv = cv | (0 - 2147483647 - 1) }
-            self->load_imm(rd, cv)
-            self->def_done(ins.dst, rd)
-            return
-        }
-
-        if (op == ScIrOp.IR_MOV)
-        {
-            let rs: int = self.alloc.v_reg->get(ins.a)
-            let rd: int = self.alloc.v_reg->get(ins.dst)
-            if (rd >= 0)
-            {
-                self->load_into(rd, ins.a)
+                self->emit_jmp(self.label_base + ins.aux2)
                 return
             }
-            if (rs >= 0)
+            IrOp.IR_BR =>
             {
-                self->emit_sw(rs, ScMipsReg.MR_SP, self->slot_disp(ins.dst))
+                self->emit_cond_branch(ins)
                 return
             }
-            if (self.alloc.v_slot->get(ins.a) != self.alloc.v_slot->get(ins.dst))
+            IrOp.IR_RET =>
             {
-                self->emit_lw(ScMipsReg.MR_V0, ScMipsReg.MR_SP, self->slot_disp(ins.a))
-                self->emit_sw(ScMipsReg.MR_V0, ScMipsReg.MR_SP, self->slot_disp(ins.dst))
-            }
-            return
-        }
-
-        if (op == ScIrOp.IR_PARAM)
-        {
-            if (self.alloc.v_uses->get(ins.dst) == 0)
-            {
+                // Falling into the function's last return from another return: the value is set
+                let value_set: bool = false
+                if (p == final_ret) { value_set = was_terminator }
+                if (!value_set)
+                {
+                    if (ins.b >= 0) { self->load_into(MipsReg.MR_V1, ins.b) }
+                    if (ins.a >= 0) { self->load_into(MipsReg.MR_V0, ins.a) }
+                    else { self->emit_word(mips::addu(MipsReg.MR_V0, MipsReg.MR_ZERO, MipsReg.MR_ZERO)) }
+                }
+                if (p == final_ret)
+                {
+                    self->bind_label(self.ret_label)
+                    self->emit_epilogue()
+                }
+                else if (p + 1 != final_ret)
+                {
+                    self->emit_jmp(self.ret_label)
+                }
+                self.last_was_terminator = true
                 return
             }
-            let slot: int = ins.imm
-            if (slot < 4)
+            IrOp.IR_TRAP =>
             {
-                self->store_from(ins.dst, ScMipsReg.MR_A0 + slot)
+                self.last_was_terminator = true
+                switch (ins.aux)
+                {
+                    IrTrap.TRAP_BOUNDS => self->emit_word(mips::brk(MipsBreak.BRK_BOUNDS))
+                    IrTrap.TRAP_SLICE => self->emit_word(mips::brk(MipsBreak.BRK_SLICE))
+                    IrTrap.TRAP_STR_INDEX => self->emit_word(mips::brk(MipsBreak.BRK_STR_INDEX))
+                    IrTrap.TRAP_DIV_ZERO => self->emit_word(mips::brk(MipsBreak.BRK_DIV_ZERO))
+                    IrTrap.TRAP_NO_ARM => self->emit_word(mips::brk(MipsBreak.BRK_NO_ARM))
+                    _ => self->emit_word(mips::brk(MipsBreak.BRK_DIV_OVERFLOW))
+                }
                 return
             }
-            let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            self->emit_lw(rd, ScMipsReg.MR_SP, self.frame_size + 4 * slot)
-            self->def_done(ins.dst, rd)
-            return
-        }
-
-        if (op == ScIrOp.IR_LEA_FRAME)
-        {
-            let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            let disp: int = self.frame_off->get(ins.aux) + ins.imm
-            if (sc_mips_fits_simm16(disp))
+            IrOp.IR_ASM =>
             {
-                self->emit_word(mips_addiu(rd, ScMipsReg.MR_SP, disp))
+                if (ins.aux == IrAsm.ASM_NOP) { self->emit_word(mips::nop()) }
+                else if (ins.aux == IrAsm.ASM_SYNC) { self->emit_word(mips::sync()) }
+                else { self->emit_word(mips::brk(MipsBreak.BRK_ASM)) }
+                return
             }
-            else
+            IrOp.IR_CONST =>
             {
-                self->load_imm(ScMipsReg.MR_AT, disp)
-                self->emit_word(mips_addu(rd, ScMipsReg.MR_SP, ScMipsReg.MR_AT))
+                let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+                let cv: int = ins.imm
+                if (ins.aux == 1) { cv = cv | (0 - 2147483647 - 1) }
+                self->load_imm(rd, cv)
+                self->def_done(ins.dst, rd)
+                return
             }
-            self->def_done(ins.dst, rd)
-            return
-        }
-
-        if (op == ScIrOp.IR_LEA_STR)
-        {
-            let soff: int = self.str_offs->get(ins.aux)
-            if (soff < 0)
+            IrOp.IR_MOV =>
             {
-                soff = self->add_rodata_string(self.mod.strings->get(ins.aux))
-                self.str_offs->set(ins.aux, soff)
+                let rs: int = self.alloc.v_reg->get(ins.a)
+                let rd: int = self.alloc.v_reg->get(ins.dst)
+                if (rd >= 0)
+                {
+                    self->load_into(rd, ins.a)
+                    return
+                }
+                if (rs >= 0)
+                {
+                    self->emit_sw(rs, MipsReg.MR_SP, self->slot_disp(ins.dst))
+                    return
+                }
+                if (self.alloc.v_slot->get(ins.a) != self.alloc.v_slot->get(ins.dst))
+                {
+                    self->emit_lw(MipsReg.MR_V0, MipsReg.MR_SP, self->slot_disp(ins.a))
+                    self->emit_sw(MipsReg.MR_V0, MipsReg.MR_SP, self->slot_disp(ins.dst))
+                }
+                return
             }
-            let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            let soff_u: uint32 = soff
-            let addr: uint32 = self.out.rodata_base + soff_u
-            let addr_bits: int = addr
-            self->load_imm(rd, addr_bits)
-            self->def_done(ins.dst, rd)
-            return
-        }
-
-        if (op == ScIrOp.IR_LEA_DATA)
-        {
-            // Module data has no section on this target; `lower` already reported the globals
-            let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            self->load_imm(rd, 0)
-            self->def_done(ins.dst, rd)
-            return
-        }
-
-        if (op == ScIrOp.IR_ADD || op == ScIrOp.IR_SUB || op == ScIrOp.IR_MUL
-            || op == ScIrOp.IR_AND || op == ScIrOp.IR_OR || op == ScIrOp.IR_XOR)
-        {
-            self->emit_binary(ins)
-            return
-        }
-
-        if (op == ScIrOp.IR_SHL || op == ScIrOp.IR_SHR || op == ScIrOp.IR_SAR)
-        {
-            self->emit_shift(ins)
-            return
-        }
-
-        if (op == ScIrOp.IR_DIVS || op == ScIrOp.IR_DIVU || op == ScIrOp.IR_REMS || op == ScIrOp.IR_REMU)
-        {
-            self->emit_divide(ins)
-            return
-        }
-
-        if (op == ScIrOp.IR_NEG || op == ScIrOp.IR_NOT)
-        {
-            let ra: int = self->use_reg(ins.a, ScMipsReg.MR_V0)
-            let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            if (op == ScIrOp.IR_NEG) { self->emit_word(mips_subu(rd, ScMipsReg.MR_ZERO, ra)) }
-            else { self->emit_word(mips_nor(rd, ra, ScMipsReg.MR_ZERO)) }
-            self->def_done(ins.dst, rd)
-            return
-        }
-
-        if (op == ScIrOp.IR_EXT)
-        {
-            let ra: int = self->use_reg(ins.a, ScMipsReg.MR_V0)
-            let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            if (ins.aux == ScIrExt.EXT_SX8)
+            IrOp.IR_PARAM =>
             {
-                self->emit_word(mips_sll(rd, ra, 24))
-                self->emit_word(mips_sra(rd, rd, 24))
+                if (self.alloc.v_uses->get(ins.dst) == 0)
+                {
+                    return
+                }
+                let slot: int = ins.imm
+                if (slot < 4)
+                {
+                    self->store_from(ins.dst, MipsReg.MR_A0 + slot)
+                    return
+                }
+                let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+                self->emit_lw(rd, MipsReg.MR_SP, self.frame_size + 4 * slot)
+                self->def_done(ins.dst, rd)
+                return
             }
-            else if (ins.aux == ScIrExt.EXT_SX16)
+            IrOp.IR_LEA_FRAME =>
             {
-                self->emit_word(mips_sll(rd, ra, 16))
-                self->emit_word(mips_sra(rd, rd, 16))
+                let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+                let disp: int = self.frame_off->get(ins.aux) + ins.imm
+                if (mips_fits_simm16(disp))
+                {
+                    self->emit_word(mips::addiu(rd, MipsReg.MR_SP, disp))
+                }
+                else
+                {
+                    self->load_imm(MipsReg.MR_AT, disp)
+                    self->emit_word(mips::addu(rd, MipsReg.MR_SP, MipsReg.MR_AT))
+                }
+                self->def_done(ins.dst, rd)
+                return
             }
-            else if (ins.aux == ScIrExt.EXT_ZX8) { self->emit_word(mips_andi(rd, ra, 0xFF)) }
-            else if (ins.aux == ScIrExt.EXT_ZX16) { self->emit_word(mips_andi(rd, ra, 0xFFFF)) }
-            else { self->emit_move(rd, ra) }
-            self->def_done(ins.dst, rd)
-            return
+            IrOp.IR_LEA_STR =>
+            {
+                let soff: int = self.str_offs->get(ins.aux)
+                if (soff < 0)
+                {
+                    soff = self->add_rodata_string(self.mod.strings->get(ins.aux))
+                    self.str_offs->set(ins.aux, soff)
+                }
+                let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+                let soff_u: uint32 = soff
+                let addr: uint32 = self.out.rodata_base + soff_u
+                let addr_bits: int = addr
+                self->load_imm(rd, addr_bits)
+                self->def_done(ins.dst, rd)
+                return
+            }
+            IrOp.IR_LEA_DATA =>
+            {
+                // Module data has no section on this target; `lower` already reported the globals
+                let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+                self->load_imm(rd, 0)
+                self->def_done(ins.dst, rd)
+                return
+            }
+            IrOp.IR_ADD | IrOp.IR_SUB | IrOp.IR_MUL | IrOp.IR_AND | IrOp.IR_OR | IrOp.IR_XOR =>
+            {
+                self->emit_binary(ins)
+                return
+            }
+            IrOp.IR_SHL | IrOp.IR_SHR | IrOp.IR_SAR =>
+            {
+                self->emit_shift(ins)
+                return
+            }
+            IrOp.IR_DIVS | IrOp.IR_DIVU | IrOp.IR_REMS | IrOp.IR_REMU =>
+            {
+                self->emit_divide(ins)
+                return
+            }
+            IrOp.IR_NEG | IrOp.IR_NOT =>
+            {
+                let ra: int = self->use_reg(ins.a, MipsReg.MR_V0)
+                let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+                if (op == IrOp.IR_NEG) { self->emit_word(mips::subu(rd, MipsReg.MR_ZERO, ra)) }
+                else { self->emit_word(mips::nor(rd, ra, MipsReg.MR_ZERO)) }
+                self->def_done(ins.dst, rd)
+                return
+            }
+            IrOp.IR_EXT =>
+            {
+                let ra: int = self->use_reg(ins.a, MipsReg.MR_V0)
+                let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+                switch (ins.aux)
+                {
+                    IrExt.EXT_SX8 =>
+                    {
+                        self->emit_word(mips::sll(rd, ra, 24))
+                        self->emit_word(mips::sra(rd, rd, 24))
+                    }
+                    IrExt.EXT_SX16 =>
+                    {
+                        self->emit_word(mips::sll(rd, ra, 16))
+                        self->emit_word(mips::sra(rd, rd, 16))
+                    }
+                    IrExt.EXT_ZX8 => self->emit_word(mips::andi(rd, ra, 0xFF))
+                    IrExt.EXT_ZX16 => self->emit_word(mips::andi(rd, ra, 0xFFFF))
+                    _ => self->emit_move(rd, ra)
+                }
+                self->def_done(ins.dst, rd)
+                return
+            }
+            IrOp.IR_SETCC =>
+            {
+                self->emit_setcc(ins)
+                return
+            }
+            IrOp.IR_LOAD =>
+            {
+                let ra: int = self->use_reg(ins.a, MipsReg.MR_V0)
+                let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+                self->emit_load(rd, ra, ins.imm, ins.aux, ins.aux2 != 0)
+                self->def_done(ins.dst, rd)
+                return
+            }
+            IrOp.IR_LOADF =>
+            {
+                let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+                self->emit_load(rd, MipsReg.MR_SP, self.frame_off->get(ins.a) + ins.imm, ins.aux, ins.aux2 != 0)
+                self->def_done(ins.dst, rd)
+                return
+            }
+            IrOp.IR_STORE =>
+            {
+                let ra: int = self->use_reg(ins.a, MipsReg.MR_V0)
+                let rb: int = self->use_reg(ins.b, MipsReg.MR_V1)
+                self->emit_store(ra, ins.imm, rb, ins.aux)
+                return
+            }
+            IrOp.IR_STOREF =>
+            {
+                let rb: int = self->use_reg(ins.b, MipsReg.MR_V1)
+                self->emit_store(MipsReg.MR_SP, self.frame_off->get(ins.a) + ins.imm, rb, ins.aux)
+                return
+            }
+            IrOp.IR_COPY =>
+            {
+                self->emit_copy(ins)
+                return
+            }
+            IrOp.IR_ZERO =>
+            {
+                self->emit_zero(ins)
+                return
+            }
+            IrOp.IR_CALL =>
+            {
+                self->emit_call(ins)
+                return
+            }
+            IrOp.IR_INTRIN =>
+            {
+                self->emit_intrinsic(ins)
+                return
+            }
         }
 
-        if (op == ScIrOp.IR_SETCC)
-        {
-            self->emit_setcc(ins)
-            return
-        }
-
-        if (op == ScIrOp.IR_LOAD)
-        {
-            let ra: int = self->use_reg(ins.a, ScMipsReg.MR_V0)
-            let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            self->emit_load(rd, ra, ins.imm, ins.aux, ins.aux2 != 0)
-            self->def_done(ins.dst, rd)
-            return
-        }
-
-        if (op == ScIrOp.IR_LOADF)
-        {
-            let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            self->emit_load(rd, ScMipsReg.MR_SP, self.frame_off->get(ins.a) + ins.imm, ins.aux, ins.aux2 != 0)
-            self->def_done(ins.dst, rd)
-            return
-        }
-
-        if (op == ScIrOp.IR_STORE)
-        {
-            let ra: int = self->use_reg(ins.a, ScMipsReg.MR_V0)
-            let rb: int = self->use_reg(ins.b, ScMipsReg.MR_V1)
-            self->emit_store(ra, ins.imm, rb, ins.aux)
-            return
-        }
-
-        if (op == ScIrOp.IR_STOREF)
-        {
-            let rb: int = self->use_reg(ins.b, ScMipsReg.MR_V1)
-            self->emit_store(ScMipsReg.MR_SP, self.frame_off->get(ins.a) + ins.imm, rb, ins.aux)
-            return
-        }
-
-        if (op == ScIrOp.IR_COPY)
-        {
-            self->emit_copy(ins)
-            return
-        }
-
-        if (op == ScIrOp.IR_ZERO)
-        {
-            self->emit_zero(ins)
-            return
-        }
-
-        if (op == ScIrOp.IR_CALL)
-        {
-            self->emit_call(ins)
-            return
-        }
-
-        if (op == ScIrOp.IR_INTRIN)
-        {
-            self->emit_intrinsic(ins)
-            return
-        }
-
-        self.out.errors->push("internal error: unsupported IR instruction '" + sc_ir_op_name(op) + "' in '" + fn.name + "'")
+        self.out.errors->push("internal error: unsupported IR instruction '" + ir_op_name(op) + "' in '" + fn.name + "'")
     }
 
     // `slt` / `sltu` into `rd`.
-    func emit_slt(self: ScMipsBackend, is_unsigned: bool, rd: int, rs: int, rt: int)
+    func emit_slt(self: MipsBackend, is_unsigned: bool, rd: int, rs: int, rt: int)
     {
-        if (is_unsigned) { self->emit_word(mips_sltu(rd, rs, rt)) }
-        else { self->emit_word(mips_slt(rd, rs, rt)) }
+        if (is_unsigned) { self->emit_word(mips::sltu(rd, rs, rt)) }
+        else { self->emit_word(mips::slt(rd, rs, rt)) }
     }
 
     // `slti` / `sltiu` into `rd`.
-    func emit_slti(self: ScMipsBackend, is_unsigned: bool, rd: int, rs: int, imm: int)
+    func emit_slti(self: MipsBackend, is_unsigned: bool, rd: int, rs: int, imm: int)
     {
-        if (is_unsigned) { self->emit_word(mips_sltiu(rd, rs, imm)) }
-        else { self->emit_word(mips_slti(rd, rs, imm)) }
+        if (is_unsigned) { self->emit_word(mips::sltiu(rd, rs, imm)) }
+        else { self->emit_word(mips::slti(rd, rs, imm)) }
     }
 
     // Branches to `label_id` when $at is non-zero (`when_set`) or zero.
-    func emit_branch_at(self: ScMipsBackend, when_set: bool, label_id: int)
+    func emit_branch_at(self: MipsBackend, when_set: bool, label_id: int)
     {
-        if (when_set) { self->emit_branch(mips_bne(ScMipsReg.MR_AT, ScMipsReg.MR_ZERO, 0), label_id) }
-        else { self->emit_branch(mips_beq(ScMipsReg.MR_AT, ScMipsReg.MR_ZERO, 0), label_id) }
+        if (when_set) { self->emit_branch(mips::bne(MipsReg.MR_AT, MipsReg.MR_ZERO, 0), label_id) }
+        else { self->emit_branch(mips::beq(MipsReg.MR_AT, MipsReg.MR_ZERO, 0), label_id) }
     }
 
-    func emit_cond_branch(self: ScMipsBackend, ins: ScIrInst)
+    func emit_cond_branch(self: MipsBackend, ins: IrInst)
     {
         let cc: int = ins.aux
         let lbl: int = self.label_base + ins.aux2
-        let ra: int = self->use_reg(ins.a, ScMipsReg.MR_V0)
-        let is_unsigned: bool = cc >= ScIrCc.CC_ULT
-        let rb: int = ScMipsReg.MR_V1
+        let ra: int = self->use_reg(ins.a, MipsReg.MR_V0)
+        let is_unsigned: bool = cc >= IrCc.CC_ULT
+        let rb: int = MipsReg.MR_V1
 
         if (ins.b >= 0)
         {
-            rb = self->use_reg(ins.b, ScMipsReg.MR_V1)
+            rb = self->use_reg(ins.b, MipsReg.MR_V1)
         }
         else
         {
             let imm: int = ins.imm
             if (imm == 0)
             {
-                if (cc == ScIrCc.CC_EQ || cc == ScIrCc.CC_ULE) { self->emit_branch(mips_beq(ra, ScMipsReg.MR_ZERO, 0), lbl) }
-                else if (cc == ScIrCc.CC_NE || cc == ScIrCc.CC_UGT) { self->emit_branch(mips_bne(ra, ScMipsReg.MR_ZERO, 0), lbl) }
-                else if (cc == ScIrCc.CC_LT) { self->emit_branch(mips_bltz(ra, 0), lbl) }
-                else if (cc == ScIrCc.CC_GE) { self->emit_branch(mips_bgez(ra, 0), lbl) }
-                else if (cc == ScIrCc.CC_LE) { self->emit_branch(mips_blez(ra, 0), lbl) }
-                else if (cc == ScIrCc.CC_GT) { self->emit_branch(mips_bgtz(ra, 0), lbl) }
-                else if (cc == ScIrCc.CC_UGE) { self->emit_jmp(lbl) }
+                switch (cc)
+                {
+                    IrCc.CC_EQ | IrCc.CC_ULE => self->emit_branch(mips::beq(ra, MipsReg.MR_ZERO, 0), lbl)
+                    IrCc.CC_NE | IrCc.CC_UGT => self->emit_branch(mips::bne(ra, MipsReg.MR_ZERO, 0), lbl)
+                    IrCc.CC_LT => self->emit_branch(mips::bltz(ra, 0), lbl)
+                    IrCc.CC_GE => self->emit_branch(mips::bgez(ra, 0), lbl)
+                    IrCc.CC_LE => self->emit_branch(mips::blez(ra, 0), lbl)
+                    IrCc.CC_GT => self->emit_branch(mips::bgtz(ra, 0), lbl)
+                    IrCc.CC_UGE => self->emit_jmp(lbl)
+                }
                 // CC_ULT against zero is never true: no code
                 return
             }
-            if (cc == ScIrCc.CC_LT || cc == ScIrCc.CC_GE)
+            switch (cc)
             {
-                if (sc_mips_fits_simm16(imm))
+                IrCc.CC_LT | IrCc.CC_GE =>
                 {
-                    self->emit_word(mips_slti(ScMipsReg.MR_AT, ra, imm))
-                    self->emit_branch_at(cc == ScIrCc.CC_LT, lbl)
-                    return
+                    if (mips_fits_simm16(imm))
+                    {
+                        self->emit_word(mips::slti(MipsReg.MR_AT, ra, imm))
+                        self->emit_branch_at(cc == IrCc.CC_LT, lbl)
+                        return
+                    }
+                }
+                IrCc.CC_LE | IrCc.CC_GT =>
+                {
+                    if (imm >= 0 - 32768 && imm <= 32766)
+                    {
+                        self->emit_word(mips::slti(MipsReg.MR_AT, ra, imm + 1))
+                        self->emit_branch_at(cc == IrCc.CC_LE, lbl)
+                        return
+                    }
+                }
+                IrCc.CC_ULT | IrCc.CC_UGE =>
+                {
+                    if (imm > 0 && imm <= 32767)
+                    {
+                        self->emit_word(mips::sltiu(MipsReg.MR_AT, ra, imm))
+                        self->emit_branch_at(cc == IrCc.CC_ULT, lbl)
+                        return
+                    }
+                }
+                IrCc.CC_ULE | IrCc.CC_UGT =>
+                {
+                    if (imm > 0 && imm <= 32766)
+                    {
+                        self->emit_word(mips::sltiu(MipsReg.MR_AT, ra, imm + 1))
+                        self->emit_branch_at(cc == IrCc.CC_ULE, lbl)
+                        return
+                    }
                 }
             }
-            if (cc == ScIrCc.CC_LE || cc == ScIrCc.CC_GT)
-            {
-                if (imm >= 0 - 32768 && imm <= 32766)
-                {
-                    self->emit_word(mips_slti(ScMipsReg.MR_AT, ra, imm + 1))
-                    self->emit_branch_at(cc == ScIrCc.CC_LE, lbl)
-                    return
-                }
-            }
-            if (cc == ScIrCc.CC_ULT || cc == ScIrCc.CC_UGE)
-            {
-                if (imm > 0 && imm <= 32767)
-                {
-                    self->emit_word(mips_sltiu(ScMipsReg.MR_AT, ra, imm))
-                    self->emit_branch_at(cc == ScIrCc.CC_ULT, lbl)
-                    return
-                }
-            }
-            if (cc == ScIrCc.CC_ULE || cc == ScIrCc.CC_UGT)
-            {
-                if (imm > 0 && imm <= 32766)
-                {
-                    self->emit_word(mips_sltiu(ScMipsReg.MR_AT, ra, imm + 1))
-                    self->emit_branch_at(cc == ScIrCc.CC_ULE, lbl)
-                    return
-                }
-            }
-            self->load_imm(ScMipsReg.MR_V1, imm)
+            self->load_imm(MipsReg.MR_V1, imm)
         }
 
-        if (cc == ScIrCc.CC_EQ)
+        switch (cc)
         {
-            self->emit_branch(mips_beq(ra, rb, 0), lbl)
-            return
+            IrCc.CC_EQ =>
+            {
+                self->emit_branch(mips::beq(ra, rb, 0), lbl)
+                return
+            }
+            IrCc.CC_NE =>
+            {
+                self->emit_branch(mips::bne(ra, rb, 0), lbl)
+                return
+            }
+            IrCc.CC_LT | IrCc.CC_ULT =>
+            {
+                self->emit_slt(is_unsigned, MipsReg.MR_AT, ra, rb)
+                self->emit_branch_at(true, lbl)
+                return
+            }
+            IrCc.CC_GE | IrCc.CC_UGE =>
+            {
+                self->emit_slt(is_unsigned, MipsReg.MR_AT, ra, rb)
+                self->emit_branch_at(false, lbl)
+                return
+            }
+            IrCc.CC_GT | IrCc.CC_UGT =>
+            {
+                self->emit_slt(is_unsigned, MipsReg.MR_AT, rb, ra)
+                self->emit_branch_at(true, lbl)
+                return
+            }
         }
-        if (cc == ScIrCc.CC_NE)
-        {
-            self->emit_branch(mips_bne(ra, rb, 0), lbl)
-            return
-        }
-        if (cc == ScIrCc.CC_LT || cc == ScIrCc.CC_ULT)
-        {
-            self->emit_slt(is_unsigned, ScMipsReg.MR_AT, ra, rb)
-            self->emit_branch_at(true, lbl)
-            return
-        }
-        if (cc == ScIrCc.CC_GE || cc == ScIrCc.CC_UGE)
-        {
-            self->emit_slt(is_unsigned, ScMipsReg.MR_AT, ra, rb)
-            self->emit_branch_at(false, lbl)
-            return
-        }
-        if (cc == ScIrCc.CC_GT || cc == ScIrCc.CC_UGT)
-        {
-            self->emit_slt(is_unsigned, ScMipsReg.MR_AT, rb, ra)
-            self->emit_branch_at(true, lbl)
-            return
-        }
-        self->emit_slt(is_unsigned, ScMipsReg.MR_AT, rb, ra)
+        self->emit_slt(is_unsigned, MipsReg.MR_AT, rb, ra)
         self->emit_branch_at(false, lbl)
     }
 
-    func emit_setcc(self: ScMipsBackend, ins: ScIrInst)
+    func emit_setcc(self: MipsBackend, ins: IrInst)
     {
         let cc: int = ins.aux
-        let ra: int = self->use_reg(ins.a, ScMipsReg.MR_V0)
-        let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-        let is_unsigned: bool = cc >= ScIrCc.CC_ULT
-        let rb: int = ScMipsReg.MR_V1
+        let ra: int = self->use_reg(ins.a, MipsReg.MR_V0)
+        let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+        let is_unsigned: bool = cc >= IrCc.CC_ULT
+        let rb: int = MipsReg.MR_V1
 
         if (ins.b >= 0)
         {
-            rb = self->use_reg(ins.b, ScMipsReg.MR_V1)
+            rb = self->use_reg(ins.b, MipsReg.MR_V1)
         }
         else
         {
             let imm: int = ins.imm
-            if (cc == ScIrCc.CC_EQ || cc == ScIrCc.CC_NE)
+            if (cc == IrCc.CC_EQ || cc == IrCc.CC_NE)
             {
                 // Reduce to a test of `x` against zero
                 let x: int = ra
                 if (imm != 0)
                 {
-                    x = ScMipsReg.MR_V1
-                    if (sc_mips_fits_uimm16(imm))
+                    x = MipsReg.MR_V1
+                    if (mips_fits_uimm16(imm))
                     {
-                        self->emit_word(mips_xori(ScMipsReg.MR_V1, ra, imm))
+                        self->emit_word(mips::xori(MipsReg.MR_V1, ra, imm))
                     }
                     else
                     {
-                        self->load_imm(ScMipsReg.MR_V1, imm)
-                        self->emit_word(mips_xor(ScMipsReg.MR_V1, ra, ScMipsReg.MR_V1))
+                        self->load_imm(MipsReg.MR_V1, imm)
+                        self->emit_word(mips::xor(MipsReg.MR_V1, ra, MipsReg.MR_V1))
                     }
                 }
-                if (cc == ScIrCc.CC_EQ) { self->emit_word(mips_sltiu(rd, x, 1)) }
-                else { self->emit_word(mips_sltu(rd, ScMipsReg.MR_ZERO, x)) }
+                if (cc == IrCc.CC_EQ) { self->emit_word(mips::sltiu(rd, x, 1)) }
+                else { self->emit_word(mips::sltu(rd, MipsReg.MR_ZERO, x)) }
                 self->def_done(ins.dst, rd)
                 return
             }
-            if (cc == ScIrCc.CC_LT || cc == ScIrCc.CC_GE || cc == ScIrCc.CC_ULT || cc == ScIrCc.CC_UGE)
+            if (cc == IrCc.CC_LT || cc == IrCc.CC_GE || cc == IrCc.CC_ULT || cc == IrCc.CC_UGE)
             {
                 let lo: int = 0 - 32768
                 if (is_unsigned) { lo = 0 }
                 if (imm >= lo && imm <= 32767)
                 {
                     self->emit_slti(is_unsigned, rd, ra, imm)
-                    if (cc == ScIrCc.CC_GE || cc == ScIrCc.CC_UGE) { self->emit_word(mips_xori(rd, rd, 1)) }
+                    if (cc == IrCc.CC_GE || cc == IrCc.CC_UGE) { self->emit_word(mips::xori(rd, rd, 1)) }
                     self->def_done(ins.dst, rd)
                     return
                 }
@@ -1162,42 +1154,39 @@ imp ScMipsBackend
                 if (imm >= lo && imm <= 32766)
                 {
                     self->emit_slti(is_unsigned, rd, ra, imm + 1)
-                    if (cc == ScIrCc.CC_GT || cc == ScIrCc.CC_UGT) { self->emit_word(mips_xori(rd, rd, 1)) }
+                    if (cc == IrCc.CC_GT || cc == IrCc.CC_UGT) { self->emit_word(mips::xori(rd, rd, 1)) }
                     self->def_done(ins.dst, rd)
                     return
                 }
             }
-            self->load_imm(ScMipsReg.MR_V1, imm)
+            self->load_imm(MipsReg.MR_V1, imm)
         }
 
-        if (cc == ScIrCc.CC_EQ || cc == ScIrCc.CC_NE)
+        switch (cc)
         {
-            self->emit_word(mips_xor(ScMipsReg.MR_V1, ra, rb))
-            if (cc == ScIrCc.CC_EQ) { self->emit_word(mips_sltiu(rd, ScMipsReg.MR_V1, 1)) }
-            else { self->emit_word(mips_sltu(rd, ScMipsReg.MR_ZERO, ScMipsReg.MR_V1)) }
-        }
-        else if (cc == ScIrCc.CC_LT || cc == ScIrCc.CC_ULT)
-        {
-            self->emit_slt(is_unsigned, rd, ra, rb)
-        }
-        else if (cc == ScIrCc.CC_GE || cc == ScIrCc.CC_UGE)
-        {
-            self->emit_slt(is_unsigned, rd, ra, rb)
-            self->emit_word(mips_xori(rd, rd, 1))
-        }
-        else if (cc == ScIrCc.CC_GT || cc == ScIrCc.CC_UGT)
-        {
-            self->emit_slt(is_unsigned, rd, rb, ra)
-        }
-        else
-        {
-            self->emit_slt(is_unsigned, rd, rb, ra)
-            self->emit_word(mips_xori(rd, rd, 1))
+            IrCc.CC_EQ | IrCc.CC_NE =>
+            {
+                self->emit_word(mips::xor(MipsReg.MR_V1, ra, rb))
+                if (cc == IrCc.CC_EQ) { self->emit_word(mips::sltiu(rd, MipsReg.MR_V1, 1)) }
+                else { self->emit_word(mips::sltu(rd, MipsReg.MR_ZERO, MipsReg.MR_V1)) }
+            }
+            IrCc.CC_LT | IrCc.CC_ULT => self->emit_slt(is_unsigned, rd, ra, rb)
+            IrCc.CC_GE | IrCc.CC_UGE =>
+            {
+                self->emit_slt(is_unsigned, rd, ra, rb)
+                self->emit_word(mips::xori(rd, rd, 1))
+            }
+            IrCc.CC_GT | IrCc.CC_UGT => self->emit_slt(is_unsigned, rd, rb, ra)
+            _ =>
+            {
+                self->emit_slt(is_unsigned, rd, rb, ra)
+                self->emit_word(mips::xori(rd, rd, 1))
+            }
         }
         self->def_done(ins.dst, rd)
     }
 
-    func emit_load(self: ScMipsBackend, rd: int, base: int, disp: int, size: int, is_signed: bool)
+    func emit_load(self: MipsBackend, rd: int, base: int, disp: int, size: int, is_signed: bool)
     {
         if (size == 8)
         {
@@ -1208,18 +1197,18 @@ imp ScMipsBackend
         let d: int = self.mem_disp
         if (size == 1)
         {
-            if (is_signed) { self->emit_word(mips_lb(rd, d, b)) }
-            else { self->emit_word(mips_lbu(rd, d, b)) }
+            if (is_signed) { self->emit_word(mips::lb(rd, d, b)) }
+            else { self->emit_word(mips::lbu(rd, d, b)) }
         }
         else if (size == 2)
         {
-            if (is_signed) { self->emit_word(mips_lh(rd, d, b)) }
-            else { self->emit_word(mips_lhu(rd, d, b)) }
+            if (is_signed) { self->emit_word(mips::lh(rd, d, b)) }
+            else { self->emit_word(mips::lhu(rd, d, b)) }
         }
-        else { self->emit_word(mips_lw(rd, d, b)) }
+        else { self->emit_word(mips::lw(rd, d, b)) }
     }
 
-    func emit_store(self: ScMipsBackend, base: int, disp: int, src: int, size: int)
+    func emit_store(self: MipsBackend, base: int, disp: int, src: int, size: int)
     {
         if (size == 8)
         {
@@ -1228,48 +1217,48 @@ imp ScMipsBackend
         }
         let b: int = self->mem_base(base, disp)
         let d: int = self.mem_disp
-        if (size == 1) { self->emit_word(mips_sb(src, d, b)) }
-        else if (size == 2) { self->emit_word(mips_sh(src, d, b)) }
-        else { self->emit_word(mips_sw(src, d, b)) }
+        if (size == 1) { self->emit_word(mips::sb(src, d, b)) }
+        else if (size == 2) { self->emit_word(mips::sh(src, d, b)) }
+        else { self->emit_word(mips::sw(src, d, b)) }
     }
 
-    func emit_binary(self: ScMipsBackend, ins: ScIrInst)
+    func emit_binary(self: MipsBackend, ins: IrInst)
     {
         let op: int = ins.op
-        let ra: int = self->use_reg(ins.a, ScMipsReg.MR_V0)
-        let rb: int = ScMipsReg.MR_V1
+        let ra: int = self->use_reg(ins.a, MipsReg.MR_V0)
+        let rb: int = MipsReg.MR_V1
 
         if (ins.b >= 0)
         {
-            rb = self->use_reg(ins.b, ScMipsReg.MR_V1)
+            rb = self->use_reg(ins.b, MipsReg.MR_V1)
         }
         else
         {
             let imm: int = ins.imm
-            let rdi: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
+            let rdi: int = self->def_reg(ins.dst, MipsReg.MR_V0)
             let done: bool = false
-            if (op == ScIrOp.IR_ADD)
+            if (op == IrOp.IR_ADD)
             {
-                if (sc_mips_fits_simm16(imm))
+                if (mips_fits_simm16(imm))
                 {
-                    self->emit_word(mips_addiu(rdi, ra, imm))
+                    self->emit_word(mips::addiu(rdi, ra, imm))
                     done = true
                 }
             }
-            else if (op == ScIrOp.IR_SUB)
+            else if (op == IrOp.IR_SUB)
             {
                 if (imm >= 0 - 32767 && imm <= 32768)
                 {
-                    self->emit_word(mips_addiu(rdi, ra, 0 - imm))
+                    self->emit_word(mips::addiu(rdi, ra, 0 - imm))
                     done = true
                 }
             }
-            else if (op == ScIrOp.IR_MUL)
+            else if (op == IrOp.IR_MUL)
             {
-                let k: int = sc_mips_log2(imm)
+                let k: int = mips_log2(imm)
                 if (imm == 0)
                 {
-                    self->emit_word(mips_addu(rdi, ScMipsReg.MR_ZERO, ScMipsReg.MR_ZERO))
+                    self->emit_word(mips::addu(rdi, MipsReg.MR_ZERO, MipsReg.MR_ZERO))
                     done = true
                 }
                 else if (imm == 1)
@@ -1279,15 +1268,15 @@ imp ScMipsBackend
                 }
                 else if (k > 0)
                 {
-                    self->emit_word(mips_sll(rdi, ra, k))
+                    self->emit_word(mips::sll(rdi, ra, k))
                     done = true
                 }
             }
-            else if (sc_mips_fits_uimm16(imm))
+            else if (mips_fits_uimm16(imm))
             {
-                if (op == ScIrOp.IR_AND) { self->emit_word(mips_andi(rdi, ra, imm)) }
-                else if (op == ScIrOp.IR_OR) { self->emit_word(mips_ori(rdi, ra, imm)) }
-                else { self->emit_word(mips_xori(rdi, ra, imm)) }
+                if (op == IrOp.IR_AND) { self->emit_word(mips::andi(rdi, ra, imm)) }
+                else if (op == IrOp.IR_OR) { self->emit_word(mips::ori(rdi, ra, imm)) }
+                else { self->emit_word(mips::xori(rdi, ra, imm)) }
                 done = true
             }
             if (done)
@@ -1295,73 +1284,76 @@ imp ScMipsBackend
                 self->def_done(ins.dst, rdi)
                 return
             }
-            self->load_imm(ScMipsReg.MR_V1, imm)
+            self->load_imm(MipsReg.MR_V1, imm)
         }
 
-        let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-        if (op == ScIrOp.IR_ADD) { self->emit_word(mips_addu(rd, ra, rb)) }
-        else if (op == ScIrOp.IR_SUB) { self->emit_word(mips_subu(rd, ra, rb)) }
-        else if (op == ScIrOp.IR_AND) { self->emit_word(mips_and(rd, ra, rb)) }
-        else if (op == ScIrOp.IR_OR) { self->emit_word(mips_or(rd, ra, rb)) }
-        else if (op == ScIrOp.IR_XOR) { self->emit_word(mips_xor(rd, ra, rb)) }
-        else
+        let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+        switch (op)
         {
-            self->emit_word(mips_mult(ra, rb))
-            self->emit_word(mips_mflo(rd))
+            IrOp.IR_ADD => self->emit_word(mips::addu(rd, ra, rb))
+            IrOp.IR_SUB => self->emit_word(mips::subu(rd, ra, rb))
+            IrOp.IR_AND => self->emit_word(mips::and(rd, ra, rb))
+            IrOp.IR_OR => self->emit_word(mips::or(rd, ra, rb))
+            IrOp.IR_XOR => self->emit_word(mips::xor(rd, ra, rb))
+            _ =>
+            {
+                self->emit_word(mips::mult(ra, rb))
+                self->emit_word(mips::mflo(rd))
+            }
         }
         self->def_done(ins.dst, rd)
     }
 
-    func emit_shift(self: ScMipsBackend, ins: ScIrInst)
+    func emit_shift(self: MipsBackend, ins: IrInst)
     {
         let op: int = ins.op
         // A machine word is 32 bits: the lowering only asks for 8-byte shifts on 64-bit types
         if (ins.aux == 8) { self->report_wide() }
-        let ra: int = self->use_reg(ins.a, ScMipsReg.MR_V0)
+        let ra: int = self->use_reg(ins.a, MipsReg.MR_V0)
         if (ins.b >= 0)
         {
-            let rb: int = self->use_reg(ins.b, ScMipsReg.MR_V1)
-            let rdv: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            if (op == ScIrOp.IR_SHL) { self->emit_word(mips_sllv(rdv, ra, rb)) }
-            else if (op == ScIrOp.IR_SHR) { self->emit_word(mips_srlv(rdv, ra, rb)) }
-            else { self->emit_word(mips_srav(rdv, ra, rb)) }
+            let rb: int = self->use_reg(ins.b, MipsReg.MR_V1)
+            let rdv: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+            if (op == IrOp.IR_SHL) { self->emit_word(mips::sllv(rdv, ra, rb)) }
+            else if (op == IrOp.IR_SHR) { self->emit_word(mips::srlv(rdv, ra, rb)) }
+            else { self->emit_word(mips::srav(rdv, ra, rb)) }
             self->def_done(ins.dst, rdv)
             return
         }
-        let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
+        let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
         let c: int = ins.imm & 31
         if (c == 0) { self->emit_move(rd, ra) }
-        else if (op == ScIrOp.IR_SHL) { self->emit_word(mips_sll(rd, ra, c)) }
-        else if (op == ScIrOp.IR_SHR) { self->emit_word(mips_srl(rd, ra, c)) }
-        else { self->emit_word(mips_sra(rd, ra, c)) }
+        else if (op == IrOp.IR_SHL) { self->emit_word(mips::sll(rd, ra, c)) }
+        else if (op == IrOp.IR_SHR) { self->emit_word(mips::srl(rd, ra, c)) }
+        else { self->emit_word(mips::sra(rd, ra, c)) }
         self->def_done(ins.dst, rd)
     }
 
-    func emit_divide(self: ScMipsBackend, ins: ScIrInst)
+    func emit_divide(self: MipsBackend, ins: IrInst)
     {
         let op: int = ins.op
         if (ins.aux == 8) { self->report_wide() }
-        let ra: int = self->use_reg(ins.a, ScMipsReg.MR_V0)
-        let rb: int = ScMipsReg.MR_V1
-        if (ins.b >= 0) { rb = self->use_reg(ins.b, ScMipsReg.MR_V1) }
-        else { self->load_imm(ScMipsReg.MR_V1, ins.imm) }
-        if (op == ScIrOp.IR_DIVS || op == ScIrOp.IR_REMS) { self->emit_word(mips_div(ra, rb)) }
-        else { self->emit_word(mips_divu(ra, rb)) }
-        let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-        if (op == ScIrOp.IR_DIVS || op == ScIrOp.IR_DIVU) { self->emit_word(mips_mflo(rd)) }
-        else { self->emit_word(mips_mfhi(rd)) }
+        let ra: int = self->use_reg(ins.a, MipsReg.MR_V0)
+        let rb: int = MipsReg.MR_V1
+        if (ins.b >= 0) { rb = self->use_reg(ins.b, MipsReg.MR_V1) }
+        else { self->load_imm(MipsReg.MR_V1, ins.imm) }
+        if (op == IrOp.IR_DIVS || op == IrOp.IR_REMS) { self->emit_word(mips::div(ra, rb)) }
+        else { self->emit_word(mips::divu(ra, rb)) }
+        let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+        if (op == IrOp.IR_DIVS || op == IrOp.IR_DIVU) { self->emit_word(mips::mflo(rd)) }
+        else { self->emit_word(mips::mfhi(rd)) }
         self->def_done(ins.dst, rd)
     }
 
     // Copies the `rest` bytes after the whole words, one byte at a time.
-    func emit_copy_tail(self: ScMipsBackend, dst: int, src: int, off_in: int, rest_in: int)
+    func emit_copy_tail(self: MipsBackend, dst: int, src: int, off_in: int, rest_in: int)
     {
         let off: int = off_in
         let rest: int = rest_in
         while (rest > 0)
         {
-            self->emit_word(mips_lbu(ScMipsReg.MR_V1, off, src))
-            self->emit_word(mips_sb(ScMipsReg.MR_V1, off, dst))
+            self->emit_word(mips::lbu(MipsReg.MR_V1, off, src))
+            self->emit_word(mips::sb(MipsReg.MR_V1, off, dst))
             off = off + 1
             rest = rest - 1
         }
@@ -1369,7 +1361,7 @@ imp ScMipsBackend
 
     // IR_COPY: `imm` bytes from address `b` to address `a`. Neither address is known to be
     // word-aligned (packed structs, byte slices), so words move with lwl/lwr + swl/swr.
-    func emit_copy(self: ScMipsBackend, ins: ScIrInst)
+    func emit_copy(self: MipsBackend, ins: IrInst)
     {
         let size: int = ins.imm
         if (size <= 0)
@@ -1379,15 +1371,15 @@ imp ScMipsBackend
         let words: int = size / 4
         if (size <= 64)
         {
-            let rb: int = self->use_reg(ins.b, ScMipsReg.MR_T8)
-            let ra: int = self->use_reg(ins.a, ScMipsReg.MR_T9)
+            let rb: int = self->use_reg(ins.b, MipsReg.MR_T8)
+            let ra: int = self->use_reg(ins.a, MipsReg.MR_T9)
             let w: int = 0
             while (w < words)
             {
-                self->emit_word(mips_lwl(ScMipsReg.MR_V1, w * 4 + 3, rb))
-                self->emit_word(mips_lwr(ScMipsReg.MR_V1, w * 4, rb))
-                self->emit_word(mips_swl(ScMipsReg.MR_V1, w * 4 + 3, ra))
-                self->emit_word(mips_swr(ScMipsReg.MR_V1, w * 4, ra))
+                self->emit_word(mips::lwl(MipsReg.MR_V1, w * 4 + 3, rb))
+                self->emit_word(mips::lwr(MipsReg.MR_V1, w * 4, rb))
+                self->emit_word(mips::swl(MipsReg.MR_V1, w * 4 + 3, ra))
+                self->emit_word(mips::swr(MipsReg.MR_V1, w * 4, ra))
                 w = w + 1
             }
             self->emit_copy_tail(ra, rb, words * 4, size - words * 4)
@@ -1395,24 +1387,24 @@ imp ScMipsBackend
         }
 
         // Cursors in $t8 (source) and $t9 (destination), end of the source words in $v0
-        self->load_into(ScMipsReg.MR_T8, ins.b)
-        self->load_into(ScMipsReg.MR_T9, ins.a)
-        self->load_imm(ScMipsReg.MR_V0, words * 4)
-        self->emit_word(mips_addu(ScMipsReg.MR_V0, ScMipsReg.MR_V0, ScMipsReg.MR_T8))
+        self->load_into(MipsReg.MR_T8, ins.b)
+        self->load_into(MipsReg.MR_T9, ins.a)
+        self->load_imm(MipsReg.MR_V0, words * 4)
+        self->emit_word(mips::addu(MipsReg.MR_V0, MipsReg.MR_V0, MipsReg.MR_T8))
         let loop_word: int = self.out.words->len()
-        self->emit_word(mips_lwl(ScMipsReg.MR_V1, 3, ScMipsReg.MR_T8))
-        self->emit_word(mips_lwr(ScMipsReg.MR_V1, 0, ScMipsReg.MR_T8))
-        self->emit_word(mips_swl(ScMipsReg.MR_V1, 3, ScMipsReg.MR_T9))
-        self->emit_word(mips_swr(ScMipsReg.MR_V1, 0, ScMipsReg.MR_T9))
-        self->emit_word(mips_addiu(ScMipsReg.MR_T8, ScMipsReg.MR_T8, 4))
+        self->emit_word(mips::lwl(MipsReg.MR_V1, 3, MipsReg.MR_T8))
+        self->emit_word(mips::lwr(MipsReg.MR_V1, 0, MipsReg.MR_T8))
+        self->emit_word(mips::swl(MipsReg.MR_V1, 3, MipsReg.MR_T9))
+        self->emit_word(mips::swr(MipsReg.MR_V1, 0, MipsReg.MR_T9))
+        self->emit_word(mips::addiu(MipsReg.MR_T8, MipsReg.MR_T8, 4))
         let br_word: int = self.out.words->len()
-        self->emit_word(mips_bne(ScMipsReg.MR_T8, ScMipsReg.MR_V0, loop_word - (br_word + 1)))
-        self->emit_word(mips_addiu(ScMipsReg.MR_T9, ScMipsReg.MR_T9, 4))
-        self->emit_copy_tail(ScMipsReg.MR_T9, ScMipsReg.MR_T8, 0, size - words * 4)
+        self->emit_word(mips::bne(MipsReg.MR_T8, MipsReg.MR_V0, loop_word - (br_word + 1)))
+        self->emit_word(mips::addiu(MipsReg.MR_T9, MipsReg.MR_T9, 4))
+        self->emit_copy_tail(MipsReg.MR_T9, MipsReg.MR_T8, 0, size - words * 4)
     }
 
     // IR_ZERO: clears `imm` bytes at address `a` (alignment unknown, as for IR_COPY).
-    func emit_zero(self: ScMipsBackend, ins: ScIrInst)
+    func emit_zero(self: MipsBackend, ins: IrInst)
     {
         let size: int = ins.imm
         if (size <= 0)
@@ -1421,45 +1413,45 @@ imp ScMipsBackend
         }
         let words: int = size / 4
         let rest: int = size - words * 4
-        let base: int = ScMipsReg.MR_T9
+        let base: int = MipsReg.MR_T9
         let off: int = 0
         if (size <= 128)
         {
-            base = self->use_reg(ins.a, ScMipsReg.MR_T9)
+            base = self->use_reg(ins.a, MipsReg.MR_T9)
             let w: int = 0
             while (w < words)
             {
-                self->emit_word(mips_swl(ScMipsReg.MR_ZERO, w * 4 + 3, base))
-                self->emit_word(mips_swr(ScMipsReg.MR_ZERO, w * 4, base))
+                self->emit_word(mips::swl(MipsReg.MR_ZERO, w * 4 + 3, base))
+                self->emit_word(mips::swr(MipsReg.MR_ZERO, w * 4, base))
                 w = w + 1
             }
             off = words * 4
         }
         else
         {
-            self->load_into(ScMipsReg.MR_T9, ins.a)
-            self->load_imm(ScMipsReg.MR_V0, words * 4)
-            self->emit_word(mips_addu(ScMipsReg.MR_V0, ScMipsReg.MR_V0, ScMipsReg.MR_T9))
+            self->load_into(MipsReg.MR_T9, ins.a)
+            self->load_imm(MipsReg.MR_V0, words * 4)
+            self->emit_word(mips::addu(MipsReg.MR_V0, MipsReg.MR_V0, MipsReg.MR_T9))
             let loop_word: int = self.out.words->len()
-            self->emit_word(mips_swl(ScMipsReg.MR_ZERO, 3, ScMipsReg.MR_T9))
-            self->emit_word(mips_swr(ScMipsReg.MR_ZERO, 0, ScMipsReg.MR_T9))
-            self->emit_word(mips_addiu(ScMipsReg.MR_T9, ScMipsReg.MR_T9, 4))
+            self->emit_word(mips::swl(MipsReg.MR_ZERO, 3, MipsReg.MR_T9))
+            self->emit_word(mips::swr(MipsReg.MR_ZERO, 0, MipsReg.MR_T9))
+            self->emit_word(mips::addiu(MipsReg.MR_T9, MipsReg.MR_T9, 4))
             let br_word: int = self.out.words->len()
-            self->emit_word(mips_bne(ScMipsReg.MR_T9, ScMipsReg.MR_V0, loop_word - (br_word + 1)))
-            self->emit_word(mips_nop())
+            self->emit_word(mips::bne(MipsReg.MR_T9, MipsReg.MR_V0, loop_word - (br_word + 1)))
+            self->emit_word(mips::nop())
         }
         while (rest > 0)
         {
-            self->emit_word(mips_sb(ScMipsReg.MR_ZERO, off, base))
+            self->emit_word(mips::sb(MipsReg.MR_ZERO, off, base))
             off = off + 1
             rest = rest - 1
         }
     }
 
-    func emit_call(self: ScMipsBackend, ins: ScIrInst)
+    func emit_call(self: MipsBackend, ins: IrInst)
     {
-        let fn: ScIrFunc = self.fn
-        let c: ScIrCall = fn.calls->get(ins.aux)
+        let fn: IrFunc = self.fn
+        let c: IrCall = fn.calls->get(ins.aux)
 
         // Values live in $s/$t registers or the frame, never in an argument register, so
         // arguments can be placed in any order.
@@ -1469,8 +1461,8 @@ imp ScMipsBackend
             let sv: int = fn.args->get(c.arg_start + i)
             if (sv >= 0)
             {
-                let sr: int = self->use_reg(sv, ScMipsReg.MR_V0)
-                self->emit_sw(sr, ScMipsReg.MR_SP, 4 * i)
+                let sr: int = self->use_reg(sv, MipsReg.MR_V0)
+                self->emit_sw(sr, MipsReg.MR_SP, 4 * i)
             }
             i = i + 1
         }
@@ -1478,103 +1470,103 @@ imp ScMipsBackend
         while (i < c.arg_count && i < 4)
         {
             let av: int = fn.args->get(c.arg_start + i)
-            if (av >= 0) { self->load_into(ScMipsReg.MR_A0 + i, av) }
+            if (av >= 0) { self->load_into(MipsReg.MR_A0 + i, av) }
             i = i + 1
         }
 
         let sym: string = c.name
-        if (c.kind == ScIrCallKind.CALL_EXTERN) { sym = self.mod.externs->get(c.import_idx).name }
-        let jal_idx: int = self->emit_word(mips_jal(0))
-        self->emit_word(mips_nop())
-        self.patches->push(ScPatch { word_index: jal_idx, label_id: 0 - 1, call_symbol: sym })
+        if (c.kind == IrCallKind.CALL_EXTERN) { sym = self.mod.externs->get(c.import_idx).name }
+        let jal_idx: int = self->emit_word(mips::jal(0))
+        self->emit_word(mips::nop())
+        self.patches->push(Patch { word_index: jal_idx, label_id: 0 - 1, call_symbol: sym })
 
         if (ins.dst >= 0)
         {
-            if (self.alloc.v_uses->get(ins.dst) > 0) { self->store_from(ins.dst, ScMipsReg.MR_V0) }
+            if (self.alloc.v_uses->get(ins.dst) > 0) { self->store_from(ins.dst, MipsReg.MR_V0) }
         }
         if (ins.aux2 >= 0)
         {
-            if (self.alloc.v_uses->get(ins.aux2) > 0) { self->store_from(ins.aux2, ScMipsReg.MR_V1) }
+            if (self.alloc.v_uses->get(ins.aux2) > 0) { self->store_from(ins.aux2, MipsReg.MR_V1) }
         }
     }
 
     // IR_INTRIN: one Allegrex instruction per intrinsic. `b` carries the literal operands
     // (`pos + 256 * size` for ext / ins, the amount for rotr), or -1 when there are none.
-    func emit_intrinsic(self: ScMipsBackend, ins: ScIrInst)
+    func emit_intrinsic(self: MipsBackend, ins: IrInst)
     {
-        let fn: ScIrFunc = self.fn
+        let fn: IrFunc = self.fn
         let bi: int = ins.aux
         let a0: int = fn.args->get(ins.aux2)
 
-        if (bi == ScBuiltinKind.BI_ALLEGREX_INS)
+        if (bi == BuiltinKind.BI_ALLEGREX_INS)
         {
             // ins rt, rs: rt is both the old value and the result
-            let rs: int = self->use_reg(fn.args->get(ins.aux2 + 1), ScMipsReg.MR_V1)
-            self->load_into(ScMipsReg.MR_V0, a0)
-            self->emit_word(mips_ins(ScMipsReg.MR_V0, rs, ins.b & 255, ins.b / 256))
-            self->store_from(ins.dst, ScMipsReg.MR_V0)
+            let rs: int = self->use_reg(fn.args->get(ins.aux2 + 1), MipsReg.MR_V1)
+            self->load_into(MipsReg.MR_V0, a0)
+            self->emit_word(mips::ins(MipsReg.MR_V0, rs, ins.b & 255, ins.b / 256))
+            self->store_from(ins.dst, MipsReg.MR_V0)
             return
         }
 
-        if (bi == ScBuiltinKind.BI_ALLEGREX_MADD || bi == ScBuiltinKind.BI_ALLEGREX_MSUB)
+        if (bi == BuiltinKind.BI_ALLEGREX_MADD || bi == BuiltinKind.BI_ALLEGREX_MSUB)
         {
             // HI:LO = acc, then HI:LO +/-= a * b
-            let racc: int = self->use_reg(a0, ScMipsReg.MR_V0)
-            self->emit_word(mips_mthi(ScMipsReg.MR_ZERO))
-            self->emit_word(mips_mtlo(racc))
-            let rma: int = self->use_reg(fn.args->get(ins.aux2 + 1), ScMipsReg.MR_V0)
-            let rmb: int = self->use_reg(fn.args->get(ins.aux2 + 2), ScMipsReg.MR_V1)
-            if (bi == ScBuiltinKind.BI_ALLEGREX_MADD) { self->emit_word(mips_madd(rma, rmb)) }
-            else { self->emit_word(mips_msub(rma, rmb)) }
-            let rdm: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
-            self->emit_word(mips_mflo(rdm))
+            let racc: int = self->use_reg(a0, MipsReg.MR_V0)
+            self->emit_word(mips::mthi(MipsReg.MR_ZERO))
+            self->emit_word(mips::mtlo(racc))
+            let rma: int = self->use_reg(fn.args->get(ins.aux2 + 1), MipsReg.MR_V0)
+            let rmb: int = self->use_reg(fn.args->get(ins.aux2 + 2), MipsReg.MR_V1)
+            if (bi == BuiltinKind.BI_ALLEGREX_MADD) { self->emit_word(mips::madd(rma, rmb)) }
+            else { self->emit_word(mips::msub(rma, rmb)) }
+            let rdm: int = self->def_reg(ins.dst, MipsReg.MR_V0)
+            self->emit_word(mips::mflo(rdm))
             self->def_done(ins.dst, rdm)
             return
         }
 
-        let ra: int = self->use_reg(a0, ScMipsReg.MR_V0)
-        let rb: int = ScMipsReg.MR_V1
-        if (ins.imm >= 2) { rb = self->use_reg(fn.args->get(ins.aux2 + 1), ScMipsReg.MR_V1) }
-        let rd: int = self->def_reg(ins.dst, ScMipsReg.MR_V0)
+        let ra: int = self->use_reg(a0, MipsReg.MR_V0)
+        let rb: int = MipsReg.MR_V1
+        if (ins.imm >= 2) { rb = self->use_reg(fn.args->get(ins.aux2 + 1), MipsReg.MR_V1) }
+        let rd: int = self->def_reg(ins.dst, MipsReg.MR_V0)
 
-        if (bi == ScBuiltinKind.BI_ALLEGREX_EXT) { self->emit_word(mips_ext(rd, ra, ins.b & 255, ins.b / 256)) }
-        else if (bi == ScBuiltinKind.BI_ALLEGREX_ROTR)
+        switch (bi)
         {
-            if (ins.imm >= 2) { self->emit_word(mips_rotrv(rd, ra, rb)) }
-            else { self->emit_word(mips_rotr(rd, ra, ins.b & 31)) }
-        }
-        else if (bi == ScBuiltinKind.BI_ALLEGREX_WSBW) { self->emit_word(mips_wsbw(rd, ra)) }
-        else if (bi == ScBuiltinKind.BI_ALLEGREX_WSBH) { self->emit_word(mips_wsbh(rd, ra)) }
-        else if (bi == ScBuiltinKind.BI_ALLEGREX_SEB) { self->emit_word(mips_seb(rd, ra)) }
-        else if (bi == ScBuiltinKind.BI_ALLEGREX_SEH) { self->emit_word(mips_seh(rd, ra)) }
-        else if (bi == ScBuiltinKind.BI_ALLEGREX_BITREV) { self->emit_word(mips_bitrev(rd, ra)) }
-        else if (bi == ScBuiltinKind.BI_ALLEGREX_CLZ) { self->emit_word(mips_clz(rd, ra)) }
-        else if (bi == ScBuiltinKind.BI_ALLEGREX_CLO) { self->emit_word(mips_clo(rd, ra)) }
-        else if (bi == ScBuiltinKind.BI_ALLEGREX_MIN) { self->emit_word(mips_min(rd, ra, rb)) }
-        else if (bi == ScBuiltinKind.BI_ALLEGREX_MAX) { self->emit_word(mips_max(rd, ra, rb)) }
-        else
-        {
-            self.out.errors->push("internal error: unsupported mips intrinsic " + string(bi) + " in '" + fn.name + "'")
+            BuiltinKind.BI_ALLEGREX_EXT => self->emit_word(mips::ext(rd, ra, ins.b & 255, ins.b / 256))
+            BuiltinKind.BI_ALLEGREX_ROTR =>
+            {
+                if (ins.imm >= 2) { self->emit_word(mips::rotrv(rd, ra, rb)) }
+                else { self->emit_word(mips::rotr(rd, ra, ins.b & 31)) }
+            }
+            BuiltinKind.BI_ALLEGREX_WSBW => self->emit_word(mips::wsbw(rd, ra))
+            BuiltinKind.BI_ALLEGREX_WSBH => self->emit_word(mips::wsbh(rd, ra))
+            BuiltinKind.BI_ALLEGREX_SEB => self->emit_word(mips::seb(rd, ra))
+            BuiltinKind.BI_ALLEGREX_SEH => self->emit_word(mips::seh(rd, ra))
+            BuiltinKind.BI_ALLEGREX_BITREV => self->emit_word(mips::bitrev(rd, ra))
+            BuiltinKind.BI_ALLEGREX_CLZ => self->emit_word(mips::clz(rd, ra))
+            BuiltinKind.BI_ALLEGREX_CLO => self->emit_word(mips::clo(rd, ra))
+            BuiltinKind.BI_ALLEGREX_MIN => self->emit_word(mips::min(rd, ra, rb))
+            BuiltinKind.BI_ALLEGREX_MAX => self->emit_word(mips::max(rd, ra, rb))
+            _ => self.out.errors->push("internal error: unsupported mips intrinsic " + string(bi) + " in '" + fn.name + "'")
         }
         self->def_done(ins.dst, rd)
     }
 }
 
 // Compiles `prog` to MIPS32 / Allegrex machine code through the IR.
-func sc_compile_to_mips(prog: ScProgram, base_pc: uint32) : ScMipsOutput
+func compile_to_mips(prog: Program, base_pc: uint32) : MipsOutput
 {
-    let be: ScMipsBackend = ScMipsBackend->new(base_pc)
+    let be: MipsBackend = MipsBackend->new(base_pc)
     be->lower(prog)
     be->emit_module()
     return be.out
 }
 
 // Lowers `prog` for MIPS32 and returns the textual IR (`prolangc build --emit-ir`).
-func sc_mips_ir_dump(prog: ScProgram, base_pc: uint32) : List<string>
+func mips_ir_dump(prog: Program, base_pc: uint32) : List<string>
 {
-    let be: ScMipsBackend = ScMipsBackend->new(base_pc)
+    let be: MipsBackend = MipsBackend->new(base_pc)
     be->lower(prog)
-    let lines: List<string> = sc_ir_dump_module(be.mod, prog.source_files)
+    let lines: List<string> = ir_dump_module(be.mod, prog.source_files)
     let i: int = 0
     while (i < be.out.errors->len())
     {

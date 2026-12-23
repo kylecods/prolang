@@ -4,43 +4,45 @@
  * Whether a client that already has something needs it again, and which part of it. All of this only
  * reads a request and does no I/O; `web/static` answers with it, and any handler can:
  *
- *     let verdict: int = http_precondition(req, "\"v7\"", changed_at)
+ *     let verdict: int = precondition(req, "\"v7\"", changed_at)
  *     if (verdict != 0) { res.status = verdict; return }      // 304: it has it. 412: it must not go on
  *
  * An entity tag names one version of what an address stands for, quotes included: `"v7"`, or `W/"v7"`
  * for one that only says that two versions mean the same. A time is in seconds since the beginning of
- * 1601, which is how the system counts for files (see `FileStream.changed_at`), and -1 when it is unknown.
+ * 1601, which is how the system counts for files (see `os::FileStream.changed_at`), and -1 when it is unknown.
  */
 
 import "http/message"
 
+namespace http
+
 // ── Dates ─────────────────────────────────────────────────────────────────────
 
-global http_DAY: int64 = 86400
-global http_day_names: string = "MonTueWedThuFriSatSun"
-global http_month_names: string = "JanFebMarAprMayJunJulAugSepOctNovDec"
+global DAY: int64 = 86400
+global day_names: string = "MonTueWedThuFriSatSun"
+global month_names: string = "JanFebMarAprMayJunJulAugSepOctNovDec"
 
 // Days from the first of January 1601 to the first of `month` (1 to 12) of `year`.
-func http_days_before(year: int, month: int) : int
+func days_before(year: int, month: int) : int
 {
     let y: int = year - 1601
     let days: int = y * 365 + y / 4 - y / 100 + y / 400
     let before: [int; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
     days = days + before[month - 1]
-    if (month > 2 && http_is_leap_year(year)) { days = days + 1 }
+    if (month > 2 && is_leap_year(year)) { days = days + 1 }
     return days
 }
 
-func http_is_leap_year(year: int) : bool
+func is_leap_year(year: int) : bool
 {
     return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
-func http_days_in(year: int, month: int) : int
+func days_in(year: int, month: int) : int
 {
     if (month == 2)
     {
-        if (http_is_leap_year(year)) { return 29 }
+        if (is_leap_year(year)) { return 29 }
         return 28
     }
     if (month == 4 || month == 6 || month == 9 || month == 11) { return 30 }
@@ -48,32 +50,32 @@ func http_days_in(year: int, month: int) : int
 }
 
 // `seconds` as fields such as Last-Modified give it: "Tue, 22 Dec 2026 09:30:00 GMT".
-func http_date_of(seconds: int64) : string
+func date_of(seconds: int64) : string
 {
-    let days: int = (seconds / http_DAY) as int
-    let rest: int = (seconds % http_DAY) as int
+    let days: int = (seconds / DAY) as int
+    let rest: int = (seconds % DAY) as int
     let year: int = 1601 + days / 366
-    while (http_days_before(year + 1, 1) <= days) { year = year + 1 }
+    while (days_before(year + 1, 1) <= days) { year = year + 1 }
     let month: int = 1
-    while (month < 12 && http_days_before(year, month + 1) <= days) { month = month + 1 }
-    let day: int = days - http_days_before(year, month) + 1
+    while (month < 12 && days_before(year, month + 1) <= days) { month = month + 1 }
+    let day: int = days - days_before(year, month) + 1
     let name: int = (days % 7) * 3          // the first day was a Monday
-    return http_day_names.substring(name, name + 3) + ", " + http_two_digits(day) + " "
-        + http_month_names.substring(month * 3 - 3, month * 3) + " " + string(year) + " "
-        + http_two_digits(rest / 3600) + ":" + http_two_digits(rest / 60 % 60) + ":" + http_two_digits(rest % 60) + " GMT"
+    return day_names.substring(name, name + 3) + ", " + two_digits(day) + " "
+        + month_names.substring(month * 3 - 3, month * 3) + " " + string(year) + " "
+        + two_digits(rest / 3600) + ":" + two_digits(rest / 60 % 60) + ":" + two_digits(rest % 60) + " GMT"
 }
 
 // Reads a text from its start on, each step failing for good when what it expects is not there.
-class HttpDateScan
+class DateScan
 {
     text: string;
     at: int;
     ok: bool;
 }
 
-imp HttpDateScan
+imp DateScan
 {
-    func expect(self: HttpDateScan, part: string)
+    func expect(self: DateScan, part: string)
     {
         let to_end: int = self.at + part.length()
         self.ok = self.ok && to_end <= self.text.length()
@@ -82,7 +84,7 @@ imp HttpDateScan
     }
 
     // A number of exactly `digits` digits. `blank` allows a space for the first of them.
-    func number(self: HttpDateScan, digits: int, blank: bool) : int
+    func number(self: DateScan, digits: int, blank: bool) : int
     {
         let n: int = 0
         let i: int = 0
@@ -100,7 +102,7 @@ imp HttpDateScan
     }
 
     // The place of the next three letters in `names`, from 1.
-    func name(self: HttpDateScan, names: string) : int
+    func name(self: DateScan, names: string) : int
     {
         let i: int = 0
         while (self.ok && self.at + 3 <= self.text.length() && i < names.length())
@@ -116,7 +118,7 @@ imp HttpDateScan
         return 1
     }
 
-    func time(self: HttpDateScan) : int
+    func time(self: DateScan) : int
     {
         let hour: int = self->number(2, false)
         self->expect(":")
@@ -135,10 +137,10 @@ imp HttpDateScan
 //     Sunday, 06-Nov-94 08:49:37 GMT
 //     Sun Nov  6 08:49:37 1994
 // Two digits of a year stand for the one that is at most 50 years ahead of `this_year`.
-func http_date_read(text: string, this_year: int) : int64
+func date_read(text: string, this_year: int) : int64
 {
-    let s: HttpDateScan = HttpDateScan { text: text, at: 0, ok: true }
-    s->name(http_day_names)
+    let s: DateScan = DateScan { text: text, at: 0, ok: true }
+    s->name(day_names)
     let year: int = 0
     let month: int = 1
     let day: int = 0
@@ -146,7 +148,7 @@ func http_date_read(text: string, this_year: int) : int64
     if (s.ok && s.at < text.length() && text.charCode(s.at) == ' ')
     {
         s->expect(" ")
-        month = s->name(http_month_names)
+        month = s->name(month_names)
         s->expect(" ")
         day = s->number(2, true)
         s->expect(" ")
@@ -170,7 +172,7 @@ func http_date_read(text: string, this_year: int) : int64
         s->expect(", ")
         day = s->number(2, false)
         s->expect(gap)
-        month = s->name(http_month_names)
+        month = s->name(month_names)
         s->expect(gap)
         if (is_long)
         {
@@ -182,33 +184,33 @@ func http_date_read(text: string, this_year: int) : int64
         second = s->time()
         s->expect(" GMT")
     }
-    if (!s.ok || s.at != text.length() || year < 1601 || day < 1 || day > http_days_in(year, month))
+    if (!s.ok || s.at != text.length() || year < 1601 || day < 1 || day > days_in(year, month))
     {
         return 0 - 1
     }
-    return (http_days_before(year, month) + day - 1) as int64 * http_DAY + second as int64
+    return (days_before(year, month) + day - 1) as int64 * DAY + second as int64
 }
 
-func http_this_year() : int
+func this_year() : int
 {
     let t: [uint16; 8] = [0; 8]
-    http_os_system_time(&mut t[0])
+    os_system_time(&mut t[0])
     return t[0] as int
 }
 
 // The time the field `name` of `req` gives, -1 when it was not sent or is not a date. A field that is
 // not one counts as not sent.
-func http_date_field(req: HttpRequest, name: string) : int64
+func date_field(req: Request, name: string) : int64
 {
     let text: string = req->header(name)
     if (text == "") { return 0 - 1 }
-    return http_date_read(text, http_this_year())
+    return date_read(text, this_year())
 }
 
 // ── Entity tags ───────────────────────────────────────────────────────────────
 
 // The end of the entity tag that starts at `at` of `text`, or -1 when there is none.
-func http_tag_end(text: string, at: int) : int
+func tag_end(text: string, at: int) : int
 {
     let i: int = at
     if (i + 1 < text.length() && text.charCode(i) == 'W' && text.charCode(i + 1) == '/') { i = i + 2 }
@@ -225,35 +227,35 @@ func http_tag_end(text: string, at: int) : int
 }
 
 // True when `text` is an entity tag and nothing else.
-func http_is_tag(text: string) : bool
+func is_tag(text: string) : bool
 {
-    return http_tag_end(text, 0) == text.length() && text != ""
+    return tag_end(text, 0) == text.length() && text != ""
 }
 
-func http_tag_is_weak(tag: string) : bool
+func tag_is_weak(tag: string) : bool
 {
     return tag.length() > 2 && tag.charCode(0) == 'W'
 }
 
 // `tag` in its weak form, for a version of it that has the same meaning but other bytes.
-func http_weak_tag(tag: string) : string
+func weak_tag(tag: string) : string
 {
-    if (tag == "" || http_tag_is_weak(tag)) { return tag }
+    if (tag == "" || tag_is_weak(tag)) { return tag }
     return "W/" + tag
 }
 
 // Whether two tags are the same. `strongly` wants the same bytes, which weak tags do not promise.
-func http_same_tag(a: string, b: string, strongly: bool) : bool
+func same_tag(a: string, b: string, strongly: bool) : bool
 {
-    if (strongly && (http_tag_is_weak(a) || http_tag_is_weak(b))) { return false }
-    return http_weak_tag(a) == http_weak_tag(b)
+    if (strongly && (tag_is_weak(a) || tag_is_weak(b))) { return false }
+    return weak_tag(a) == weak_tag(b)
 }
 
 // Whether `list`, the value of If-Match or If-None-Match, has `tag` in it. "*" stands for whatever there
 // is. What comes after something that is not a tag does not count.
-func http_has_tag(list: string, tag: string, strongly: bool) : bool
+func has_tag(list: string, tag: string, strongly: bool) : bool
 {
-    if (http_trimmed(list, 0, list.length()) == "*") { return true }
+    if (trimmed(list, 0, list.length()) == "*") { return true }
     if (tag == "") { return false }
     let at: int = 0
     while (at < list.length())
@@ -264,9 +266,9 @@ func http_has_tag(list: string, tag: string, strongly: bool) : bool
             at = at + 1
             continue
         }
-        let to_end: int = http_tag_end(list, at)
+        let to_end: int = tag_end(list, at)
         if (to_end < 0) { return false }
-        if (http_same_tag(list.substring(at, to_end), tag, strongly)) { return true }
+        if (same_tag(list.substring(at, to_end), tag, strongly)) { return true }
         at = to_end
     }
     return false
@@ -279,22 +281,22 @@ func http_has_tag(list: string, tag: string, strongly: bool) : bool
 //     0      go on
 //     304    the client has this version already: reply with that and no body
 //     412    it is not the version the client expects: do not do what it asks for
-func http_precondition(req: HttpRequest, tag: string, changed_at: int64) : int
+func precondition(req: Request, tag: string, changed_at: int64) : int
 {
     let reads: bool = req.method == "GET" || req.method == "HEAD"
-    let headers: HttpHeaders = req.headers
+    let headers: Headers = req.headers
     if (headers->has("If-Match"))
     {
-        if (!http_has_tag(headers->get("If-Match"), tag, true)) { return 412 }
+        if (!has_tag(headers->get("If-Match"), tag, true)) { return 412 }
     }
     else if (changed_at >= 0 && headers->has("If-Unmodified-Since"))
     {
-        let known: int64 = http_date_field(req, "If-Unmodified-Since")
+        let known: int64 = date_field(req, "If-Unmodified-Since")
         if (known >= 0 && changed_at > known) { return 412 }
     }
     if (headers->has("If-None-Match"))
     {
-        if (http_has_tag(headers->get("If-None-Match"), tag, false))
+        if (has_tag(headers->get("If-None-Match"), tag, false))
         {
             if (reads) { return 304 }
             return 412
@@ -302,7 +304,7 @@ func http_precondition(req: HttpRequest, tag: string, changed_at: int64) : int
     }
     else if (reads && changed_at >= 0 && headers->has("If-Modified-Since"))
     {
-        let known: int64 = http_date_field(req, "If-Modified-Since")
+        let known: int64 = date_field(req, "If-Modified-Since")
         if (known >= 0 && changed_at <= known) { return 304 }
     }
     return 0
@@ -310,15 +312,15 @@ func http_precondition(req: HttpRequest, tag: string, changed_at: int64) : int
 
 // ── Ranges ────────────────────────────────────────────────────────────────────
 
-struct HttpRange
+struct Range
 {
     status: int;        // 200: all of it, 206: the bytes below, 416: there are no such bytes
     from: int64;
     to_end: int64;      // the first byte that is not part of it any more
 }
 
-// A number of `text` from `at` to `to_end`, http_NO_LIMIT for one that is larger, -1 for none.
-func http_range_number(text: string, at: int, to_end: int) : int64
+// A number of `text` from `at` to `to_end`, NO_LIMIT for one that is larger, -1 for none.
+func range_number(text: string, at: int, to_end: int) : int64
 {
     if (at >= to_end) { return 0 - 1 }
     let n: int64 = 0
@@ -327,54 +329,54 @@ func http_range_number(text: string, at: int, to_end: int) : int64
     {
         let d: int = text.charCode(i) - '0'
         if (d < 0 || d > 9) { return 0 - 1 }
-        if (n > (http_NO_LIMIT - d as int64) / 10) { n = http_NO_LIMIT }
+        if (n > (NO_LIMIT - d as int64) / 10) { n = NO_LIMIT }
         else { n = n * 10 + d as int64 }
         i = i + 1
     }
     return n
 }
 
-// Which part `req` asks for of something that has `size` bytes, after `http_precondition` has let it
+// Which part `req` asks for of something that has `size` bytes, after `http::precondition` has let it
 // pass. A request for several parts at once gets all of it, as it may, and so does one whose If-Range
 // names another version: the client would put parts of two versions together.
-func http_range(req: HttpRequest, size: int64, tag: string, changed_at: int64) : HttpRange
+func range(req: Request, size: int64, tag: string, changed_at: int64) : Range
 {
-    let all: HttpRange = HttpRange { status: 200, from: 0, to_end: size }
+    let all: Range = Range { status: 200, from: 0, to_end: size }
     if (req.method != "GET" || size == 0 || !req.headers->has("Range")) { return all }
     if (req.headers->has("If-Range"))
     {
         let known: string = req->header("If-Range")
-        if (http_is_tag(known))
+        if (is_tag(known))
         {
-            if (!http_same_tag(known, tag, true)) { return all }
+            if (!same_tag(known, tag, true)) { return all }
         }
-        else if (changed_at < 0 || http_date_field(req, "If-Range") != changed_at) { return all }
+        else if (changed_at < 0 || date_field(req, "If-Range") != changed_at) { return all }
     }
     let text: string = req->header("Range")
     let equals: int = text.indexOf("=")
-    if (equals < 0 || !http_same_text(http_trimmed(text, 0, equals), "bytes")) { return all }
-    text = http_trimmed(text, equals + 1, text.length())
+    if (equals < 0 || !same_text(trimmed(text, 0, equals), "bytes")) { return all }
+    text = trimmed(text, equals + 1, text.length())
     let dash: int = text.indexOf("-")
     if (dash < 0 || text.indexOf(",") >= 0) { return all }
-    let last: int64 = http_range_number(text, dash + 1, text.length())
+    let last: int64 = range_number(text, dash + 1, text.length())
     if (dash + 1 < text.length() && last < 0) { return all }
     if (dash == 0)
     {
         // The last so many bytes
         if (last < 0) { return all }
-        if (last == 0) { return HttpRange { status: 416, from: 0, to_end: 0 } }
+        if (last == 0) { return Range { status: 416, from: 0, to_end: 0 } }
         if (last > size) { last = size }
-        return HttpRange { status: 206, from: size - last, to_end: size }
+        return Range { status: 206, from: size - last, to_end: size }
     }
-    let first: int64 = http_range_number(text, 0, dash)
+    let first: int64 = range_number(text, 0, dash)
     if (first < 0 || (last >= 0 && last < first)) { return all }
-    if (first >= size) { return HttpRange { status: 416, from: 0, to_end: 0 } }
+    if (first >= size) { return Range { status: 416, from: 0, to_end: 0 } }
     if (last < 0 || last >= size) { last = size - 1 }
-    return HttpRange { status: 206, from: first, to_end: last + 1 }
+    return Range { status: 206, from: first, to_end: last + 1 }
 }
 
 // The Content-Range that goes with a reply of status 206 or 416.
-func http_content_range(range: HttpRange, size: int64) : string
+func content_range(range: Range, size: int64) : string
 {
     if (range.status == 416) { return "bytes */" + string(size) }
     return "bytes " + string(range.from) + "-" + string(range.to_end - 1) + "/" + string(size)

@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Highlighting for `switch`, `=>`, `namespace`, `using` and names with `::`.
+
 ## [0.2.0]
 
 The extension no longer analyses ProLang. It starts `prolang lsp` and shows what the compiler

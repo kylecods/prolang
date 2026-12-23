@@ -6,7 +6,7 @@
 
 ## 9.1 Target-Independent Linear-Scan Register Allocation (`compiler/ir_regalloc.prl`)
 
-Both `x64_backend.prl` and `mips_backend.prl` share the exact same register allocator: **`ScIrRegAlloc`**. A backend constructs it with two disjoint register pools and the total machine register count:
+Both `x64_backend.prl` and `mips_backend.prl` share the exact same register allocator: **`IrRegAlloc`**. A backend constructs it with two disjoint register pools and the total machine register count:
 
 | Target / ABI | `temp_pool` (Caller-Saved) | `callee_pool` (Callee-Saved) | Reserved Scratch & Arg Regs (Never Allocated) |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@ Both `x64_backend.prl` and `mips_backend.prl` share the exact same register allo
 
 Because argument registers and scratch registers belong to **neither** pool, call argument setup and parameter homing require **zero parallel-move resolution**: no live vreg can ever occupy an argument register being written.
 
-### The Four-Pass Interval Analysis (`ScIrRegAlloc.analyze`)
+### The Four-Pass Interval Analysis (`IrRegAlloc.analyze`)
 
 1. **Pass 1 — Labels, Back-Edges & Prefix Call Counts:** Scans `0..n-1`, recording `calls_before[p]` (cumulative count of `IR_CALL` and `IR_CALL_IND` before index `p`), every `IR_LABEL` position `label_pos[L]`, and every backward `IR_JMP`/`IR_BR` (where `label_pos[target] >= 0`) as a loop back-edge `(head, tail)`.
 2. **Pass 2 — Loop Depth Prefix Sums:** For each loop `[head, tail]`, increments `depth_delta[head]` and decrements `depth_delta[tail + 1]`.
@@ -28,14 +28,14 @@ Because argument registers and scratch registers belong to **neither** pool, cal
    Every def and use updates `[v_start[v], v_end[v]]` and adds `w` to `v_weight[v]`; every read increments `v_uses[v]` (`v_uses == 0` identifies a dead definition whose result store after a call can be skipped).
 4. **Pass 4 — Loop Live-Interval Extension:** Visits back-edges in increasing `tail` order (inner loops before outer loops so extensions cascade outward). For every vreg with `v_start < head` and `head <= v_end < tail`, extends `v_end = tail` so loop-invariant values stay alive across every iteration.
 
-### Linear-Scan Allocation (`ScIrRegAlloc.allocate` & `alloc_vreg`)
+### Linear-Scan Allocation (`IrRegAlloc.allocate` & `alloc_vreg`)
 
 Each virtual register receives **one fixed home for its entire lifetime** (either a physical register in `v_reg[v]` or an 8-byte / 4-byte stack spill slot in `v_slot[v]`):
 
 1. **Call-crossing test:** A vreg `v` defined at `p` crosses a call iff `calls_before[v_end[v]] - calls_before[p + 1] > 0`.
    - Call-crossing values **must** take a register from `callee_pool` (or spill).
    - Non-crossing values try `temp_pool` first, then `callee_pool`.
-2. **Coalescing hint:** When an instruction reads `a` (`sc_ir_reads_a(op)`), `hint = ins.a`. If `hint` lives in a register `hr`, dies right at `p` (`v_end[hint] <= p`), still owns `hr`, and `hr` is legal for `v`'s call-crossing constraint, `v` immediately reuses `hr` — eliminating most `mov` instructions.
+2. **Coalescing hint:** When an instruction reads `a` (`ir_reads_a(op)`), `hint = ins.a`. If `hint` lives in a register `hr`, dies right at `p` (`v_end[hint] <= p`), still owns `hr`, and `hr` is legal for `v`'s call-crossing constraint, `v` immediately reuses `hr` — eliminating most `mov` instructions.
 3. **Weight-based eviction:** If no register is free (`v_end[owner] <= p`), the allocator searches the eligible pool(s) for the active `victim` with the **smallest `v_weight` strictly lower than `v_weight[v]`**:
    - If none is lighter than `v`, `v` spills to a frame slot.
    - Otherwise, `victim` is evicted to a spill slot and `v` takes `victim`'s register.
@@ -48,14 +48,14 @@ Each virtual register receives **one fixed home for its entire lifetime** (eithe
 
 While a single interval `[v_start, v_end]` is sound for register allocation, it is **too coarse for a debugger**: an `if`/`else` where a temporary vreg is defined in the `then` branch and used later has a linear span covering the `else` branch even though the vreg is uninitialized there!
 
-In `--debug` builds only, `x64_backend.prl` runs `ScIrLiveness` on every function after register allocation:
+In `--debug` builds only, `x64_backend.prl` runs `IrLiveness` on every function after register allocation:
 
 1. **`scan()`:** Builds reverse CFG edges (`from_head`/`from_pos`/`from_next` mapping each label to every `IR_JMP`/`IR_BR` targeting it), reverse use lists (`use_head`/`use_pos`/`use_next` for each vreg), and `ir_index[p]` (counting real IR instructions while excluding `IR_DBG` markers).
 2. **`walk(v)`:** Starting from every read of `v`, performs a backward DFS worklist over CFG predecessors:
    - Falls through from `p - 1` unless `insts[p - 1]` is an unconditional terminator (`IR_JMP`, `IR_RET`, `IR_TRAP`).
    - At an `IR_LABEL`, follows every incoming jump edge from `from_head[label]`.
    - Stops propagating backward past any instruction that defines `v` (`flow_through`).
-3. **`collect(v, reg, disp, out)`:** Converts the marked positions into maximal contiguous `[from_ir, to_ir]` stretches (`ScDbgLive`), **splitting whenever `v` is redefined** so the value stored in that location never changes mid-stretch.
+3. **`collect(v, reg, disp, out)`:** Converts the marked positions into maximal contiguous `[from_ir, to_ir]` stretches (`DbgLive`), **splitting whenever `v` is redefined** so the value stored in that location never changes mid-stretch.
 
 These exact stretches are serialized as `live` records in `<output>.prldbg` (Chapter 11), allowing the debugger to show the exact machine register or `[rbp + disp]` holding every live intermediate virtual register at any IR instruction.
 

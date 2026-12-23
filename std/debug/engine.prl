@@ -1,7 +1,7 @@
 /*
  * Source-level debugger (`debug/engine`)
  *
- * Native x86-64 only. A `DbgSession` starts a program built with `prolangc build --debug` under
+ * Native x86-64 only. A `Session` starts a program built with `prolangc build --debug` under
  * the Win32 debug API, stops it at breakpoints, steps it by source line, and gives access to the
  * call stack and variables while it is stopped. What it does below the source, stepping by machine
  * or IR instruction, breakpoints at addresses and registers, is in `debug/machine`.
@@ -11,10 +11,10 @@
  * a step is a state machine that moves on from one event to the next, across as many polls as it
  * takes. All calls must come from the thread that called `start`, as Windows requires.
  *
- *   let s: DbgSession = dbg_session_new("app.exe")
+ *   let s: Session = session_new("app.exe")
  *   s->set_breakpoint("main.prl", 12)
  *   s->start(List<string>->new(), "")
- *   while (s->poll()) { ... if (s.state == DbgState.STOPPED) { s->step_over() } ... }
+ *   while (s->poll()) { ... if (s.state == State.STOPPED) { s->step_over() } ... }
  *
  * See `docs/architecture/debugger.md`.
  */
@@ -34,7 +34,9 @@ import "debug/stack"
 import "debug/inspect"
 import "debug/machine"
 
-enum DbgState
+namespace debug
+
+enum State
 {
     IDLE = 0,       // not started
     RUNNING = 1,
@@ -44,7 +46,7 @@ enum DbgState
     FAILED = 5      // in a runtime failure (`failure`, `failure_text`); it can still be inspected
 }
 
-enum DbgReason
+enum Reason
 {
     NONE = 0,
     BREAKPOINT = 1,
@@ -55,7 +57,7 @@ enum DbgReason
 }
 
 // The ways the runtime ends a program that did something wrong.
-enum DbgFailure
+enum Failure
 {
     NO_FAILURE = 0,
     BOUNDS = 1,             // index outside a slice or fixed array
@@ -64,10 +66,11 @@ enum DbgFailure
     DIVISION_BY_ZERO = 4,
     DIVISION_OVERFLOW = 5,  // the lowest number divided by -1
     ASSERTION = 6,
-    RUNTIME = 7             // anything else: no memory left, a file that cannot be read
+    RUNTIME = 7,            // anything else: no memory left, a file that cannot be read
+    NO_ARM = 8              // a `switch` used as a value has no arm for it
 }
 
-enum DbgStepKind
+enum StepKind
 {
     NO_STEP = 0,
     STEP_INTO = 1,
@@ -75,7 +78,7 @@ enum DbgStepKind
     STEP_OUT = 3
 }
 
-class DbgBreakpoint
+class Breakpoint
 {
     file: string;       // as it was asked for
     line: int;
@@ -85,65 +88,69 @@ class DbgBreakpoint
 }
 
 // What `failure` is called, before any message of the program's own.
-func dbg_failure_name(failure: int) : string
+func failure_name(failure: int) : string
 {
-    if (failure == DbgFailure.BOUNDS) { return "index out of range" }
-    if (failure == DbgFailure.SLICE_BOUNDS) { return "slice bounds out of range" }
-    if (failure == DbgFailure.STRING_INDEX) { return "string index out of range" }
-    if (failure == DbgFailure.DIVISION_BY_ZERO) { return "division by zero" }
-    if (failure == DbgFailure.DIVISION_OVERFLOW) { return "arithmetic overflow" }
-    if (failure == DbgFailure.ASSERTION) { return "assertion failed" }
-    if (failure == DbgFailure.RUNTIME) { return "runtime failure" }
-    return ""
+    return switch (failure)
+    {
+        Failure.BOUNDS => "index out of range"
+        Failure.SLICE_BOUNDS => "slice bounds out of range"
+        Failure.STRING_INDEX => "string index out of range"
+        Failure.DIVISION_BY_ZERO => "division by zero"
+        Failure.DIVISION_OVERFLOW => "arithmetic overflow"
+        Failure.ASSERTION => "assertion failed"
+        Failure.RUNTIME => "runtime failure"
+        Failure.NO_ARM => "no arm of the switch fits the value"
+        _ => ""
+    }
 }
 
 // The most bytes of a failure's message that are read.
-func dbg_max_failure_text() : int
+func max_failure_text() : int
 {
     return 500
 }
 
 // The most debug events one `poll` handles.
-func dbg_poll_max_events() : int
+func poll_max_events() : int
 {
     return 256
 }
 
 // The time, in microseconds, after which `poll` handles no further event.
-func dbg_poll_max_micros() : int
+func poll_max_micros() : int
 {
     return 8000
 }
 
 // The most output one `poll` reads from each of the program's two pipes, in bytes.
-func dbg_poll_max_bytes() : int
+func poll_max_bytes() : int
 {
     return 16384
 }
 
-class DbgSession
+class Session
 {
     exe: string;
-    info: DbgInfo;
+    info: Info;
     error: string;              // why the session cannot start, or ""
-    state: int;                 // a DbgState
-    reason: int;                // a DbgReason: why it is STOPPED, CRASHED or FAILED
+    state: int;                 // a State
+    reason: int;                // a Reason: why it is STOPPED, CRASHED or FAILED
     exit_code: int;
     crash_code: uint32;         // the exception that crashed it, and the instruction it was at
     crash_addr: uint64;
-    failure: int;               // a DbgFailure: what it is FAILED with
+    failure: int;               // a Failure: what it is FAILED with
     failure_text: string;       // the same for people, as in "assertion failed: no items"
     out_lines: List<string>;    // output, a line at a time; the caller may clear these
     err_lines: List<string>;
     debug_lines: List<string>;  // what the program passed to OutputDebugString
-    breakpoints: List<DbgBreakpoint>;
-    addr_breakpoints: List<DbgAddrBreakpoint>;
+    breakpoints: List<Breakpoint>;
+    addr_breakpoints: List<AddrBreakpoint>;
     poll_events: int;           // debug events the last `poll` handled
 
-    child: OsChildProcess;
-    target: DbgTarget;
-    inspector: DbgInspector;
-    ctx: DbgContext;
+    child: os::ChildProcess;
+    target: Target;
+    inspector: Inspector;
+    ctx: Context;
     event: mut [uint8];
     clock: mut [uint64];
     has_event: bool;            // an event is waiting to be continued: the process is frozen
@@ -157,7 +164,7 @@ class DbgSession
     rearm_addr: uint64;         // patch lifted while thread `rearm_tid` runs the instruction under it
     rearm_tid: uint32;
     step_kind: int;
-    step_unit: int;             // a DbgStepUnit: what the step is measured in
+    step_unit: int;             // a StepUnit: what the step is measured in
     step_file: int;             // where a step by line started
     step_line: int;
     step_func: int;             // where a step by IR instruction started
@@ -169,48 +176,48 @@ class DbgSession
 
 // Prepares to debug `exe`, reading the metadata beside it. When that is missing or unusable
 // `error` says why and `start` fails.
-func dbg_session_new(exe: string) : DbgSession
+func session_new(exe: string) : Session
 {
-    let info: DbgInfo = dbg_info_load(exe)
+    let info: Info = info_load(exe)
     if (info.error == "" && !info.is_debug)
     {
-        info = dbg_info_empty("not a debug build: " + dbg_info_path(exe) + " only describes a listing (build with prolangc build --debug)")
+        info = info_empty("not a debug build: " + info_path(exe) + " only describes a listing (build with prolangc build --debug)")
     }
-    let target: DbgTarget = dbg_target_new(info)
+    let target: Target = target_new(info)
     // CreateProcess does not find a relative path written with forward slashes
     let full: string = exe
-    if (!path_is_absolute(exe)) { full = path_join(os_fs_current_dir(), exe) }
-    return DbgSession {
-        exe: full, info: info, error: info.error, state: DbgState.IDLE, reason: DbgReason.NONE,
-        exit_code: 0, crash_code: 0, crash_addr: 0, failure: DbgFailure.NO_FAILURE, failure_text: "",
+    if (!path::is_absolute(exe)) { full = path::join(os::current_dir(), exe) }
+    return Session {
+        exe: full, info: info, error: info.error, state: State.IDLE, reason: Reason.NONE,
+        exit_code: 0, crash_code: 0, crash_addr: 0, failure: Failure.NO_FAILURE, failure_text: "",
         out_lines: List<string>->new(), err_lines: List<string>->new(), debug_lines: List<string>->new(),
-        breakpoints: List<DbgBreakpoint>->new(), addr_breakpoints: List<DbgAddrBreakpoint>->new(), poll_events: 0,
-        child: os_proc_failed_child(""), target: target, inspector: dbg_inspector_new(target), ctx: dbg_context_new(),
-        event: slice_alloc<uint8>(dbg_event_size()), clock: slice_alloc<uint64>(1),
+        breakpoints: List<Breakpoint>->new(), addr_breakpoints: List<AddrBreakpoint>->new(), poll_events: 0,
+        child: os::failed_child(""), target: target, inspector: inspector_new(target), ctx: context_new(),
+        event: slice_alloc<uint8>(event_size()), clock: slice_alloc<uint64>(1),
         has_event: false, event_pid: 0, event_tid: 0, thread_id: 0,
         seen_loader_break: false, pausing: false, break_threads: 0, exiting: false, rearm_addr: 0, rearm_tid: 0,
-        step_kind: DbgStepKind.NO_STEP, step_unit: DbgStepUnit.LINE, step_file: 0, step_line: 0, step_func: 0, step_ir: 0, step_ret: false, temp_addr: 0, temp_sp: 0
+        step_kind: StepKind.NO_STEP, step_unit: StepUnit.LINE, step_file: 0, step_line: 0, step_func: 0, step_ir: 0, step_ret: false, temp_addr: 0, temp_sp: 0
     }
 }
 
-imp DbgSession
+imp Session
 {
     // ── Starting and ending ──────────────────────────────────────────────────
 
     // Starts the program with `args` in directory `cwd` ("" for the caller's). It runs until a
     // breakpoint. A session that has ended can be started again: its breakpoints are kept, with
     // their hits counted from zero.
-    func start(self: DbgSession, args: List<string>, cwd: string) : bool
+    func start(self: Session, args: List<string>, cwd: string) : bool
     {
         if (self.info.error != "") { return false }
-        if (self.state != DbgState.IDLE && self.state != DbgState.EXITED) { return false }
-        self.target = dbg_target_new(self.info)
-        self.inspector = dbg_inspector_new(self.target)
-        self.reason = DbgReason.NONE
+        if (self.state != State.IDLE && self.state != State.EXITED) { return false }
+        self.target = target_new(self.info)
+        self.inspector = inspector_new(self.target)
+        self.reason = Reason.NONE
         self.exit_code = 0
         self.crash_code = 0
         self.crash_addr = 0
-        self.failure = DbgFailure.NO_FAILURE
+        self.failure = Failure.NO_FAILURE
         self.failure_text = ""
         self.has_event = false
         self.seen_loader_break = false
@@ -218,7 +225,7 @@ imp DbgSession
         self.break_threads = 0
         self.exiting = false
         self.rearm_addr = 0
-        self.step_kind = DbgStepKind.NO_STEP
+        self.step_kind = StepKind.NO_STEP
         self.temp_addr = 0
         let i: int = 0
         while (i < self.breakpoints->len())
@@ -232,7 +239,7 @@ imp DbgSession
             self.addr_breakpoints->get(i).hits = 0
             i = i + 1
         }
-        self.child = os_proc_start_with(self.exe, args, cwd, dbg_DEBUG_ONLY_THIS_PROCESS)
+        self.child = os::start_with(self.exe, args, cwd, DEBUG_ONLY_THIS_PROCESS)
         if (!self.child.ok)
         {
             self.error = self.child.error
@@ -240,236 +247,239 @@ imp DbgSession
         }
         self.error = ""
         self.target.process = self.child.h_proc
-        self.state = DbgState.RUNNING
+        self.state = State.RUNNING
         return true
     }
 
     // True from `start` until the program has ended.
-    func is_active(self: DbgSession) : bool
+    func is_active(self: Session) : bool
     {
-        return self.state != DbgState.IDLE && self.state != DbgState.EXITED
+        return self.state != State.IDLE && self.state != State.EXITED
     }
 
     // True while the program is stopped and can be inspected.
-    func is_stopped(self: DbgSession) : bool
+    func is_stopped(self: Session) : bool
     {
-        return self.state == DbgState.STOPPED || self.state == DbgState.CRASHED || self.state == DbgState.FAILED
+        return self.state == State.STOPPED || self.state == State.CRASHED || self.state == State.FAILED
     }
 
     // Ends the program, whatever it is doing, and the session with it.
-    func stop(self: DbgSession)
+    func stop(self: Session)
     {
         if (!self->is_active())
         {
             return
         }
-        win32_terminate_job_object(self.child.h_job, 1)
-        win32_terminate_process(self.child.h_proc, 1)
-        if (self.has_event) { self->continue_event(dbg_CONTINUE) }
+        win32::terminate_job_object(self.child.h_job, 1)
+        win32::terminate_process(self.child.h_proc, 1)
+        if (self.has_event) { self->continue_event(CONTINUE) }
 
         // A terminated process is gone once its debugger has seen its last events. That takes no
         // longer than the kernel needs to end its threads; the limit is for a kernel that cannot.
-        let deadline: uint64 = win32_get_tick_count64() + 2000
-        while (!self.exiting && win32_get_tick_count64() < deadline)
+        let deadline: uint64 = win32::get_tick_count64() + 2000
+        while (!self.exiting && win32::get_tick_count64() < deadline)
         {
             if (self->next_event(20))
             {
                 self->close_event_file()
-                if (win32_read_u32(self.event, 0) == DbgOsEvent.EXIT_PROCESS) { self.exiting = true }
-                self->continue_event(dbg_CONTINUE)
+                if (win32::read_u32(self.event, 0) == OsEvent.EXIT_PROCESS) { self.exiting = true }
+                self->continue_event(CONTINUE)
             }
         }
-        if (!self.exiting) { dbg_os_detach(self.event_pid) }
-        win32_wait_for_single_object(self.child.h_proc, 1000)
+        if (!self.exiting) { os_detach(self.event_pid) }
+        win32::wait_for_single_object(self.child.h_proc, 1000)
         self->finish()
         self.child->close()
         self.target.process = 0
-        self.state = DbgState.EXITED
-        self.reason = DbgReason.NONE
+        self.state = State.EXITED
+        self.reason = Reason.NONE
         self.exit_code = 1
     }
 
     // Reads the output left in the pipes of a process that has ended. True once it is all read.
-    func finish(self: DbgSession) : bool
+    func finish(self: Session) : bool
     {
         if (self.child->poll(self.out_lines, self.err_lines)) { return false }
         self.target.process = 0
-        self.state = DbgState.EXITED
-        self.reason = DbgReason.NONE
+        self.state = State.EXITED
+        self.reason = Reason.NONE
         return true
     }
 
     // ── Debug events ─────────────────────────────────────────────────────────
 
-    func micros(self: DbgSession) : uint64
+    func micros(self: Session) : uint64
     {
         let clock: mut [uint64] = self.clock
-        dbg_os_counter_frequency(&mut clock[0])
+        os_counter_frequency(&mut clock[0])
         let freq: uint64 = clock[0]
-        dbg_os_counter(&mut clock[0])
+        os_counter(&mut clock[0])
         return (clock[0] / freq) * 1000000 + ((clock[0] % freq) * 1000000) / freq
     }
 
-    func next_event(self: DbgSession, milliseconds: uint32) : bool
+    func next_event(self: Session, milliseconds: uint32) : bool
     {
         let event: mut [uint8] = self.event
-        if (dbg_os_wait_event(&mut event[0], milliseconds) == 0) { return false }
+        if (os_wait_event(&mut event[0], milliseconds) == 0) { return false }
         self.has_event = true
-        self.event_pid = win32_read_u32(event, 4)
-        self.event_tid = win32_read_u32(event, 8)
+        self.event_pid = win32::read_u32(event, 4)
+        self.event_tid = win32::read_u32(event, 8)
         return true
     }
 
-    func continue_event(self: DbgSession, status: uint32)
+    func continue_event(self: Session, status: uint32)
     {
         self.has_event = false
-        dbg_os_continue_event(self.event_pid, self.event_tid, status)
+        os_continue_event(self.event_pid, self.event_tid, status)
     }
 
     // Two events come with an open file handle that is the debugger's to close.
-    func close_event_file(self: DbgSession)
+    func close_event_file(self: Session)
     {
-        let code: uint32 = win32_read_u32(self.event, 0)
-        if (code == DbgOsEvent.CREATE_PROCESS || code == DbgOsEvent.LOAD_DLL)
+        let code: uint32 = win32::read_u32(self.event, 0)
+        if (code == OsEvent.CREATE_PROCESS || code == OsEvent.LOAD_DLL)
         {
-            let file: uint64 = win32_read_u64(self.event, 16)
-            if (file != 0) { win32_close_handle(file) }
+            let file: uint64 = win32::read_u64(self.event, 16)
+            if (file != 0) { win32::close_handle(file) }
         }
     }
 
     // How long `poll` may wait for the next event, in milliseconds. It is 0, except when a thread
     // has been set to run a single instruction: that event is already on its way, and leaving it
     // to the next `poll` would make a line take as many polls as it has instructions.
-    func event_wait(self: DbgSession) : uint32
+    func event_wait(self: Session) : uint32
     {
         if (self.rearm_addr != 0) { return 1 }
-        if (self.step_kind != DbgStepKind.NO_STEP && self.temp_addr == 0) { return 1 }
+        if (self.step_kind != StepKind.NO_STEP && self.temp_addr == 0) { return 1 }
         return 0
     }
 
     // Handles what has happened since the last call and returns true while the session is active.
-    // It never waits for the program (see `event_wait`): it stops after `dbg_poll_max_events()`
-    // events or once `dbg_poll_max_micros()` have gone by, whichever is first, and reads at most
-    // `dbg_poll_max_bytes()` bytes from each output pipe.
-    func poll(self: DbgSession) : bool
+    // It never waits for the program (see `event_wait`): it stops after `poll_max_events()`
+    // events or once `poll_max_micros()` have gone by, whichever is first, and reads at most
+    // `poll_max_bytes()` bytes from each output pipe.
+    func poll(self: Session) : bool
     {
         self.poll_events = 0
         if (!self->is_active()) { return false }
         let begun: uint64 = self->micros()
-        while (self.state == DbgState.RUNNING && !self.exiting && self.poll_events < dbg_poll_max_events())
+        while (self.state == State.RUNNING && !self.exiting && self.poll_events < poll_max_events())
         {
             if (!self->next_event(self->event_wait())) { break }
             self.poll_events = self.poll_events + 1
             self->handle_event()
-            if (self->micros() - begun >= (dbg_poll_max_micros() as uint64)) { break }
+            if (self->micros() - begun >= (poll_max_micros() as uint64)) { break }
         }
         if (self.exiting) { return !self->finish() }
-        self.child->drain_into_lines(self.out_lines, self.err_lines, dbg_poll_max_bytes())
+        self.child->drain_into_lines(self.out_lines, self.err_lines, poll_max_bytes())
         return true
     }
 
     // Handles the event just received. The program is running again afterwards unless the state
     // says it is stopped.
-    func handle_event(self: DbgSession)
+    func handle_event(self: Session)
     {
         let ev: mut [uint8] = self.event
-        let code: uint32 = win32_read_u32(ev, 0)
-        if (code == DbgOsEvent.EXCEPTION)
+        let code: uint32 = win32::read_u32(ev, 0)
+        if (code == OsEvent.EXCEPTION)
         {
             self->handle_exception()
             return
         }
         self->close_event_file()
-        if (code == DbgOsEvent.CREATE_PROCESS)
+        switch (code)
         {
-            self.target.main_tid = self.event_tid
-            self.target->add_thread(self.event_tid, win32_read_u64(ev, 32))
-            self.target.base = win32_read_u64(ev, 40)
-            self->arm_all()
-            self->watch_failures()
+            OsEvent.CREATE_PROCESS =>
+            {
+                self.target.main_tid = self.event_tid
+                self.target->add_thread(self.event_tid, win32::read_u64(ev, 32))
+                self.target.base = win32::read_u64(ev, 40)
+                self->arm_all()
+                self->watch_failures()
+            }
+            OsEvent.CREATE_THREAD => self.target->add_thread(self.event_tid, win32::read_u64(ev, 16))
+            OsEvent.EXIT_THREAD => self.target->remove_thread(self.event_tid)
+            OsEvent.LOAD_DLL => self.target->add_module(win32::read_u64(ev, 24))
+            OsEvent.UNLOAD_DLL => self.target->remove_module(win32::read_u64(ev, 16))
+            OsEvent.OUTPUT_DEBUG_STRING => self->read_debug_string()
+            OsEvent.EXIT_PROCESS =>
+            {
+                self.exit_code = win32::read_i32(ev, 16)
+                self.exiting = true
+            }
         }
-        else if (code == DbgOsEvent.CREATE_THREAD) { self.target->add_thread(self.event_tid, win32_read_u64(ev, 16)) }
-        else if (code == DbgOsEvent.EXIT_THREAD) { self.target->remove_thread(self.event_tid) }
-        else if (code == DbgOsEvent.LOAD_DLL) { self.target->add_module(win32_read_u64(ev, 24)) }
-        else if (code == DbgOsEvent.UNLOAD_DLL) { self.target->remove_module(win32_read_u64(ev, 16)) }
-        else if (code == DbgOsEvent.OUTPUT_DEBUG_STRING) { self->read_debug_string() }
-        else if (code == DbgOsEvent.EXIT_PROCESS)
-        {
-            self.exit_code = win32_read_i32(ev, 16)
-            self.exiting = true
-        }
-        self->continue_event(dbg_CONTINUE)
+        self->continue_event(CONTINUE)
     }
 
-    func read_debug_string(self: DbgSession)
+    func read_debug_string(self: Session)
     {
-        let size: int = win32_read_u16(self.event, 26) as int
-        let is_wide: bool = win32_read_u16(self.event, 24) != 0
+        let size: int = win32::read_u16(self.event, 26) as int
+        let is_wide: bool = win32::read_u16(self.event, 24) != 0
         if (is_wide) { size = size * 2 }
         if (size > 4096) { size = 4096 }
         // Two bytes more than are read, so the text always ends in a terminator
         let text: mut [uint8] = slice_alloc<uint8>(size + 2)
-        if (size == 0 || !self.target->read(win32_read_u64(self.event, 16), text, size))
+        if (size == 0 || !self.target->read(win32::read_u64(self.event, 16), text, size))
         {
             return
         }
-        if (is_wide) { self.debug_lines->push(win32_from_wstr((&text[0]) as *uint16)) }
-        else { self.debug_lines->push(win32_from_cstr(&text[0])) }
+        if (is_wide) { self.debug_lines->push(win32::from_wstr((&text[0]) as *uint16)) }
+        else { self.debug_lines->push(win32::from_cstr(&text[0])) }
     }
 
-    func handle_exception(self: DbgSession)
+    func handle_exception(self: Session)
     {
-        let code: uint32 = win32_read_u32(self.event, 16)
-        let addr: uint64 = win32_read_u64(self.event, 32)
-        let first_chance: bool = win32_read_u32(self.event, 168) != 0
-        if (first_chance && code == dbg_STATUS_SINGLE_STEP)
+        let code: uint32 = win32::read_u32(self.event, 16)
+        let addr: uint64 = win32::read_u64(self.event, 32)
+        let first_chance: bool = win32::read_u32(self.event, 168) != 0
+        if (first_chance && code == STATUS_SINGLE_STEP)
         {
             if (self.event_tid == self.rearm_tid) { self->rearm() }
-            if (self.step_kind != DbgStepKind.NO_STEP && self.temp_addr == 0 && self.event_tid == self.thread_id)
+            if (self.step_kind != StepKind.NO_STEP && self.temp_addr == 0 && self.event_tid == self.thread_id)
             {
                 self->advance_step()
                 return
             }
-            self->continue_event(dbg_CONTINUE)
+            self->continue_event(CONTINUE)
             return
         }
         // Another thread's exception leaves the patch lifted: its thread is still on its way past it
         if (self.event_tid == self.rearm_tid) { self->rearm() }
-        if (first_chance && code == dbg_STATUS_BREAKPOINT && self->handle_break(addr))
+        if (first_chance && code == STATUS_BREAKPOINT && self->handle_break(addr))
         {
             return
         }
         if (first_chance)
         {
             // Not ours: the program gets to handle it, and it comes back if it does not
-            self->continue_event(dbg_EXCEPTION_NOT_HANDLED)
+            self->continue_event(EXCEPTION_NOT_HANDLED)
             return
         }
         self.crash_code = code
         self.crash_addr = addr
-        self->halt(DbgState.CRASHED, DbgReason.CRASH, self.event_tid)
+        self->halt(State.CRASHED, Reason.CRASH, self.event_tid)
     }
 
     // Handles an `int3` at `addr`; false when it belongs to the program itself.
-    func handle_break(self: DbgSession, addr: uint64) : bool
+    func handle_break(self: Session, addr: uint64) : bool
     {
-        let t: DbgTarget = self.target
+        let t: Target = self.target
         if (!t->is_code(addr))
         {
             if (!self.seen_loader_break && self.event_tid == t.main_tid)
             {
                 self.seen_loader_break = true
-                self->continue_event(dbg_CONTINUE)
+                self->continue_event(CONTINUE)
                 return true
             }
             if (self.break_threads == 0 || self.event_tid == t.main_tid) { return false }
             self.break_threads = self.break_threads - 1
-            if (self.pausing) { self->halt(DbgState.STOPPED, DbgReason.PAUSE, t.main_tid) }
-            else { self->continue_event(dbg_CONTINUE) }
+            if (self.pausing) { self->halt(State.STOPPED, Reason.PAUSE, t.main_tid) }
+            else { self->continue_event(CONTINUE) }
             return true
         }
 
-        let patch: DbgPatch = t->find_patch(addr)
+        let patch: Patch = t->find_patch(addr)
         if (patch == null)
         {
             // An `int3` of the program's own is still there; one of ours was cleared between the
@@ -482,7 +492,7 @@ imp DbgSession
         self.ctx->store(thread)
         if (patch == null)
         {
-            self->continue_event(dbg_CONTINUE)
+            self->continue_event(CONTINUE)
             return true
         }
 
@@ -494,10 +504,10 @@ imp DbgSession
 
         // A recursive call may get here first: only the right depth ends the run
         let arrived: bool = patch.temp && self.temp_addr == addr && self.event_tid == self.thread_id
-            && (self.temp_sp == 0 || self.ctx->reg(X64Reg.RSP) == self.temp_sp)
+            && (self.temp_sp == 0 || self.ctx->reg(x64::Reg.RSP) == self.temp_sp)
         if (patch.users > 0)
         {
-            self->halt(DbgState.STOPPED, DbgReason.BREAKPOINT, self.event_tid)
+            self->halt(State.STOPPED, Reason.BREAKPOINT, self.event_tid)
             return true
         }
         if (!arrived)
@@ -505,9 +515,9 @@ imp DbgSession
             self->run(self.event_tid, false)
             return true
         }
-        let done: bool = self.step_kind == DbgStepKind.STEP_OUT || self.temp_sp == 0
+        let done: bool = self.step_kind == StepKind.STEP_OUT || self.temp_sp == 0
         self->clear_temp()
-        if (done) { self->halt(DbgState.STOPPED, DbgReason.STEP, self.event_tid) }
+        if (done) { self->halt(State.STOPPED, Reason.STEP, self.event_tid) }
         else { self->advance_step() }
         return true
     }
@@ -517,20 +527,24 @@ imp DbgSession
     // Has the program stop when it enters one of the runtime routines that end it. The checks
     // the compiler generates each have one; everything else, `assert` included, goes to
     // `__prl_fail` or `__prl_fail2` with a message.
-    func watch_failures(self: DbgSession)
+    func watch_failures(self: Session)
     {
         let i: int = 0
         while (i < self.info.funcs->len())
         {
-            let fn: DbgFunc = self.info.funcs->get(i)
-            let failure: int = DbgFailure.NO_FAILURE
-            if (fn.name == "__prl_bounds_fail") { failure = DbgFailure.BOUNDS }
-            else if (fn.name == "__prl_slice_fail") { failure = DbgFailure.SLICE_BOUNDS }
-            else if (fn.name == "__prl_str_index_fail") { failure = DbgFailure.STRING_INDEX }
-            else if (fn.name == "__prl_div_zero") { failure = DbgFailure.DIVISION_BY_ZERO }
-            else if (fn.name == "__prl_div_overflow") { failure = DbgFailure.DIVISION_OVERFLOW }
-            else if (fn.name == "__prl_fail" || fn.name == "__prl_fail2") { failure = DbgFailure.RUNTIME }
-            if (failure != DbgFailure.NO_FAILURE && fn.file == 0)
+            let fn: Func = self.info.funcs->get(i)
+            let failure: int = switch (fn.name)
+            {
+                "__prl_bounds_fail" => Failure.BOUNDS
+                "__prl_slice_fail" => Failure.SLICE_BOUNDS
+                "__prl_str_index_fail" => Failure.STRING_INDEX
+                "__prl_div_zero" => Failure.DIVISION_BY_ZERO
+                "__prl_div_overflow" => Failure.DIVISION_OVERFLOW
+                "__prl_no_arm" => Failure.NO_ARM
+                "__prl_fail" | "__prl_fail2" => Failure.RUNTIME
+                _ => Failure.NO_FAILURE
+            }
+            if (failure != Failure.NO_FAILURE && fn.file == 0)
             {
                 self.target->arm_failure(self.target->address(fn.start), failure)
             }
@@ -540,50 +554,50 @@ imp DbgSession
 
     // Thread `event_tid`, whose registers are in `ctx`, is at the first instruction of a runtime
     // routine that ends the program.
-    func fail(self: DbgSession, routine: int)
+    func fail(self: Session, routine: int)
     {
         self.failure = routine
-        self.failure_text = dbg_failure_name(routine)
-        if (routine == DbgFailure.RUNTIME)
+        self.failure_text = failure_name(routine)
+        if (routine == Failure.RUNTIME)
         {
             // The first argument is the message, the second of `__prl_fail2` goes on with it
-            let text: string = self->read_message(self.ctx->reg(X64Reg.RCX))
+            let text: string = self->read_message(self.ctx->reg(x64::Reg.RCX))
             let idx: int = self.info->func_at(self.target->rva(self.ctx->rip()))
             if (self.info.funcs->get(idx).name == "__prl_fail2")
             {
-                text = text + self->read_message(self.ctx->reg(X64Reg.RDX))
+                text = text + self->read_message(self.ctx->reg(x64::Reg.RDX))
             }
             // Only an `assert` comes here straight from code with source lines: `__prl_assert`
             // jumps, so its caller's address is still on top of the stack
-            else if (self.target->read_word(self.ctx->reg(X64Reg.RSP)))
+            else if (self.target->read_word(self.ctx->reg(x64::Reg.RSP)))
             {
                 let caller: uint64 = self.target->word()
                 if (self.target->is_code(caller) && self->has_lines(self.info->func_at(self.target->rva(caller) - 1)))
                 {
-                    self.failure = DbgFailure.ASSERTION
+                    self.failure = Failure.ASSERTION
                 }
             }
-            if (self.failure == DbgFailure.RUNTIME)
+            if (self.failure == Failure.RUNTIME)
             {
                 if (text != "") { self.failure_text = text }
             }
             else
             {
-                self.failure_text = dbg_failure_name(DbgFailure.ASSERTION)
+                self.failure_text = failure_name(Failure.ASSERTION)
                 // An `assert` without a message passes this very text
                 if (text != "" && text != self.failure_text) { self.failure_text = self.failure_text + ": " + text }
             }
         }
-        self->halt(DbgState.FAILED, DbgReason.FAILURE, self.event_tid)
+        self->halt(State.FAILED, Reason.FAILURE, self.event_tid)
     }
 
     // The zero-terminated text at `addr`, or what can be read of it.
-    func read_message(self: DbgSession, addr: uint64) : string
+    func read_message(self: Session, addr: uint64) : string
     {
         let sb: StringBuilder = StringBuilder->new()
         let one: mut [uint8] = slice_alloc<uint8>(1)
         let i: int = 0
-        while (addr != 0 && i < dbg_max_failure_text())
+        while (addr != 0 && i < max_failure_text())
         {
             if (!self.target->read(addr + (i as uint64), one, 1) || one[0] == 0) { return sb->to_string() }
             sb->append_char(one[0] as char)
@@ -594,38 +608,38 @@ imp DbgSession
     }
 
     // Stops the program in thread `tid`, ending whatever step was in progress.
-    func halt(self: DbgSession, state: int, reason: int, tid: uint32)
+    func halt(self: Session, state: int, reason: int, tid: uint32)
     {
         self->rearm()
         self->clear_temp()
-        self.step_kind = DbgStepKind.NO_STEP
+        self.step_kind = StepKind.NO_STEP
         self.pausing = false
         self.state = state
         self.reason = reason
         self.thread_id = tid
         self.ctx->load(self.target->thread(tid))
-        if (reason == DbgReason.BREAKPOINT)
+        if (reason == Reason.BREAKPOINT)
         {
             let rva: int = self.target->rva(self.ctx->rip())
             let i: int = 0
             while (i < self.breakpoints->len())
             {
-                let bp: DbgBreakpoint = self.breakpoints->get(i)
+                let bp: Breakpoint = self.breakpoints->get(i)
                 if (bp.rvas->contains(rva)) { bp.hits = bp.hits + 1 }
                 i = i + 1
             }
-            let at: DbgAddrBreakpoint = self->find_addr_breakpoint(rva)
+            let at: AddrBreakpoint = self->find_addr_breakpoint(rva)
             if (at != null) { at.hits = at.hits + 1 }
         }
     }
 
     // Lets the program run on. When thread `tid` is at a patched instruction, that instruction
     // is run on its own first with the patch lifted; with `trap` it runs one instruction anyway.
-    func run(self: DbgSession, tid: uint32, trap: bool)
+    func run(self: Session, tid: uint32, trap: bool)
     {
         let thread: uint64 = self.target->thread(tid)
         self.ctx->load(thread)
-        let patch: DbgPatch = self.target->find_patch(self.ctx->rip())
+        let patch: Patch = self.target->find_patch(self.ctx->rip())
         let lift: bool = false
         if (patch != null) { lift = patch.inserted }
         if (lift)
@@ -639,19 +653,19 @@ imp DbgSession
             self.ctx->set_trap()
             self.ctx->store(thread)
         }
-        self.state = DbgState.RUNNING
-        self.reason = DbgReason.NONE
-        self->continue_event(dbg_CONTINUE)
+        self.state = State.RUNNING
+        self.reason = Reason.NONE
+        self->continue_event(CONTINUE)
     }
 
     // Puts back the patch `run` lifted, unless it has been cleared since.
-    func rearm(self: DbgSession)
+    func rearm(self: Session)
     {
         if (self.rearm_addr == 0)
         {
             return
         }
-        let patch: DbgPatch = self.target->find_patch(self.rearm_addr)
+        let patch: Patch = self.target->find_patch(self.rearm_addr)
         self.rearm_addr = 0
         if (patch != null) { self.target->insert_patch(patch) }
     }
@@ -660,70 +674,70 @@ imp DbgSession
 
     // Runs on from a stop. After a crash this lets the exception end the program, and after a
     // runtime failure it lets the runtime do so.
-    func resume(self: DbgSession) : bool
+    func resume(self: Session) : bool
     {
-        if (self.state == DbgState.FAILED)
+        if (self.state == State.FAILED)
         {
             // A failure may go through a second watched routine on its way out
             self.target->disarm_failures()
             self->run(self.thread_id, false)
             return true
         }
-        if (self.state == DbgState.CRASHED)
+        if (self.state == State.CRASHED)
         {
-            self.state = DbgState.RUNNING
-            self.reason = DbgReason.NONE
-            self->continue_event(dbg_EXCEPTION_NOT_HANDLED)
+            self.state = State.RUNNING
+            self.reason = Reason.NONE
+            self->continue_event(EXCEPTION_NOT_HANDLED)
             return true
         }
-        if (self.state != DbgState.STOPPED) { return false }
+        if (self.state != State.STOPPED) { return false }
         self->run(self.thread_id, false)
         return true
     }
 
     // Asks a running program to stop. The stop arrives through `poll`, like any other.
-    func pause(self: DbgSession) : bool
+    func pause(self: Session) : bool
     {
-        if (self.state != DbgState.RUNNING || self.exiting) { return false }
+        if (self.state != State.RUNNING || self.exiting) { return false }
         if (self.pausing) { return true }
         // Windows starts a thread in the program that runs into a breakpoint
-        if (dbg_os_break_process(self.target.process) == 0) { return false }
+        if (os_break_process(self.target.process) == 0) { return false }
         self.pausing = true
         self.break_threads = self.break_threads + 1
         return true
     }
 
     // To the next line, going into functions that have source lines.
-    func step_into(self: DbgSession) : bool
+    func step_into(self: Session) : bool
     {
-        return self->begin_step(DbgStepKind.STEP_INTO)
+        return self->begin_step(StepKind.STEP_INTO)
     }
 
     // To the next line of this function, or back into its caller.
-    func step_over(self: DbgSession) : bool
+    func step_over(self: Session) : bool
     {
-        return self->begin_step(DbgStepKind.STEP_OVER)
+        return self->begin_step(StepKind.STEP_OVER)
     }
 
     // Until this function has returned to its caller.
-    func step_out(self: DbgSession) : bool
+    func step_out(self: Session) : bool
     {
-        return self->begin_step(DbgStepKind.STEP_OUT)
+        return self->begin_step(StepKind.STEP_OUT)
     }
 
-    func begin_step(self: DbgSession, kind: int) : bool
+    func begin_step(self: Session, kind: int) : bool
     {
-        if (self.state != DbgState.STOPPED) { return false }
+        if (self.state != State.STOPPED) { return false }
         // A step is relative to the innermost function with source lines. When that is not where
         // the thread is, because it was paused inside a library, get back there first.
-        let frames: List<DbgFrame> = self->stack()
+        let frames: List<Frame> = self->stack()
         let k: int = 0
         while (k < frames->len() && !self->has_lines(frames->get(k).func_idx)) { k = k + 1 }
         if (k == frames->len()) { return self->resume() }
 
-        let frame: DbgFrame = frames->get(k)
+        let frame: Frame = frames->get(k)
         self.step_kind = kind
-        self.step_unit = DbgStepUnit.LINE
+        self.step_unit = StepUnit.LINE
         self.step_ret = false
         self.step_file = 0
         self.step_line = 0
@@ -733,9 +747,9 @@ imp DbgSession
             self.step_file = self.info.lines->get(li).file
             self.step_line = self.info.lines->get(li).line
         }
-        self.state = DbgState.RUNNING
-        self.reason = DbgReason.NONE
-        if (kind == DbgStepKind.STEP_OUT)
+        self.state = State.RUNNING
+        self.reason = Reason.NONE
+        if (kind == StepKind.STEP_OUT)
         {
             if (k + 1 < frames->len() && self->has_lines(frames->get(k + 1).func_idx))
             {
@@ -748,14 +762,14 @@ imp DbgSession
         return true
     }
 
-    func has_lines(self: DbgSession, func_idx: int) : bool
+    func has_lines(self: Session, func_idx: int) : bool
     {
         if (func_idx < 0) { return false }
-        let fn: DbgFunc = self.info.funcs->get(func_idx)
+        let fn: Func = self.info.funcs->get(func_idx)
         return fn.line_from < fn.line_to
     }
 
-    func clear_temp(self: DbgSession)
+    func clear_temp(self: Session)
     {
         if (self.temp_addr != 0)
         {
@@ -765,7 +779,7 @@ imp DbgSession
     }
 
     // Runs until the stepping thread reaches `addr` with stack pointer `sp` (0 for any).
-    func run_to(self: DbgSession, addr: uint64, sp: uint64)
+    func run_to(self: Session, addr: uint64, sp: uint64)
     {
         self.temp_addr = addr
         self.temp_sp = sp
@@ -774,25 +788,25 @@ imp DbgSession
     }
 
     // Gives up stepping: there is no source to stop in where the program is going.
-    func run_free(self: DbgSession)
+    func run_free(self: Session)
     {
-        self.step_kind = DbgStepKind.NO_STEP
+        self.step_kind = StepKind.NO_STEP
         self->run(self.thread_id, false)
     }
 
     // The stepping thread has run one instruction, or a call has returned: stop if this is the
     // start of another line (or what `step_unit` asks for), else keep going.
-    func advance_step(self: DbgSession)
+    func advance_step(self: Session)
     {
-        let t: DbgTarget = self.target
+        let t: Target = self.target
         self.ctx->load(t->thread(self.thread_id))
         let rip: uint64 = self.ctx->rip()
-        let patch: DbgPatch = t->find_patch(rip)
+        let patch: Patch = t->find_patch(rip)
         if (patch != null)
         {
             if (patch.users > 0)
             {
-                self->halt(DbgState.STOPPED, DbgReason.BREAKPOINT, self.thread_id)
+                self->halt(State.STOPPED, Reason.BREAKPOINT, self.thread_id)
                 return
             }
             if (patch.failure != 0)
@@ -801,7 +815,7 @@ imp DbgSession
                 return
             }
         }
-        if (self.step_unit != DbgStepUnit.LINE)
+        if (self.step_unit != StepUnit.LINE)
         {
             self->advance_machine_step()
             return
@@ -816,16 +830,16 @@ imp DbgSession
         if (self.step_ret)
         {
             // Back in the caller, usually in the middle of the line that made the call
-            self->halt(DbgState.STOPPED, DbgReason.STEP, self.thread_id)
+            self->halt(State.STOPPED, Reason.STEP, self.thread_id)
             return
         }
         let li: int = self.info->line_at(idx, t->rva(rip))
         if (li >= 0)
         {
-            let ln: DbgLine = self.info.lines->get(li)
+            let ln: Line = self.info.lines->get(li)
             if (ln.rva == t->rva(rip) && (ln.line != self.step_line || ln.file != self.step_file))
             {
-                self->halt(DbgState.STOPPED, DbgReason.STEP, self.thread_id)
+                self->halt(State.STOPPED, Reason.STEP, self.thread_id)
                 return
             }
         }
@@ -834,9 +848,9 @@ imp DbgSession
 
     // Runs the next instruction of the line being stepped. A call is run as a whole, up to a
     // temporary breakpoint: after it, or for a step into it where `callee_body` says.
-    func step_from_here(self: DbgSession)
+    func step_from_here(self: Session)
     {
-        let t: DbgTarget = self.target
+        let t: Target = self.target
         let rip: uint64 = self.ctx->rip()
         let bytes: mut [uint8] = slice_alloc<uint8>(16)
         // Every instruction the compiler emits is shorter; near the end of the code read less
@@ -848,14 +862,14 @@ imp DbgSession
             self->run(self.thread_id, true)
             return
         }
-        let inst: X64Inst = x64_decode_one(bytes, 0, rip)
-        let is_call: bool = inst.kind == X64OpKind.CALL_REL32 || inst.kind == X64OpKind.CALL_RIP_IND || inst.kind == X64OpKind.CALL_REG
+        let inst: x64::Inst = x64::decode_one(bytes, 0, rip)
+        let is_call: bool = inst.kind == x64::OpKind.CALL_REL32 || inst.kind == x64::OpKind.CALL_RIP_IND || inst.kind == x64::OpKind.CALL_REG
         if (is_call)
         {
-            if (self.step_kind == DbgStepKind.STEP_INTO)
+            if (self.step_kind == StepKind.STEP_INTO)
             {
                 let body: uint64 = self->callee_body(inst)
-                if (body != 0 && self.step_unit == DbgStepUnit.INSTRUCTION)
+                if (body != 0 && self.step_unit == StepUnit.INSTRUCTION)
                 {
                     self->run(self.thread_id, true)
                     return
@@ -866,25 +880,25 @@ imp DbgSession
                     return
                 }
             }
-            self->run_to(rip + (inst.len as uint64), self.ctx->reg(X64Reg.RSP))
+            self->run_to(rip + (inst.len as uint64), self.ctx->reg(x64::Reg.RSP))
             return
         }
-        self.step_ret = inst.kind == X64OpKind.RET
+        self.step_ret = inst.kind == x64::OpKind.RET
         self->run(self.thread_id, true)
     }
 
     // Where a step into the function `inst` calls stops: at its first line, its first IR
     // instruction or its first instruction. 0 when it has none of what is being stepped by. A call
     // through the import table always leaves the program.
-    func callee_body(self: DbgSession, inst: X64Inst) : uint64
+    func callee_body(self: Session, inst: x64::Inst) : uint64
     {
         let dest: uint64 = 0
-        if (inst.kind == X64OpKind.CALL_REL32) { dest = inst.target }
-        else if (inst.kind == X64OpKind.CALL_REG) { dest = self.ctx->reg(inst.dst) }
+        if (inst.kind == x64::OpKind.CALL_REL32) { dest = inst.target }
+        else if (inst.kind == x64::OpKind.CALL_REG) { dest = self.ctx->reg(inst.dst) }
         if (!self.target->is_code(dest)) { return 0 }
-        if (self.step_unit == DbgStepUnit.INSTRUCTION) { return dest }
+        if (self.step_unit == StepUnit.INSTRUCTION) { return dest }
         let idx: int = self.info->func_at(self.target->rva(dest))
-        if (self.step_unit == DbgStepUnit.IR) { return self->ir_start(idx) }
+        if (self.step_unit == StepUnit.IR) { return self->ir_start(idx) }
         if (!self->has_lines(idx)) { return 0 }
         return self.target->address(self.info.funcs->get(idx).body)
     }
@@ -893,20 +907,20 @@ imp DbgSession
 
     // Sets a breakpoint at a source line, in any state. A line without code gives the next line
     // that has some in the same function; when there is none `bound_line` is 0.
-    func set_breakpoint(self: DbgSession, file: string, line: int) : DbgBreakpoint
+    func set_breakpoint(self: Session, file: string, line: int) : Breakpoint
     {
         let i: int = 0
         while (i < self.breakpoints->len())
         {
-            let old: DbgBreakpoint = self.breakpoints->get(i)
-            if (old.line == line && dbg_path_key(old.file) == dbg_path_key(file)) { return old }
+            let old: Breakpoint = self.breakpoints->get(i)
+            if (old.line == line && path_key(old.file) == path_key(file)) { return old }
             i = i + 1
         }
-        let bp: DbgBreakpoint = DbgBreakpoint { file: file, line: line, bound_line: 0, rvas: List<int>->new(), hits: 0 }
+        let bp: Breakpoint = Breakpoint { file: file, line: line, bound_line: 0, rvas: List<int>->new(), hits: 0 }
         let file_no: int = self.info->find_file(file)
         if (file_no != 0)
         {
-            let where: DbgBinding = self.info->bind(file_no, line)
+            let where: Binding = self.info->bind(file_no, line)
             bp.bound_line = where.line
             bp.rvas = where.rvas
         }
@@ -916,13 +930,13 @@ imp DbgSession
     }
 
     // Clears the breakpoint set at `line` of `file`; false when there is none.
-    func clear_breakpoint(self: DbgSession, file: string, line: int) : bool
+    func clear_breakpoint(self: Session, file: string, line: int) : bool
     {
         let i: int = 0
         while (i < self.breakpoints->len())
         {
-            let bp: DbgBreakpoint = self.breakpoints->get(i)
-            if (bp.line == line && dbg_path_key(bp.file) == dbg_path_key(file))
+            let bp: Breakpoint = self.breakpoints->get(i)
+            if (bp.line == line && path_key(bp.file) == path_key(file))
             {
                 self.breakpoints->swap_remove(i)
                 let k: int = 0
@@ -939,12 +953,12 @@ imp DbgSession
     }
 
     // True while there is a process image to patch.
-    func is_loaded(self: DbgSession) : bool
+    func is_loaded(self: Session) : bool
     {
         return self->is_active() && !self.exiting && self.target.base != 0
     }
 
-    func arm_breakpoint(self: DbgSession, bp: DbgBreakpoint)
+    func arm_breakpoint(self: Session, bp: Breakpoint)
     {
         let i: int = 0
         while (self->is_loaded() && i < bp.rvas->len())
@@ -954,7 +968,7 @@ imp DbgSession
         }
     }
 
-    func arm_all(self: DbgSession)
+    func arm_all(self: Session)
     {
         let i: int = 0
         while (i < self.breakpoints->len())
@@ -973,17 +987,17 @@ imp DbgSession
     // ── Looking at a stopped program ─────────────────────────────────────────
 
     // The call stack, innermost function first; empty unless the program is stopped.
-    func stack(self: DbgSession) : List<DbgFrame>
+    func stack(self: Session) : List<Frame>
     {
-        if (!self->is_stopped()) { return List<DbgFrame>->new() }
+        if (!self->is_stopped()) { return List<Frame>->new() }
         self.ctx->load(self.target->thread(self.thread_id))
-        let frames: List<DbgFrame> = dbg_walk_stack(self.target, self.ctx, dbg_max_frames())
-        if (self.state != DbgState.FAILED) { return frames }
+        let frames: List<Frame> = walk_stack(self.target, self.ctx, max_frames())
+        if (self.state != State.FAILED) { return frames }
         // The runtime's part in a failure is not what anyone is looking for
         let own: int = 0
         while (own < frames->len() && frames->get(own).line == 0) { own = own + 1 }
         if (own == frames->len()) { return frames }
-        let res: List<DbgFrame> = List<DbgFrame>->new()
+        let res: List<Frame> = List<Frame>->new()
         while (own < frames->len())
         {
             res->push(frames->get(own))
@@ -994,9 +1008,9 @@ imp DbgSession
 
     // The innermost frame with a source line: where the program is, as far as its author can
     // see. Null when it is not stopped, or in no function of the program.
-    func location(self: DbgSession) : DbgFrame
+    func location(self: Session) : Frame
     {
-        let frames: List<DbgFrame> = self->stack()
+        let frames: List<Frame> = self->stack()
         let i: int = 0
         while (i < frames->len())
         {
@@ -1007,28 +1021,28 @@ imp DbgSession
     }
 
     // The parameters and locals in scope in `frame`, one of the frames of `stack`.
-    func locals(self: DbgSession, frame: DbgFrame) : List<DbgValue>
+    func locals(self: Session, frame: Frame) : List<Value>
     {
-        if (!self->is_stopped()) { return List<DbgValue>->new() }
+        if (!self->is_stopped()) { return List<Value>->new() }
         return self.inspector->locals(frame)
     }
 
-    func globals(self: DbgSession) : List<DbgValue>
+    func globals(self: Session) : List<Value>
     {
-        if (!self->is_stopped()) { return List<DbgValue>->new() }
+        if (!self->is_stopped()) { return List<Value>->new() }
         return self.inspector->globals()
     }
 
     // Fields, elements or the target of `value`: `max` of them from number `start` on, never
-    // more than `dbg_max_children()`.
-    func children(self: DbgSession, value: DbgValue, start: int, max: int) : List<DbgValue>
+    // more than `max_children()`.
+    func children(self: Session, value: Value, start: int, max: int) : List<Value>
     {
-        if (!self->is_stopped()) { return List<DbgValue>->new() }
+        if (!self->is_stopped()) { return List<Value>->new() }
         return self.inspector->children(value, start, max)
     }
 
     // Copies `count` bytes of the program's memory into `buf`, without any breakpoint showing.
-    func read_memory(self: DbgSession, addr: uint64, buf: mut [uint8], count: int) : bool
+    func read_memory(self: Session, addr: uint64, buf: mut [uint8], count: int) : bool
     {
         if (!self->is_active() || self.exiting) { return false }
         return self.target->read(addr, buf, count)

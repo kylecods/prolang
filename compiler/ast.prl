@@ -8,7 +8,9 @@
 import "collections/list"
 import "collections/hashmap"
 
-enum ScTypeKind
+namespace prolangc
+
+enum TypeKind
 {
     TY_VOID = 0,
     TY_INT = 1,
@@ -31,7 +33,7 @@ enum ScTypeKind
     TY_FUNC = 18
 }
 
-enum ScBuiltinKind
+enum BuiltinKind
 {
     BI_NONE = 0,
     BI_PRINT = 1,
@@ -93,7 +95,7 @@ enum ScBuiltinKind
     BI_MUL_HIGH = 57        // mul_high(a, b): the upper 64 bits of the product
 }
 
-enum ScExprKind
+enum ExprKind
 {
     EX_INT = 1,
     EX_BOOL = 2,
@@ -123,10 +125,11 @@ enum ScExprKind
     EX_CHAR = 26,
     EX_FLOAT = 27,
     EX_CALL_EXPR = 28,
-    EX_AWAIT = 29
+    EX_AWAIT = 29,
+    EX_SWITCH = 30
 }
 
-enum ScStmtKind
+enum StmtKind
 {
     ST_BLOCK = 1,
     ST_LET = 2,
@@ -137,10 +140,22 @@ enum ScStmtKind
     ST_RETURN = 7,
     ST_BREAK = 8,
     ST_CONTINUE = 9,
-    ST_ASM = 10
+    ST_ASM = 10,
+    ST_SWITCH = 11
 }
 
-enum ScAttrValKind
+// What an arm of a `switch` asks of the value.
+enum PatKind
+{
+    PT_ANY = 1,             // _
+    PT_BIND = 2,            // name
+    PT_VALUE = 3,           // 5, 'a', "text", true, null, Color.RED
+    PT_RANGE = 4,           // 'a' to 'z', both ends included
+    PT_FIELDS = 5,          // Point { x: 0, y }
+    PT_EITHER = 6           // 1 | 2 | 3
+}
+
+enum AttrValKind
 {
     AV_NONE = 0,
     AV_INT = 1,
@@ -150,7 +165,7 @@ enum ScAttrValKind
     AV_FLOAT = 5
 }
 
-enum ScAttrTarget
+enum AttrTarget
 {
     AT_NONE = 0,
     AT_FUNC = 1,
@@ -166,24 +181,24 @@ enum ScAttrTarget
     AT_ALL = 511
 }
 
-struct ScAttrArg
+struct AttrArg
 {
     name: string;       // "" for positional, else named argument key
     expr_idx: int;      // AST expression index into prog.exprs
     line: int;
 }
 
-struct ScAttr
+struct Attr
 {
     name: string;
     str_arg1: string;   // lib (extern) or module (psp_import)
     str_arg2: string;   // symbol (extern) or abi
     u32_arg: uint32;    // nid (psp_import) or align value
-    args: List<ScAttrArg>;
+    args: List<AttrArg>;
     line: int;
 }
 
-struct ScAttrParam
+struct AttrParam
 {
     name: string;
     type_idx: int;
@@ -191,17 +206,18 @@ struct ScAttrParam
     line: int;
 }
 
-struct ScAttrDecl
+struct AttrDecl
 {
     name: string;
-    params: List<ScAttrParam>;
-    attrs: List<ScAttr>;
+    params: List<AttrParam>;
+    attrs: List<Attr>;
     valid_targets: int;
     repeatable: bool;
     line: int;
+    scope: int;         // index into prog.scopes, as in every declaration
 }
 
-struct ScAttrMeta
+struct AttrMeta
 {
     target_key: string;
     attr_name: string;
@@ -213,13 +229,33 @@ struct ScAttrMeta
     bool_val: bool;
 }
 
-struct ScImpAttrs
+struct ImpAttrs
 {
     owner_type: string;
-    attrs: List<ScAttr>;
+    attrs: List<Attr>;
+    scope: int;
 }
 
-struct ScTypeNode
+// `using json`, `using json::Value` or `using js = json`.
+struct Using
+{
+    alias: string;      // "" unless the program gives one
+    target: string;     // as written; a full name once names are resolved
+    is_namespace: bool; // known once names are resolved
+    line: int;
+}
+
+// The part of a file a declaration stands in, which decides what the names in it mean: the file
+// itself, or a `namespace` in it.
+struct Scope
+{
+    ns: string;             // full name of the namespace, or ""
+    parent: int;            // the scope around it, or -1 for a file
+    usings: List<Using>;
+    file: int;              // index from 1 into `source_files`, or 0
+}
+
+struct TypeNode
 {
     kind: int;
     name: string;
@@ -230,54 +266,58 @@ struct ScTypeNode
     type_arg2: int;     // optional second generic type arg index into prog.types, or -1
 }
 
-struct ScEnumItem
+struct EnumItem
 {
     name: string;
     value: int;
-    attrs: List<ScAttr>;
+    attrs: List<Attr>;
 }
 
-struct ScEnumDecl
+struct EnumDecl
 {
     name: string;
-    items: List<ScEnumItem>;
-    attrs: List<ScAttr>;
+    items: List<EnumItem>;
+    attrs: List<Attr>;
+    scope: int;
 }
 
-struct ScGlobalDecl
+struct GlobalDecl
 {
     name: string;
     type_idx: int;
     init_expr: int;
-    attrs: List<ScAttr>;
+    attrs: List<Attr>;
+    scope: int;
 }
 
-struct ScParam
+struct Param
 {
     name: string;
     type_idx: int;
-    attrs: List<ScAttr>;
+    attrs: List<Attr>;
 }
 
-struct ScFieldDecl
+struct FieldDecl
 {
     name: string;
     type_idx: int;
-    attrs: List<ScAttr>;
+    attrs: List<Attr>;
 }
 
-struct ScStructDecl
+struct StructDecl
 {
     name: string;
     is_packed: bool;
     is_class: bool;
     type_param: string;  // "" if non-generic, else e.g. "T" or "K"
     type_param2: string; // "" if <=1 type param, else e.g. "V"
-    fields: List<ScFieldDecl>;
-    attrs: List<ScAttr>;
+    fields: List<FieldDecl>;
+    attrs: List<Attr>;
+    scope: int;
+    line: int;
 }
 
-struct ScFuncDecl
+struct FuncDecl
 {
     name: string;
     owner_type: string;  // "" for free funcs, else e.g. "List", "ByteBuffer"
@@ -285,13 +325,14 @@ struct ScFuncDecl
     is_async: bool;
     type_param: string;  // "" if non-generic, else e.g. "T" or "K"
     type_param2: string; // "" if <=1 type param, else e.g. "V"
-    params: List<ScParam>;
+    params: List<Param>;
     ret_type: int;
     body_stmt: int;      // index into prog.stmts, or -1 for extern
-    attrs: List<ScAttr>;
+    attrs: List<Attr>;
+    scope: int;
 }
 
-struct ScExprNode
+struct ExprNode
 {
     kind: int;
     op: int;            // TokKind for unary/binary/assign; 1 on a literal that stands for `f.name` and the like
@@ -299,13 +340,13 @@ struct ScExprNode
     text: string;       // identifier, field name, struct name, callee name
     lhs: int;           // child expr index (or -1)
     rhs: int;           // child expr index (or -1)
-    extra: int;         // third expr index (e.g. value in index_assign, end in slice), repeat count, or second type arg of a call
+    extra: int;         // third expr index (e.g. value in index_assign, end in slice), repeat count, second type arg of a call, or the arms of a switch
     type_idx: int;      // explicit type arg / cast target / struct type
     is_mut: bool;       // for &mut
     list_idx: int;      // index into prog.expr_lists for call args / array elements / struct field values
 }
 
-struct ScStmtNode
+struct StmtNode
 {
     kind: int;
     text: string;       // variable name for let/for, or first asm line
@@ -314,37 +355,70 @@ struct ScStmtNode
     expr2: int;         // for end; -1 in a loop over fields
     body1: int;         // then-branch / loop body
     body2: int;         // else-branch (-1 if none)
-    list_idx: int;      // index into prog.stmt_lists (block, bodies of a written-out field loop) or prog.str_lists (asm lines)
+    list_idx: int;      // index into prog.stmt_lists (block, bodies of a written-out field loop), prog.str_lists (asm lines) or prog.expr_lists (arms of a switch)
 }
 
-struct ScIntList
+// The pattern of a `switch` arm, or a part of one.
+struct PatNode
+{
+    kind: int;          // PatKind
+    text: string;       // the name it binds, or the type whose fields it looks at
+    expr1: int;         // the value, or the first of a range
+    expr2: int;         // the last of a range
+    list_idx: int;      // the patterns in it, of its fields or its alternatives: index into prog.expr_lists
+    names_idx: int;     // the names of its fields: index into prog.str_lists
+    line: int;
+}
+
+// One arm of a `switch`: `pattern if (guard) => result`.
+struct ArmNode
+{
+    pat: int;           // index into prog.pats
+    guard: int;         // expression, or -1
+    body: int;          // statement, or -1. In a `switch` that gives a value: what runs before `value`
+    value: int;         // expression this arm gives, or -1 when it gives none
+    value_line: int;    // where that is
+    line: int;
+}
+
+struct IntList
 {
     items: List<int>;
 }
 
-struct ScStrList
+struct StrList
 {
     items: List<string>;
 }
 
-class ScProgram
+class Program
 {
-    types: List<ScTypeNode>;
-    exprs: List<ScExprNode>;
-    stmts: List<ScStmtNode>;
-    expr_lists: List<ScIntList>;
-    stmt_lists: List<ScIntList>;
-    str_lists: List<ScStrList>;
+    types: List<TypeNode>;
+    exprs: List<ExprNode>;
+    stmts: List<StmtNode>;
+    expr_lists: List<IntList>;
+    stmt_lists: List<IntList>;
+    str_lists: List<StrList>;
+    pats: List<PatNode>;
+    arms: List<ArmNode>;
     float_consts: List<uint64>;
-    enums: List<ScEnumDecl>;
-    structs: List<ScStructDecl>;
-    funcs: List<ScFuncDecl>;
-    globals: List<ScGlobalDecl>;
-    attr_decls: List<ScAttrDecl>;
-    imp_attrs: List<ScImpAttrs>;
-    attr_meta: List<ScAttrMeta>;
+    enums: List<EnumDecl>;
+    structs: List<StructDecl>;
+    funcs: List<FuncDecl>;
+    globals: List<GlobalDecl>;
+    attr_decls: List<AttrDecl>;
+    imp_attrs: List<ImpAttrs>;
+    attr_meta: List<AttrMeta>;
     imports: List<string>;
     errors: List<string>;
+    scopes: List<Scope>;
+    namespaces: HashMap<string, int>;   // every namespace declared, and those around it
+    // Where each declaration is in its list, by name
+    enum_ids: HashMap<string, int>;
+    struct_ids: HashMap<string, int>;
+    func_ids: HashMap<string, int>;
+    global_ids: HashMap<string, int>;
+    attr_ids: HashMap<string, int>;
     // Index of the first global declared by a `runtime/` module, or -1 when none is loaded.
     // Globals from there on are runtime bookkeeping, not GC roots.
     runtime_globals_from: int;
@@ -364,27 +438,36 @@ class ScProgram
     listing: bool;              // describe the code for listings (`prolangc build --listing`)
 }
 
-imp ScProgram
+imp Program
 {
-    func new() : ScProgram
+    func new() : Program
     {
-        return ScProgram {
-            types: List<ScTypeNode>->new(),
-            exprs: List<ScExprNode>->new(),
-            stmts: List<ScStmtNode>->new(),
-            expr_lists: List<ScIntList>->new(),
-            stmt_lists: List<ScIntList>->new(),
-            str_lists: List<ScStrList>->new(),
+        return Program {
+            types: List<TypeNode>->new(),
+            exprs: List<ExprNode>->new(),
+            stmts: List<StmtNode>->new(),
+            expr_lists: List<IntList>->new(),
+            stmt_lists: List<IntList>->new(),
+            str_lists: List<StrList>->new(),
+            pats: List<PatNode>->new(),
+            arms: List<ArmNode>->new(),
             float_consts: List<uint64>->new(),
-            enums: List<ScEnumDecl>->new(),
-            structs: List<ScStructDecl>->new(),
-            funcs: List<ScFuncDecl>->new(),
-            globals: List<ScGlobalDecl>->new(),
-            attr_decls: List<ScAttrDecl>->new(),
-            imp_attrs: List<ScImpAttrs>->new(),
-            attr_meta: List<ScAttrMeta>->new(),
+            enums: List<EnumDecl>->new(),
+            structs: List<StructDecl>->new(),
+            funcs: List<FuncDecl>->new(),
+            globals: List<GlobalDecl>->new(),
+            attr_decls: List<AttrDecl>->new(),
+            imp_attrs: List<ImpAttrs>->new(),
+            attr_meta: List<AttrMeta>->new(),
             imports: List<string>->new(),
             errors: List<string>->new(),
+            scopes: List<Scope>->new(),
+            namespaces: HashMap<string, int>->new(),
+            enum_ids: HashMap<string, int>->new(),
+            struct_ids: HashMap<string, int>->new(),
+            func_ids: HashMap<string, int>->new(),
+            global_ids: HashMap<string, int>->new(),
+            attr_ids: HashMap<string, int>->new(),
             runtime_globals_from: 0 - 1,
             memory_funcs: HashMap<string, int>->new(),
             source_files: List<string>->new(),
@@ -399,21 +482,21 @@ imp ScProgram
         }
     }
 
-    func add_type(self: ScProgram, node: ScTypeNode) : int
+    func add_type(self: Program, node: TypeNode) : int
     {
         let id: int = self.types->len()
         self.types->push(node)
         return id
     }
 
-    func add_expr(self: ScProgram, node: ScExprNode) : int
+    func add_expr(self: Program, node: ExprNode) : int
     {
         let id: int = self.exprs->len()
         self.exprs->push(node)
         return id
     }
 
-    func add_stmt(self: ScProgram, node: ScStmtNode) : int
+    func add_stmt(self: Program, node: StmtNode) : int
     {
         let id: int = self.stmts->len()
         self.stmts->push(node)
@@ -421,301 +504,379 @@ imp ScProgram
         return id
     }
 
-    func add_expr_list(self: ScProgram, items: List<int>) : int
+    func add_pat(self: Program, node: PatNode) : int
+    {
+        let id: int = self.pats->len()
+        self.pats->push(node)
+        return id
+    }
+
+    func add_arm(self: Program, node: ArmNode) : int
+    {
+        let id: int = self.arms->len()
+        self.arms->push(node)
+        return id
+    }
+
+    func add_scope(self: Program, ns: string, parent: int) : int
+    {
+        let id: int = self.scopes->len()
+        self.scopes->push(Scope { ns: ns, parent: parent, usings: List<Using>->new(), file: self.cur_file })
+        return id
+    }
+
+    func add_expr_list(self: Program, items: List<int>) : int
     {
         let id: int = self.expr_lists->len()
-        self.expr_lists->push(ScIntList { items: items })
+        self.expr_lists->push(IntList { items: items })
         return id
     }
 
-    func add_stmt_list(self: ScProgram, items: List<int>) : int
+    func add_stmt_list(self: Program, items: List<int>) : int
     {
         let id: int = self.stmt_lists->len()
-        self.stmt_lists->push(ScIntList { items: items })
+        self.stmt_lists->push(IntList { items: items })
         return id
     }
 
-    func add_str_list(self: ScProgram, items: List<string>) : int
+    func add_str_list(self: Program, items: List<string>) : int
     {
         let id: int = self.str_lists->len()
-        self.str_lists->push(ScStrList { items: items })
+        self.str_lists->push(StrList { items: items })
         return id
     }
 
-    func add_float_const(self: ScProgram, bits: uint64) : uint32
+    func add_float_const(self: Program, bits: uint64) : uint32
     {
         let id: uint32 = self.float_consts->len()
         self.float_consts->push(bits)
         return id
     }
 
-    func get_expr_list(self: ScProgram, id: int) : List<int>
+    func get_expr_list(self: Program, id: int) : List<int>
     {
         return self.expr_lists->get(id).items
     }
 
-    func get_stmt_list(self: ScProgram, id: int) : List<int>
+    func get_stmt_list(self: Program, id: int) : List<int>
     {
         return self.stmt_lists->get(id).items
     }
 
-    func get_str_list(self: ScProgram, id: int) : List<string>
+    func get_str_list(self: Program, id: int) : List<string>
     {
         return self.str_lists->get(id).items
     }
 
-    func find_global(self: ScProgram, name: string) : int
+    // Declarations are added through these, so that the maps know them. Of two with one name, the
+    // maps keep the first.
+    func add_enum(self: Program, decl: EnumDecl)
     {
-        let i: int = 0
-        while (i < self.globals->len())
-        {
-            if (self.globals->get(i).name == name)
-            {
-                return i
-            }
-            i = i + 1
-        }
-        return 0 - 1
+        if (!self.enum_ids->contains(decl.name)) { self.enum_ids->set(decl.name, self.enums->len()) }
+        self.enums->push(decl)
     }
 
-    func find_enum(self: ScProgram, name: string) : int
+    func add_struct(self: Program, decl: StructDecl)
     {
-        let i: int = 0
-        while (i < self.enums->len())
-        {
-            if (self.enums->get(i).name == name)
-            {
-                return i
-            }
-            i = i + 1
-        }
-        return 0 - 1
+        if (!self.struct_ids->contains(decl.name)) { self.struct_ids->set(decl.name, self.structs->len()) }
+        self.structs->push(decl)
     }
 
-    func has_enum_item(self: ScProgram, enum_name: string, item_name: string) : bool
+    func add_func(self: Program, decl: FuncDecl, line: int)
+    {
+        if (!self.func_ids->contains(decl.name)) { self.func_ids->set(decl.name, self.funcs->len()) }
+        self.funcs->push(decl)
+        self.func_files->push(self.cur_file)
+        self.func_lines->push(line)
+    }
+
+    func add_global(self: Program, decl: GlobalDecl, line: int)
+    {
+        if (!self.global_ids->contains(decl.name)) { self.global_ids->set(decl.name, self.globals->len()) }
+        self.globals->push(decl)
+        self.global_files->push(self.cur_file)
+        self.global_lines->push(line)
+    }
+
+    func add_attr_decl(self: Program, decl: AttrDecl)
+    {
+        if (!self.attr_ids->contains(decl.name)) { self.attr_ids->set(decl.name, self.attr_decls->len()) }
+        self.attr_decls->push(decl)
+    }
+
+    func find_global(self: Program, name: string) : int
+    {
+        return self.global_ids->get_or(name, 0 - 1)
+    }
+
+    func find_enum(self: Program, name: string) : int
+    {
+        return self.enum_ids->get_or(name, 0 - 1)
+    }
+
+    func has_enum_item(self: Program, enum_name: string, item_name: string) : bool
+    {
+        return self->find_enum_item(enum_name, item_name) >= 0
+    }
+
+    // The position of a member in its enum, or -1.
+    func find_enum_item(self: Program, enum_name: string, item_name: string) : int
     {
         let eidx: int = self->find_enum(enum_name)
-        if (eidx < 0) { return false }
-        let en: ScEnumDecl = self.enums->get(eidx)
+        if (eidx < 0) { return 0 - 1 }
+        let items: List<EnumItem> = self.enums->get(eidx).items
         let i: int = 0
-        while (i < en.items->len())
+        while (i < items->len())
         {
-            if (en.items->get(i).name == item_name)
-            {
-                return true
-            }
-            i = i + 1
-        }
-        return false
-    }
-
-    func find_enum_value(self: ScProgram, enum_name: string, item_name: string) : int
-    {
-        let eidx: int = self->find_enum(enum_name)
-        if (eidx < 0) { return 0 }
-        let en: ScEnumDecl = self.enums->get(eidx)
-        let i: int = 0
-        while (i < en.items->len())
-        {
-            let it: ScEnumItem = en.items->get(i)
-            if (it.name == item_name)
-            {
-                return it.value
-            }
-            i = i + 1
-        }
-        return 0
-    }
-
-    func find_struct(self: ScProgram, name: string) : int
-    {
-        let i: int = 0
-        while (i < self.structs->len())
-        {
-            if (self.structs->get(i).name == name)
-            {
-                return i
-            }
+            if (items->get(i).name == item_name) { return i }
             i = i + 1
         }
         return 0 - 1
     }
 
-    func find_attr_decl(self: ScProgram, name: string) : int
+    func find_enum_value(self: Program, enum_name: string, item_name: string) : int
     {
-        let i: int = 0
-        while (i < self.attr_decls->len())
-        {
-            if (self.attr_decls->get(i).name == name)
-            {
-                return i
-            }
-            i = i + 1
-        }
-        return 0 - 1
+        let at: int = self->find_enum_item(enum_name, item_name)
+        if (at < 0) { return 0 }
+        return self.enums->get(self->find_enum(enum_name)).items->get(at).value
     }
 
-    func find_func(self: ScProgram, name: string) : int
+    func find_struct(self: Program, name: string) : int
     {
-        let i: int = 0
-        while (i < self.funcs->len())
+        return self.struct_ids->get_or(name, 0 - 1)
+    }
+
+    func find_attr_decl(self: Program, name: string) : int
+    {
+        return self.attr_ids->get_or(name, 0 - 1)
+    }
+
+    func find_func(self: Program, name: string) : int
+    {
+        return self.func_ids->get_or(name, 0 - 1)
+    }
+
+    // ── Walking the tree ──────────────────────────────────────────────────────
+
+    // Adds the expressions `expr_idx` is made of to `out`: its operands, and for a `switch` all that
+    // is in its arms, statements included.
+    func push_operands(self: Program, expr_idx: int, out: List<int>)
+    {
+        let e: ExprNode = self.exprs->get(expr_idx)
+        if (e.lhs >= 0) { out->push(e.lhs) }
+        if (e.rhs >= 0) { out->push(e.rhs) }
+        if ((e.kind == ExprKind.EX_INDEX_ASSIGN || e.kind == ExprKind.EX_SLICE) && e.extra >= 0) { out->push(e.extra) }
+        if (e.kind == ExprKind.EX_SWITCH) { self->push_arm_exprs(e.extra, out) }
+        if (e.list_idx >= 0)
         {
-            if (self.funcs->get(i).name == name)
+            let items: List<int> = self->get_expr_list(e.list_idx)
+            let i: int = 0
+            while (i < items->len())
             {
-                return i
+                out->push(items->get(i))
+                i = i + 1
             }
+        }
+    }
+
+    // Adds the guards and values of a `switch`'s arms and the expressions of their statements to
+    // `out`. The values in patterns are constants, and are left out.
+    func push_arm_exprs(self: Program, arms_idx: int, out: List<int>)
+    {
+        let bodies: List<int> = List<int>->new()
+        let arms: List<int> = self->get_expr_list(arms_idx)
+        let i: int = 0
+        while (i < arms->len())
+        {
+            let arm: ArmNode = self.arms->get(arms->get(i))
+            if (arm.guard >= 0) { out->push(arm.guard) }
+            if (arm.value >= 0) { out->push(arm.value) }
+            if (arm.body >= 0) { bodies->push(arm.body) }
             i = i + 1
         }
-        return 0 - 1
+        while (bodies->len() > 0)
+        {
+            let at: int = bodies->pop()
+            let st: StmtNode = self.stmts->get(at)
+            if (st.expr1 >= 0) { out->push(st.expr1) }
+            if (st.expr2 >= 0) { out->push(st.expr2) }
+            if (st.kind == StmtKind.ST_SWITCH) { self->push_arm_exprs(st.list_idx, out) }
+            self->push_inner_stmts(at, bodies)
+        }
+    }
+
+    // Adds the statements directly inside statement `stmt_idx` to `out`, those of a `switch`'s arms
+    // excepted.
+    func push_inner_stmts(self: Program, stmt_idx: int, out: List<int>)
+    {
+        let st: StmtNode = self.stmts->get(stmt_idx)
+        if (st.body1 >= 0) { out->push(st.body1) }
+        if (st.body2 >= 0) { out->push(st.body2) }
+        if (st.list_idx >= 0 && (st.kind == StmtKind.ST_BLOCK || st.kind == StmtKind.ST_FOR))
+        {
+            let items: List<int> = self->get_stmt_list(st.list_idx)
+            let i: int = 0
+            while (i < items->len())
+            {
+                out->push(items->get(i))
+                i = i + 1
+            }
+        }
     }
 }
 
-func sc_lookup_builtin(name: string) : int
+func lookup_builtin(name: string) : int
 {
-    if (name == "print") { return ScBuiltinKind.BI_PRINT }
-    if (name == "string") { return ScBuiltinKind.BI_STRING }
-    if (name == "assert") { return ScBuiltinKind.BI_ASSERT }
-    if (name == "slice_alloc") { return ScBuiltinKind.BI_SLICE_ALLOC }
-    if (name == "prolang_hash") { return ScBuiltinKind.BI_PROLANG_HASH }
-    if (name == "prolang_equals") { return ScBuiltinKind.BI_PROLANG_EQUALS }
-    if (name == "fileExists") { return ScBuiltinKind.BI_FILE_EXISTS }
-    if (name == "readFile") { return ScBuiltinKind.BI_READ_FILE }
-    if (name == "readFileBytes") { return ScBuiltinKind.BI_READ_FILE_BYTES }
-    if (name == "writeFileBytes") { return ScBuiltinKind.BI_WRITE_FILE_BYTES }
-    if (name == "console_write") { return ScBuiltinKind.BI_CONSOLE_WRITE }
-    if (name == "console_hide_cursor") { return ScBuiltinKind.BI_CONSOLE_HIDE_CURSOR }
-    if (name == "console_set_cursor") { return ScBuiltinKind.BI_CONSOLE_SET_CURSOR }
-    if (name == "console_set_color") { return ScBuiltinKind.BI_CONSOLE_SET_COLOR }
-    if (name == "console_reset_color") { return ScBuiltinKind.BI_CONSOLE_RESET_COLOR }
-    if (name == "console_key_available") { return ScBuiltinKind.BI_CONSOLE_KEY_AVAILABLE }
-    if (name == "console_read_key") { return ScBuiltinKind.BI_CONSOLE_READ_KEY }
-    if (name == "thread_sleep") { return ScBuiltinKind.BI_THREAD_SLEEP }
-    if (name == "allegrex_ext") { return ScBuiltinKind.BI_ALLEGREX_EXT }
-    if (name == "allegrex_ins") { return ScBuiltinKind.BI_ALLEGREX_INS }
-    if (name == "allegrex_rotr") { return ScBuiltinKind.BI_ALLEGREX_ROTR }
-    if (name == "allegrex_wsbw") { return ScBuiltinKind.BI_ALLEGREX_WSBW }
-    if (name == "allegrex_wsbh") { return ScBuiltinKind.BI_ALLEGREX_WSBH }
-    if (name == "allegrex_seb") { return ScBuiltinKind.BI_ALLEGREX_SEB }
-    if (name == "allegrex_seh") { return ScBuiltinKind.BI_ALLEGREX_SEH }
-    if (name == "allegrex_min") { return ScBuiltinKind.BI_ALLEGREX_MIN }
-    if (name == "allegrex_max") { return ScBuiltinKind.BI_ALLEGREX_MAX }
-    if (name == "allegrex_clz") { return ScBuiltinKind.BI_ALLEGREX_CLZ }
-    if (name == "allegrex_clo") { return ScBuiltinKind.BI_ALLEGREX_CLO }
-    if (name == "allegrex_bitrev") { return ScBuiltinKind.BI_ALLEGREX_BITREV }
-    if (name == "allegrex_madd") { return ScBuiltinKind.BI_ALLEGREX_MADD }
-    if (name == "allegrex_msub") { return ScBuiltinKind.BI_ALLEGREX_MSUB }
-    if (name == "gc_collect") { return ScBuiltinKind.BI_GC_COLLECT }
-    if (name == "region_begin") { return ScBuiltinKind.BI_REGION_BEGIN }
-    if (name == "region_end") { return ScBuiltinKind.BI_REGION_END }
-    if (name == "string_from_chars") { return ScBuiltinKind.BI_STRING_FROM_CHARS }
-    if (name == "f32_bits") { return ScBuiltinKind.BI_F32_BITS }
-    if (name == "f32_from_bits") { return ScBuiltinKind.BI_F32_FROM_BITS }
-    if (name == "f64_bits") { return ScBuiltinKind.BI_F64_BITS }
-    if (name == "f64_from_bits") { return ScBuiltinKind.BI_F64_FROM_BITS }
-    if (name == "has_attr") { return ScBuiltinKind.BI_HAS_ATTR }
-    if (name == "attr_count") { return ScBuiltinKind.BI_ATTR_COUNT }
-    if (name == "attr_get") { return ScBuiltinKind.BI_ATTR_GET }
-    if (name == "attr_get_string") { return ScBuiltinKind.BI_ATTR_GET_STRING }
-    if (name == "attr_get_int") { return ScBuiltinKind.BI_ATTR_GET_INT }
-    if (name == "attr_get_bool") { return ScBuiltinKind.BI_ATTR_GET_BOOL }
-    if (name == "block_on") { return ScBuiltinKind.BI_BLOCK_ON }
-    if (name == "spawn") { return ScBuiltinKind.BI_SPAWN }
-    if (name == "yield_now") { return ScBuiltinKind.BI_YIELD_NOW }
-    if (name == "task_ready") { return ScBuiltinKind.BI_TASK_READY }
-    if (name == "task_is_ready") { return ScBuiltinKind.BI_TASK_IS_READY }
-    if (name == "type_name") { return ScBuiltinKind.BI_TYPE_NAME }
-    if (name == "type_kind") { return ScBuiltinKind.BI_TYPE_KIND }
-    if (name == "type_base") { return ScBuiltinKind.BI_TYPE_BASE }
-    if (name == "has_method") { return ScBuiltinKind.BI_HAS_METHOD }
-    if (name == "compile_error") { return ScBuiltinKind.BI_COMPILE_ERROR }
-    if (name == "mul_high") { return ScBuiltinKind.BI_MUL_HIGH }
-    return ScBuiltinKind.BI_NONE
+    return switch (name)
+    {
+        "print" => BuiltinKind.BI_PRINT
+        "string" => BuiltinKind.BI_STRING
+        "assert" => BuiltinKind.BI_ASSERT
+        "slice_alloc" => BuiltinKind.BI_SLICE_ALLOC
+        "prolang_hash" => BuiltinKind.BI_PROLANG_HASH
+        "prolang_equals" => BuiltinKind.BI_PROLANG_EQUALS
+        "fileExists" => BuiltinKind.BI_FILE_EXISTS
+        "readFile" => BuiltinKind.BI_READ_FILE
+        "readFileBytes" => BuiltinKind.BI_READ_FILE_BYTES
+        "writeFileBytes" => BuiltinKind.BI_WRITE_FILE_BYTES
+        "console_write" => BuiltinKind.BI_CONSOLE_WRITE
+        "console_hide_cursor" => BuiltinKind.BI_CONSOLE_HIDE_CURSOR
+        "console_set_cursor" => BuiltinKind.BI_CONSOLE_SET_CURSOR
+        "console_set_color" => BuiltinKind.BI_CONSOLE_SET_COLOR
+        "console_reset_color" => BuiltinKind.BI_CONSOLE_RESET_COLOR
+        "console_key_available" => BuiltinKind.BI_CONSOLE_KEY_AVAILABLE
+        "console_read_key" => BuiltinKind.BI_CONSOLE_READ_KEY
+        "thread_sleep" => BuiltinKind.BI_THREAD_SLEEP
+        "allegrex_ext" => BuiltinKind.BI_ALLEGREX_EXT
+        "allegrex_ins" => BuiltinKind.BI_ALLEGREX_INS
+        "allegrex_rotr" => BuiltinKind.BI_ALLEGREX_ROTR
+        "allegrex_wsbw" => BuiltinKind.BI_ALLEGREX_WSBW
+        "allegrex_wsbh" => BuiltinKind.BI_ALLEGREX_WSBH
+        "allegrex_seb" => BuiltinKind.BI_ALLEGREX_SEB
+        "allegrex_seh" => BuiltinKind.BI_ALLEGREX_SEH
+        "allegrex_min" => BuiltinKind.BI_ALLEGREX_MIN
+        "allegrex_max" => BuiltinKind.BI_ALLEGREX_MAX
+        "allegrex_clz" => BuiltinKind.BI_ALLEGREX_CLZ
+        "allegrex_clo" => BuiltinKind.BI_ALLEGREX_CLO
+        "allegrex_bitrev" => BuiltinKind.BI_ALLEGREX_BITREV
+        "allegrex_madd" => BuiltinKind.BI_ALLEGREX_MADD
+        "allegrex_msub" => BuiltinKind.BI_ALLEGREX_MSUB
+        "gc_collect" => BuiltinKind.BI_GC_COLLECT
+        "region_begin" => BuiltinKind.BI_REGION_BEGIN
+        "region_end" => BuiltinKind.BI_REGION_END
+        "string_from_chars" => BuiltinKind.BI_STRING_FROM_CHARS
+        "f32_bits" => BuiltinKind.BI_F32_BITS
+        "f32_from_bits" => BuiltinKind.BI_F32_FROM_BITS
+        "f64_bits" => BuiltinKind.BI_F64_BITS
+        "f64_from_bits" => BuiltinKind.BI_F64_FROM_BITS
+        "has_attr" => BuiltinKind.BI_HAS_ATTR
+        "attr_count" => BuiltinKind.BI_ATTR_COUNT
+        "attr_get" => BuiltinKind.BI_ATTR_GET
+        "attr_get_string" => BuiltinKind.BI_ATTR_GET_STRING
+        "attr_get_int" => BuiltinKind.BI_ATTR_GET_INT
+        "attr_get_bool" => BuiltinKind.BI_ATTR_GET_BOOL
+        "block_on" => BuiltinKind.BI_BLOCK_ON
+        "spawn" => BuiltinKind.BI_SPAWN
+        "yield_now" => BuiltinKind.BI_YIELD_NOW
+        "task_ready" => BuiltinKind.BI_TASK_READY
+        "task_is_ready" => BuiltinKind.BI_TASK_IS_READY
+        "type_name" => BuiltinKind.BI_TYPE_NAME
+        "type_kind" => BuiltinKind.BI_TYPE_KIND
+        "type_base" => BuiltinKind.BI_TYPE_BASE
+        "has_method" => BuiltinKind.BI_HAS_METHOD
+        "compile_error" => BuiltinKind.BI_COMPILE_ERROR
+        "mul_high" => BuiltinKind.BI_MUL_HIGH
+        _ => BuiltinKind.BI_NONE
+    }
 }
 
-func sc_is_builtin_func(name: string) : bool
+func is_builtin_func(name: string) : bool
 {
-    return sc_lookup_builtin(name) != ScBuiltinKind.BI_NONE
+    return lookup_builtin(name) != BuiltinKind.BI_NONE
 }
 
-func sc_is_unsupported_ref_type(name: string) : bool
+func is_unsupported_ref_type(name: string) : bool
 {
     return name == "any" || name == "array" || name == "map"
 }
 
-func sc_is_unsigned_kind(kind: int) : bool
+func is_unsigned_kind(kind: int) : bool
 {
-    return kind == ScTypeKind.TY_UINT8 || kind == ScTypeKind.TY_UINT16
-        || kind == ScTypeKind.TY_UINT32 || kind == ScTypeKind.TY_UINT64
+    return kind == TypeKind.TY_UINT8 || kind == TypeKind.TY_UINT16
+        || kind == TypeKind.TY_UINT32 || kind == TypeKind.TY_UINT64
 }
 
-func sc_u32_to_u64(v: uint32) : uint64
+func u32_to_u64(v: uint32) : uint64
 {
     let r: uint64 = v
     return r
 }
 
-func sc_is_class_type(prog: ScProgram, tid: int) : bool
+func is_class_type(prog: Program, tid: int) : bool
 {
     if (tid < 0 || tid >= prog.types->len()) { return false }
-    let tn: ScTypeNode = prog.types->get(tid)
-    if (tn.kind != ScTypeKind.TY_NAMED) { return false }
+    let tn: TypeNode = prog.types->get(tid)
+    if (tn.kind != TypeKind.TY_NAMED) { return false }
     let sidx: int = prog->find_struct(tn.name)
     if (sidx < 0) { return false }
     return prog.structs->get(sidx).is_class
 }
 
-func sc_type_display_name(prog: ScProgram, tid: int) : string
+func type_display_name(prog: Program, tid: int) : string
 {
     if (tid < 0 || tid >= prog.types->len()) { return "unknown" }
-    let tn: ScTypeNode = prog.types->get(tid)
-    if (tn.kind == ScTypeKind.TY_VOID) { return "void" }
-    if (tn.kind == ScTypeKind.TY_INT) { return "int" }
-    if (tn.kind == ScTypeKind.TY_UINT32) { return "uint32" }
-    if (tn.kind == ScTypeKind.TY_INT64) { return "int64" }
-    if (tn.kind == ScTypeKind.TY_UINT64) { return "uint64" }
-    if (tn.kind == ScTypeKind.TY_BOOL) { return "bool" }
-    if (tn.kind == ScTypeKind.TY_INT8) { return "int8" }
-    if (tn.kind == ScTypeKind.TY_UINT8) { return "uint8" }
-    if (tn.kind == ScTypeKind.TY_INT16) { return "int16" }
-    if (tn.kind == ScTypeKind.TY_UINT16) { return "uint16" }
-    if (tn.kind == ScTypeKind.TY_STRING) { return "string" }
-    if (tn.kind == ScTypeKind.TY_CHAR) { return "char" }
-    if (tn.kind == ScTypeKind.TY_FLOAT32) { return "float32" }
-    if (tn.kind == ScTypeKind.TY_FLOAT64) { return "float64" }
-    if (tn.kind == ScTypeKind.TY_FUNC)
+    let tn: TypeNode = prog.types->get(tid)
+    switch (tn.kind)
     {
-        let res: string = "func("
-        if (tn.fixed_len >= 0)
+        TypeKind.TY_VOID => return "void"
+        TypeKind.TY_INT => return "int"
+        TypeKind.TY_UINT32 => return "uint32"
+        TypeKind.TY_INT64 => return "int64"
+        TypeKind.TY_UINT64 => return "uint64"
+        TypeKind.TY_BOOL => return "bool"
+        TypeKind.TY_INT8 => return "int8"
+        TypeKind.TY_UINT8 => return "uint8"
+        TypeKind.TY_INT16 => return "int16"
+        TypeKind.TY_UINT16 => return "uint16"
+        TypeKind.TY_STRING => return "string"
+        TypeKind.TY_CHAR => return "char"
+        TypeKind.TY_FLOAT32 => return "float32"
+        TypeKind.TY_FLOAT64 => return "float64"
+        TypeKind.TY_FUNC =>
         {
-            let plist: List<int> = prog->get_expr_list(tn.fixed_len)
-            let pi: int = 0
-            while (pi < plist->len())
+            let res: string = "func("
+            if (tn.fixed_len >= 0)
             {
-                if (pi > 0) { res = res + ", " }
-                res = res + sc_type_display_name(prog, plist->get(pi))
-                pi = pi + 1
+                let plist: List<int> = prog->get_expr_list(tn.fixed_len)
+                let pi: int = 0
+                while (pi < plist->len())
+                {
+                    if (pi > 0) { res = res + ", " }
+                    res = res + type_display_name(prog, plist->get(pi))
+                    pi = pi + 1
+                }
             }
+            res = res + ")"
+            if (tn.elem_type >= 0 && prog.types->get(tn.elem_type).kind != TypeKind.TY_VOID)
+            {
+                res = res + " : " + type_display_name(prog, tn.elem_type)
+            }
+            return res
         }
-        res = res + ")"
-        if (tn.elem_type >= 0 && prog.types->get(tn.elem_type).kind != ScTypeKind.TY_VOID)
+        TypeKind.TY_POINTER => return "*" + type_display_name(prog, tn.elem_type)
+        TypeKind.TY_SLICE => return "[" + type_display_name(prog, tn.elem_type) + "]"
+        TypeKind.TY_FIXED_ARRAY => return "[" + type_display_name(prog, tn.elem_type) + "; " + string(tn.fixed_len) + "]"
+        TypeKind.TY_NAMED =>
         {
-            res = res + " : " + sc_type_display_name(prog, tn.elem_type)
+            let res: string = tn.name
+            if (tn.type_arg >= 0)
+            {
+                res = res + "<" + type_display_name(prog, tn.type_arg)
+                if (tn.type_arg2 >= 0) { res = res + ", " + type_display_name(prog, tn.type_arg2) }
+                res = res + ">"
+            }
+            return res
         }
-        return res
-    }
-    if (tn.kind == ScTypeKind.TY_POINTER) { return "*" + sc_type_display_name(prog, tn.elem_type) }
-    if (tn.kind == ScTypeKind.TY_SLICE) { return "[" + sc_type_display_name(prog, tn.elem_type) + "]" }
-    if (tn.kind == ScTypeKind.TY_FIXED_ARRAY) { return "[" + sc_type_display_name(prog, tn.elem_type) + "; " + string(tn.fixed_len) + "]" }
-    if (tn.kind == ScTypeKind.TY_NAMED)
-    {
-        let res: string = tn.name
-        if (tn.type_arg >= 0)
-        {
-            res = res + "<" + sc_type_display_name(prog, tn.type_arg)
-            if (tn.type_arg2 >= 0) { res = res + ", " + sc_type_display_name(prog, tn.type_arg2) }
-            res = res + ">"
-        }
-        return res
     }
     return "unknown"
 }
@@ -723,121 +884,122 @@ func sc_type_display_name(prog: ScProgram, tid: int) : string
 // Coarse kind groups shared by x86-64 and MIPS codegen fail-closed checks:
 //   0 = void, 1 = scalar (integer/bool/char), 2 = string, 3 = struct/class,
 //   4 = pointer, 5 = slice, 6 = fixed array, 7 = float, 8 = func, -1 = unknown type
-func sc_type_kind_group(prog: ScProgram, tid: int) : int
+func type_kind_group(prog: Program, tid: int) : int
 {
     if (tid < 0 || tid >= prog.types->len()) { return 0 - 1 }
-    let tn: ScTypeNode = prog.types->get(tid)
-    if (tn.kind == ScTypeKind.TY_VOID) { return 0 }
-    if (tn.kind == ScTypeKind.TY_INT || tn.kind == ScTypeKind.TY_UINT32
-        || tn.kind == ScTypeKind.TY_INT64 || tn.kind == ScTypeKind.TY_UINT64
-        || tn.kind == ScTypeKind.TY_INT8 || tn.kind == ScTypeKind.TY_UINT8
-        || tn.kind == ScTypeKind.TY_INT16 || tn.kind == ScTypeKind.TY_UINT16
-        || tn.kind == ScTypeKind.TY_BOOL || tn.kind == ScTypeKind.TY_CHAR)
+    let tn: TypeNode = prog.types->get(tid)
+    switch (tn.kind)
     {
-        return 1
+        TypeKind.TY_VOID => return 0
+        TypeKind.TY_INT | TypeKind.TY_UINT32 | TypeKind.TY_INT64 | TypeKind.TY_UINT64
+            | TypeKind.TY_INT8 | TypeKind.TY_UINT8 | TypeKind.TY_INT16 | TypeKind.TY_UINT16
+            | TypeKind.TY_BOOL | TypeKind.TY_CHAR => return 1
+        TypeKind.TY_STRING => return 2
+        TypeKind.TY_NAMED =>
+        {
+            if (prog->find_struct(tn.name) >= 0) { return 3 }
+            return 0 - 1
+        }
+        TypeKind.TY_POINTER => return 4
+        TypeKind.TY_SLICE => return 5
+        TypeKind.TY_FIXED_ARRAY => return 6
+        TypeKind.TY_FLOAT32 | TypeKind.TY_FLOAT64 => return 7
+        TypeKind.TY_FUNC => return 8
     }
-    if (tn.kind == ScTypeKind.TY_STRING) { return 2 }
-    if (tn.kind == ScTypeKind.TY_NAMED)
-    {
-        if (prog->find_struct(tn.name) >= 0) { return 3 }
-        return 0 - 1
-    }
-    if (tn.kind == ScTypeKind.TY_POINTER) { return 4 }
-    if (tn.kind == ScTypeKind.TY_SLICE) { return 5 }
-    if (tn.kind == ScTypeKind.TY_FIXED_ARRAY) { return 6 }
-    if (tn.kind == ScTypeKind.TY_FLOAT32 || tn.kind == ScTypeKind.TY_FLOAT64) { return 7 }
-    if (tn.kind == ScTypeKind.TY_FUNC) { return 8 }
     return 0 - 1
 }
 
 // Compatibility of two generic arguments. `void` is no value's type, so it is not compatible with
 // anything as a value, but as an argument (`Task<void>`) it matches itself.
-func sc_type_args_compatible(prog: ScProgram, target_tid: int, value_tid: int) : bool
+func type_args_compatible(prog: Program, target_tid: int, value_tid: int) : bool
 {
-    if (sc_type_kind_group(prog, target_tid) == 0 && sc_type_kind_group(prog, value_tid) == 0) { return true }
-    return sc_type_kinds_compatible(prog, target_tid, value_tid)
+    if (type_kind_group(prog, target_tid) == 0 && type_kind_group(prog, value_tid) == 0) { return true }
+    return type_kinds_compatible(prog, target_tid, value_tid)
 }
 
-func sc_type_kinds_compatible(prog: ScProgram, target_tid: int, value_tid: int) : bool
+func type_kinds_compatible(prog: Program, target_tid: int, value_tid: int) : bool
 {
-    let tg: int = sc_type_kind_group(prog, target_tid)
-    let vg: int = sc_type_kind_group(prog, value_tid)
+    let tg: int = type_kind_group(prog, target_tid)
+    let vg: int = type_kind_group(prog, value_tid)
     if (tg < 0 || vg < 0) { return true }
-    if (tg == 1 && vg == 1) { return true }
-    if (tg == 2 && vg == 2) { return true }
-    if (tg == 3 && vg == 3)
+    switch (tg)
     {
-        let tn: ScTypeNode = prog.types->get(target_tid)
-        let vn: ScTypeNode = prog.types->get(value_tid)
-        if (tn.name != vn.name) { return false }
-        if (tn.type_arg >= 0 && vn.type_arg >= 0 && !sc_type_args_compatible(prog, tn.type_arg, vn.type_arg)) { return false }
-        if (tn.type_arg2 >= 0 && vn.type_arg2 >= 0 && !sc_type_args_compatible(prog, tn.type_arg2, vn.type_arg2)) { return false }
-        return true
-    }
-    if (tg == 4 && vg == 4) { return true }
-    if (tg == 5 && (vg == 5 || vg == 6)) { return true }
-    if (tg == 6 && vg == 6) { return true }
-    if (tg == 7 && vg == 7) { return true }
-    if (tg == 8 && vg == 8)
-    {
-        let tn: ScTypeNode = prog.types->get(target_tid)
-        let vn: ScTypeNode = prog.types->get(value_tid)
-        if (tn.fixed_len >= 0 && vn.fixed_len >= 0)
+        1 if (vg == 1) => return true
+        2 if (vg == 2) => return true
+        3 if (vg == 3) =>
         {
-            let tp: List<int> = prog->get_expr_list(tn.fixed_len)
-            let vp: List<int> = prog->get_expr_list(vn.fixed_len)
-            if (tp->len() != vp->len()) { return false }
-            let i: int = 0
-            while (i < tp->len())
-            {
-                if (!sc_type_kinds_compatible(prog, tp->get(i), vp->get(i))) { return false }
-                i = i + 1
-            }
+            let tn: TypeNode = prog.types->get(target_tid)
+            let vn: TypeNode = prog.types->get(value_tid)
+            if (tn.name != vn.name) { return false }
+            if (tn.type_arg >= 0 && vn.type_arg >= 0 && !type_args_compatible(prog, tn.type_arg, vn.type_arg)) { return false }
+            if (tn.type_arg2 >= 0 && vn.type_arg2 >= 0 && !type_args_compatible(prog, tn.type_arg2, vn.type_arg2)) { return false }
+            return true
         }
-        let tr: int = sc_type_kind_group(prog, tn.elem_type)
-        let vr: int = sc_type_kind_group(prog, vn.elem_type)
-        if (tr == 0 && vr == 0) { return true }
-        return sc_type_kinds_compatible(prog, tn.elem_type, vn.elem_type)
+        4 if (vg == 4) => return true
+        5 if (vg == 5 || vg == 6) => return true
+        6 if (vg == 6) => return true
+        7 if (vg == 7) => return true
+        8 if (vg == 8) =>
+        {
+            let tn: TypeNode = prog.types->get(target_tid)
+            let vn: TypeNode = prog.types->get(value_tid)
+            if (tn.fixed_len >= 0 && vn.fixed_len >= 0)
+            {
+                let tp: List<int> = prog->get_expr_list(tn.fixed_len)
+                let vp: List<int> = prog->get_expr_list(vn.fixed_len)
+                if (tp->len() != vp->len()) { return false }
+                let i: int = 0
+                while (i < tp->len())
+                {
+                    if (!type_kinds_compatible(prog, tp->get(i), vp->get(i))) { return false }
+                    i = i + 1
+                }
+            }
+            let tr: int = type_kind_group(prog, tn.elem_type)
+            let vr: int = type_kind_group(prog, vn.elem_type)
+            if (tr == 0 && vr == 0) { return true }
+            return type_kinds_compatible(prog, tn.elem_type, vn.elem_type)
+        }
     }
     return false
 }
 
-func sc_check_kind_compatible(prog: ScProgram, errors: List<string>, target_tid: int, expr_idx: int, value_tid: int, ident_defined: bool, context: string)
+func check_kind_compatible(prog: Program, errors: List<string>, target_tid: int, expr_idx: int, value_tid: int, ident_defined: bool, context: string)
 {
     if (target_tid < 0 || expr_idx < 0)
     {
         return
     }
-    let tg: int = sc_type_kind_group(prog, target_tid)
+    let tg: int = type_kind_group(prog, target_tid)
     if (tg < 0)
     {
         return
     }
 
-    let en: ScExprNode = prog.exprs->get(expr_idx)
-    if (en.kind == ScExprKind.EX_NULL)
+    let en: ExprNode = prog.exprs->get(expr_idx)
+    switch (en.kind)
     {
-        if (tg == 4 || tg == 8 || sc_is_class_type(prog, target_tid))
+        ExprKind.EX_NULL =>
         {
+            if (tg == 4 || tg == 8 || is_class_type(prog, target_tid))
+            {
+                return
+            }
+            errors->push("type mismatch in " + context + ": expected '" + type_display_name(prog, target_tid) + "', got 'null'")
             return
         }
-        errors->push("type mismatch in " + context + ": expected '" + sc_type_display_name(prog, target_tid) + "', got 'null'")
-        return
-    }
-    if (en.kind == ScExprKind.EX_ARRAY_LIT || en.kind == ScExprKind.EX_ARRAY_REPEAT)
-    {
-        if (tg == 6)
+        ExprKind.EX_ARRAY_LIT | ExprKind.EX_ARRAY_REPEAT =>
         {
+            if (tg == 6)
+            {
+                return
+            }
+            errors->push("type mismatch in " + context + ": expected '" + type_display_name(prog, target_tid) + "', got fixed array literal")
             return
         }
-        errors->push("type mismatch in " + context + ": expected '" + sc_type_display_name(prog, target_tid) + "', got fixed array literal")
-        return
+        ExprKind.EX_IDENT if (!ident_defined) => return
     }
-    if (en.kind == ScExprKind.EX_IDENT && !ident_defined)
-    {
-        return
-    }
-    if (en.kind == ScExprKind.EX_STRUCT_LIT)
+    if (en.kind == ExprKind.EX_STRUCT_LIT)
     {
         if (en.type_idx >= 0 && en.type_idx < prog.types->len())
         {
@@ -851,33 +1013,33 @@ func sc_check_kind_compatible(prog: ScProgram, errors: List<string>, target_tid:
             return
         }
     }
-    if (en.kind == ScExprKind.EX_CALL)
+    if (en.kind == ExprKind.EX_CALL)
     {
-        if (!sc_is_builtin_func(en.text) && prog->find_func(en.text) < 0)
+        if (!is_builtin_func(en.text) && prog->find_func(en.text) < 0)
         {
             return
         }
     }
 
-    if (!sc_type_kinds_compatible(prog, target_tid, value_tid))
+    if (!type_kinds_compatible(prog, target_tid, value_tid))
     {
-        errors->push("type mismatch in " + context + ": expected '" + sc_type_display_name(prog, target_tid) + "', got '" + sc_type_display_name(prog, value_tid) + "'")
+        errors->push("type mismatch in " + context + ": expected '" + type_display_name(prog, target_tid) + "', got '" + type_display_name(prog, value_tid) + "'")
     }
 }
 
-func sc_validate_type_node(prog: ScProgram, tid: int, tp1: string, tp2: string, errors: List<string>)
+func validate_type_node(prog: Program, tid: int, tp1: string, tp2: string, errors: List<string>)
 {
     if (tid < 0 || tid >= prog.types->len())
     {
         return
     }
-    let tn: ScTypeNode = prog.types->get(tid)
-    if (tn.kind == ScTypeKind.TY_POINTER || tn.kind == ScTypeKind.TY_SLICE || tn.kind == ScTypeKind.TY_FIXED_ARRAY)
+    let tn: TypeNode = prog.types->get(tid)
+    if (tn.kind == TypeKind.TY_POINTER || tn.kind == TypeKind.TY_SLICE || tn.kind == TypeKind.TY_FIXED_ARRAY)
     {
-        sc_validate_type_node(prog, tn.elem_type, tp1, tp2, errors)
+        validate_type_node(prog, tn.elem_type, tp1, tp2, errors)
         return
     }
-    if (tn.kind == ScTypeKind.TY_FUNC)
+    if (tn.kind == TypeKind.TY_FUNC)
     {
         if (tn.fixed_len >= 0)
         {
@@ -885,21 +1047,21 @@ func sc_validate_type_node(prog: ScProgram, tid: int, tp1: string, tp2: string, 
             let pi: int = 0
             while (pi < plist->len())
             {
-                sc_validate_type_node(prog, plist->get(pi), tp1, tp2, errors)
+                validate_type_node(prog, plist->get(pi), tp1, tp2, errors)
                 pi = pi + 1
             }
         }
-        sc_validate_type_node(prog, tn.elem_type, tp1, tp2, errors)
+        validate_type_node(prog, tn.elem_type, tp1, tp2, errors)
         return
     }
-    if (tn.kind == ScTypeKind.TY_NAMED)
+    if (tn.kind == TypeKind.TY_NAMED)
     {
         let known: bool = (tp1 != "" && tn.name == tp1)
             || (tp2 != "" && tn.name == tp2)
             || (prog->find_struct(tn.name) >= 0)
         if (!known)
         {
-            if (sc_is_unsupported_ref_type(tn.name))
+            if (is_unsupported_ref_type(tn.name))
             {
                 errors->push("type '" + tn.name + "' is not supported by prolangc")
             }
@@ -910,16 +1072,16 @@ func sc_validate_type_node(prog: ScProgram, tid: int, tp1: string, tp2: string, 
         }
         if (tn.type_arg >= 0)
         {
-            sc_validate_type_node(prog, tn.type_arg, tp1, tp2, errors)
+            validate_type_node(prog, tn.type_arg, tp1, tp2, errors)
         }
         if (tn.type_arg2 >= 0)
         {
-            sc_validate_type_node(prog, tn.type_arg2, tp1, tp2, errors)
+            validate_type_node(prog, tn.type_arg2, tp1, tp2, errors)
         }
     }
 }
 
-func sc_validate_expr_types(prog: ScProgram, root_expr: int, tp1: string, tp2: string, errors: List<string>)
+func validate_expr_types(prog: Program, root_expr: int, tp1: string, tp2: string, errors: List<string>)
 {
     if (root_expr < 0)
     {
@@ -934,35 +1096,44 @@ func sc_validate_expr_types(prog: ScProgram, root_expr: int, tp1: string, tp2: s
         {
             continue
         }
-        let e: ScExprNode = prog.exprs->get(eidx)
+        let e: ExprNode = prog.exprs->get(eidx)
         if (e.type_idx >= 0)
         {
-            sc_validate_type_node(prog, e.type_idx, tp1, tp2, errors)
-            if (e.kind == ScExprKind.EX_CALL || e.kind == ScExprKind.EX_METHOD_CALL || e.kind == ScExprKind.EX_IDENT)
+            validate_type_node(prog, e.type_idx, tp1, tp2, errors)
+            if (e.kind == ExprKind.EX_CALL || e.kind == ExprKind.EX_METHOD_CALL || e.kind == ExprKind.EX_IDENT)
             {
-                sc_validate_type_node(prog, e.extra, tp1, tp2, errors)
+                validate_type_node(prog, e.extra, tp1, tp2, errors)
             }
         }
-        if (e.lhs >= 0) { work->push(e.lhs) }
-        if (e.rhs >= 0) { work->push(e.rhs) }
-        if ((e.kind == ScExprKind.EX_INDEX_ASSIGN || e.kind == ScExprKind.EX_SLICE) && e.extra >= 0)
-        {
-            work->push(e.extra)
-        }
-        if (e.list_idx >= 0)
-        {
-            let items: List<int> = prog->get_expr_list(e.list_idx)
-            let i: int = 0
-            while (i < items->len())
-            {
-                work->push(items->get(i))
-                i = i + 1
-            }
-        }
+        if (e.kind == ExprKind.EX_SWITCH) { validate_arm_types(prog, e.extra, tp1, tp2, errors) }
+        prog->push_operands(eidx, work)
     }
 }
 
-func sc_validate_stmt_types(prog: ScProgram, root_stmt: int, tp1: string, tp2: string, errors: List<string>)
+// The declared types of the variables in a `switch`'s arms. Their expressions are looked at along
+// with those of the `switch`.
+func validate_arm_types(prog: Program, arms_idx: int, tp1: string, tp2: string, errors: List<string>)
+{
+    let arms: List<int> = prog->get_expr_list(arms_idx)
+    let work: List<int> = List<int>->new()
+    let i: int = 0
+    while (i < arms->len())
+    {
+        let body: int = prog.arms->get(arms->get(i)).body
+        if (body >= 0) { work->push(body) }
+        i = i + 1
+    }
+    while (work->len() > 0)
+    {
+        let sidx: int = work->pop()
+        let st: StmtNode = prog.stmts->get(sidx)
+        if (st.type_idx >= 0) { validate_type_node(prog, st.type_idx, tp1, tp2, errors) }
+        if (st.kind == StmtKind.ST_SWITCH) { validate_arm_types(prog, st.list_idx, tp1, tp2, errors) }
+        prog->push_inner_stmts(sidx, work)
+    }
+}
+
+func validate_stmt_types(prog: Program, root_stmt: int, tp1: string, tp2: string, errors: List<string>)
 {
     if (root_stmt < 0)
     {
@@ -977,31 +1148,30 @@ func sc_validate_stmt_types(prog: ScProgram, root_stmt: int, tp1: string, tp2: s
         {
             continue
         }
-        let st: ScStmtNode = prog.stmts->get(sidx)
+        let st: StmtNode = prog.stmts->get(sidx)
         if (st.type_idx >= 0)
         {
-            sc_validate_type_node(prog, st.type_idx, tp1, tp2, errors)
+            validate_type_node(prog, st.type_idx, tp1, tp2, errors)
         }
-        if (st.expr1 >= 0) { sc_validate_expr_types(prog, st.expr1, tp1, tp2, errors) }
-        if (st.expr2 >= 0) { sc_validate_expr_types(prog, st.expr2, tp1, tp2, errors) }
-        if (st.body1 >= 0) { work->push(st.body1) }
-        if (st.body2 >= 0) { work->push(st.body2) }
-        if (st.kind == ScStmtKind.ST_BLOCK && st.list_idx >= 0)
+        if (st.expr1 >= 0) { validate_expr_types(prog, st.expr1, tp1, tp2, errors) }
+        if (st.expr2 >= 0) { validate_expr_types(prog, st.expr2, tp1, tp2, errors) }
+        if (st.kind == StmtKind.ST_SWITCH)
         {
-            let items: List<int> = prog->get_stmt_list(st.list_idx)
-            let i: int = 0
-            while (i < items->len())
+            validate_arm_types(prog, st.list_idx, tp1, tp2, errors)
+            let inside: List<int> = List<int>->new()
+            prog->push_arm_exprs(st.list_idx, inside)
+            while (inside->len() > 0)
             {
-                work->push(items->get(i))
-                i = i + 1
+                validate_expr_types(prog, inside->pop(), tp1, tp2, errors)
             }
         }
+        prog->push_inner_stmts(sidx, work)
     }
 }
 
 // True when the program declares an `async func`, awaits, or calls one of the task builtins, and so
 // needs the scheduler in `runtime/async`.
-func sc_program_uses_async(prog: ScProgram) : bool
+func program_uses_async(prog: Program) : bool
 {
     let fi: int = 0
     while (fi < prog.funcs->len())
@@ -1015,15 +1185,15 @@ func sc_program_uses_async(prog: ScProgram) : bool
     let ei: int = 0
     while (ei < prog.exprs->len())
     {
-        let e: ScExprNode = prog.exprs->get(ei)
-        if (e.kind == ScExprKind.EX_AWAIT)
+        let e: ExprNode = prog.exprs->get(ei)
+        if (e.kind == ExprKind.EX_AWAIT)
         {
             return true
         }
-        if (e.kind == ScExprKind.EX_CALL)
+        if (e.kind == ExprKind.EX_CALL)
         {
-            let bi: int = sc_lookup_builtin(e.text)
-            if (bi >= ScBuiltinKind.BI_BLOCK_ON && bi <= ScBuiltinKind.BI_TASK_IS_READY)
+            let bi: int = lookup_builtin(e.text)
+            if (bi >= BuiltinKind.BI_BLOCK_ON && bi <= BuiltinKind.BI_TASK_IS_READY)
             {
                 return true
             }
@@ -1040,52 +1210,104 @@ func sc_program_uses_async(prog: ScProgram) : bool
 //   offset 12: __sched   : int    (0 = polled by its awaiter, else the scheduler's; see `runtime/async`)
 //   offset 16: __link    : uint64 (the awaiting task, or a spawned task's list of awaiters)
 //   offset 24: __result  : T      (completed value)
-func sc_ensure_task_decl(prog: ScProgram)
+func ensure_task_decl(prog: Program)
 {
     if (prog->find_struct("Task") >= 0)
     {
         return
     }
-    let ty_u64: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_UINT64, name: "uint64", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
-    let ty_i32: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_INT, name: "int", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
-    let ty_t: int = prog->add_type(ScTypeNode { kind: ScTypeKind.TY_NAMED, name: "T", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
-    let fields: List<ScFieldDecl> = List<ScFieldDecl>->new()
-    fields->push(ScFieldDecl { name: "__poll", type_idx: ty_u64, attrs: List<ScAttr>->new() })
-    fields->push(ScFieldDecl { name: "__state", type_idx: ty_i32, attrs: List<ScAttr>->new() })
-    fields->push(ScFieldDecl { name: "__sched", type_idx: ty_i32, attrs: List<ScAttr>->new() })
-    fields->push(ScFieldDecl { name: "__link", type_idx: ty_u64, attrs: List<ScAttr>->new() })
-    fields->push(ScFieldDecl { name: "__result", type_idx: ty_t, attrs: List<ScAttr>->new() })
-    prog.structs->push(ScStructDecl {
+    let ty_u64: int = prog->add_type(TypeNode { kind: TypeKind.TY_UINT64, name: "uint64", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+    let ty_i32: int = prog->add_type(TypeNode { kind: TypeKind.TY_INT, name: "int", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+    let ty_t: int = prog->add_type(TypeNode { kind: TypeKind.TY_NAMED, name: "T", elem_type: 0 - 1, fixed_len: 0, is_mut: false, type_arg: 0 - 1, type_arg2: 0 - 1 })
+    let fields: List<FieldDecl> = List<FieldDecl>->new()
+    fields->push(FieldDecl { name: "__poll", type_idx: ty_u64, attrs: List<Attr>->new() })
+    fields->push(FieldDecl { name: "__state", type_idx: ty_i32, attrs: List<Attr>->new() })
+    fields->push(FieldDecl { name: "__sched", type_idx: ty_i32, attrs: List<Attr>->new() })
+    fields->push(FieldDecl { name: "__link", type_idx: ty_u64, attrs: List<Attr>->new() })
+    fields->push(FieldDecl { name: "__result", type_idx: ty_t, attrs: List<Attr>->new() })
+    prog->add_struct(StructDecl {
         name: "Task",
         is_packed: false,
         is_class: true,
         type_param: "T",
         type_param2: "",
         fields: fields,
-        attrs: List<ScAttr>->new()
+        attrs: List<Attr>->new(),
+        scope: 0,
+        line: 0
     })
 }
 
-func sc_validate_program_types(prog: ScProgram, errors: List<string>)
+// True when a value of type `tid` has one of struct `target` in it. `seen` holds the structs already
+// looked into.
+func type_holds(prog: Program, tid: int, target: int, seen: List<int>) : bool
 {
-    sc_ensure_task_decl(prog)
+    if (tid < 0) { return false }
+    let tn: TypeNode = prog.types->get(tid)
+    if (tn.kind == TypeKind.TY_FIXED_ARRAY) { return type_holds(prog, tn.elem_type, target, seen) }
+    if (tn.kind != TypeKind.TY_NAMED) { return false }
+    let id: int = prog->find_struct(tn.name)
+    if (id < 0 || prog.structs->get(id).is_class) { return false }
+    if (id == target) { return true }
+    // What a generic struct is made of depends on its type arguments
+    if (struct_holds_param(prog, id, 1) && type_holds(prog, tn.type_arg, target, seen)) { return true }
+    if (struct_holds_param(prog, id, 2) && type_holds(prog, tn.type_arg2, target, seen)) { return true }
+    let i: int = 0
+    while (i < seen->len())
+    {
+        if (seen->get(i) == id) { return false }
+        i = i + 1
+    }
+    seen->push(id)
+    let fields: List<FieldDecl> = prog.structs->get(id).fields
+    i = 0
+    while (i < fields->len())
+    {
+        if (type_holds(prog, fields->get(i).type_idx, target, seen)) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// True when a field of struct `id` is a value, or an array of values, of its first or second type
+// parameter.
+func struct_holds_param(prog: Program, id: int, which: int) : bool
+{
+    let sd: StructDecl = prog.structs->get(id)
+    let param: string = sd.type_param
+    if (which == 2) { param = sd.type_param2 }
+    if (param == "") { return false }
+    let i: int = 0
+    while (i < sd.fields->len())
+    {
+        let tn: TypeNode = prog.types->get(sd.fields->get(i).type_idx)
+        while (tn.kind == TypeKind.TY_FIXED_ARRAY && tn.elem_type >= 0) { tn = prog.types->get(tn.elem_type) }
+        if (tn.kind == TypeKind.TY_NAMED && tn.name == param) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func validate_program_types(prog: Program, errors: List<string>)
+{
+    ensure_task_decl(prog)
     let gi: int = 0
     while (gi < prog.globals->len())
     {
-        let gd: ScGlobalDecl = prog.globals->get(gi)
-        if (gd.type_idx >= 0) { sc_validate_type_node(prog, gd.type_idx, "", "", errors) }
-        if (gd.init_expr >= 0) { sc_validate_expr_types(prog, gd.init_expr, "", "", errors) }
+        let gd: GlobalDecl = prog.globals->get(gi)
+        if (gd.type_idx >= 0) { validate_type_node(prog, gd.type_idx, "", "", errors) }
+        if (gd.init_expr >= 0) { validate_expr_types(prog, gd.init_expr, "", "", errors) }
         gi = gi + 1
     }
 
     let adi: int = 0
     while (adi < prog.attr_decls->len())
     {
-        let ad: ScAttrDecl = prog.attr_decls->get(adi)
+        let ad: AttrDecl = prog.attr_decls->get(adi)
         let api: int = 0
         while (api < ad.params->len())
         {
-            sc_validate_type_node(prog, ad.params->get(api).type_idx, "", "", errors)
+            validate_type_node(prog, ad.params->get(api).type_idx, "", "", errors)
             api = api + 1
         }
         adi = adi + 1
@@ -1094,11 +1316,11 @@ func sc_validate_program_types(prog: ScProgram, errors: List<string>)
     let si: int = 0
     while (si < prog.structs->len())
     {
-        let st: ScStructDecl = prog.structs->get(si)
+        let st: StructDecl = prog.structs->get(si)
         let fi: int = 0
         while (fi < st.fields->len())
         {
-            sc_validate_type_node(prog, st.fields->get(fi).type_idx, st.type_param, st.type_param2, errors)
+            validate_type_node(prog, st.fields->get(fi).type_idx, st.type_param, st.type_param2, errors)
             fi = fi + 1
         }
         si = si + 1
@@ -1107,10 +1329,10 @@ func sc_validate_program_types(prog: ScProgram, errors: List<string>)
     let fn_i: int = 0
     while (fn_i < prog.funcs->len())
     {
-        let fn: ScFuncDecl = prog.funcs->get(fn_i)
+        let fn: FuncDecl = prog.funcs->get(fn_i)
         if (fn.owner_type != "" && prog->find_struct(fn.owner_type) < 0)
         {
-            if (sc_is_unsupported_ref_type(fn.owner_type))
+            if (is_unsupported_ref_type(fn.owner_type))
             {
                 errors->push("type '" + fn.owner_type + "' is not supported by prolangc")
             }
@@ -1122,13 +1344,13 @@ func sc_validate_program_types(prog: ScProgram, errors: List<string>)
         let pi: int = 0
         while (pi < fn.params->len())
         {
-            sc_validate_type_node(prog, fn.params->get(pi).type_idx, fn.type_param, fn.type_param2, errors)
+            validate_type_node(prog, fn.params->get(pi).type_idx, fn.type_param, fn.type_param2, errors)
             pi = pi + 1
         }
-        sc_validate_type_node(prog, fn.ret_type, fn.type_param, fn.type_param2, errors)
+        validate_type_node(prog, fn.ret_type, fn.type_param, fn.type_param2, errors)
         if (fn.body_stmt >= 0)
         {
-            sc_validate_stmt_types(prog, fn.body_stmt, fn.type_param, fn.type_param2, errors)
+            validate_stmt_types(prog, fn.body_stmt, fn.type_param, fn.type_param2, errors)
         }
         fn_i = fn_i + 1
     }

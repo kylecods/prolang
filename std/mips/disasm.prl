@@ -2,15 +2,17 @@
  * Two-layer pure-ProLang MIPS32r1 + PSP Allegrex + COP1 single-precision FPU disassembler
  * and instruction stream validator.
  *
- * Layer 1: `mips_decode(word, pc) : MipsInst` — zero-allocation structured decoder.
- * Layer 2: `mips_format_inst(inst) : string` / `mips_format_line(inst) : string` — canonical text formatter.
- * Stream helpers: `mips_disasm_bytes`, `mips_disasm_words`, `mips_validate_stream`.
+ * Layer 1: `decode(word, pc) : Inst` — zero-allocation structured decoder.
+ * Layer 2: `format_inst(inst) : string` / `format_line(inst) : string` — canonical text formatter.
+ * Stream helpers: `disasm_bytes`, `disasm_words`, `validate_stream`.
  */
 
 import "collections/list"
 import "mips/inst"
 
-func mips_make_inst(
+namespace mips
+
+func make_inst(
     word: uint32,
     pc: uint32,
     kind: int,
@@ -21,9 +23,9 @@ func mips_make_inst(
     sa: int,
     imm: int,
     target: uint32,
-    is_allegrex: bool) : MipsInst
+    is_allegrex: bool) : Inst
 {
-    return MipsInst {
+    return Inst {
         word: word,
         pc: pc,
         kind: kind,
@@ -38,253 +40,132 @@ func mips_make_inst(
     }
 }
 
-func mips_branch_target(pc: uint32, simm: int) : uint32
+func branch_target(pc: uint32, simm: int) : uint32
 {
     let delta: uint32 = simm * 4
     return pc + 4 + delta
 }
 
-func mips_jump_target(pc: uint32, index26: uint32) : uint32
+func jump_target(pc: uint32, index26: uint32) : uint32
 {
     let pc4: uint32 = pc + 4
     let high: uint32 = pc4 & 0xF0000000
     return allegrex_ins(high, index26, 2, 26)
 }
 
-func mips_decode_special(word: uint32, pc: uint32, rs: int, rt: int, rd: int, sa: int, funct: int) : MipsInst
+func decode_special(word: uint32, pc: uint32, rs: int, rt: int, rd: int, sa: int, funct: int) : Inst
 {
     if (word == 0)
     {
-        return mips_make_inst(word, pc, MipsOpKind.NOP, MipsFormat.NONE, 0, 0, 0, 0, 0, 0, false)
+        return make_inst(word, pc, OpKind.NOP, Format.NONE, 0, 0, 0, 0, 0, 0, false)
     }
 
-    if (funct == 0x00)
+    switch (funct)
     {
-        return mips_make_inst(word, pc, MipsOpKind.SLL, MipsFormat.RD_RT_SA, rs, rt, rd, sa, 0, 0, false)
-    }
-    if (funct == 0x02)
-    {
-        if (rs == 1)
+        0x00 => return make_inst(word, pc, OpKind.SLL, Format.RD_RT_SA, rs, rt, rd, sa, 0, 0, false)
+        0x02 =>
         {
-            return mips_make_inst(word, pc, MipsOpKind.ROTR, MipsFormat.RD_RT_SA, rs, rt, rd, sa, 0, 0, true)
+            if (rs == 1)
+            {
+                return make_inst(word, pc, OpKind.ROTR, Format.RD_RT_SA, rs, rt, rd, sa, 0, 0, true)
+            }
+            if (rs == 0)
+            {
+                return make_inst(word, pc, OpKind.SRL, Format.RD_RT_SA, rs, rt, rd, sa, 0, 0, false)
+            }
         }
-        if (rs == 0)
+        0x03 => return make_inst(word, pc, OpKind.SRA, Format.RD_RT_SA, rs, rt, rd, sa, 0, 0, false)
+        0x04 => return make_inst(word, pc, OpKind.SLLV, Format.RD_RT_RS, rs, rt, rd, sa, 0, 0, false)
+        0x06 =>
         {
-            return mips_make_inst(word, pc, MipsOpKind.SRL, MipsFormat.RD_RT_SA, rs, rt, rd, sa, 0, 0, false)
+            if (sa == 1)
+            {
+                return make_inst(word, pc, OpKind.ROTRV, Format.RD_RT_RS, rs, rt, rd, sa, 0, 0, true)
+            }
+            if (sa == 0)
+            {
+                return make_inst(word, pc, OpKind.SRLV, Format.RD_RT_RS, rs, rt, rd, sa, 0, 0, false)
+            }
         }
-    }
-    if (funct == 0x03)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.SRA, MipsFormat.RD_RT_SA, rs, rt, rd, sa, 0, 0, false)
-    }
-    if (funct == 0x04)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.SLLV, MipsFormat.RD_RT_RS, rs, rt, rd, sa, 0, 0, false)
-    }
-    if (funct == 0x06)
-    {
-        if (sa == 1)
+        0x07 => return make_inst(word, pc, OpKind.SRAV, Format.RD_RT_RS, rs, rt, rd, sa, 0, 0, false)
+        0x08 => return make_inst(word, pc, OpKind.JR, Format.RS_ONLY, rs, rt, rd, sa, 0, 0, false)
+        0x09 => return make_inst(word, pc, OpKind.JALR, Format.JALR_FMT, rs, rt, rd, sa, 0, 0, false)
+        0x0A => return make_inst(word, pc, OpKind.MOVZ, Format.RD_RS_RT, rs, rt, rd, sa, 0, 0, true)
+        0x0B => return make_inst(word, pc, OpKind.MOVN, Format.RD_RS_RT, rs, rt, rd, sa, 0, 0, true)
+        0x0C =>
         {
-            return mips_make_inst(word, pc, MipsOpKind.ROTRV, MipsFormat.RD_RT_RS, rs, rt, rd, sa, 0, 0, true)
+            let code20: int = allegrex_ext(word, 6, 20)
+            return make_inst(word, pc, OpKind.SYSCALL, Format.CODE20, 0, 0, 0, 0, code20, 0, false)
         }
-        if (sa == 0)
+        0x0D =>
         {
-            return mips_make_inst(word, pc, MipsOpKind.SRLV, MipsFormat.RD_RT_RS, rs, rt, rd, sa, 0, 0, false)
+            let code20: int = allegrex_ext(word, 6, 20)
+            return make_inst(word, pc, OpKind.BREAK, Format.CODE20, 0, 0, 0, 0, code20, 0, false)
         }
-    }
-    if (funct == 0x07)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.SRAV, MipsFormat.RD_RT_RS, rs, rt, rd, sa, 0, 0, false)
-    }
-    if (funct == 0x08)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.JR, MipsFormat.RS_ONLY, rs, rt, rd, sa, 0, 0, false)
-    }
-    if (funct == 0x09)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.JALR, MipsFormat.JALR_FMT, rs, rt, rd, sa, 0, 0, false)
-    }
-    if (funct == 0x0A)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MOVZ, MipsFormat.RD_RS_RT, rs, rt, rd, sa, 0, 0, true)
-    }
-    if (funct == 0x0B)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MOVN, MipsFormat.RD_RS_RT, rs, rt, rd, sa, 0, 0, true)
-    }
-    if (funct == 0x0C)
-    {
-        let code20: int = allegrex_ext(word, 6, 20)
-        return mips_make_inst(word, pc, MipsOpKind.SYSCALL, MipsFormat.CODE20, 0, 0, 0, 0, code20, 0, false)
-    }
-    if (funct == 0x0D)
-    {
-        let code20: int = allegrex_ext(word, 6, 20)
-        return mips_make_inst(word, pc, MipsOpKind.BREAK, MipsFormat.CODE20, 0, 0, 0, 0, code20, 0, false)
-    }
-    if (funct == 0x0F)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.SYNC, MipsFormat.NONE, 0, 0, 0, sa, 0, 0, true)
-    }
-    if (funct == 0x10)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MFHI, MipsFormat.RD_ONLY, 0, 0, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x11)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MTHI, MipsFormat.RS_ONLY, rs, 0, 0, 0, 0, 0, false)
-    }
-    if (funct == 0x12)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MFLO, MipsFormat.RD_ONLY, 0, 0, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x13)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MTLO, MipsFormat.RS_ONLY, rs, 0, 0, 0, 0, 0, false)
-    }
-    // PSP Allegrex CLZ / CLO in SPECIAL table
-    if (funct == 0x16)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.CLZ, MipsFormat.RD_RS, rs, rt, rd, sa, 0, 0, true)
-    }
-    if (funct == 0x17)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.CLO, MipsFormat.RD_RS, rs, rt, rd, sa, 0, 0, true)
-    }
-    if (funct == 0x18)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MULT, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, false)
-    }
-    if (funct == 0x19)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MULTU, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, false)
-    }
-    if (funct == 0x1A)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.DIV, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, false)
-    }
-    if (funct == 0x1B)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.DIVU, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, false)
-    }
-    // PSP Allegrex MADD / MADDU in SPECIAL table
-    if (funct == 0x1C)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MADD, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, true)
-    }
-    if (funct == 0x1D)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MADDU, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, true)
-    }
-    if (funct == 0x20)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.ADD, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x21)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.ADDU, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x22)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.SUB, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x23)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.SUBU, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x24)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.AND, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x25)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.OR, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x26)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.XOR, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x27)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.NOR, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x2A)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.SLT, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x2B)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.SLTU, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    // PSP Allegrex MAX / MIN / MSUB / MSUBU in SPECIAL table
-    if (funct == 0x2C)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MAX, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, true)
-    }
-    if (funct == 0x2D)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MIN, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, true)
-    }
-    if (funct == 0x2E)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MSUB, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, true)
-    }
-    if (funct == 0x2F)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MSUBU, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, true)
+        0x0F => return make_inst(word, pc, OpKind.SYNC, Format.NONE, 0, 0, 0, sa, 0, 0, true)
+        0x10 => return make_inst(word, pc, OpKind.MFHI, Format.RD_ONLY, 0, 0, rd, 0, 0, 0, false)
+        0x11 => return make_inst(word, pc, OpKind.MTHI, Format.RS_ONLY, rs, 0, 0, 0, 0, 0, false)
+        0x12 => return make_inst(word, pc, OpKind.MFLO, Format.RD_ONLY, 0, 0, rd, 0, 0, 0, false)
+        0x13 => return make_inst(word, pc, OpKind.MTLO, Format.RS_ONLY, rs, 0, 0, 0, 0, 0, false)
+        // PSP Allegrex CLZ / CLO in SPECIAL table
+        0x16 => return make_inst(word, pc, OpKind.CLZ, Format.RD_RS, rs, rt, rd, sa, 0, 0, true)
+        0x17 => return make_inst(word, pc, OpKind.CLO, Format.RD_RS, rs, rt, rd, sa, 0, 0, true)
+        0x18 => return make_inst(word, pc, OpKind.MULT, Format.RS_RT, rs, rt, 0, 0, 0, 0, false)
+        0x19 => return make_inst(word, pc, OpKind.MULTU, Format.RS_RT, rs, rt, 0, 0, 0, 0, false)
+        0x1A => return make_inst(word, pc, OpKind.DIV, Format.RS_RT, rs, rt, 0, 0, 0, 0, false)
+        0x1B => return make_inst(word, pc, OpKind.DIVU, Format.RS_RT, rs, rt, 0, 0, 0, 0, false)
+        // PSP Allegrex MADD / MADDU in SPECIAL table
+        0x1C => return make_inst(word, pc, OpKind.MADD, Format.RS_RT, rs, rt, 0, 0, 0, 0, true)
+        0x1D => return make_inst(word, pc, OpKind.MADDU, Format.RS_RT, rs, rt, 0, 0, 0, 0, true)
+        0x20 => return make_inst(word, pc, OpKind.ADD, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        0x21 => return make_inst(word, pc, OpKind.ADDU, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        0x22 => return make_inst(word, pc, OpKind.SUB, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        0x23 => return make_inst(word, pc, OpKind.SUBU, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        0x24 => return make_inst(word, pc, OpKind.AND, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        0x25 => return make_inst(word, pc, OpKind.OR, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        0x26 => return make_inst(word, pc, OpKind.XOR, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        0x27 => return make_inst(word, pc, OpKind.NOR, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        0x2A => return make_inst(word, pc, OpKind.SLT, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        0x2B => return make_inst(word, pc, OpKind.SLTU, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        // PSP Allegrex MAX / MIN / MSUB / MSUBU in SPECIAL table
+        0x2C => return make_inst(word, pc, OpKind.MAX, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, true)
+        0x2D => return make_inst(word, pc, OpKind.MIN, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, true)
+        0x2E => return make_inst(word, pc, OpKind.MSUB, Format.RS_RT, rs, rt, 0, 0, 0, 0, true)
+        0x2F => return make_inst(word, pc, OpKind.MSUBU, Format.RS_RT, rs, rt, 0, 0, 0, 0, true)
     }
 
-    return mips_make_inst(word, pc, MipsOpKind.UNKNOWN, MipsFormat.RAW_WORD, rs, rt, rd, sa, 0, 0, false)
+    return make_inst(word, pc, OpKind.UNKNOWN, Format.RAW_WORD, rs, rt, rd, sa, 0, 0, false)
 }
 
-func mips_decode_special2(word: uint32, pc: uint32, rs: int, rt: int, rd: int, sa: int, funct: int) : MipsInst
+func decode_special2(word: uint32, pc: uint32, rs: int, rt: int, rd: int, sa: int, funct: int) : Inst
 {
-    if (funct == 0x00)
+    return switch (funct)
     {
-        return mips_make_inst(word, pc, MipsOpKind.MADD, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, true)
+        0x00 => make_inst(word, pc, OpKind.MADD, Format.RS_RT, rs, rt, 0, 0, 0, 0, true)
+        0x01 => make_inst(word, pc, OpKind.MADDU, Format.RS_RT, rs, rt, 0, 0, 0, 0, true)
+        0x02 => make_inst(word, pc, OpKind.MUL, Format.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
+        0x04 => make_inst(word, pc, OpKind.MSUB, Format.RS_RT, rs, rt, 0, 0, 0, 0, true)
+        0x05 => make_inst(word, pc, OpKind.MSUBU, Format.RS_RT, rs, rt, 0, 0, 0, 0, true)
+        0x20 => make_inst(word, pc, OpKind.CLZ, Format.RD_RS, rs, rt, rd, 0, 0, 0, true)
+        0x21 => make_inst(word, pc, OpKind.CLO, Format.RD_RS, rs, rt, rd, 0, 0, 0, true)
+        _ => make_inst(word, pc, OpKind.UNKNOWN, Format.RAW_WORD, rs, rt, rd, sa, 0, 0, false)
     }
-    if (funct == 0x01)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MADDU, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, true)
-    }
-    if (funct == 0x02)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MUL, MipsFormat.RD_RS_RT, rs, rt, rd, 0, 0, 0, false)
-    }
-    if (funct == 0x04)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MSUB, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, true)
-    }
-    if (funct == 0x05)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.MSUBU, MipsFormat.RS_RT, rs, rt, 0, 0, 0, 0, true)
-    }
-    if (funct == 0x20)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.CLZ, MipsFormat.RD_RS, rs, rt, rd, 0, 0, 0, true)
-    }
-    if (funct == 0x21)
-    {
-        return mips_make_inst(word, pc, MipsOpKind.CLO, MipsFormat.RD_RS, rs, rt, rd, 0, 0, 0, true)
-    }
-
-    return mips_make_inst(word, pc, MipsOpKind.UNKNOWN, MipsFormat.RAW_WORD, rs, rt, rd, sa, 0, 0, false)
 }
 
-func mips_decode_special3(word: uint32, pc: uint32, rs: int, rt: int, rd: int, sa: int, funct: int) : MipsInst
+func decode_special3(word: uint32, pc: uint32, rs: int, rt: int, rd: int, sa: int, funct: int) : Inst
 {
     // ext rt, rs, pos, size  (sa = pos, rd = size - 1)
     if (funct == 0x00)
     {
         let size: int = rd + 1
-        return mips_make_inst(word, pc, MipsOpKind.EXT, MipsFormat.EXT_INS, rs, rt, rd, sa, size, 0, true)
+        return make_inst(word, pc, OpKind.EXT, Format.EXT_INS, rs, rt, rd, sa, size, 0, true)
     }
 
     // ins rt, rs, pos, size  (sa = lsb = pos, rd = msb = pos + size - 1)
     if (funct == 0x04)
     {
         let size: int = rd - sa + 1
-        return mips_make_inst(word, pc, MipsOpKind.INS, MipsFormat.EXT_INS, rs, rt, rd, sa, size, 0, true)
+        return make_inst(word, pc, OpKind.INS, Format.EXT_INS, rs, rt, rd, sa, size, 0, true)
     }
 
     // BSHFL (funct = 0x20): wsbh, wsbw, seb, bitrev, seh
@@ -292,92 +173,92 @@ func mips_decode_special3(word: uint32, pc: uint32, rs: int, rt: int, rd: int, s
     {
         if (sa == 0x02)
         {
-            return mips_make_inst(word, pc, MipsOpKind.WSBH, MipsFormat.RD_RT, rs, rt, rd, sa, 0, 0, true)
+            return make_inst(word, pc, OpKind.WSBH, Format.RD_RT, rs, rt, rd, sa, 0, 0, true)
         }
         if (sa == 0x03)
         {
-            return mips_make_inst(word, pc, MipsOpKind.WSBW, MipsFormat.RD_RT, rs, rt, rd, sa, 0, 0, true)
+            return make_inst(word, pc, OpKind.WSBW, Format.RD_RT, rs, rt, rd, sa, 0, 0, true)
         }
         if (sa == 0x10)
         {
-            return mips_make_inst(word, pc, MipsOpKind.SEB, MipsFormat.RD_RT, rs, rt, rd, sa, 0, 0, true)
+            return make_inst(word, pc, OpKind.SEB, Format.RD_RT, rs, rt, rd, sa, 0, 0, true)
         }
         if (sa == 0x14)
         {
-            return mips_make_inst(word, pc, MipsOpKind.BITREV, MipsFormat.RD_RT, rs, rt, rd, sa, 0, 0, true)
+            return make_inst(word, pc, OpKind.BITREV, Format.RD_RT, rs, rt, rd, sa, 0, 0, true)
         }
         if (sa == 0x18)
         {
-            return mips_make_inst(word, pc, MipsOpKind.SEH, MipsFormat.RD_RT, rs, rt, rd, sa, 0, 0, true)
+            return make_inst(word, pc, OpKind.SEH, Format.RD_RT, rs, rt, rd, sa, 0, 0, true)
         }
     }
 
-    return mips_make_inst(word, pc, MipsOpKind.UNKNOWN, MipsFormat.RAW_WORD, rs, rt, rd, sa, 0, 0, false)
+    return make_inst(word, pc, OpKind.UNKNOWN, Format.RAW_WORD, rs, rt, rd, sa, 0, 0, false)
 }
 
-func mips_decode_cop1(word: uint32, pc: uint32, rs: int, rt: int, rd: int, sa: int, funct: int, simm: int) : MipsInst
+func decode_cop1(word: uint32, pc: uint32, rs: int, rt: int, rd: int, sa: int, funct: int, simm: int) : Inst
 {
     if (rs == 0x00 && sa == 0 && funct == 0)
     {
-        return mips_make_inst(word, pc, MipsOpKind.MFC1, MipsFormat.RT_FS, rs, rt, rd, sa, 0, 0, false)
+        return make_inst(word, pc, OpKind.MFC1, Format.RT_FS, rs, rt, rd, sa, 0, 0, false)
     }
     if (rs == 0x02 && sa == 0 && funct == 0)
     {
-        return mips_make_inst(word, pc, MipsOpKind.CFC1, MipsFormat.RT_FS, rs, rt, rd, sa, 0, 0, false)
+        return make_inst(word, pc, OpKind.CFC1, Format.RT_FS, rs, rt, rd, sa, 0, 0, false)
     }
     if (rs == 0x04 && sa == 0 && funct == 0)
     {
-        return mips_make_inst(word, pc, MipsOpKind.MTC1, MipsFormat.RT_FS, rs, rt, rd, sa, 0, 0, false)
+        return make_inst(word, pc, OpKind.MTC1, Format.RT_FS, rs, rt, rd, sa, 0, 0, false)
     }
     if (rs == 0x06 && sa == 0 && funct == 0)
     {
-        return mips_make_inst(word, pc, MipsOpKind.CTC1, MipsFormat.RT_FS, rs, rt, rd, sa, 0, 0, false)
+        return make_inst(word, pc, OpKind.CTC1, Format.RT_FS, rs, rt, rd, sa, 0, 0, false)
     }
     if (rs == 0x08)
     {
-        let target: uint32 = mips_branch_target(pc, simm)
+        let target: uint32 = branch_target(pc, simm)
         if (rt == 0x00)
         {
-            return mips_make_inst(word, pc, MipsOpKind.BC1F, MipsFormat.BC1_BRANCH, rs, rt, rd, sa, simm, target, false)
+            return make_inst(word, pc, OpKind.BC1F, Format.BC1_BRANCH, rs, rt, rd, sa, simm, target, false)
         }
         if (rt == 0x01)
         {
-            return mips_make_inst(word, pc, MipsOpKind.BC1T, MipsFormat.BC1_BRANCH, rs, rt, rd, sa, simm, target, false)
+            return make_inst(word, pc, OpKind.BC1T, Format.BC1_BRANCH, rs, rt, rd, sa, simm, target, false)
         }
     }
 
     // Single-precision format S (rs = 0x10): ft = rt, fs = rd, fd = sa
     if (rs == 0x10)
     {
-        if (funct == 0x00) { return mips_make_inst(word, pc, MipsOpKind.ADD_S, MipsFormat.FD_FS_FT, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x01) { return mips_make_inst(word, pc, MipsOpKind.SUB_S, MipsFormat.FD_FS_FT, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x02) { return mips_make_inst(word, pc, MipsOpKind.MUL_S, MipsFormat.FD_FS_FT, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x03) { return mips_make_inst(word, pc, MipsOpKind.DIV_S, MipsFormat.FD_FS_FT, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x04) { return mips_make_inst(word, pc, MipsOpKind.SQRT_S, MipsFormat.FD_FS, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x05) { return mips_make_inst(word, pc, MipsOpKind.ABS_S, MipsFormat.FD_FS, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x06) { return mips_make_inst(word, pc, MipsOpKind.MOV_S, MipsFormat.FD_FS, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x07) { return mips_make_inst(word, pc, MipsOpKind.NEG_S, MipsFormat.FD_FS, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x0C) { return mips_make_inst(word, pc, MipsOpKind.ROUND_W_S, MipsFormat.FD_FS, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x0D) { return mips_make_inst(word, pc, MipsOpKind.TRUNC_W_S, MipsFormat.FD_FS, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x0E) { return mips_make_inst(word, pc, MipsOpKind.CEIL_W_S, MipsFormat.FD_FS, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x0F) { return mips_make_inst(word, pc, MipsOpKind.FLOOR_W_S, MipsFormat.FD_FS, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x24) { return mips_make_inst(word, pc, MipsOpKind.CVT_W_S, MipsFormat.FD_FS, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x32) { return mips_make_inst(word, pc, MipsOpKind.C_EQ_S, MipsFormat.FS_FT, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x3C) { return mips_make_inst(word, pc, MipsOpKind.C_LT_S, MipsFormat.FS_FT, rs, rt, rd, sa, 0, 0, false) }
-        if (funct == 0x3E) { return mips_make_inst(word, pc, MipsOpKind.C_LE_S, MipsFormat.FS_FT, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x00) { return make_inst(word, pc, OpKind.ADD_S, Format.FD_FS_FT, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x01) { return make_inst(word, pc, OpKind.SUB_S, Format.FD_FS_FT, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x02) { return make_inst(word, pc, OpKind.MUL_S, Format.FD_FS_FT, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x03) { return make_inst(word, pc, OpKind.DIV_S, Format.FD_FS_FT, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x04) { return make_inst(word, pc, OpKind.SQRT_S, Format.FD_FS, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x05) { return make_inst(word, pc, OpKind.ABS_S, Format.FD_FS, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x06) { return make_inst(word, pc, OpKind.MOV_S, Format.FD_FS, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x07) { return make_inst(word, pc, OpKind.NEG_S, Format.FD_FS, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x0C) { return make_inst(word, pc, OpKind.ROUND_W_S, Format.FD_FS, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x0D) { return make_inst(word, pc, OpKind.TRUNC_W_S, Format.FD_FS, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x0E) { return make_inst(word, pc, OpKind.CEIL_W_S, Format.FD_FS, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x0F) { return make_inst(word, pc, OpKind.FLOOR_W_S, Format.FD_FS, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x24) { return make_inst(word, pc, OpKind.CVT_W_S, Format.FD_FS, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x32) { return make_inst(word, pc, OpKind.C_EQ_S, Format.FS_FT, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x3C) { return make_inst(word, pc, OpKind.C_LT_S, Format.FS_FT, rs, rt, rd, sa, 0, 0, false) }
+        if (funct == 0x3E) { return make_inst(word, pc, OpKind.C_LE_S, Format.FS_FT, rs, rt, rd, sa, 0, 0, false) }
     }
 
     // Word format W (rs = 0x14): cvt.s.w
     if (rs == 0x14 && funct == 0x20)
     {
-        return mips_make_inst(word, pc, MipsOpKind.CVT_S_W, MipsFormat.FD_FS, rs, rt, rd, sa, 0, 0, false)
+        return make_inst(word, pc, OpKind.CVT_S_W, Format.FD_FS, rs, rt, rd, sa, 0, 0, false)
     }
 
-    return mips_make_inst(word, pc, MipsOpKind.UNKNOWN, MipsFormat.RAW_WORD, rs, rt, rd, sa, 0, 0, false)
+    return make_inst(word, pc, OpKind.UNKNOWN, Format.RAW_WORD, rs, rt, rd, sa, 0, 0, false)
 }
 
 // Layer 1: Decodes a single 32-bit little-endian MIPS32r1 / PSP Allegrex / COP1 instruction word.
-func mips_decode(word: uint32, pc: uint32) : MipsInst
+func decode(word: uint32, pc: uint32) : Inst
 {
     let op: int = allegrex_ext(word, 26, 6)
     let rs: int = allegrex_ext(word, 21, 5)
@@ -388,83 +269,69 @@ func mips_decode(word: uint32, pc: uint32) : MipsInst
     let uimm: int = allegrex_ext(word, 0, 16)
     let simm: int = allegrex_seh(uimm)
 
-    if (op == 0x00)
+    switch (op)
     {
-        return mips_decode_special(word, pc, rs, rt, rd, sa, funct)
-    }
-
-    if (op == 0x01)
-    {
-        let target: uint32 = mips_branch_target(pc, simm)
-        if (rt == 0x00) { return mips_make_inst(word, pc, MipsOpKind.BLTZ, MipsFormat.RS_BRANCH, rs, rt, 0, 0, simm, target, false) }
-        if (rt == 0x01) { return mips_make_inst(word, pc, MipsOpKind.BGEZ, MipsFormat.RS_BRANCH, rs, rt, 0, 0, simm, target, false) }
-        if (rt == 0x10) { return mips_make_inst(word, pc, MipsOpKind.BLTZAL, MipsFormat.RS_BRANCH, rs, rt, 0, 0, simm, target, false) }
-        if (rt == 0x11) { return mips_make_inst(word, pc, MipsOpKind.BGEZAL, MipsFormat.RS_BRANCH, rs, rt, 0, 0, simm, target, false) }
-        return mips_make_inst(word, pc, MipsOpKind.UNKNOWN, MipsFormat.RAW_WORD, rs, rt, rd, sa, simm, 0, false)
-    }
-
-    if (op == 0x02 || op == 0x03)
-    {
-        let idx26: uint32 = allegrex_ext(word, 0, 26)
-        let target: uint32 = mips_jump_target(pc, idx26)
-        let kind: int = MipsOpKind.J
-        if (op == 0x03)
+        0x00 => return decode_special(word, pc, rs, rt, rd, sa, funct)
+        0x01 =>
         {
-            kind = MipsOpKind.JAL
+            let target: uint32 = branch_target(pc, simm)
+            return switch (rt)
+            {
+                0x00 => make_inst(word, pc, OpKind.BLTZ, Format.RS_BRANCH, rs, rt, 0, 0, simm, target, false)
+                0x01 => make_inst(word, pc, OpKind.BGEZ, Format.RS_BRANCH, rs, rt, 0, 0, simm, target, false)
+                0x10 => make_inst(word, pc, OpKind.BLTZAL, Format.RS_BRANCH, rs, rt, 0, 0, simm, target, false)
+                0x11 => make_inst(word, pc, OpKind.BGEZAL, Format.RS_BRANCH, rs, rt, 0, 0, simm, target, false)
+                _ => make_inst(word, pc, OpKind.UNKNOWN, Format.RAW_WORD, rs, rt, rd, sa, simm, 0, false)
+            }
         }
-        return mips_make_inst(word, pc, kind, MipsFormat.J_TARGET, 0, 0, 0, 0, 0, target, false)
+        0x02 | 0x03 =>
+        {
+            let idx26: uint32 = allegrex_ext(word, 0, 26)
+            let target: uint32 = jump_target(pc, idx26)
+            let kind: int = OpKind.J
+            if (op == 0x03)
+            {
+                kind = OpKind.JAL
+            }
+            return make_inst(word, pc, kind, Format.J_TARGET, 0, 0, 0, 0, 0, target, false)
+        }
+        0x04 => return make_inst(word, pc, OpKind.BEQ, Format.RS_RT_BRANCH, rs, rt, 0, 0, simm, branch_target(pc, simm), false)
+        0x05 => return make_inst(word, pc, OpKind.BNE, Format.RS_RT_BRANCH, rs, rt, 0, 0, simm, branch_target(pc, simm), false)
+        0x06 => return make_inst(word, pc, OpKind.BLEZ, Format.RS_BRANCH, rs, rt, 0, 0, simm, branch_target(pc, simm), false)
+        0x07 => return make_inst(word, pc, OpKind.BGTZ, Format.RS_BRANCH, rs, rt, 0, 0, simm, branch_target(pc, simm), false)
+        0x08 => return make_inst(word, pc, OpKind.ADDI, Format.RT_RS_SIMM, rs, rt, 0, 0, simm, 0, false)
+        0x09 => return make_inst(word, pc, OpKind.ADDIU, Format.RT_RS_SIMM, rs, rt, 0, 0, simm, 0, false)
+        0x0A => return make_inst(word, pc, OpKind.SLTI, Format.RT_RS_SIMM, rs, rt, 0, 0, simm, 0, false)
+        0x0B => return make_inst(word, pc, OpKind.SLTIU, Format.RT_RS_SIMM, rs, rt, 0, 0, simm, 0, false)
+        0x0C => return make_inst(word, pc, OpKind.ANDI, Format.RT_RS_UIMM, rs, rt, 0, 0, uimm, 0, false)
+        0x0D => return make_inst(word, pc, OpKind.ORI, Format.RT_RS_UIMM, rs, rt, 0, 0, uimm, 0, false)
+        0x0E => return make_inst(word, pc, OpKind.XORI, Format.RT_RS_UIMM, rs, rt, 0, 0, uimm, 0, false)
+        0x0F => return make_inst(word, pc, OpKind.LUI, Format.RT_UIMM, rs, rt, 0, 0, uimm, 0, false)
+        0x11 => return decode_cop1(word, pc, rs, rt, rd, sa, funct, simm)
+        0x1C => return decode_special2(word, pc, rs, rt, rd, sa, funct)
+        0x1F => return decode_special3(word, pc, rs, rt, rd, sa, funct)
+        0x20 => return make_inst(word, pc, OpKind.LB, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x21 => return make_inst(word, pc, OpKind.LH, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x22 => return make_inst(word, pc, OpKind.LWL, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x23 => return make_inst(word, pc, OpKind.LW, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x24 => return make_inst(word, pc, OpKind.LBU, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x25 => return make_inst(word, pc, OpKind.LHU, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x26 => return make_inst(word, pc, OpKind.LWR, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x28 => return make_inst(word, pc, OpKind.SB, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x29 => return make_inst(word, pc, OpKind.SH, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x2A => return make_inst(word, pc, OpKind.SWL, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x2B => return make_inst(word, pc, OpKind.SW, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x2E => return make_inst(word, pc, OpKind.SWR, Format.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x2F => return make_inst(word, pc, OpKind.CACHE, Format.CACHE_OP, rs, rt, 0, 0, simm, 0, false)
+        0x31 => return make_inst(word, pc, OpKind.LWC1, Format.FT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
+        0x39 => return make_inst(word, pc, OpKind.SWC1, Format.FT_OFF_RS, rs, rt, 0, 0, simm, 0, false)
     }
 
-    if (op == 0x04) { return mips_make_inst(word, pc, MipsOpKind.BEQ, MipsFormat.RS_RT_BRANCH, rs, rt, 0, 0, simm, mips_branch_target(pc, simm), false) }
-    if (op == 0x05) { return mips_make_inst(word, pc, MipsOpKind.BNE, MipsFormat.RS_RT_BRANCH, rs, rt, 0, 0, simm, mips_branch_target(pc, simm), false) }
-    if (op == 0x06) { return mips_make_inst(word, pc, MipsOpKind.BLEZ, MipsFormat.RS_BRANCH, rs, rt, 0, 0, simm, mips_branch_target(pc, simm), false) }
-    if (op == 0x07) { return mips_make_inst(word, pc, MipsOpKind.BGTZ, MipsFormat.RS_BRANCH, rs, rt, 0, 0, simm, mips_branch_target(pc, simm), false) }
-
-    if (op == 0x08) { return mips_make_inst(word, pc, MipsOpKind.ADDI, MipsFormat.RT_RS_SIMM, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x09) { return mips_make_inst(word, pc, MipsOpKind.ADDIU, MipsFormat.RT_RS_SIMM, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x0A) { return mips_make_inst(word, pc, MipsOpKind.SLTI, MipsFormat.RT_RS_SIMM, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x0B) { return mips_make_inst(word, pc, MipsOpKind.SLTIU, MipsFormat.RT_RS_SIMM, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x0C) { return mips_make_inst(word, pc, MipsOpKind.ANDI, MipsFormat.RT_RS_UIMM, rs, rt, 0, 0, uimm, 0, false) }
-    if (op == 0x0D) { return mips_make_inst(word, pc, MipsOpKind.ORI, MipsFormat.RT_RS_UIMM, rs, rt, 0, 0, uimm, 0, false) }
-    if (op == 0x0E) { return mips_make_inst(word, pc, MipsOpKind.XORI, MipsFormat.RT_RS_UIMM, rs, rt, 0, 0, uimm, 0, false) }
-    if (op == 0x0F) { return mips_make_inst(word, pc, MipsOpKind.LUI, MipsFormat.RT_UIMM, rs, rt, 0, 0, uimm, 0, false) }
-
-    if (op == 0x11)
-    {
-        return mips_decode_cop1(word, pc, rs, rt, rd, sa, funct, simm)
-    }
-
-    if (op == 0x1C)
-    {
-        return mips_decode_special2(word, pc, rs, rt, rd, sa, funct)
-    }
-
-    if (op == 0x1F)
-    {
-        return mips_decode_special3(word, pc, rs, rt, rd, sa, funct)
-    }
-
-    if (op == 0x20) { return mips_make_inst(word, pc, MipsOpKind.LB, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x21) { return mips_make_inst(word, pc, MipsOpKind.LH, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x22) { return mips_make_inst(word, pc, MipsOpKind.LWL, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x23) { return mips_make_inst(word, pc, MipsOpKind.LW, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x24) { return mips_make_inst(word, pc, MipsOpKind.LBU, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x25) { return mips_make_inst(word, pc, MipsOpKind.LHU, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x26) { return mips_make_inst(word, pc, MipsOpKind.LWR, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x28) { return mips_make_inst(word, pc, MipsOpKind.SB, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x29) { return mips_make_inst(word, pc, MipsOpKind.SH, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x2A) { return mips_make_inst(word, pc, MipsOpKind.SWL, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x2B) { return mips_make_inst(word, pc, MipsOpKind.SW, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x2E) { return mips_make_inst(word, pc, MipsOpKind.SWR, MipsFormat.RT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x2F) { return mips_make_inst(word, pc, MipsOpKind.CACHE, MipsFormat.CACHE_OP, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x31) { return mips_make_inst(word, pc, MipsOpKind.LWC1, MipsFormat.FT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-    if (op == 0x39) { return mips_make_inst(word, pc, MipsOpKind.SWC1, MipsFormat.FT_OFF_RS, rs, rt, 0, 0, simm, 0, false) }
-
-    return mips_make_inst(word, pc, MipsOpKind.UNKNOWN, MipsFormat.RAW_WORD, rs, rt, rd, sa, simm, 0, false)
+    return make_inst(word, pc, OpKind.UNKNOWN, Format.RAW_WORD, rs, rt, rd, sa, simm, 0, false)
 }
 
-// Canonical mnemonic string for a decoded `MipsOpKind`.
-func mips_mnemonic(kind: int) : string
+// Canonical mnemonic string for a decoded `OpKind`.
+func mnemonic(kind: int) : string
 {
     let names: [string; 107] = [
         ".word",
@@ -491,138 +358,82 @@ func mips_mnemonic(kind: int) : string
     return ".word"
 }
 
-// Layer 2: Formats a decoded `MipsInst` into canonical MIPS/Allegrex assembly text.
-func mips_format_inst(inst: MipsInst) : string
+// Layer 2: Formats a decoded `Inst` into canonical MIPS/Allegrex assembly text.
+func format_inst(inst: Inst) : string
 {
-    let mn: string = mips_mnemonic(inst.kind)
+    let mn: string = mnemonic(inst.kind)
 
-    if (inst.fmt == MipsFormat.NONE) { return mn }
-    if (inst.fmt == MipsFormat.RD_RS_RT)
+    switch (inst.fmt)
     {
-        return mn + " " + mips_gpr_name(inst.rd) + ", " + mips_gpr_name(inst.rs) + ", " + mips_gpr_name(inst.rt)
-    }
-    if (inst.fmt == MipsFormat.RD_RT_SA)
-    {
-        return mn + " " + mips_gpr_name(inst.rd) + ", " + mips_gpr_name(inst.rt) + ", " + string(inst.sa)
-    }
-    if (inst.fmt == MipsFormat.RD_RT_RS)
-    {
-        return mn + " " + mips_gpr_name(inst.rd) + ", " + mips_gpr_name(inst.rt) + ", " + mips_gpr_name(inst.rs)
-    }
-    if (inst.fmt == MipsFormat.RS_RT)
-    {
-        return mn + " " + mips_gpr_name(inst.rs) + ", " + mips_gpr_name(inst.rt)
-    }
-    if (inst.fmt == MipsFormat.RS_ONLY)
-    {
-        return mn + " " + mips_gpr_name(inst.rs)
-    }
-    if (inst.fmt == MipsFormat.RD_ONLY)
-    {
-        return mn + " " + mips_gpr_name(inst.rd)
-    }
-    if (inst.fmt == MipsFormat.RD_RS)
-    {
-        return mn + " " + mips_gpr_name(inst.rd) + ", " + mips_gpr_name(inst.rs)
-    }
-    if (inst.fmt == MipsFormat.RD_RT)
-    {
-        return mn + " " + mips_gpr_name(inst.rd) + ", " + mips_gpr_name(inst.rt)
-    }
-    if (inst.fmt == MipsFormat.JALR_FMT)
-    {
-        if (inst.rd == 31)
+        Format.NONE => return mn
+        Format.RD_RS_RT => return mn + " " + gpr_name(inst.rd) + ", " + gpr_name(inst.rs) + ", " + gpr_name(inst.rt)
+        Format.RD_RT_SA => return mn + " " + gpr_name(inst.rd) + ", " + gpr_name(inst.rt) + ", " + string(inst.sa)
+        Format.RD_RT_RS => return mn + " " + gpr_name(inst.rd) + ", " + gpr_name(inst.rt) + ", " + gpr_name(inst.rs)
+        Format.RS_RT => return mn + " " + gpr_name(inst.rs) + ", " + gpr_name(inst.rt)
+        Format.RS_ONLY => return mn + " " + gpr_name(inst.rs)
+        Format.RD_ONLY => return mn + " " + gpr_name(inst.rd)
+        Format.RD_RS => return mn + " " + gpr_name(inst.rd) + ", " + gpr_name(inst.rs)
+        Format.RD_RT => return mn + " " + gpr_name(inst.rd) + ", " + gpr_name(inst.rt)
+        Format.JALR_FMT =>
         {
-            return mn + " " + mips_gpr_name(inst.rs)
+            if (inst.rd == 31)
+            {
+                return mn + " " + gpr_name(inst.rs)
+            }
+            return mn + " " + gpr_name(inst.rd) + ", " + gpr_name(inst.rs)
         }
-        return mn + " " + mips_gpr_name(inst.rd) + ", " + mips_gpr_name(inst.rs)
-    }
-    if (inst.fmt == MipsFormat.RT_RS_SIMM)
-    {
-        return mn + " " + mips_gpr_name(inst.rt) + ", " + mips_gpr_name(inst.rs) + ", " + string(inst.imm)
-    }
-    if (inst.fmt == MipsFormat.RT_RS_UIMM)
-    {
-        let u: uint32 = inst.imm
-        return mn + " " + mips_gpr_name(inst.rt) + ", " + mips_gpr_name(inst.rs) + ", " + mips_hex4(u)
-    }
-    if (inst.fmt == MipsFormat.RT_UIMM)
-    {
-        let u: uint32 = inst.imm
-        return mn + " " + mips_gpr_name(inst.rt) + ", " + mips_hex4(u)
-    }
-    if (inst.fmt == MipsFormat.RT_OFF_RS)
-    {
-        return mn + " " + mips_gpr_name(inst.rt) + ", " + string(inst.imm) + "(" + mips_gpr_name(inst.rs) + ")"
-    }
-    if (inst.fmt == MipsFormat.RS_RT_BRANCH)
-    {
-        return mn + " " + mips_gpr_name(inst.rs) + ", " + mips_gpr_name(inst.rt) + ", 0x" + mips_hex8(inst.target)
-    }
-    if (inst.fmt == MipsFormat.RS_BRANCH)
-    {
-        return mn + " " + mips_gpr_name(inst.rs) + ", 0x" + mips_hex8(inst.target)
-    }
-    if (inst.fmt == MipsFormat.J_TARGET)
-    {
-        return mn + " 0x" + mips_hex8(inst.target)
-    }
-    if (inst.fmt == MipsFormat.EXT_INS)
-    {
-        return mn + " " + mips_gpr_name(inst.rt) + ", " + mips_gpr_name(inst.rs) + ", " + string(inst.sa) + ", " + string(inst.imm)
-    }
-    if (inst.fmt == MipsFormat.CODE20)
-    {
-        if (inst.imm == 0)
+        Format.RT_RS_SIMM => return mn + " " + gpr_name(inst.rt) + ", " + gpr_name(inst.rs) + ", " + string(inst.imm)
+        Format.RT_RS_UIMM =>
         {
-            return mn
+            let u: uint32 = inst.imm
+            return mn + " " + gpr_name(inst.rt) + ", " + gpr_name(inst.rs) + ", " + hex4(u)
         }
-        return mn + " " + string(inst.imm)
-    }
-    if (inst.fmt == MipsFormat.FD_FS_FT)
-    {
-        return mn + " " + mips_fpr_name(inst.sa) + ", " + mips_fpr_name(inst.rd) + ", " + mips_fpr_name(inst.rt)
-    }
-    if (inst.fmt == MipsFormat.FD_FS)
-    {
-        return mn + " " + mips_fpr_name(inst.sa) + ", " + mips_fpr_name(inst.rd)
-    }
-    if (inst.fmt == MipsFormat.FS_FT)
-    {
-        return mn + " " + mips_fpr_name(inst.rd) + ", " + mips_fpr_name(inst.rt)
-    }
-    if (inst.fmt == MipsFormat.RT_FS)
-    {
-        return mn + " " + mips_gpr_name(inst.rt) + ", " + mips_fpr_name(inst.rd)
-    }
-    if (inst.fmt == MipsFormat.FT_OFF_RS)
-    {
-        return mn + " " + mips_fpr_name(inst.rt) + ", " + string(inst.imm) + "(" + mips_gpr_name(inst.rs) + ")"
-    }
-    if (inst.fmt == MipsFormat.BC1_BRANCH)
-    {
-        return mn + " 0x" + mips_hex8(inst.target)
-    }
-    if (inst.fmt == MipsFormat.CACHE_OP)
-    {
-        let u: uint32 = inst.rt
-        return mn + " " + mips_hex4(u) + ", " + string(inst.imm) + "(" + mips_gpr_name(inst.rs) + ")"
+        Format.RT_UIMM =>
+        {
+            let u: uint32 = inst.imm
+            return mn + " " + gpr_name(inst.rt) + ", " + hex4(u)
+        }
+        Format.RT_OFF_RS => return mn + " " + gpr_name(inst.rt) + ", " + string(inst.imm) + "(" + gpr_name(inst.rs) + ")"
+        Format.RS_RT_BRANCH => return mn + " " + gpr_name(inst.rs) + ", " + gpr_name(inst.rt) + ", 0x" + hex8(inst.target)
+        Format.RS_BRANCH => return mn + " " + gpr_name(inst.rs) + ", 0x" + hex8(inst.target)
+        Format.J_TARGET => return mn + " 0x" + hex8(inst.target)
+        Format.EXT_INS =>
+            return mn + " " + gpr_name(inst.rt) + ", " + gpr_name(inst.rs) + ", " + string(inst.sa) + ", " + string(inst.imm)
+        Format.CODE20 =>
+        {
+            if (inst.imm == 0)
+            {
+                return mn
+            }
+            return mn + " " + string(inst.imm)
+        }
+        Format.FD_FS_FT => return mn + " " + fpr_name(inst.sa) + ", " + fpr_name(inst.rd) + ", " + fpr_name(inst.rt)
+        Format.FD_FS => return mn + " " + fpr_name(inst.sa) + ", " + fpr_name(inst.rd)
+        Format.FS_FT => return mn + " " + fpr_name(inst.rd) + ", " + fpr_name(inst.rt)
+        Format.RT_FS => return mn + " " + gpr_name(inst.rt) + ", " + fpr_name(inst.rd)
+        Format.FT_OFF_RS => return mn + " " + fpr_name(inst.rt) + ", " + string(inst.imm) + "(" + gpr_name(inst.rs) + ")"
+        Format.BC1_BRANCH => return mn + " 0x" + hex8(inst.target)
+        Format.CACHE_OP =>
+        {
+            let u: uint32 = inst.rt
+            return mn + " " + hex4(u) + ", " + string(inst.imm) + "(" + gpr_name(inst.rs) + ")"
+        }
     }
 
-    return ".word 0x" + mips_hex8(inst.word)
+    return ".word 0x" + hex8(inst.word)
 }
 
 // Formats a decoded instruction with PC and raw word: `00000000: 7c827a00  ext $v0, $a0, 8, 16`
-func mips_format_line(inst: MipsInst) : string
+func format_line(inst: Inst) : string
 {
-    return mips_hex8(inst.pc) + ": " + mips_hex8(inst.word) + "  " + mips_format_inst(inst)
+    return hex8(inst.pc) + ": " + hex8(inst.word) + "  " + format_inst(inst)
 }
 
-// Decodes a little-endian byte buffer into a list of `MipsInst`.
-func mips_disasm_bytes(bytes: [uint8], base_pc: uint32) : List<MipsInst>
+// Decodes a little-endian byte buffer into a list of `Inst`.
+func disasm_bytes(bytes: [uint8], base_pc: uint32) : List<Inst>
 {
     let count: int = bytes.len / 4
-    let result: List<MipsInst> = List<MipsInst>->with_capacity(count)
+    let result: List<Inst> = List<Inst>->with_capacity(count)
     let i: int = 0
     while (i + 3 < bytes.len)
     {
@@ -634,21 +445,21 @@ func mips_disasm_bytes(bytes: [uint8], base_pc: uint32) : List<MipsInst>
         w = allegrex_ins(w, b2, 16, 8)
         w = allegrex_ins(w, b3, 24, 8)
         let offset: uint32 = i
-        result->push(mips_decode(w, base_pc + offset))
+        result->push(decode(w, base_pc + offset))
         i = i + 4
     }
     return result
 }
 
-// Decodes a slice of 32-bit instruction words into a list of `MipsInst`.
-func mips_disasm_words(words: [uint32], base_pc: uint32) : List<MipsInst>
+// Decodes a slice of 32-bit instruction words into a list of `Inst`.
+func disasm_words(words: [uint32], base_pc: uint32) : List<Inst>
 {
-    let result: List<MipsInst> = List<MipsInst>->with_capacity(words.len)
+    let result: List<Inst> = List<Inst>->with_capacity(words.len)
     let i: int = 0
     while (i < words.len)
     {
         let offset: uint32 = i * 4
-        result->push(mips_decode(words[i], base_pc + offset))
+        result->push(decode(words[i], base_pc + offset))
         i = i + 1
     }
     return result
@@ -656,22 +467,22 @@ func mips_disasm_words(words: [uint32], base_pc: uint32) : List<MipsInst>
 
 // Validates a decoded MIPS/Allegrex instruction stream for structural & hardware legality.
 // Returns an empty `List<string>` when valid, or one diagnostic string per violation.
-func mips_validate_stream(insts: [MipsInst]) : List<string>
+func validate_stream(insts: [Inst]) : List<string>
 {
     let errors: List<string> = List<string>->new()
     let i: int = 0
     while (i < insts.len)
     {
-        let inst: MipsInst = insts[i]
-        let pc_str: string = "0x" + mips_hex8(inst.pc)
+        let inst: Inst = insts[i]
+        let pc_str: string = "0x" + hex8(inst.pc)
 
-        if (inst.kind == MipsOpKind.UNKNOWN)
+        if (inst.kind == OpKind.UNKNOWN)
         {
-            errors->push(pc_str + ": unknown instruction word 0x" + mips_hex8(inst.word))
+            errors->push(pc_str + ": unknown instruction word 0x" + hex8(inst.word))
         }
 
         // Validate Allegrex ext/ins bitfield ranges: 1 <= size and pos + size <= 32
-        if (inst.kind == MipsOpKind.EXT || inst.kind == MipsOpKind.INS)
+        if (inst.kind == OpKind.EXT || inst.kind == OpKind.INS)
         {
             let pos: int = inst.sa
             let size: int = inst.imm
@@ -684,15 +495,15 @@ func mips_validate_stream(insts: [MipsInst]) : List<string>
         // Validate stack-relative ($sp = 29) natural alignment on word/halfword memory ops
         if (inst.rs == 29)
         {
-            if (inst.kind == MipsOpKind.LW || inst.kind == MipsOpKind.SW
-                || inst.kind == MipsOpKind.LWC1 || inst.kind == MipsOpKind.SWC1)
+            if (inst.kind == OpKind.LW || inst.kind == OpKind.SW
+                || inst.kind == OpKind.LWC1 || inst.kind == OpKind.SWC1)
             {
                 if ((inst.imm & 3) != 0)
                 {
                     errors->push(pc_str + ": misaligned $sp word offset " + string(inst.imm))
                 }
             }
-            if (inst.kind == MipsOpKind.LH || inst.kind == MipsOpKind.LHU || inst.kind == MipsOpKind.SH)
+            if (inst.kind == OpKind.LH || inst.kind == OpKind.LHU || inst.kind == OpKind.SH)
             {
                 if ((inst.imm & 1) != 0)
                 {
@@ -702,7 +513,7 @@ func mips_validate_stream(insts: [MipsInst]) : List<string>
         }
 
         // Validate MIPS branch/jump delay-slot rules
-        if (mips_has_delay_slot(inst.kind))
+        if (has_delay_slot(inst.kind))
         {
             if (i + 1 >= insts.len)
             {
@@ -710,10 +521,10 @@ func mips_validate_stream(insts: [MipsInst]) : List<string>
             }
             else
             {
-                let delay: MipsInst = insts[i + 1]
-                if (mips_has_delay_slot(delay.kind))
+                let delay: Inst = insts[i + 1]
+                if (has_delay_slot(delay.kind))
                 {
-                    errors->push("0x" + mips_hex8(delay.pc) + ": illegal branch/jump inside delay slot of " + pc_str)
+                    errors->push("0x" + hex8(delay.pc) + ": illegal branch/jump inside delay slot of " + pc_str)
                 }
             }
         }

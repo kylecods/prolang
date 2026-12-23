@@ -4,15 +4,15 @@ The self-hosted compiler (`prolangc`, `compiler/*.prl`) lowers every program to 
 target-independent intermediate representation before any machine code is produced:
 
 ```
-source -> token.prl -> parser.prl -> ScProgram (untyped AST)
-       -> ir_lower*.prl    (types, inference, generics, layout, diagnostics)   -> ScIrModule
+source -> token.prl -> parser.prl -> Program (untyped AST)
+       -> ir_lower*.prl    (types, inference, generics, layout, diagnostics)   -> IrModule
        -> ir_regalloc.prl  (live intervals + linear scan, shared)
-       -> x64_backend.prl  (x86-64 selection)            -> ScX64Output  -> PE / COFF / ELF64
-       -> mips_backend.prl (MIPS32r1 / Allegrex selection) -> ScMipsOutput -> ELF32 / VM
+       -> x64_backend.prl  (x86-64 selection)            -> X64Output  -> PE / COFF / ELF64
+       -> mips_backend.prl (MIPS32r1 / Allegrex selection) -> MipsOutput -> ELF32 / VM
 ```
 
 Everything that depends on the *language* lives in the lowering (`ir_lower.prl`,
-`ir_lower_expr.prl`, `ir_lower_call.prl` — one `ScIrLower` class split across three files)
+`ir_lower_expr.prl`, `ir_lower_call.prl` — one `IrLower` class split across three files)
 exactly once. A backend only knows its registers, its ABI and how to encode ~40 IR operations,
 so a language feature or a diagnostic is written once and every target gets it. There is no
 other code generator: both targets are reached only through the IR.
@@ -29,8 +29,8 @@ duplication, and compiling the runtime from ProLang source through the IR remove
 
 ## The IR
 
-A module (`ScIrModule`) is a list of functions plus read-only data, a global data layout and an
-import table. A function (`ScIrFunc`) is a flat list of instructions over **virtual registers**.
+A module (`IrModule`) is a list of functions plus read-only data, a global data layout and an
+import table. A function (`IrFunc`) is a flat list of instructions over **virtual registers**.
 
 - Every virtual register is one machine word (8 bytes on x86-64, 4 on MIPS32). There are no
   floats in `prolangc`.
@@ -47,7 +47,7 @@ import table. A function (`ScIrFunc`) is a flat list of instructions over **virt
   tracks which normalizations a value already satisfies and elides the `IR_EXT` when it can.
 - Run-time failures are ordinary control flow: lowering emits the compare, branches to a cold
   per-function label and places an `IR_TRAP` there (bounds, slice bounds, string index, division
-  by zero, division overflow). x86-64 turns a trap into a jump to a runtime thunk that prints the
+  by zero, division overflow, a `switch` without an arm for its value). x86-64 turns a trap into a jump to a runtime thunk that prints the
   message and exits 1; MIPS turns it into a `break` with the trap's code, which the VM reports.
 
 | Group | Operations |
@@ -85,7 +85,7 @@ backends never see them:
 
 ## Register allocation (`ir_regalloc.prl`)
 
-`ScIrRegAlloc` is shared by both backends. A backend describes its registers — a pool that
+`IrRegAlloc` is shared by both backends. A backend describes its registers — a pool that
 survives calls and a pool that does not — and gets back a register or a frame slot for every
 virtual register. It computes one live interval per virtual register (extended across loop
 back-edges), then runs linear scan:
@@ -139,7 +139,7 @@ A ProLang string is an immutable sequence of bytes that holds UTF-8. `length()` 
 ([`std/text/utf8`](../../std/text/utf8.prl): decode, step, count, validate, encode, sanitize).
 
 - A string literal means the UTF-8 bytes of its text whichever stage compiled it
-  (`sc_push_literal_bytes` in `ir.prl`). A native stage already holds the source as bytes; the
+  (`push_literal_bytes` in `ir.prl`). A native stage already holds the source as bytes; the
   Stage-1 build running on .NET holds UTF-16 code units and encodes them, so Stage-1 and
   Stage-2 emit byte-identical output for the same source.
 - A `char` literal must be a single byte; a non-ASCII character between single quotes is a
@@ -164,7 +164,7 @@ through the IR like user code. A program may import them itself and call the `__
 functions directly. Two rules make that safe:
 
 - `runtime/` modules are always parsed after everything else, however early they are imported,
-  and `ScProgram.runtime_globals_from` records where their globals start. Globals from there on
+  and `Program.runtime_globals_from` records where their globals start. Globals from there on
   are laid out after the program's and are not scanned as GC roots, so the collector never
   mistakes its own bookkeeping for live data. `@[gc_root]` on such a global has it scanned after
   all; the scheduler marks the ones that hold tasks.
