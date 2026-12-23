@@ -1,0 +1,302 @@
+import "testing"
+import "path"
+import "collections/list"
+import "json/convert"
+import "log"
+import "os/fs"
+import "os/process"
+import "os/win32"
+
+namespace log_tests
+
+global folder: string = ""
+
+func file_path(name: string) : string { return path::join(folder, name) }
+
+// The names of the files in a folder, in order.
+func names_in(dir: string) : string
+{
+    let files: List<os::DirEntry> = os::list_dir(dir)
+    let all: string = ""
+    for (let i = 0 to files->len() - 1)
+    {
+        if (i > 0) { all = all + " " }
+        all = all + files->get(i).name
+    }
+    return all
+}
+
+func remove_all(dir: string)
+{
+    let files: List<os::DirEntry> = os::list_dir(dir)
+    for (let i = 0 to files->len() - 1)
+    {
+        if (files->get(i).is_dir) { remove_all(files->get(i).path) }
+        else { os::remove_file(files->get(i).path) }
+    }
+    os::remove_dir(dir)
+}
+
+func day_record(day: int, message: string) : log::Record
+{
+    let r: log::Record = record(log::Level.INFO, "", message)
+    r.time = time::utc(2026, 12, day, 12, 0, 0)
+    return r
+}
+
+func test_plain()
+{
+    let name: string = file_path("new/folders/app.log")
+    let output: log::Output = log::Output->file(name)
+    t_eq_str("folders are made", output.error, "")
+    output->write(record(log::Level.INFO, "", "one"))
+    output->write(record(log::Level.WARN, "", "größer"))
+    output->close()
+    output->write(record(log::Level.INFO, "", "three"))
+    output->close()
+    let again: log::Output = log::Output->file(name)->as_json()->in_utc()
+    again->write(record(log::Level.INFO, "", "four"))
+    again->close()
+    t_eq_str("each record at the end", readFile(name),
+        "2026-12-23 17:03:40.123 INFO  one\n2026-12-23 17:03:40.123 WARN  größer\n2026-12-23 17:03:40.123 INFO  three\n"
+        + "{\"time\":\"2026-12-23T14:03:40.123Z\",\"level\":\"INFO\",\"message\":\"four\"}\n")
+
+    // Through the loggers, longer than the buffer is
+    log::clear_outputs()
+    log::add_output(log::Output->file(file_path("long.log")))
+    let long: string = "0123456789"
+    while (long.length() < 100000) { long = long + long }
+    log::info(long)
+    log::info("after")
+    log::clear_outputs()
+    let text: string = readFile(file_path("long.log"))
+    t_true("a long record", text.length() > long.length() && text.indexOf("INFO  after\n") == long.length() + 31 + 24)
+
+    // Moved away by someone else, while it is open
+    let moved: log::Output = log::Output->file(file_path("moved.log"))
+    moved->write(record(log::Level.INFO, "", "before"))
+    t_true("it can be renamed", log::rename(file_path("moved.log"), file_path("old.log")))
+    thread_sleep(60)
+    moved->write(record(log::Level.INFO, "", "after"))
+    t_true("or removed", os::remove_file(file_path("moved.log")))
+    thread_sleep(60)
+    moved->write(record(log::Level.INFO, "", "at last"))
+    moved->close()
+    t_eq_str("a new file", readFile(file_path("moved.log")), "2026-12-23 17:03:40.123 INFO  at last\n")
+    t_eq_str("the old one", readFile(file_path("old.log")), "2026-12-23 17:03:40.123 INFO  before\n")
+
+}
+
+// Runs this program with `--<what> <path> <number>`.
+func start_child(what: string, name: string, number: int) : os::ChildProcess
+{
+    let args: List<string> = List<string>->new()
+    args->push(what)
+    args->push(name)
+    args->push(string(number))
+    return os::start(os::exe_path(), args, folder)
+}
+
+// What a program does whose log is a folder: three records, with a while between the last two.
+func write_nowhere(name: string)
+{
+    log::patience = time::MILLISECOND * 20
+    let output: log::Output = log::Output->file(name)
+    print(output.error)
+    log::clear_outputs()
+    log::add_output(output)
+    log::info("one")
+    log::info("two")
+    thread_sleep(30)
+    os::remove_dir(name)
+    log::info("three")
+    print("error: " + output.error)
+}
+
+func test_failing()
+{
+    let name: string = file_path("nowhere.log")
+    os::create_dir(name)
+    let child: os::ChildProcess = start_child("--fail", name, 0)
+    let out: List<string> = List<string>->new()
+    let errors: List<string> = List<string>->new()
+    while (child->poll(out, errors)) { thread_sleep(5) }
+    child->close()
+    t_true("it is said once", errors->len() == 1)
+    if (errors->len() > 0) { t_eq_str("what is wrong", errors->get(0), "log: cannot write to " + name + ": access is denied") }
+    t_true("the program goes on", out->len() == 2)
+    if (out->len() == 2) { t_eq_str("and can ask", out->get(0) + ", " + out->get(1), "access is denied, error: ") }
+    t_true("it is tried again", readFile(name).indexOf("INFO  three\n") == 24 && readFile(name).length() == 36)
+}
+
+func test_rolling()
+{
+    // A record is 33 bytes, so that ten of them fit
+    let name: string = file_path("roll/app.log")
+    let output: log::Output = log::Output->rolling_file(name, 330, 3)
+    for (let i = 10 to 21) { output->write(record(log::Level.INFO, "", string(i))) }
+    t_eq_str("a second file", names_in(file_path("roll")), "app.1.log app.log")
+    for (let i = 22 to 65) { output->write(record(log::Level.INFO, "", string(i))) }
+    output->close()
+    t_eq_str("not more than there may be", names_in(file_path("roll")), "app.1.log app.2.log app.3.log app.log")
+    let newest: string = readFile(name)
+    t_true("the newest has the last", newest.indexOf(" 65\n") > 0 && newest.indexOf(" 60\n") > 0 && newest.indexOf(" 59\n") < 0)
+    let oldest: string = readFile(file_path("roll/app.3.log"))
+    t_true("the others follow", oldest.indexOf(" 30\n") > 0 && oldest.indexOf(" 39\n") > 0 && oldest.length() == 330)
+
+    let more: log::Output = log::Output->rolling_file(name, 330, 3)
+    for (let i = 66 to 71) { more->write(record(log::Level.INFO, "", string(i))) }
+    more->close()
+    t_true("goes on where it was", readFile(name).indexOf(" 70\n") > 0 && readFile(name).indexOf(" 69\n") < 0 && readFile(file_path("roll/app.1.log")).indexOf(" 69\n") > 0)
+
+    // One that is larger than a file may be is alone in it
+    more->write(record(log::Level.INFO, "", readFile(file_path("roll/app.1.log"))))
+    more->write(record(log::Level.INFO, "", "after"))
+    more->close()
+    t_true("a large record", readFile(name).indexOf("INFO  after") > 0 && readFile(file_path("roll/app.1.log")).length() > 330)
+
+    let single: log::Output = log::Output->rolling_file(file_path("single/app"), 330, 0)
+    for (let i = 10 to 24) { single->write(record(log::Level.INFO, "", string(i))) }
+    single->close()
+    t_eq_str("no others are kept", names_in(file_path("single")), "app")
+    t_true("only the newest records", readFile(file_path("single/app")).length() == 5 * 33)
+
+    // Someone else keeps one of the files from being renamed: nothing is lost
+    let busy: string = file_path("busy/app.log")
+    let blocked: log::Output = log::Output->rolling_file(busy, 330, 2)
+    for (let i = 10 to 19) { blocked->write(record(log::Level.INFO, "", string(i))) }
+    let wide: mut [uint16] = win32::to_wstr(busy)
+    let handle: uint64 = win32::create_file(&wide[0], win32::GENERIC_READ, win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE, 0 as *uint8, win32::OPEN_EXISTING, 0, 0)
+    for (let i = 20 to 24) { blocked->write(record(log::Level.INFO, "", string(i))) }
+    t_eq_str("one file as long as it is held", names_in(file_path("busy")), "app.log")
+    win32::close_handle(handle)
+    thread_sleep(60)
+    blocked->write(record(log::Level.INFO, "", "25"))
+    blocked->close()
+    t_true("then the next", readFile(busy).length() == 33 && readFile(file_path("busy/app.1.log")).length() == 15 * 33)
+}
+
+func test_daily()
+{
+    let name: string = file_path("daily/app.log")
+    os::create_dir(file_path("daily"))
+    // Files that look alike and are not its own
+    let empty: [uint8; 1] = [10]
+    os::write_file(file_path("daily/app-2026-12-01.log"), empty[0..1])
+    os::write_file(file_path("daily/app-2026-13-01.log"), empty[0..1])
+    os::write_file(file_path("daily/app-notes-2026.log"), empty[0..1])
+    os::write_file(file_path("daily/app-2026-12-01.txt"), empty[0..1])
+    os::write_file(file_path("daily/web-2026-12-01.log"), empty[0..1])
+    let output: log::Output = log::Output->daily_file(name, 3)
+    output->close()
+    os::remove_file(path::join(folder, "daily/app-" + time::today()->format("yyyy-MM-dd") + ".log"))
+    os::write_file(file_path("daily/app-2026-12-01.log"), empty[0..1])
+    for (let i = 20 to 24)
+    {
+        output->write(day_record(i, "one"))
+        output->write(day_record(i, "two"))
+    }
+    output->close()
+    t_eq_str("the last three days, and what is not its own", names_in(file_path("daily")),
+        "app-2026-12-01.txt app-2026-12-22.log app-2026-12-23.log app-2026-12-24.log app-2026-13-01.log app-notes-2026.log web-2026-12-01.log")
+    t_eq_str("a day", readFile(file_path("daily/app-2026-12-23.log")), "2026-12-23 12:00:00.000 INFO  one\n2026-12-23 12:00:00.000 INFO  two\n")
+
+    // Whose midnight it is
+    let late: log::Record = day_record(27, "late")
+    late.time = time::utc(2026, 12, 27, 22, 30, 0)->to_offset(180)
+    output->write(late)
+    output->close()
+    t_true("its own", readFile(file_path("daily/app-2026-12-28.log")).indexOf("2026-12-28 01:30:00.000") == 0)
+    let utc: log::Output = log::Output->daily_file(file_path("utc/app.log"), 0)->in_utc()
+    utc->write(late)
+    utc->close()
+    t_true("or that of UTC", readFile(file_path("utc/app-2026-12-27.log")).indexOf("2026-12-27 22:30:00.000") == 0)
+}
+
+// ── Several processes ─────────────────────────────────────────────────────────
+
+global WRITERS: int = 4
+global EACH: int = 2500
+
+func write_many(name: string, number: string)
+{
+    log::clear_outputs()
+    log::add_output(log::Output->rolling_file(name, 40000, 60)->as_json())
+    let mine: log::Logger = log::named(number)
+    for (let i = 0 to EACH - 1) { mine->with("n", i)->info("written by several") }
+}
+
+class Numbered
+{
+    logger: int;
+    n: int;
+}
+
+func test_processes()
+{
+    let name: string = file_path("many/app.log")
+    let children: List<os::ChildProcess> = List<os::ChildProcess>->new()
+    for (let i = 0 to WRITERS - 1) { children->push(start_child("--write", name, i)) }
+    let out: List<string> = List<string>->new()
+    let errors: List<string> = List<string>->new()
+    for (let i = 0 to WRITERS - 1)
+    {
+        while (children->get(i)->poll(out, errors)) { thread_sleep(5) }
+        children->get(i)->close()
+    }
+    t_eq_int("errors of the writers", errors->len(), 0)
+
+    // From the oldest file to the newest: every record is there, whole, and those of each writer in order
+    let next: [int; 4] = [0; 4]
+    let wrong: int = 0
+    let large: int = 0
+    let files: int = os::list_dir(file_path("many"))->len()
+    let number: int = files - 1
+    while (number >= 0)
+    {
+        let part: string = name
+        if (number > 0) { part = file_path("many/app." + string(number) + ".log") }
+        let text: string = readFile(part)
+        if (text.length() > 41000) { large = large + 1 }
+        let at: int = 0
+        while (at < text.length())
+        {
+            let to_end: int = at
+            while (to_end < text.length() && text.charCode(to_end) != '\n') { to_end = to_end + 1 }
+            let line: string = text.substring(at, to_end)
+            // The name of a logger is text
+            let who: int = line.charCode(line.indexOf("\"logger\":\"") + 10) - '0'
+            let read: json::Result<Numbered> = json::read<Numbered>("{" + line.substring(line.indexOf("\"n\":"), line.length()))
+            if (!read.ok || who < 0 || who >= WRITERS) { wrong = wrong + 1 }
+            else
+            {
+                if (read.value.n != next[who]) { wrong = wrong + 1 }
+                next[who] = read.value.n + 1
+            }
+            at = to_end + 1
+        }
+        number = number - 1
+    }
+    t_eq_int("records that are broken or not in order", wrong, 0)
+    t_eq_int("records there are", next[0] + next[1] + next[2] + next[3], WRITERS * EACH)
+    t_eq_int("files that are too large", large, 0)
+    t_true("many files (" + string(files) + ")", files > 10)
+}
+
+func files()
+{
+    t_begin_module()
+    folder = path::join(path::dir_of(os::exe_path()), "_log_tests")
+    remove_all(folder)
+    os::create_dir(folder)
+    log::patience = time::MILLISECOND * 50
+    test_plain()
+    test_failing()
+    test_rolling()
+    test_daily()
+    log::patience = time::SECOND
+    test_processes()
+    remove_all(folder)
+    t_true("nothing is left open", !os::is_dir(folder))
+    t_end_module("files")
+}

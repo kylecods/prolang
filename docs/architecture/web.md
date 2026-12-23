@@ -35,7 +35,7 @@ async func main()
 | [`web/html`](../../std/web/html.prl) | XSS-safe HTML escaping (`web::html_escape`, `web::html_append`) and `web::Html`, a zero-copy builder writing straight into a `ByteBuffer` |
 | [`web/static`](../../std/web/static.prl) | MIME detection, strict path sanitization (blocking `..`, encoded traversal, backslashes, NUL, Windows device names), files with a leading dot left out, async `os::FileStream` serving (buffered `<= 64 KB`, streamed in 64 KB chunks above), `ETag`, `Last-Modified`, 304, 412, and byte ranges |
 | [`web/context`](../../std/web/context.prl) | `web::Context` (route/query/header/cookie/bearer/form/JSON binding, inline parameter spans for up to 8 params, direct `ByteBuffer` JSON writing, `web::Html` writer, RFC 9457 `application/problem+json` errors) |
-| [`web/middleware`](../../std/web/middleware.prl) | `web::Next` async around-middleware, zero-Task synchronous `use_before` pre-middleware, `web::Cors`, `web::security_headers`, `web::access_log` |
+| [`web/middleware`](../../std/web/middleware.prl) | `web::Next` async around-middleware, zero-Task synchronous `use_before` pre-middleware, `web::Cors`, `web::security_headers`, `web::access_log`, which writes each request to the logger `web` ([time-and-logging.md](time-and-logging.md)) |
 | [`web/app`](../../std/web/app.prl) | `web::App`, `web::Group`, compile-time handler adapters, sync fast-path dispatch, in-memory `handle()` for socket-free unit tests |
 | [`web/encoding`](../../std/web/encoding.prl) | gzip for replies and files (`web::Compression`), entity tags for replies |
 | [`web/openapi`](../../std/web/openapi.prl) | an OpenAPI 3.1 description made from the routes and the types of their handlers (`web::Route`, `web::OpenApi`, `web::schema<T>`) |

@@ -1,0 +1,170 @@
+import "testing"
+import "async"
+import "time"
+
+namespace time_tests
+
+func between(d: time::Duration, least: int, most: int) : bool { return d->ms() >= least as int64 && d->ms() <= most as int64 }
+
+func test_stopwatch()
+{
+    let watch: time::Stopwatch = time::Stopwatch->new()
+    t_true("a new one shows nothing", !watch.is_running && watch->elapsed().ticks == 0)
+    watch->start()
+    thread_sleep(20)
+    let first: time::Duration = watch->elapsed()
+    watch->start()      // changes nothing
+    watch->stop()
+    let stopped: time::Duration = watch->elapsed()
+    thread_sleep(20)
+    t_true("it runs (" + first->to_string() + ")", first->ms() >= 19)
+    t_true("it goes on when it is started twice", stopped->compare(first) >= 0)
+    t_true("stopped it stands still", watch->elapsed().ticks == stopped.ticks && !watch.is_running)
+    watch->stop()
+    t_true("also when it is stopped twice", watch->elapsed().ticks == stopped.ticks)
+    let one: time::Duration = watch->lap()
+    t_true("the first lap", one.ticks == stopped.ticks)
+    watch->start()
+    thread_sleep(10)
+    let two: time::Duration = watch->lap()
+    watch->stop()
+    t_true("a pause does not count", two->ms() >= 9 && watch->elapsed()->compare(one->plus(two)) >= 0)
+    watch->restart()
+    t_true("it starts from nothing again", watch.is_running && watch->elapsed()->compare(stopped) < 0)
+    watch->reset()
+    t_true("reset stops it", !watch.is_running && watch->elapsed().ticks == 0 && watch->lap().ticks == 0)
+
+    // Never back, and in the units it says
+    let last: time::Duration = time::clock()
+    let backwards: int = 0
+    for (let i = 0 to 100000)
+    {
+        let next: time::Duration = time::clock()
+        if (next->compare(last) < 0) { backwards = backwards + 1 }
+        last = next
+    }
+    t_eq_int("the clock goes back", backwards, 0)
+}
+
+class Bell
+{
+    rung: int;
+    timer: time::Timer;
+    last: time::Duration;
+}
+
+func ring(bell: Bell)
+{
+    bell.rung = bell.rung + 1
+    bell.last = time::clock()
+}
+
+func ring_twice(bell: Bell)
+{
+    bell.rung = bell.rung + 1
+    if (bell.rung == 2) { bell.timer->stop() }
+}
+
+async func stop_after(timer: time::Timer, delay: time::Duration)
+{
+    await time::sleep(delay)
+    timer->stop()
+}
+
+async func test_timers()
+{
+    let begin: time::Duration = time::clock()
+    await time::sleep(time::us(5500))
+    t_true("sleep", time::clock()->minus(begin)->us() >= 5500)
+    await time::sleep(time::ms(0 - 5))
+
+    // Beats keep to their times, although each is a little late
+    let bell: Bell = Bell { rung: 0 }
+    begin = time::clock()
+    let timer: time::Timer = time::Timer->every(time::ms(30))
+    let early: int = 0
+    while (await timer->tick())
+    {
+        ring(bell)
+        if (time::clock()->minus(begin)->compare(time::ms(30)->times(bell.rung as int64)) < 0) { early = early + 1 }
+        if (bell.rung == 10) { timer->stop() }
+    }
+    let took: time::Duration = bell.last->minus(begin)
+    t_eq_int("beats", bell.rung, 10)
+    t_eq_int("early ones", early, 0)
+    t_true("ten beats do not drift (" + took->to_string() + ")", between(took, 300, 329))
+    t_true("a stopped one has no more", !(await timer->tick()))
+
+    // Work that takes longer than the interval: the beats missed meanwhile are one
+    timer = time::Timer->every(time::ms(20))
+    begin = time::clock()
+    t_true("the first beat", await timer->tick())
+    thread_sleep(70)
+    let late: time::Duration = time::clock()
+    t_true("one is waiting", await timer->tick())
+    t_true("which comes at once", time::clock()->minus(late)->ms() < 15)
+    t_true("the next one", await timer->tick())
+    let phase: int64 = time::clock()->minus(begin)->ms() % 20
+    t_true("is on time again (" + string(phase) + " ms after)", time::clock()->minus(late)->ms() >= 1 && phase <= 17)
+    t_true("three beats", timer.beats == 3)
+
+    // Stopped by someone else while a task waits
+    timer = time::Timer->every(time::hours(1000000))
+    spawn(stop_after(timer, time::ms(20)))
+    begin = time::clock()
+    t_true("the wait ends with no beat", !(await timer->tick()))
+    t_true("as soon as it is stopped", between(time::clock()->minus(begin), 19, 200))
+    timer->stop()
+
+    // Functions that are called
+    bell = Bell { rung: 0 }
+    bell.timer = time::every(time::ms(5), bell, ring_twice)
+    await time::sleep(time::ms(80))
+    t_eq_int("called until it is stopped from inside", bell.rung, 2)
+    bell = Bell { rung: 0 }
+    let once: time::Timer = time::after(time::ms(10), bell, ring)
+    let never: time::Timer = time::after(time::ms(10), bell, ring)
+    never->stop()
+    t_eq_int("not called yet", bell.rung, 0)
+    await time::sleep(time::ms(60))
+    t_true("called once", bell.rung == 1 && once.stopped)
+    time::after(time::ms(0), bell, ring)
+    t_eq_int("not even without a delay", bell.rung, 1)
+    await time::sleep(time::ms(10))
+    t_eq_int("called at the next opportunity", bell.rung, 2)
+    t_eq_int("no alarm is left", os::aio_timer_count, 0)
+
+    // Many at once, while memory is collected
+    let bells: List<Bell> = List<Bell>->new()
+    for (let i = 0 to 199)
+    {
+        let b: Bell = Bell { rung: 0 }
+        b.timer = time::every(time::ms(5 + i % 7), b, ring)
+        bells->push(b)
+    }
+    for (let i = 0 to 9)
+    {
+        await time::sleep(time::ms(5))
+        gc_collect()
+    }
+    let silent: int = 0
+    for (let i = 0 to 199)
+    {
+        bells->get(i).timer->stop()
+        if (bells->get(i).rung < 2) { silent = silent + 1 }
+    }
+    let total: int = 0
+    for (let i = 0 to 199) { total = total + bells->get(i).rung }
+    await time::sleep(time::ms(20))
+    for (let i = 0 to 199) { total = total - bells->get(i).rung }
+    t_eq_int("timers that were not called", silent, 0)
+    t_eq_int("calls after they were stopped", total, 0)
+}
+
+async func clocks()
+{
+    t_begin_module()
+    test_stopwatch()
+    await test_timers()
+    t_end_module("clocks")
+}

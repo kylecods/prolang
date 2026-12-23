@@ -16,6 +16,7 @@ import "net/tcp"
 import "http/message"
 import "http/transfer"
 import "json/convert"
+import "log"
 import "web/app"
 
 namespace app_tests
@@ -172,9 +173,37 @@ func reply_body(reply: string) : string
     return reply.substring(idx + 4, reply.length())
 }
 
+global logged: string = ""
+
+func see(record: log::Record)
+{
+    logged = logged + log::level_name(record.level) + " " + record.logger + " " + record.message + " " + record->get("status") + "|"
+    let ms: string = record->get("ms")
+    if (ms == "" || ms.length() > 8) { logged = logged + "ms=" + ms }
+}
+
+func h_broken(ctx: web::Context) { ctx.res.status = 503 }
+
+async func access_log()
+{
+    let app: web::App = web::App->new()
+    app->use(web::access_log)
+    app->get("/hi/{who}", h_text)
+    app->get("/broken", h_broken)
+    log::clear_outputs()
+    log::add_output(log::Output->call(see))
+    await app->handle(context_tests::make_req("GET /hi/Ada HTTP/1.1\r\nHost: localhost\r\n\r\n"), http::Response->new())
+    await app->handle(context_tests::make_req("GET /broken HTTP/1.1\r\nHost: localhost\r\n\r\n"), http::Response->new())
+    log::named("web")->set_level(log::Level.ERROR)
+    await app->handle(context_tests::make_req("GET /hi/Ada HTTP/1.1\r\nHost: localhost\r\n\r\n"), http::Response->new())
+    log::reset()
+    t_eq_str("access log", logged, "INFO web GET /hi/Ada 200|ERROR web GET /broken 503|")
+}
+
 async func run()
 {
     t_begin_module()
+    await access_log()
 
     // ── 1. In-memory pipeline & middleware ordering ──
     let mem: web::App = web::App->new()

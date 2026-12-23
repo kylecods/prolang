@@ -1,0 +1,161 @@
+import "testing"
+import "collections/list"
+import "collections/bytebuf"
+import "json/convert"
+import "log"
+
+namespace log_tests
+
+struct Point
+{
+    x: int;
+    y: int;
+}
+
+imp Point
+{
+    func to_string(self: Point) : string { return "(" + string(self.x) + ", " + string(self.y) + ")" }
+}
+
+class Account { name: string; }
+
+imp Account
+{
+    func to_string(self: Account) : string { return "account " + self.name }
+}
+
+func record(level: int, logger: string, message: string) : log::Record
+{
+    return log::Record {
+        time: time::utc(2026, 12, 23, 14, 3, 40)->add_ms(123)->to_offset(180), level: level, logger: logger, message: message,
+        fields: List<log::Field>->new()
+    }
+}
+
+// How a value looks as a field, as text and in JSON.
+func looks<T>(value: T, text: string, in_json: string)
+{
+    let r: log::Record = record(log::Level.INFO, "", "m")
+    r.fields->push(log::field("v", value))
+    t_eq_str("as text: " + text, r->to_text(), "2026-12-23 17:03:40.123 INFO  m v=" + text)
+    t_eq_str("in JSON: " + in_json, r->to_json_text(), "{\"time\":\"2026-12-23T17:03:40.123+03:00\",\"level\":\"INFO\",\"message\":\"m\",\"v\":" + in_json + "}")
+}
+
+func message_is(message: string, text: string)
+{
+    t_eq_str(text, record(log::Level.WARN, "", message)->to_text(), "2026-12-23 17:03:40.123 WARN  " + text)
+}
+
+// Text with the character `c` in the place of each '?'.
+func hidden(text: string, c: int) : string
+{
+    let chars: mut [char] = slice_alloc<char>(text.length())
+    for (let i = 0 to text.length() - 1)
+    {
+        chars[i] = text.charCode(i) as uint8 as char
+        if (text.charCode(i) == '?') { chars[i] = c as uint8 as char }
+    }
+    return string_from_chars(chars)
+}
+
+// Any JSON that is an object with these members.
+class Line
+{
+    time: string;
+    level: string;
+    logger: string;
+    message: string;
+    text: string;
+}
+
+func records()
+{
+    t_begin_module()
+    t_eq_str("a name", record(log::Level.ERROR, "db", "gone")->to_text(), "2026-12-23 17:03:40.123 ERROR [db] gone")
+    t_eq_str("a long level", record(log::Level.CRITICAL, "db", "gone")->to_text(), "2026-12-23 17:03:40.123 CRITICAL [db] gone")
+    t_eq_str("a name in JSON", record(log::Level.ERROR, "db", "gone")->to_json_text(), "{\"time\":\"2026-12-23T17:03:40.123+03:00\",\"level\":\"ERROR\",\"logger\":\"db\",\"message\":\"gone\"}")
+
+    let coloured: ByteBuffer = ByteBuffer->new()
+    record(log::Level.WARN, "", "m")->append_text(coloured, true)
+    t_eq_str("in colours", time::text_of(coloured), hidden("2026-12-23 17:03:40.123 ?[33mWARN?[0m  m", 27))
+
+    looks("orders", "orders", "\"orders\"")
+    looks("two words", "\"two words\"", "\"two words\"")
+    looks("", "\"\"", "\"\"")
+    looks("a=b", "\"a=b\"", "\"a=b\"")
+    looks("say \"hi\"", "\"say \\\"hi\\\"\"", "\"say \\\"hi\\\"\"")
+    looks("C:\\logs", "C:\\logs", "\"C:\\\\logs\"")
+    looks("C:\\my logs", "\"C:\\\\my logs\"", "\"C:\\\\my logs\"")
+    looks("a\r\nb\tc", "\"a\\r\\nb\\tc\"", "\"a\\r\\nb\\tc\"")
+    looks("größer", "größer", "\"größer\"")
+    looks(12, "12", "12")
+    looks(0 - 12, "-12", "-12")
+    looks((1 as int64) << 40, "1099511627776", "1099511627776")
+    looks(200 as uint8, "200", "200")
+    looks(1.5, "1.5", "1.5")
+    looks(true, "true", "true")
+    looks(false, "false", "false")
+    looks('x', "x", "\"x\"")
+    let zero: f64 = 0.0
+    looks(zero / zero, "NaN", "\"NaN\"")
+    looks((0.0 - 1.0) / zero, "-Infinity", "\"-Infinity\"")
+    looks(time::ms(1500), "1.5s", "\"1.5s\"")
+    looks(time::date(2026, 1, 2), "2026-01-02T00:00:00Z", "\"2026-01-02T00:00:00Z\"")
+    looks(Point { x: 1, y: 2 }, "\"(1, 2)\"", "\"(1, 2)\"")
+    looks(Account { name: "a" }, "\"account a\"", "\"account a\"")
+    let nobody: Account = null
+    looks(nobody, "null", "null")
+
+    // Nothing in a message can look like another record, or reach the terminal as a command
+    message_is("plain", "plain")
+    message_is("", "")
+    message_is("one\ntwo\r\nthree", "one\n    two\n    three")
+    message_is("ok\n2026-12-23 17:03:41.000 INFO  forged", "ok\n    2026-12-23 17:03:41.000 INFO  forged")
+    message_is("a\tb", "a\tb")
+    message_is("back\rover", "back\\u000dover")
+    message_is(hidden("?[31mred", 27), "\\u001b[31mred")
+    message_is(hidden("rub?out", 127), "rub\\u007fout")
+    message_is(hidden("Â?", 0x9B), "Â" + hidden("?", 0x9B))
+    message_is("größer 你好", "größer 你好")
+    let c1: [char; 2] = [0xC2 as uint8 as char, 0x9B as uint8 as char]
+    message_is("a" + string_from_chars(c1[0..2]) + "31m", "a\\u009b31m")
+    looks(hidden("?[0m", 27), "\"\\u001b[0m\"", "\"\\u001b[0m\"")
+    looks(string_from_chars(c1[0..2]), "\"\\u009b\"", "\"" + string_from_chars(c1[0..2]) + "\"")
+
+    // The members every record has are not hidden by a field
+    let r: log::Record = record(log::Level.INFO, "", "m")
+    r.fields->push(log::field("level", "high"))
+    r.fields->push(log::field("two words", 1))
+    t_eq_str("fields with the names of members", r->to_json_text(), "{\"time\":\"2026-12-23T17:03:40.123+03:00\",\"level\":\"INFO\",\"message\":\"m\",\"level_\":\"high\",\"two words\":1}")
+    t_eq_str("a field", r->get("level"), "high")
+    t_eq_str("one there is not", r->get("size"), "")
+
+    // Whatever bytes there are, it is a line of JSON that says the same, and one of text
+    let seed: uint32 = 7
+    let wrong: int = 0
+    for (let i = 0 to 3000)
+    {
+        let chars: mut [char] = slice_alloc<char>(i % 40)
+        for (let k = 0 to chars.len - 1)
+        {
+            seed = seed * 1103515245 + 12345
+            chars[k] = ((seed >> 16) % 128) as uint8 as char
+        }
+        let text: string = string_from_chars(chars)
+        let any: log::Record = record(log::Level.INFO, "n", text)
+        any.fields->push(log::field("text", text))
+        let json_text: string = any->to_json_text()
+        let read: json::Result<Line> = json::read<Line>(json_text)
+        if (!read.ok || json_text.indexOf("\n") >= 0) { wrong = wrong + 1 }
+        else if (read.value.message != text || read.value.text != text) { wrong = wrong + 1 }
+        let as_text: string = any->to_text()
+        for (let k = 0 to as_text.length() - 1)
+        {
+            let c: int = as_text.charCode(k)
+            if ((c < 32 && c != '\n' && c != '\t') || c == 127) { wrong = wrong + 1 }
+            if (c == '\n' && as_text.substring(k + 1, k + 5) != "    ") { wrong = wrong + 1 }
+        }
+    }
+    t_eq_int("records that say something else", wrong, 0)
+    t_end_module("records")
+}

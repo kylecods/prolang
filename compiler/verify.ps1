@@ -147,6 +147,8 @@ try {
             "tests\compress",
             "tests\switch",
             "tests\names",
+            "tests\time",
+            "tests\log",
             "tests\std"
         )
         foreach ($pkg in $testPkgs) {
@@ -238,7 +240,8 @@ try {
             @{ Path = "examples\41-json\json.prl"; Args = @(); Interactive = $false },
             @{ Path = "examples\42-web-api\web_api.prl"; Args = @("--self-test"); Interactive = $false },
             @{ Path = "examples\43-web-workers\web_workers.prl"; Args = @("--self-test"); Interactive = $false },
-            @{ Path = "examples\44-switch-and-namespaces\main.prl"; Args = @(); Interactive = $false }
+            @{ Path = "examples\44-switch-and-namespaces\main.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\45-logging-and-time\logging_and_time.prl"; Args = @(); Interactive = $false }
         )
 
         $idx = 0

@@ -5767,8 +5767,8 @@ L53:;
     { PrlRet _r = prl_fn___prl_str_concat(v272, v273); v274 = _r.a; }
     { PrlRet _r = prl_fn___prl_assert(v267, v274); v275 = _r.a; }
 L51:;
-    prl_st8((v247 + (uint64_t)272LL), v27);
-    prl_st8((v247 + (uint64_t)273LL), v29);
+    prl_st8((v247 + (uint64_t)280LL), v27);
+    prl_st8((v247 + (uint64_t)281LL), v29);
     v276 = (uint64_t)2LL;
     if (v201 != v276) goto L54;
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_cli_X3A__X3A_x64_format(v13, v11, v7, v5); v278 = _r.a; }
@@ -29298,8 +29298,8 @@ L3:;
 static PrlRet prl_fn_prolangc_X3A__X3A_Program__new(void) {
     uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0, v8 = 0, v9 = 0, v10 = 0, v11 = 0, v12 = 0, v13 = 0, v14 = 0, v15 = 0;
     uint64_t v16 = 0, v17 = 0, v18 = 0, v19 = 0, v20 = 0, v21 = 0, v22 = 0, v23 = 0, v24 = 0, v25 = 0, v26 = 0, v27 = 0, v28 = 0, v29 = 0, v30 = 0, v31 = 0;
-    uint64_t v32 = 0, v33 = 0, v34 = 0, v35 = 0, v36 = 0, v37 = 0, v38 = 0, v39 = 0;
-    v0 = (uint64_t)280LL;
+    uint64_t v32 = 0, v33 = 0, v34 = 0, v35 = 0, v36 = 0, v37 = 0, v38 = 0, v39 = 0, v40 = 0;
+    v0 = (uint64_t)288LL;
     { PrlRet _r = prl_fn___prl_alloc(v0); v1 = _r.a; }
     { PrlRet _r = prl_fn_List__new_D_prolangc_X3A__X3A_TypeNode(); v2 = _r.a; }
     prl_st64((v1 + (uint64_t)0LL), v2);
@@ -29355,14 +29355,14 @@ static PrlRet prl_fn_prolangc_X3A__X3A_Program__new(void) {
     v28 = v27 - (uint64_t)1LL;
     v29 = (uint64_t)(int64_t)(int32_t)(uint32_t)v28;
     prl_st32((v1 + (uint64_t)200LL), v29);
-    { PrlRet _r = prl_fn_HashMap__new_D_str_D_int(); v30 = _r.a; }
+    { PrlRet _r = prl_fn_List__new_D_int(); v30 = _r.a; }
     prl_st64((v1 + (uint64_t)208LL), v30);
-    { PrlRet _r = prl_fn_List__new_D_str(); v31 = _r.a; }
+    { PrlRet _r = prl_fn_HashMap__new_D_str_D_int(); v31 = _r.a; }
     prl_st64((v1 + (uint64_t)216LL), v31);
-    v32 = (uint64_t)0LL;
-    prl_st32((v1 + (uint64_t)224LL), v32);
-    { PrlRet _r = prl_fn_List__new_D_int(); v33 = _r.a; }
-    prl_st64((v1 + (uint64_t)232LL), v33);
+    { PrlRet _r = prl_fn_List__new_D_str(); v32 = _r.a; }
+    prl_st64((v1 + (uint64_t)224LL), v32);
+    v33 = (uint64_t)0LL;
+    prl_st32((v1 + (uint64_t)232LL), v33);
     { PrlRet _r = prl_fn_List__new_D_int(); v34 = _r.a; }
     prl_st64((v1 + (uint64_t)240LL), v34);
     { PrlRet _r = prl_fn_List__new_D_int(); v35 = _r.a; }
@@ -29371,10 +29371,12 @@ static PrlRet prl_fn_prolangc_X3A__X3A_Program__new(void) {
     prl_st64((v1 + (uint64_t)256LL), v36);
     { PrlRet _r = prl_fn_List__new_D_int(); v37 = _r.a; }
     prl_st64((v1 + (uint64_t)264LL), v37);
-    v38 = (uint64_t)0LL;
-    prl_st8((v1 + (uint64_t)272LL), v38);
+    { PrlRet _r = prl_fn_List__new_D_int(); v38 = _r.a; }
+    prl_st64((v1 + (uint64_t)272LL), v38);
     v39 = (uint64_t)0LL;
-    prl_st8((v1 + (uint64_t)273LL), v39);
+    prl_st8((v1 + (uint64_t)280LL), v39);
+    v40 = (uint64_t)0LL;
+    prl_st8((v1 + (uint64_t)281LL), v40);
     return prl_r1(v1);
     return prl_r1(0);
     return prl_r1(0);
@@ -29432,7 +29434,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_Program__add_stmt(uint64_t p0, uint64_t p
     v6 = prl_ld64((v0 + (uint64_t)16LL));
     v7 = (uint64_t)(uintptr_t)(frame0.b + 0);
     { PrlRet _r = prl_fn_List__push_D_prolangc_X3A__X3A_StmtNode(v6, v7); v8 = _r.a; }
-    v9 = prl_ld64((v0 + (uint64_t)232LL));
+    v9 = prl_ld64((v0 + (uint64_t)240LL));
     v10 = (uint64_t)0LL;
     { PrlRet _r = prl_fn_List__push_D_int(v9, v10); v11 = _r.a; }
     return prl_r1(v5);
@@ -29494,7 +29496,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_Program__add_scope(uint64_t p0, uint64_t 
     prl_st32((uint64_t)(uintptr_t)(frame0.b + 8), v2);
     { PrlRet _r = prl_fn_List__new_D_prolangc_X3A__X3A_Using(); v7 = _r.a; }
     prl_st64((uint64_t)(uintptr_t)(frame0.b + 16), v7);
-    v8 = prl_ld32s((v0 + (uint64_t)224LL));
+    v8 = prl_ld32s((v0 + (uint64_t)232LL));
     prl_st32((uint64_t)(uintptr_t)(frame0.b + 24), v8);
     v9 = (uint64_t)(uintptr_t)(frame0.b + 0);
     { PrlRet _r = prl_fn_List__push_D_prolangc_X3A__X3A_Scope(v6, v9); v10 = _r.a; }
@@ -29698,10 +29700,10 @@ L0:;
     v12 = prl_ld64((v0 + (uint64_t)88LL));
     v13 = (uint64_t)(uintptr_t)(frame0.b + 0);
     { PrlRet _r = prl_fn_List__push_D_prolangc_X3A__X3A_FuncDecl(v12, v13); v14 = _r.a; }
-    v15 = prl_ld64((v0 + (uint64_t)240LL));
-    v16 = prl_ld32s((v0 + (uint64_t)224LL));
+    v15 = prl_ld64((v0 + (uint64_t)248LL));
+    v16 = prl_ld32s((v0 + (uint64_t)232LL));
     { PrlRet _r = prl_fn_List__push_D_int(v15, v16); v17 = _r.a; }
-    v18 = prl_ld64((v0 + (uint64_t)248LL));
+    v18 = prl_ld64((v0 + (uint64_t)256LL));
     { PrlRet _r = prl_fn_List__push_D_int(v18, v2); v19 = _r.a; }
     return prl_r1(0);
     return prl_r1(0);
@@ -29732,10 +29734,10 @@ L0:;
     v12 = prl_ld64((v0 + (uint64_t)96LL));
     v13 = (uint64_t)(uintptr_t)(frame0.b + 0);
     { PrlRet _r = prl_fn_List__push_D_prolangc_X3A__X3A_GlobalDecl(v12, v13); v14 = _r.a; }
-    v15 = prl_ld64((v0 + (uint64_t)256LL));
-    v16 = prl_ld32s((v0 + (uint64_t)224LL));
+    v15 = prl_ld64((v0 + (uint64_t)264LL));
+    v16 = prl_ld32s((v0 + (uint64_t)232LL));
     { PrlRet _r = prl_fn_List__push_D_int(v15, v16); v17 = _r.a; }
-    v18 = prl_ld64((v0 + (uint64_t)264LL));
+    v18 = prl_ld64((v0 + (uint64_t)272LL));
     { PrlRet _r = prl_fn_List__push_D_int(v18, v2); v19 = _r.a; }
     return prl_r1(0);
     return prl_r1(0);
@@ -35038,7 +35040,7 @@ L3:;
     v40 = (v39 == (uint64_t)0LL) ? 1ULL : 0ULL;
     if (v40 != (uint64_t)0LL) goto L5;
     v42 = prl_ld64((v0 + (uint64_t)16LL));
-    v43 = prl_ld32s((v42 + (uint64_t)224LL));
+    v43 = prl_ld32s((v42 + (uint64_t)232LL));
     v44 = ((int64_t)v43 > (int64_t)(uint64_t)1LL) ? 1ULL : 0ULL;
     v41 = (v44 != (uint64_t)0LL) ? 1ULL : 0ULL;
     goto L6;
@@ -35394,7 +35396,7 @@ L0:;
     v31 = prl_ld32s((v29 + (uint64_t)20LL));
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Parser__parse_stmt_inner(v0); v33 = _r.a; }
     v34 = prl_ld64((v0 + (uint64_t)16LL));
-    v35 = prl_ld64((v34 + (uint64_t)232LL));
+    v35 = prl_ld64((v34 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v35, v33, v31); v36 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Parser__leave_depth(v0); v37 = _r.a; }
     return prl_r1(v33);
@@ -35684,7 +35686,7 @@ L25:;
     v145 = (uint64_t)(uintptr_t)(frame16.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v131, v145); v126 = _r.a; }
     v147 = prl_ld64((v0 + (uint64_t)16LL));
-    v148 = prl_ld64((v147 + (uint64_t)232LL));
+    v148 = prl_ld64((v147 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__get_D_int(v66, v130); v149 = _r.a; }
     { PrlRet _r = prl_fn_List__set_D_int(v148, v126, v149); v150 = _r.a; }
     v151 = v130 - (uint64_t)1LL;
@@ -36252,7 +36254,7 @@ L2:;
     v63 = (uint64_t)(uintptr_t)(frame7.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v46, v63); v65 = _r.a; }
     v66 = prl_ld64((v0 + (uint64_t)16LL));
-    v67 = prl_ld64((v66 + (uint64_t)232LL));
+    v67 = prl_ld64((v66 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v67, v65, v6); v68 = _r.a; }
     return prl_r1(v65);
     return prl_r1(0);
@@ -37052,7 +37054,7 @@ L0:;
     { PrlRet _r = prl_fn_List__len_D_int(v28); v29 = _r.a; }
     if ((int64_t)v29 <= (int64_t)(uint64_t)0LL) goto L4;
     v30 = prl_ld64((v0 + (uint64_t)16LL));
-    v31 = prl_ld64((v30 + (uint64_t)232LL));
+    v31 = prl_ld64((v30 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__len_D_int(v28); v32 = _r.a; }
     v33 = v32 - (uint64_t)1LL;
     v34 = (uint64_t)(int64_t)(int32_t)(uint32_t)v33;
@@ -37073,7 +37075,7 @@ L4:;
     goto L2;
 L3:;
     v44 = prl_ld64((v0 + (uint64_t)16LL));
-    v45 = prl_ld64((v44 + (uint64_t)232LL));
+    v45 = prl_ld64((v44 + (uint64_t)240LL));
     v46 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 8));
     { PrlRet _r = prl_fn_List__get_D_int(v45, v46); v47 = _r.a; }
     prl_st32((uint64_t)(uintptr_t)(frame1.b + 16), v47);
@@ -37103,7 +37105,7 @@ L1:;
     v63 = (uint64_t)0LL;
     prl_st32((uint64_t)(uintptr_t)(frame3.b + 4), v63);
     v64 = prl_ld64((v0 + (uint64_t)16LL));
-    v65 = prl_ld64((v64 + (uint64_t)232LL));
+    v65 = prl_ld64((v64 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__get_D_int(v65, v1); v66 = _r.a; }
     v67 = (v66 & 0xFFFFFFFFULL);
     prl_st32((uint64_t)(uintptr_t)(frame3.b + 8), v67);
@@ -39612,7 +39614,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_Names__report(uint64_t p0, uint64_t p1) {
     { PrlRet _r = prl_fn___prl_str_concat(v12, v13); v15 = _r.a; }
     if ((int64_t)v8 <= (int64_t)(uint64_t)0LL) goto L0;
     v16 = prl_ld64((v0 + (uint64_t)0LL));
-    v17 = prl_ld64((v16 + (uint64_t)216LL));
+    v17 = prl_ld64((v16 + (uint64_t)224LL));
     v18 = v8 - (uint64_t)1LL;
     v19 = (uint64_t)(int64_t)(int32_t)(uint32_t)v18;
     { PrlRet _r = prl_fn_List__get_D_str(v17, v19); v20 = _r.a; }
@@ -41019,11 +41021,11 @@ L0:;
     v5 = (uint64_t)(uintptr_t)(frame0.b + 0);
     { PrlRet _r = prl_fn_List__get_D_prolangc_X3A__X3A_StmtNode(v5, v4, v2); v6 = _r.a; }
     v7 = prl_ld64((v0 + (uint64_t)0LL));
-    v8 = prl_ld64((v7 + (uint64_t)232LL));
+    v8 = prl_ld64((v7 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__get_D_int(v8, v2); v9 = _r.a; }
     if ((int64_t)v9 <= (int64_t)(uint64_t)0LL) goto L2;
     v10 = prl_ld64((v0 + (uint64_t)0LL));
-    v11 = prl_ld64((v10 + (uint64_t)232LL));
+    v11 = prl_ld64((v10 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__get_D_int(v11, v2); v12 = _r.a; }
     prl_st32((v0 + (uint64_t)72LL), v12);
 L2:;
@@ -41162,7 +41164,7 @@ L0:;
     { PrlRet _r = prl_fn_List__get_D_prolangc_X3A__X3A_FuncDecl(v10, v9, v6); v11 = _r.a; }
     v12 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 64));
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Names__enter_scope(v0, v12); v13 = _r.a; }
-    v14 = prl_ld64((v2 + (uint64_t)248LL));
+    v14 = prl_ld64((v2 + (uint64_t)256LL));
     { PrlRet _r = prl_fn_List__get_D_int(v14, v6); v15 = _r.a; }
     prl_st32((v0 + (uint64_t)72LL), v15);
     v16 = prl_ld64((uint64_t)(uintptr_t)(frame0.b + 8));
@@ -41394,7 +41396,7 @@ L14:;
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Names__enter_scope(v0, v113); v114 = _r.a; }
     v115 = prl_ld64((uint64_t)(uintptr_t)(frame11.b + 16));
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Names__visit_attrs(v0, v115); v116 = _r.a; }
-    v117 = prl_ld64((v2 + (uint64_t)264LL));
+    v117 = prl_ld64((v2 + (uint64_t)272LL));
     { PrlRet _r = prl_fn_List__get_D_int(v117, v4); v118 = _r.a; }
     prl_st32((v0 + (uint64_t)72LL), v118);
     v119 = prl_ld32s((uint64_t)(uintptr_t)(frame11.b + 8));
@@ -41510,7 +41512,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_Names__visit_func(uint64_t p0, uint64_t p
     v10 = prl_ld64((uint64_t)(uintptr_t)(frame0.b + 56));
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Names__visit_attrs(v0, v10); v11 = _r.a; }
     v12 = prl_ld64((v0 + (uint64_t)0LL));
-    v13 = prl_ld64((v12 + (uint64_t)248LL));
+    v13 = prl_ld64((v12 + (uint64_t)256LL));
     { PrlRet _r = prl_fn_List__get_D_int(v13, v1); v14 = _r.a; }
     prl_st32((v0 + (uint64_t)72LL), v14);
     v16 = (uint64_t)0LL;
@@ -47461,7 +47463,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_mips_ir_dump(uint64_t p0, uint64_t p1) {
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_MipsBackend__new(v1); v3 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_MipsBackend__lower(v3, v0); v4 = _r.a; }
     v5 = prl_ld64((v3 + (uint64_t)8LL));
-    v6 = prl_ld64((v0 + (uint64_t)216LL));
+    v6 = prl_ld64((v0 + (uint64_t)224LL));
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_ir_dump_module(v5, v6); v8 = _r.a; }
     v10 = (uint64_t)0LL;
 L0:;
@@ -54299,7 +54301,7 @@ L10:;
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__source_func_name(v0, v77); v78 = _r.a; }
     prl_st64((v0 + (uint64_t)160LL), v78);
     v79 = prl_ld64((v0 + (uint64_t)0LL));
-    v80 = prl_ld64((v79 + (uint64_t)240LL));
+    v80 = prl_ld64((v79 + (uint64_t)248LL));
     { PrlRet _r = prl_fn_List__get_D_int(v80, v25); v81 = _r.a; }
     prl_st32((v0 + (uint64_t)248LL), v81);
     v82 = (uint64_t)(uintptr_t)(frame1.b + 0);
@@ -54335,7 +54337,7 @@ L11:;
     v107 = prl_ld64((uint64_t)(uintptr_t)(frame2.b + 48));
     prl_st64((v0 + (uint64_t)160LL), v107);
     v108 = prl_ld64((v0 + (uint64_t)0LL));
-    v109 = prl_ld64((v108 + (uint64_t)240LL));
+    v109 = prl_ld64((v108 + (uint64_t)248LL));
     v110 = prl_ld32s((uint64_t)(uintptr_t)(frame2.b + 0));
     { PrlRet _r = prl_fn_List__get_D_int(v109, v110); v111 = _r.a; }
     prl_st32((v0 + (uint64_t)248LL), v111);
@@ -54480,7 +54482,8 @@ static PrlRet prl_fn_prolangc_X3A__X3A_IrLower__lower_init_globals(uint64_t p0) 
     uint64_t v16 = 0, v17 = 0, v18 = 0, v19 = 0, v20 = 0, v21 = 0, v22 = 0, v23 = 0, v24 = 0, v25 = 0, v26 = 0, v27 = 0, v28 = 0, v29 = 0, v30 = 0, v31 = 0;
     uint64_t v32 = 0, v33 = 0, v34 = 0, v35 = 0, v36 = 0, v37 = 0, v38 = 0, v39 = 0, v40 = 0, v41 = 0, v42 = 0, v43 = 0, v44 = 0, v45 = 0, v46 = 0, v47 = 0;
     uint64_t v48 = 0, v49 = 0, v50 = 0, v51 = 0, v52 = 0, v53 = 0, v54 = 0, v55 = 0, v56 = 0, v57 = 0, v58 = 0, v59 = 0, v60 = 0, v61 = 0, v62 = 0, v63 = 0;
-    uint64_t v64 = 0, v65 = 0, v66 = 0, v67 = 0, v68 = 0, v69 = 0, v70 = 0, v71 = 0, v72 = 0, v73 = 0, v74 = 0, v75 = 0;
+    uint64_t v64 = 0, v65 = 0, v66 = 0, v67 = 0, v68 = 0, v69 = 0, v70 = 0, v71 = 0, v72 = 0, v73 = 0, v74 = 0, v75 = 0, v76 = 0, v77 = 0, v78 = 0, v79 = 0;
+    uint64_t v80 = 0, v81 = 0, v82 = 0, v83 = 0, v84 = 0;
     v0 = p0;
     v1 = (uint64_t)(uintptr_t)(prl_str_1.b + 8);
     prl_st64((v0 + (uint64_t)128LL), v1);
@@ -54504,74 +54507,87 @@ static PrlRet prl_fn_prolangc_X3A__X3A_IrLower__lower_init_globals(uint64_t p0) 
     v15 = (uint64_t)(uintptr_t)(prl_str_1117.b + 8);
     v16 = (uint64_t)1LL;
     { PrlRet _r = prl_fn_HashMap__set_D_str_D_int(v14, v15, v16); v17 = _r.a; }
-    v19 = (uint64_t)0LL;
+    v18 = prl_ld64((v0 + (uint64_t)0LL));
+    v20 = prl_ld64((v18 + (uint64_t)208LL));
+    v22 = (uint64_t)0LL;
 L0:;
-    v20 = prl_ld32s((v0 + (uint64_t)240LL));
-    if ((int64_t)v19 >= (int64_t)v20) goto L1;
-    v21 = prl_ld64((v0 + (uint64_t)0LL));
-    v22 = prl_ld64((v21 + (uint64_t)96LL));
-    v23 = (uint64_t)(uintptr_t)(frame0.b + 0);
-    { PrlRet _r = prl_fn_List__get_D_prolangc_X3A__X3A_GlobalDecl(v23, v22, v19); v24 = _r.a; }
-    v25 = prl_ld64((v0 + (uint64_t)48LL));
-    v26 = (uint64_t)(uintptr_t)(frame1.b + 0);
-    { PrlRet _r = prl_fn_List__get_D_prolangc_X3A__X3A_IrGlobal(v26, v25, v19); v27 = _r.a; }
-    v28 = (uint64_t)1LL;
-    v29 = prl_ld64((v0 + (uint64_t)0LL));
-    v30 = prl_ld64((v29 + (uint64_t)256LL));
-    { PrlRet _r = prl_fn_List__get_D_int(v30, v19); v31 = _r.a; }
-    v32 = prl_ld64((v0 + (uint64_t)0LL));
-    v33 = prl_ld64((v32 + (uint64_t)264LL));
-    { PrlRet _r = prl_fn_List__get_D_int(v33, v19); v34 = _r.a; }
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__dbg_position(v0, v28, v31, v34); v35 = _r.a; }
-    v36 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 8));
-    if ((int64_t)v36 < (int64_t)(uint64_t)0LL) goto L2;
-    v37 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
-    v38 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 12));
-    v39 = (uint64_t)(uintptr_t)(prl_str_1118.b + 8);
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__check_kind_compatible(v0, v37, v38, v39); v40 = _r.a; }
+    v23 = prl_ld64((v0 + (uint64_t)0LL));
+    v24 = prl_ld64((v23 + (uint64_t)96LL));
+    { PrlRet _r = prl_fn_List__len_D_prolangc_X3A__X3A_GlobalDecl(v24); v25 = _r.a; }
+    if ((int64_t)v22 >= (int64_t)v25) goto L1;
+    v26 = v22;
+    { PrlRet _r = prl_fn_List__len_D_int(v20); v27 = _r.a; }
+    if ((int64_t)v22 >= (int64_t)v27) goto L2;
+    { PrlRet _r = prl_fn_List__get_D_int(v20, v22); v26 = _r.a; }
 L2:;
-    v41 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__is_slice_type(v0, v41); v42 = _r.a; }
-    if (v42 == (uint64_t)0LL) goto L4;
-    v43 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 12));
-    v44 = (uint64_t)(uintptr_t)(frame2.b + 0);
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__lower_slice_pair(v44, v0, v43); v45 = _r.a; }
-    v46 = (uint64_t)(uintptr_t)(frame1.b + 0);
-    v47 = (uint64_t)(uintptr_t)(frame3.b + 0);
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__global_addr(v47, v0, v46); v48 = _r.a; }
-    v49 = (uint64_t)(uintptr_t)(frame2.b + 0);
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__store_slice(v0, v48, v49); v50 = _r.a; }
-    goto L3;
-L4:;
-    v51 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__is_aggregate_type(v0, v51); v52 = _r.a; }
-    if (v52 == (uint64_t)0LL) goto L5;
-    v53 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 12));
-    v54 = (uint64_t)(uintptr_t)(frame1.b + 0);
-    v55 = (uint64_t)(uintptr_t)(frame4.b + 0);
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__global_addr(v55, v0, v54); v56 = _r.a; }
-    v57 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
-    v58 = (uint64_t)1LL;
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__lower_aggregate_into(v0, v53, v56, v57, v58); v59 = _r.a; }
-    goto L3;
-L5:;
-    v60 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 12));
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__infer_expr_type(v0, v60); v62 = _r.a; }
-    v63 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 12));
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__lower_expr(v0, v63); v64 = _r.a; }
-    v65 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__coerce_typed(v0, v64, v62, v65); v67 = _r.a; }
-    v68 = (uint64_t)(uintptr_t)(frame1.b + 0);
-    v69 = (uint64_t)(uintptr_t)(frame5.b + 0);
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__global_addr(v69, v0, v68); v70 = _r.a; }
-    v71 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__store_typed(v0, v70, v67, v71); v72 = _r.a; }
+    v29 = v22 + (uint64_t)1LL;
+    v22 = (uint64_t)(int64_t)(int32_t)(uint32_t)v29;
+    v31 = prl_ld32s((v0 + (uint64_t)240LL));
+    if ((int64_t)v26 < (int64_t)v31) goto L3;
+    goto L0;
 L3:;
-    v73 = v19 + (uint64_t)1LL;
-    v19 = (uint64_t)(int64_t)(int32_t)(uint32_t)v73;
+    v32 = prl_ld64((v0 + (uint64_t)0LL));
+    v33 = prl_ld64((v32 + (uint64_t)96LL));
+    v34 = (uint64_t)(uintptr_t)(frame0.b + 0);
+    { PrlRet _r = prl_fn_List__get_D_prolangc_X3A__X3A_GlobalDecl(v34, v33, v26); v35 = _r.a; }
+    v36 = prl_ld64((v0 + (uint64_t)48LL));
+    v37 = (uint64_t)(uintptr_t)(frame1.b + 0);
+    { PrlRet _r = prl_fn_List__get_D_prolangc_X3A__X3A_IrGlobal(v37, v36, v26); v38 = _r.a; }
+    v39 = (uint64_t)1LL;
+    v40 = prl_ld64((v0 + (uint64_t)0LL));
+    v41 = prl_ld64((v40 + (uint64_t)264LL));
+    { PrlRet _r = prl_fn_List__get_D_int(v41, v26); v42 = _r.a; }
+    v43 = prl_ld64((v0 + (uint64_t)0LL));
+    v44 = prl_ld64((v43 + (uint64_t)272LL));
+    { PrlRet _r = prl_fn_List__get_D_int(v44, v26); v45 = _r.a; }
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__dbg_position(v0, v39, v42, v45); v46 = _r.a; }
+    v47 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 8));
+    if ((int64_t)v47 < (int64_t)(uint64_t)0LL) goto L4;
+    v48 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
+    v49 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 12));
+    v50 = (uint64_t)(uintptr_t)(prl_str_1118.b + 8);
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__check_kind_compatible(v0, v48, v49, v50); v51 = _r.a; }
+L4:;
+    v52 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__is_slice_type(v0, v52); v53 = _r.a; }
+    if (v53 == (uint64_t)0LL) goto L6;
+    v54 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 12));
+    v55 = (uint64_t)(uintptr_t)(frame2.b + 0);
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__lower_slice_pair(v55, v0, v54); v56 = _r.a; }
+    v57 = (uint64_t)(uintptr_t)(frame1.b + 0);
+    v58 = (uint64_t)(uintptr_t)(frame3.b + 0);
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__global_addr(v58, v0, v57); v59 = _r.a; }
+    v60 = (uint64_t)(uintptr_t)(frame2.b + 0);
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__store_slice(v0, v59, v60); v61 = _r.a; }
+    goto L5;
+L6:;
+    v62 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__is_aggregate_type(v0, v62); v63 = _r.a; }
+    if (v63 == (uint64_t)0LL) goto L7;
+    v64 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 12));
+    v65 = (uint64_t)(uintptr_t)(frame1.b + 0);
+    v66 = (uint64_t)(uintptr_t)(frame4.b + 0);
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__global_addr(v66, v0, v65); v67 = _r.a; }
+    v68 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
+    v69 = (uint64_t)1LL;
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__lower_aggregate_into(v0, v64, v67, v68, v69); v70 = _r.a; }
+    goto L5;
+L7:;
+    v71 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 12));
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__infer_expr_type(v0, v71); v73 = _r.a; }
+    v74 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 12));
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__lower_expr(v0, v74); v75 = _r.a; }
+    v76 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__coerce_typed(v0, v75, v73, v76); v78 = _r.a; }
+    v79 = (uint64_t)(uintptr_t)(frame1.b + 0);
+    v80 = (uint64_t)(uintptr_t)(frame5.b + 0);
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__global_addr(v80, v0, v79); v81 = _r.a; }
+    v82 = prl_ld32s((uint64_t)(uintptr_t)(frame1.b + 12));
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__store_typed(v0, v81, v78, v82); v83 = _r.a; }
+L5:;
     goto L0;
 L1:;
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__end_function(v0); v75 = _r.a; }
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__end_function(v0); v84 = _r.a; }
     return prl_r1(0);
     return prl_r1(0);
 }
@@ -55473,7 +55489,7 @@ L7:;
     v74 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 20));
     v75 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 36));
     v76 = prl_ld64((v0 + (uint64_t)0LL));
-    v77 = prl_ld64((v76 + (uint64_t)232LL));
+    v77 = prl_ld64((v76 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__get_D_int(v77, v1); v78 = _r.a; }
     v79 = (uint64_t)(uintptr_t)(frame2.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__lower_switch(v0, v74, v75, v78, v79); v80 = _r.a; }
@@ -55512,7 +55528,7 @@ L19:;
     if (v13 != (uint64_t)6LL) goto L20;
     v102 = (uint64_t)(uintptr_t)(frame0.b + 0);
     v103 = prl_ld64((v0 + (uint64_t)0LL));
-    v104 = prl_ld64((v103 + (uint64_t)232LL));
+    v104 = prl_ld64((v103 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__get_D_int(v104, v1); v105 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__lower_for(v0, v102, v105); v106 = _r.a; }
     return prl_r1(0);
@@ -68325,9 +68341,9 @@ static PrlRet prl_fn_prolangc_X3A__X3A_IrLower__clone_simple_stmt(uint64_t p0, u
     v22 = (uint64_t)(uintptr_t)(frame1.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v18, v22); v24 = _r.a; }
     v25 = prl_ld64((v0 + (uint64_t)0LL));
-    v26 = prl_ld64((v25 + (uint64_t)232LL));
+    v26 = prl_ld64((v25 + (uint64_t)240LL));
     v27 = prl_ld64((v0 + (uint64_t)0LL));
-    v28 = prl_ld64((v27 + (uint64_t)232LL));
+    v28 = prl_ld64((v27 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__get_D_int(v28, v1); v29 = _r.a; }
     { PrlRet _r = prl_fn_List__set_D_int(v26, v24, v29); v30 = _r.a; }
     return prl_r1(v24);
@@ -68780,7 +68796,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_IrLower__report_at(uint64_t p0, uint64_t 
     v9 = prl_ld32s((v0 + (uint64_t)248LL));
     if ((int64_t)v9 <= (int64_t)(uint64_t)0LL) goto L0;
     v10 = prl_ld64((v0 + (uint64_t)0LL));
-    v11 = prl_ld64((v10 + (uint64_t)216LL));
+    v11 = prl_ld64((v10 + (uint64_t)224LL));
     v12 = prl_ld32s((v0 + (uint64_t)248LL));
     v13 = v12 - (uint64_t)1LL;
     v14 = (uint64_t)(int64_t)(int32_t)(uint32_t)v13;
@@ -72919,7 +72935,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_IrLower__dbg_line(uint64_t p0, uint64_t p
     v2 = (uint64_t)1LL;
     v3 = prl_ld32s((v0 + (uint64_t)244LL));
     v4 = prl_ld64((v0 + (uint64_t)0LL));
-    v5 = prl_ld64((v4 + (uint64_t)232LL));
+    v5 = prl_ld64((v4 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__get_D_int(v5, v1); v6 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__dbg_position(v0, v2, v3, v6); v7 = _r.a; }
     return prl_r1(0);
@@ -73021,10 +73037,10 @@ static PrlRet prl_fn_prolangc_X3A__X3A_IrLower__dbg_described(uint64_t p0) {
     uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0;
     v0 = p0;
     v1 = prl_ld64((v0 + (uint64_t)0LL));
-    v2 = prl_ld8u((v1 + (uint64_t)272LL));
+    v2 = prl_ld8u((v1 + (uint64_t)280LL));
     if (v2 != (uint64_t)0LL) goto L0;
     v4 = prl_ld64((v0 + (uint64_t)0LL));
-    v5 = prl_ld8u((v4 + (uint64_t)273LL));
+    v5 = prl_ld8u((v4 + (uint64_t)281LL));
     v3 = (v5 != (uint64_t)0LL) ? 1ULL : 0ULL;
     goto L1;
 L0:;
@@ -73054,7 +73070,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_IrLower__dbg_begin(uint64_t p0, uint64_t 
     return prl_r1(0);
 L0:;
     v8 = prl_ld64((v0 + (uint64_t)0LL));
-    v9 = prl_ld64((v8 + (uint64_t)240LL));
+    v9 = prl_ld64((v8 + (uint64_t)248LL));
     { PrlRet _r = prl_fn_List__get_D_int(v9, v7); v10 = _r.a; }
     prl_st32((v0 + (uint64_t)244LL), v10);
     v11 = prl_ld32s((v0 + (uint64_t)244LL));
@@ -73071,13 +73087,13 @@ L3:;
     return prl_r1(0);
 L1:;
     v16 = prl_ld64((v0 + (uint64_t)0LL));
-    v17 = prl_ld8u((v16 + (uint64_t)272LL));
+    v17 = prl_ld8u((v16 + (uint64_t)280LL));
     prl_st8((v0 + (uint64_t)264LL), v17);
     v18 = (uint64_t)(uintptr_t)(frame0.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__dbg_func_name(v0, v18); v19 = _r.a; }
     v20 = prl_ld32s((v0 + (uint64_t)244LL));
     v21 = prl_ld64((v0 + (uint64_t)0LL));
-    v22 = prl_ld64((v21 + (uint64_t)248LL));
+    v22 = prl_ld64((v21 + (uint64_t)256LL));
     { PrlRet _r = prl_fn_List__get_D_int(v22, v7); v23 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_DbgFunc__new(v2, v19, v20, v23); v24 = _r.a; }
     prl_st64((v0 + (uint64_t)272LL), v24);
@@ -73098,7 +73114,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_IrLower__dbg_begin_init_globals(uint64_t 
     return prl_r1(0);
 L0:;
     v2 = prl_ld64((v0 + (uint64_t)0LL));
-    v3 = prl_ld8u((v2 + (uint64_t)272LL));
+    v3 = prl_ld8u((v2 + (uint64_t)280LL));
     prl_st8((v0 + (uint64_t)264LL), v3);
     v4 = (uint64_t)(uintptr_t)(prl_str_1117.b + 8);
     v5 = (uint64_t)(uintptr_t)(prl_str_1117.b + 8);
@@ -73129,7 +73145,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_IrLower__dbg_declared_type(uint64_t p0, u
     v2 = p2;
     v3 = p3;
     v4 = prl_ld64((v0 + (uint64_t)0LL));
-    v5 = prl_ld8u((v4 + (uint64_t)272LL));
+    v5 = prl_ld8u((v4 + (uint64_t)280LL));
     v6 = (v5 == (uint64_t)0LL) ? 1ULL : 0ULL;
     if (v6 != (uint64_t)0LL) goto L1;
     v8 = ((int64_t)v1 >= (int64_t)(uint64_t)0LL) ? 1ULL : 0ULL;
@@ -73294,7 +73310,7 @@ L0:;
     v5 = (uint64_t)1LL;
     prl_st8((v4 + (uint64_t)0LL), v5);
     v6 = prl_ld64((v0 + (uint64_t)0LL));
-    v7 = prl_ld8u((v6 + (uint64_t)272LL));
+    v7 = prl_ld8u((v6 + (uint64_t)280LL));
     prl_st8((v4 + (uint64_t)1LL), v7);
     v9 = (uint64_t)0LL;
 L1:;
@@ -73320,11 +73336,11 @@ L1:;
     v27 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 8));
     prl_st32((uint64_t)(uintptr_t)(frame2.b + 12), v27);
     v28 = prl_ld64((v0 + (uint64_t)0LL));
-    v29 = prl_ld64((v28 + (uint64_t)256LL));
+    v29 = prl_ld64((v28 + (uint64_t)264LL));
     { PrlRet _r = prl_fn_List__get_D_int(v29, v9); v30 = _r.a; }
     prl_st32((uint64_t)(uintptr_t)(frame2.b + 16), v30);
     v31 = prl_ld64((v0 + (uint64_t)0LL));
-    v32 = prl_ld64((v31 + (uint64_t)264LL));
+    v32 = prl_ld64((v31 + (uint64_t)272LL));
     { PrlRet _r = prl_fn_List__get_D_int(v32, v9); v33 = _r.a; }
     prl_st32((uint64_t)(uintptr_t)(frame2.b + 20), v33);
     v34 = (uint64_t)(uintptr_t)(frame2.b + 0);
@@ -75044,7 +75060,7 @@ L0:;
     v5 = (uint64_t)(uintptr_t)(frame0.b + 0);
     { PrlRet _r = prl_fn_List__get_D_prolangc_X3A__X3A_StmtNode(v5, v4, v1); v6 = _r.a; }
     v7 = prl_ld64((v0 + (uint64_t)0LL));
-    v8 = prl_ld64((v7 + (uint64_t)232LL));
+    v8 = prl_ld64((v7 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__get_D_int(v8, v1); v10 = _r.a; }
     v11 = prl_ld32s((uint64_t)(uintptr_t)(frame0.b + 0));
     if ((int64_t)v11 < (int64_t)(uint64_t)4LL) goto L9;
@@ -75074,7 +75090,7 @@ L10:;
 L11:;
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_IrLower__async_make_block(v0, v17); v26 = _r.a; }
     v27 = prl_ld64((v0 + (uint64_t)0LL));
-    v28 = prl_ld64((v27 + (uint64_t)232LL));
+    v28 = prl_ld64((v27 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v28, v26, v10); v29 = _r.a; }
     { PrlRet _r = prl_fn_List__push_D_int(v2, v26); v30 = _r.a; }
     return prl_r1(0);
@@ -75153,7 +75169,7 @@ L12:;
     v81 = (uint64_t)(uintptr_t)(frame3.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v65, v81); v83 = _r.a; }
     v84 = prl_ld64((v0 + (uint64_t)0LL));
-    v85 = prl_ld64((v84 + (uint64_t)232LL));
+    v85 = prl_ld64((v84 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v85, v83, v10); v86 = _r.a; }
     { PrlRet _r = prl_fn_List__push_D_int(v2, v83); v87 = _r.a; }
     return prl_r1(0);
@@ -75234,7 +75250,7 @@ L14:;
     v140 = (uint64_t)(uintptr_t)(frame6.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v122, v140); v142 = _r.a; }
     v143 = prl_ld64((v0 + (uint64_t)0LL));
-    v144 = prl_ld64((v143 + (uint64_t)232LL));
+    v144 = prl_ld64((v143 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v144, v142, v10); v145 = _r.a; }
     { PrlRet _r = prl_fn_List__push_D_int(v2, v142); v146 = _r.a; }
     return prl_r1(0);
@@ -75273,7 +75289,7 @@ L16:;
     v168 = (uint64_t)(uintptr_t)(frame7.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v150, v168); v170 = _r.a; }
     v171 = prl_ld64((v0 + (uint64_t)0LL));
-    v172 = prl_ld64((v171 + (uint64_t)232LL));
+    v172 = prl_ld64((v171 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v172, v170, v10); v173 = _r.a; }
     { PrlRet _r = prl_fn_List__push_D_int(v2, v170); v174 = _r.a; }
     return prl_r1(0);
@@ -75314,7 +75330,7 @@ L17:;
     v200 = (uint64_t)(uintptr_t)(frame8.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v188, v200); v202 = _r.a; }
     v203 = prl_ld64((v0 + (uint64_t)0LL));
-    v204 = prl_ld64((v203 + (uint64_t)232LL));
+    v204 = prl_ld64((v203 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v204, v202, v10); v205 = _r.a; }
     { PrlRet _r = prl_fn_List__push_D_int(v2, v202); v206 = _r.a; }
     return prl_r1(0);
@@ -75479,7 +75495,7 @@ L7:;
     v325 = (uint64_t)(uintptr_t)(frame13.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v309, v325); v327 = _r.a; }
     v328 = prl_ld64((v0 + (uint64_t)0LL));
-    v329 = prl_ld64((v328 + (uint64_t)232LL));
+    v329 = prl_ld64((v328 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v329, v327, v10); v330 = _r.a; }
     { PrlRet _r = prl_fn_List__push_D_int(v2, v327); v331 = _r.a; }
     return prl_r1(0);
@@ -75511,7 +75527,7 @@ L18:;
     v348 = (uint64_t)(uintptr_t)(frame14.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v332, v348); v350 = _r.a; }
     v351 = prl_ld64((v0 + (uint64_t)0LL));
-    v352 = prl_ld64((v351 + (uint64_t)232LL));
+    v352 = prl_ld64((v351 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v352, v350, v10); v353 = _r.a; }
     { PrlRet _r = prl_fn_List__push_D_int(v2, v350); v354 = _r.a; }
     return prl_r1(0);
@@ -75561,7 +75577,7 @@ L21:;
     v385 = (uint64_t)(uintptr_t)(frame15.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v369, v385); v387 = _r.a; }
     v388 = prl_ld64((v0 + (uint64_t)0LL));
-    v389 = prl_ld64((v388 + (uint64_t)232LL));
+    v389 = prl_ld64((v388 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v389, v387, v10); v390 = _r.a; }
     { PrlRet _r = prl_fn_List__push_D_int(v2, v387); v391 = _r.a; }
     return prl_r1(0);
@@ -75600,7 +75616,7 @@ L23:;
     v414 = (uint64_t)(uintptr_t)(frame16.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v404, v414); v416 = _r.a; }
     v417 = prl_ld64((v0 + (uint64_t)0LL));
-    v418 = prl_ld64((v417 + (uint64_t)232LL));
+    v418 = prl_ld64((v417 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v418, v416, v10); v419 = _r.a; }
     { PrlRet _r = prl_fn_List__push_D_int(v2, v416); v420 = _r.a; }
     return prl_r1(0);
@@ -75617,7 +75633,7 @@ L22:;
     v426 = (uint64_t)(uintptr_t)(frame0.b + 0);
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Program__add_stmt(v425, v426); v428 = _r.a; }
     v429 = prl_ld64((v0 + (uint64_t)0LL));
-    v430 = prl_ld64((v429 + (uint64_t)232LL));
+    v430 = prl_ld64((v429 + (uint64_t)240LL));
     { PrlRet _r = prl_fn_List__set_D_int(v430, v428, v10); v431 = _r.a; }
     { PrlRet _r = prl_fn_List__push_D_int(v2, v428); v432 = _r.a; }
     return prl_r1(0);
@@ -80064,7 +80080,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_Loader__new(uint64_t p0, uint64_t p1) {
     (void)p0;
     (void)p1;
     uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0, v8 = 0, v9 = 0, v10 = 0, v11 = 0, v12 = 0, v13 = 0, v14 = 0, v15 = 0;
-    uint64_t v16 = 0;
+    uint64_t v16 = 0, v17 = 0;
     v0 = p0;
     v1 = p1;
     v2 = (uint64_t)88LL;
@@ -80094,6 +80110,8 @@ static PrlRet prl_fn_prolangc_X3A__X3A_Loader__new(uint64_t p0, uint64_t p1) {
     prl_st32((v3 + (uint64_t)80LL), v15);
     v16 = (uint64_t)0LL;
     prl_st8((v3 + (uint64_t)84LL), v16);
+    v17 = (uint64_t)0LL;
+    prl_st8((v3 + (uint64_t)85LL), v17);
     return prl_r1(v3);
     return prl_r1(0);
     return prl_r1(0);
@@ -80336,7 +80354,8 @@ static PrlRet prl_fn_prolangc_X3A__X3A_Loader__visit(uint64_t p0, uint64_t p1, u
     uint64_t v48 = 0, v49 = 0, v50 = 0, v51 = 0, v52 = 0, v53 = 0, v54 = 0, v55 = 0, v56 = 0, v57 = 0, v58 = 0, v59 = 0, v60 = 0, v61 = 0, v62 = 0, v63 = 0;
     uint64_t v64 = 0, v65 = 0, v66 = 0, v67 = 0, v68 = 0, v69 = 0, v70 = 0, v71 = 0, v72 = 0, v73 = 0, v74 = 0, v75 = 0, v76 = 0, v77 = 0, v78 = 0, v79 = 0;
     uint64_t v80 = 0, v81 = 0, v82 = 0, v83 = 0, v84 = 0, v85 = 0, v86 = 0, v87 = 0, v88 = 0, v89 = 0, v90 = 0, v91 = 0, v92 = 0, v93 = 0, v94 = 0, v95 = 0;
-    uint64_t v96 = 0, v97 = 0, v98 = 0;
+    uint64_t v96 = 0, v97 = 0, v98 = 0, v99 = 0, v100 = 0, v101 = 0, v102 = 0, v103 = 0, v104 = 0, v105 = 0, v106 = 0, v107 = 0, v108 = 0, v109 = 0, v110 = 0, v111 = 0;
+    uint64_t v112 = 0, v113 = 0, v114 = 0, v115 = 0;
     v0 = p0;
     v1 = p1;
     v2 = p2;
@@ -80386,87 +80405,116 @@ L3:;
     { PrlRet _r = prl_fn_List__len_D_str(v38); v40 = _r.a; }
     v41 = prl_ld64((v5 + (uint64_t)88LL));
     { PrlRet _r = prl_fn_List__len_D_prolangc_X3A__X3A_FuncDecl(v41); v43 = _r.a; }
-    v44 = (uint64_t)0LL;
-    prl_st32((v5 + (uint64_t)224LL), v44);
+    v44 = prl_ld64((v5 + (uint64_t)96LL));
+    { PrlRet _r = prl_fn_List__len_D_prolangc_X3A__X3A_GlobalDecl(v44); v46 = _r.a; }
+    v47 = (uint64_t)0LL;
+    prl_st32((v5 + (uint64_t)232LL), v47);
     if (v3 != (uint64_t)0LL) goto L6;
-    v45 = prl_ld64((v5 + (uint64_t)216LL));
-    { PrlRet _r = prl_fn_List__push_D_str(v45, v7); v46 = _r.a; }
-    v47 = prl_ld64((v5 + (uint64_t)216LL));
-    { PrlRet _r = prl_fn_List__len_D_str(v47); v48 = _r.a; }
-    prl_st32((v5 + (uint64_t)224LL), v48);
+    v48 = prl_ld64((v5 + (uint64_t)224LL));
+    { PrlRet _r = prl_fn_List__push_D_str(v48, v7); v49 = _r.a; }
+    v50 = prl_ld64((v5 + (uint64_t)224LL));
+    { PrlRet _r = prl_fn_List__len_D_str(v50); v51 = _r.a; }
+    prl_st32((v5 + (uint64_t)232LL), v51);
 L6:;
-    v49 = prl_ld64((v5 + (uint64_t)136LL));
-    { PrlRet _r = prl_fn_List__len_D_str(v49); v51 = _r.a; }
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_parse_into(v5, v37); v52 = _r.a; }
+    v52 = prl_ld64((v5 + (uint64_t)136LL));
+    { PrlRet _r = prl_fn_List__len_D_str(v52); v54 = _r.a; }
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_parse_into(v5, v37); v55 = _r.a; }
 L7:;
-    v53 = prl_ld64((v5 + (uint64_t)136LL));
-    { PrlRet _r = prl_fn_List__len_D_str(v53); v54 = _r.a; }
-    if ((int64_t)v51 >= (int64_t)v54) goto L8;
-    v55 = prl_ld64((v5 + (uint64_t)136LL));
-    v56 = (uint64_t)(uintptr_t)(prl_str_121.b + 8);
-    { PrlRet _r = prl_fn___prl_str_concat(v7, v56); v57 = _r.a; }
+    v56 = prl_ld64((v5 + (uint64_t)136LL));
+    { PrlRet _r = prl_fn_List__len_D_str(v56); v57 = _r.a; }
+    if ((int64_t)v54 >= (int64_t)v57) goto L8;
     v58 = prl_ld64((v5 + (uint64_t)136LL));
-    { PrlRet _r = prl_fn_List__get_D_str(v58, v51); v59 = _r.a; }
-    { PrlRet _r = prl_fn___prl_str_concat(v57, v59); v60 = _r.a; }
-    { PrlRet _r = prl_fn_List__set_D_str(v55, v51, v60); v61 = _r.a; }
-    v62 = v51 + (uint64_t)1LL;
-    v51 = (uint64_t)(int64_t)(int32_t)(uint32_t)v62;
+    v59 = (uint64_t)(uintptr_t)(prl_str_121.b + 8);
+    { PrlRet _r = prl_fn___prl_str_concat(v7, v59); v60 = _r.a; }
+    v61 = prl_ld64((v5 + (uint64_t)136LL));
+    { PrlRet _r = prl_fn_List__get_D_str(v61, v54); v62 = _r.a; }
+    { PrlRet _r = prl_fn___prl_str_concat(v60, v62); v63 = _r.a; }
+    { PrlRet _r = prl_fn_List__set_D_str(v58, v54, v63); v64 = _r.a; }
+    v65 = v54 + (uint64_t)1LL;
+    v54 = (uint64_t)(int64_t)(int32_t)(uint32_t)v65;
     goto L7;
 L8:;
-    v64 = prl_ld64((v5 + (uint64_t)128LL));
-    { PrlRet _r = prl_fn_List__len_D_str(v64); v66 = _r.a; }
-    v67 = v43;
+    v67 = prl_ld64((v5 + (uint64_t)128LL));
+    { PrlRet _r = prl_fn_List__len_D_str(v67); v69 = _r.a; }
+    v70 = prl_ld64((v5 + (uint64_t)96LL));
+    { PrlRet _r = prl_fn_List__len_D_prolangc_X3A__X3A_GlobalDecl(v70); v72 = _r.a; }
+    v73 = v43;
     if (v3 == (uint64_t)0LL) goto L9;
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_loader_is_memory_mod(v7); v69 = _r.a; }
-    v68 = (v69 != (uint64_t)0LL) ? 1ULL : 0ULL;
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_loader_is_memory_mod(v7); v75 = _r.a; }
+    v74 = (v75 != (uint64_t)0LL) ? 1ULL : 0ULL;
     goto L10;
 L9:;
-    v68 = (uint64_t)0LL;
+    v74 = (uint64_t)0LL;
 L10:;
-    v70 = v68;
+    v76 = v74;
 L11:;
-    v71 = prl_ld64((v5 + (uint64_t)88LL));
-    { PrlRet _r = prl_fn_List__len_D_prolangc_X3A__X3A_FuncDecl(v71); v72 = _r.a; }
-    if ((int64_t)v67 >= (int64_t)v72) goto L12;
-    v73 = prl_ld64((v0 + (uint64_t)56LL));
-    { PrlRet _r = prl_fn_List__push_D_int(v73, v2); v74 = _r.a; }
-    if (v70 == (uint64_t)0LL) goto L13;
-    v75 = prl_ld64((v0 + (uint64_t)64LL));
-    { PrlRet _r = prl_fn_List__push_D_int(v75, v67); v76 = _r.a; }
+    v77 = prl_ld64((v5 + (uint64_t)88LL));
+    { PrlRet _r = prl_fn_List__len_D_prolangc_X3A__X3A_FuncDecl(v77); v78 = _r.a; }
+    if ((int64_t)v73 >= (int64_t)v78) goto L12;
+    v79 = prl_ld64((v0 + (uint64_t)56LL));
+    { PrlRet _r = prl_fn_List__push_D_int(v79, v2); v80 = _r.a; }
+    if (v76 == (uint64_t)0LL) goto L13;
+    v81 = prl_ld64((v0 + (uint64_t)64LL));
+    { PrlRet _r = prl_fn_List__push_D_int(v81, v73); v82 = _r.a; }
 L13:;
-    v77 = v67 + (uint64_t)1LL;
-    v67 = (uint64_t)(int64_t)(int32_t)(uint32_t)v77;
+    v83 = v73 + (uint64_t)1LL;
+    v73 = (uint64_t)(int64_t)(int32_t)(uint32_t)v83;
     goto L11;
 L12:;
-    { PrlRet _r = prl_fn_path_X3A__X3A_dir_of(v7); v80 = _r.a; }
-    v81 = v40;
+    { PrlRet _r = prl_fn_path_X3A__X3A_dir_of(v7); v86 = _r.a; }
+    v87 = v40;
 L14:;
-    if ((int64_t)v81 >= (int64_t)v66) goto L15;
-    v82 = prl_ld64((v5 + (uint64_t)128LL));
-    { PrlRet _r = prl_fn_List__get_D_str(v82, v81); v84 = _r.a; }
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_loader_is_builtin_mod(v84); v85 = _r.a; }
-    if (v85 != (uint64_t)0LL) goto L16;
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_Loader__resolve(v0, v84, v7, v80, v2); v86 = _r.a; }
-    if (v86 == (uint64_t)0LL) goto L17;
-    v88 = prl_ld64((v0 + (uint64_t)72LL));
-    v90 = prl_ld32s((v0 + (uint64_t)80LL));
-    v91 = prl_ld8u((v0 + (uint64_t)84LL));
-    if (v91 == (uint64_t)0LL) goto L19;
-    if (v3 != (uint64_t)0LL) goto L19;
-    v92 = prl_ld64((v0 + (uint64_t)40LL));
-    { PrlRet _r = prl_fn_List__push_D_str(v92, v88); v93 = _r.a; }
-    v94 = prl_ld64((v0 + (uint64_t)48LL));
-    { PrlRet _r = prl_fn_List__push_D_int(v94, v90); v95 = _r.a; }
-    goto L18;
+    if ((int64_t)v87 >= (int64_t)v69) goto L15;
+    v88 = prl_ld64((v5 + (uint64_t)128LL));
+    { PrlRet _r = prl_fn_List__get_D_str(v88, v87); v90 = _r.a; }
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_loader_is_builtin_mod(v90); v91 = _r.a; }
+    v92 = (v91 == (uint64_t)0LL) ? 1ULL : 0ULL;
+    if (v92 != (uint64_t)0LL) goto L17;
+    v94 = (uint64_t)(uintptr_t)(prl_str_235.b + 8);
+    { PrlRet _r = prl_fn___prl_str_eq(v90, v94); v95 = _r.a; }
+    if (v95 == (uint64_t)0LL) goto L19;
+    v97 = prl_ld8u((v0 + (uint64_t)85LL));
+    v96 = (v97 != (uint64_t)0LL) ? 1ULL : 0ULL;
+    goto L20;
 L19:;
-    { PrlRet _r = prl_fn_prolangc_X3A__X3A_Loader__visit(v0, v88, v90, v3); v96 = _r.a; }
-L18:;
+    v96 = (uint64_t)0LL;
+L20:;
+    v93 = (v96 != (uint64_t)0LL) ? 1ULL : 0ULL;
+    goto L18;
 L17:;
+    v93 = (uint64_t)1LL;
+L18:;
+    if (v93 == (uint64_t)0LL) goto L16;
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_Loader__resolve(v0, v90, v7, v86, v2); v98 = _r.a; }
+    if (v98 == (uint64_t)0LL) goto L21;
+    v100 = prl_ld64((v0 + (uint64_t)72LL));
+    v102 = prl_ld32s((v0 + (uint64_t)80LL));
+    v103 = prl_ld8u((v0 + (uint64_t)84LL));
+    if (v103 == (uint64_t)0LL) goto L23;
+    if (v3 != (uint64_t)0LL) goto L23;
+    v104 = prl_ld64((v0 + (uint64_t)40LL));
+    { PrlRet _r = prl_fn_List__push_D_str(v104, v100); v105 = _r.a; }
+    v106 = prl_ld64((v0 + (uint64_t)48LL));
+    { PrlRet _r = prl_fn_List__push_D_int(v106, v102); v107 = _r.a; }
+    goto L22;
+L23:;
+    { PrlRet _r = prl_fn_prolangc_X3A__X3A_Loader__visit(v0, v100, v102, v3); v108 = _r.a; }
+L22:;
+L21:;
 L16:;
-    v97 = v81 + (uint64_t)1LL;
-    v81 = (uint64_t)(int64_t)(int32_t)(uint32_t)v97;
+    v109 = v87 + (uint64_t)1LL;
+    v87 = (uint64_t)(int64_t)(int32_t)(uint32_t)v109;
     goto L14;
 L15:;
+    v111 = v46;
+L24:;
+    if ((int64_t)v111 >= (int64_t)v72) goto L25;
+    v112 = prl_ld64((v5 + (uint64_t)208LL));
+    { PrlRet _r = prl_fn_List__push_D_int(v112, v111); v113 = _r.a; }
+    v114 = v111 + (uint64_t)1LL;
+    v111 = (uint64_t)(int64_t)(int32_t)(uint32_t)v114;
+    goto L24;
+L25:;
     return prl_r1(0);
 L5:;
     prl_fail("index out of bounds");
@@ -80492,6 +80540,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_Loader__load(uint64_t p0, uint64_t p1, ui
     v3 = p3;
     v4 = p4;
     v6 = prl_ld64((v0 + (uint64_t)0LL));
+    prl_st8((v0 + (uint64_t)85LL), v4);
     v7 = (uint64_t)0LL;
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_Loader__visit(v0, v1, v2, v7); v8 = _r.a; }
     if (v3 == (uint64_t)0LL) goto L0;
@@ -80583,7 +80632,7 @@ L9:;
     v76 = prl_ld64((v0 + (uint64_t)64LL));
     { PrlRet _r = prl_fn_List__len_D_int(v76); v77 = _r.a; }
     if ((int64_t)v75 >= (int64_t)v77) goto L10;
-    v78 = prl_ld64((v6 + (uint64_t)208LL));
+    v78 = prl_ld64((v6 + (uint64_t)216LL));
     v79 = prl_ld64((v6 + (uint64_t)88LL));
     v80 = prl_ld64((v0 + (uint64_t)64LL));
     { PrlRet _r = prl_fn_List__get_D_int(v80, v75); v81 = _r.a; }
@@ -83563,7 +83612,7 @@ L0:;
     v7 = prl_ld64((v0 + (uint64_t)56LL));
     v8 = prl_ld64((v7 + (uint64_t)0LL));
     { PrlRet _r = prl_fn_List__get_D_prolangc_X3A__X3A_IrFunc(v8, v3); v10 = _r.a; }
-    v11 = prl_ld64((v1 + (uint64_t)208LL));
+    v11 = prl_ld64((v1 + (uint64_t)216LL));
     v12 = prl_ld64((v10 + (uint64_t)0LL));
     { PrlRet _r = prl_fn_HashMap__contains_D_str_D_int(v11, v12); v13 = _r.a; }
     if (v13 != (uint64_t)0LL) goto L2;
@@ -87435,10 +87484,10 @@ static PrlRet prl_fn_prolangc_X3A__X3A_compile_to_x64(uint64_t p0, uint64_t p1, 
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_X64Backend__new(v1, v2); v4 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_X64Backend__lower(v4, v0); v5 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_X64Backend__emit_module(v4); v6 = _r.a; }
-    v7 = prl_ld8u((v0 + (uint64_t)273LL));
+    v7 = prl_ld8u((v0 + (uint64_t)281LL));
     if (v7 == (uint64_t)0LL) goto L0;
     v8 = prl_ld64((v4 + (uint64_t)56LL));
-    v9 = prl_ld64((v0 + (uint64_t)216LL));
+    v9 = prl_ld64((v0 + (uint64_t)224LL));
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_ir_dump_module(v8, v9); v11 = _r.a; }
     v13 = (uint64_t)0LL;
 L1:;
@@ -87476,7 +87525,7 @@ static PrlRet prl_fn_prolangc_X3A__X3A_x64_ir_dump(uint64_t p0, uint64_t p1, uin
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_X64Backend__new(v1, v2); v4 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_X64Backend__lower(v4, v0); v5 = _r.a; }
     v6 = prl_ld64((v4 + (uint64_t)56LL));
-    v7 = prl_ld64((v0 + (uint64_t)216LL));
+    v7 = prl_ld64((v0 + (uint64_t)224LL));
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_ir_dump_module(v6, v7); v9 = _r.a; }
     v11 = (uint64_t)0LL;
 L0:;
@@ -93475,18 +93524,18 @@ L0:;
     { PrlRet _r = prl_fn___prl_str_concat(v42, v44); v45 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_dbg_put(v5, v45); v46 = _r.a; }
     v47 = (uint64_t)(uintptr_t)(prl_str_1485.b + 8);
-    v48 = prl_ld64((v0 + (uint64_t)216LL));
+    v48 = prl_ld64((v0 + (uint64_t)224LL));
     { PrlRet _r = prl_fn_List__len_D_str(v48); v49 = _r.a; }
     { PrlRet _r = prl_fn___prl_int_to_str(v49); v50 = _r.a; }
     { PrlRet _r = prl_fn___prl_str_concat(v47, v50); v51 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_dbg_put(v5, v51); v52 = _r.a; }
     v54 = (uint64_t)0LL;
 L1:;
-    v55 = prl_ld64((v0 + (uint64_t)216LL));
+    v55 = prl_ld64((v0 + (uint64_t)224LL));
     { PrlRet _r = prl_fn_List__len_D_str(v55); v56 = _r.a; }
     if ((int64_t)v54 >= (int64_t)v56) goto L2;
     v57 = (uint64_t)(uintptr_t)(prl_str_1486.b + 8);
-    v58 = prl_ld64((v0 + (uint64_t)216LL));
+    v58 = prl_ld64((v0 + (uint64_t)224LL));
     { PrlRet _r = prl_fn_List__get_D_str(v58, v54); v59 = _r.a; }
     { PrlRet _r = prl_fn_prolangc_X3A__X3A_dbg_absolute_path(v59); v60 = _r.a; }
     { PrlRet _r = prl_fn___prl_str_concat(v57, v60); v61 = _r.a; }

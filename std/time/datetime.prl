@@ -1,0 +1,906 @@
+/*
+ * Dates and times (`time/datetime`)
+ *
+ *     let now: time::DateTime = time::now()
+ *     print(now->to_string())                               // 2026-12-23T14:03:40.123+03:00
+ *     print(now->format("dddd, d MMMM yyyy, HH:mm"))        // Wednesday, 23 December 2026, 14:03
+ *     let due: time::DateTime = now->add_months(1)->start_of_day()
+ *     print(due->since(now)->days())                        // 30.41...
+ *
+ *     let read: time::Result<time::DateTime> = time::parse("2026-12-23T14:03:40Z")
+ *     if (read.ok) { print(read.value->to_local()->hour()) }
+ *
+ * A `DateTime` is a value, like a number: nothing changes it, every operation answers a new one. It is
+ * a moment, to 100 ns, together with how far the clock it was read from is ahead of UTC. Two of them
+ * are compared as moments: 12:00 in UTC and 15:00 at +03:00 are equal.
+ *
+ * The local ones, from `now`, `today`, `local` and `to_local`, follow the rules of the time zone this
+ * computer is set to, summer time included. Calendar steps (`add_days`, `add_months`, `start_of_day`)
+ * keep the clock reading: a day after 12:00 it is 12:00, even when the clocks have changed since.
+ * `add` and `add_hours` count the time that passes. All others stay at the distance from UTC they have.
+ *
+ * It holds the years 1 to 9999 of today's calendar, continued backwards. Calculations that would leave
+ * them stop at the first or the last moment. There are no leap seconds, and no time zones by name.
+ */
+
+import "runtime/string"
+import "collections/bytebuf"
+import "time/duration"
+
+namespace time
+
+// The current time, as units of 100 ns since the beginning of 1601 in UTC
+@[extern(lib = "kernel32.dll", symbol = "GetSystemTimePreciseAsFileTime")]
+extern func os_file_time_now(file_time: *mut int64)
+
+// Between SYSTEMTIMEs, by the rules of a DYNAMIC_TIME_ZONE_INFORMATION; 0 for the ones in force. The
+// first knows which rules were in force in which year, but only for zones Windows has a name for
+@[extern(lib = "kernel32.dll", symbol = "SystemTimeToTzSpecificLocalTimeEx")]
+extern func os_to_zone(rules: uint64, utc: *uint16, local: *mut uint16) : int
+
+@[extern(lib = "kernel32.dll", symbol = "SystemTimeToTzSpecificLocalTime")]
+extern func os_to_plain_zone(rules: uint64, utc: *uint16, local: *mut uint16) : int
+
+// As ISO 8601 numbers them
+enum Weekday { MONDAY = 1, TUESDAY = 2, WEDNESDAY = 3, THURSDAY = 4, FRIDAY = 5, SATURDAY = 6, SUNDAY = 7 }
+
+// The beginning of 1601 and of 1970, and the end of the year 9999
+global FILE_TIME_START: int64 = DAY * 584388
+global UNIX_START: int64 = DAY * 719162
+global LAST_TICK: int64 = DAY * 3652059 - 1
+
+struct DateTime
+{
+    ticks: int64;       // units of 100 ns since the beginning of the year 1, in UTC
+    offset: int;        // how many minutes the clock is ahead of UTC
+    is_local: bool;     // follows the rules of this computer's time zone
+}
+
+// What a clock and a calendar show.
+struct Parts
+{
+    year: int;          // 1 to 9999
+    month: int;         // 1 to 12
+    day: int;           // 1 to 31
+    hour: int;          // 0 to 23
+    minute: int;
+    second: int;
+    fraction: int;      // units of 100 ns
+}
+
+// ── The calendar ──────────────────────────────────────────────────────────────
+
+func is_leap_year(year: int) : bool
+{
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+func days_in_month(year: int, month: int) : int
+{
+    return switch (month)
+    {
+        2 if (is_leap_year(year)) => 29
+        2 => 28
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+// Whether there is such a day, in the years 1 to 9999.
+func is_date(year: int, month: int, day: int) : bool
+{
+    return year >= 1 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= days_in_month(year, month)
+}
+
+func is_time(hour: int, minute: int, second: int) : bool
+{
+    return hour >= 0 && hour < 24 && minute >= 0 && minute < 60 && second >= 0 && second < 60
+}
+
+// "Monday" for 1 to "Sunday" for 7.
+func day_name(day: int) : string
+{
+    return switch (day)
+    {
+        Weekday.MONDAY => "Monday"
+        Weekday.TUESDAY => "Tuesday"
+        Weekday.WEDNESDAY => "Wednesday"
+        Weekday.THURSDAY => "Thursday"
+        Weekday.FRIDAY => "Friday"
+        Weekday.SATURDAY => "Saturday"
+        Weekday.SUNDAY => "Sunday"
+        _ => ""
+    }
+}
+
+// "January" for 1 to "December" for 12.
+func month_name(month: int) : string
+{
+    return switch (month)
+    {
+        1 => "January"
+        2 => "February"
+        3 => "March"
+        4 => "April"
+        5 => "May"
+        6 => "June"
+        7 => "July"
+        8 => "August"
+        9 => "September"
+        10 => "October"
+        11 => "November"
+        12 => "December"
+        _ => ""
+    }
+}
+
+// Days from the first day of the year 1 to a date. Years are counted from March on here, so that the
+// leap day is the last one, and the lengths of the months before it follow a line: 153 days in five.
+func date_to_days(year: int, month: int, day: int) : int
+{
+    let y: int = year
+    let m: int = month - 3
+    if (month < 3)
+    {
+        y = y - 1
+        m = month + 9
+    }
+    return y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 307
+}
+
+// The date that many days after the first day of the year 1; the time of day stays empty.
+func days_to_date(days: int) : Parts
+{
+    let n: int = days + 306
+    let era: int = n / 146097                   // 400 years
+    let of_era: int = n % 146097
+    let year: int = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year: int = of_era - (year * 365 + year / 4 - year / 100)
+    let m: int = (of_year * 5 + 2) / 153
+    let parts: Parts = Parts { year: era * 400 + year, month: m + 3, day: of_year - (m * 153 + 2) / 5 + 1, hour: 0, minute: 0, second: 0, fraction: 0 }
+    if (m >= 10)
+    {
+        parts.month = m - 9
+        parts.year = parts.year + 1
+    }
+    return parts
+}
+
+// `ticks` within the years there are.
+func limited(ticks: int64) : int64
+{
+    if (ticks < 0) { return 0 }
+    if (ticks > LAST_TICK) { return LAST_TICK }
+    return ticks
+}
+
+// ── The time zone of the computer ─────────────────────────────────────────────
+
+// The rules local times follow: the address of a DYNAMIC_TIME_ZONE_INFORMATION, or 0 for the zone the
+// computer is set to. Whoever changes it sets `zone_slot` to -1 as well.
+global zone_rules: uint64 = 0
+
+// Clocks are changed at a quarter of an hour: for all moments in one of them the offset is the same
+global zone_slot: int64 = 0 - 1
+global zone_offset: int = 0
+
+// How many minutes local clocks are ahead of UTC at the moment `ticks`.
+func local_offset(ticks: int64) : int
+{
+    let slot: int64 = ticks / (MINUTE * 15)
+    if (slot != zone_slot)
+    {
+        zone_offset = offset_by_rules(ticks)
+        zone_slot = slot
+    }
+    return zone_offset
+}
+
+func offset_by_rules(ticks: int64) : int
+{
+    // Windows has no dates before 1601: what was in force then counts for earlier ones too
+    let at: int64 = ticks
+    if (at < FILE_TIME_START + DAY) { at = FILE_TIME_START + DAY }
+    let p: Parts = DateTime->utc(at)->parts()
+    // Two SYSTEMTIMEs: year, month, day of the week, day, hour, minute, second, milliseconds
+    let t: [uint16; 16] = [0; 16]
+    t[0] = p.year as uint16
+    t[1] = p.month as uint16
+    t[3] = p.day as uint16
+    t[4] = p.hour as uint16
+    t[5] = p.minute as uint16
+    if (os_to_zone(zone_rules, &t[0], &mut t[8]) == 0)
+    {
+        if (os_to_plain_zone(zone_rules, &t[0], &mut t[8]) == 0) { return 0 }
+    }
+    let days: int = date_to_days(t[8] as int, t[9] as int, t[11] as int) - date_to_days(p.year, p.month, p.day)
+    return days * 1440 + (t[12] as int - p.hour) * 60 + t[13] as int - p.minute
+}
+
+// The moment when local clocks show `wall`. When they are set back and show it twice it is the first
+// one; when they are set forward past it, it is as much later as they are.
+func at_local(wall: int64) : DateTime
+{
+    // The offsets in force well before and well after it: one of them is the right one
+    let early: int64 = limited(wall - (local_offset(limited(wall - DAY)) as int64) * MINUTE)
+    let late: int64 = limited(wall - (local_offset(limited(wall + DAY)) as int64) * MINUTE)
+    let ticks: int64 = early
+    if (early != late)
+    {
+        if (early + (local_offset(early) as int64) * MINUTE != wall && late + (local_offset(late) as int64) * MINUTE == wall)
+        {
+            ticks = late
+        }
+    }
+    return DateTime->local(ticks)
+}
+
+// ── Making one ────────────────────────────────────────────────────────────────
+
+func now() : DateTime { return DateTime->local(ticks_now()) }
+func utc_now() : DateTime { return DateTime->utc(ticks_now()) }
+
+// The beginning of this day.
+func today() : DateTime { return now()->start_of_day() }
+
+func ticks_now() : int64
+{
+    let file_time: int64 = 0
+    os_file_time_now(&mut file_time)
+    return file_time + FILE_TIME_START
+}
+
+// A time in UTC. It has to be one: the program stops when there is no such day or no such time, which
+// `is_date` and `is_time` tell beforehand.
+func utc(year: int, month: int, day: int, hour: int, minute: int, second: int) : DateTime
+{
+    return DateTime->utc(clock_ticks(year, month, day, hour, minute, second))
+}
+
+// The moment when clocks here show this. The same goes for it as for `utc`.
+func local(year: int, month: int, day: int, hour: int, minute: int, second: int) : DateTime
+{
+    return at_local(clock_ticks(year, month, day, hour, minute, second))
+}
+
+// A day without a time, which is its beginning in UTC.
+func date(year: int, month: int, day: int) : DateTime { return utc(year, month, day, 0, 0, 0) }
+
+func clock_ticks(year: int, month: int, day: int, hour: int, minute: int, second: int) : int64
+{
+    if (!is_date(year, month, day) || !is_time(hour, minute, second))
+    {
+        assert(false, "time: there is no " + string(year) + "-" + string(month) + "-" + string(day) + " " + string(hour) + ":" + string(minute) + ":" + string(second))
+    }
+    return (date_to_days(year, month, day) as int64) * DAY + ((hour * 3600 + minute * 60 + second) as int64) * SECOND
+}
+
+// From the seconds or milliseconds since the beginning of 1970, which most systems count in.
+func from_unix(seconds: int64) : DateTime
+{
+    return DateTime->utc(limited(sum(scaled(seconds, SECOND), UNIX_START)))
+}
+
+func from_unix_ms(ms: int64) : DateTime
+{
+    return DateTime->utc(limited(sum(scaled(ms, MILLISECOND), UNIX_START)))
+}
+
+// From the units of 100 ns since the beginning of 1601 that Windows gives for files.
+func from_file_time(file_time: int64) : DateTime
+{
+    return DateTime->utc(limited(sum(file_time, FILE_TIME_START)))
+}
+
+imp DateTime
+{
+    // The moment `ticks`, shown in UTC or as clocks here show it.
+    func utc(ticks: int64) : DateTime { return DateTime { ticks: ticks, offset: 0, is_local: false } }
+    func local(ticks: int64) : DateTime { return DateTime { ticks: ticks, offset: local_offset(ticks), is_local: true } }
+
+    // ── What it shows ─────────────────────────────────────────────────────────
+
+    // What the clock shows, in the units of `ticks`. Within the last hours of the calendar it can be
+    // ahead of it, which then shows its last moment.
+    func wall(self: DateTime) : int64 { return limited(self.ticks + (self.offset as int64) * MINUTE) }
+
+    // All of it at once, which is less work than one after the other.
+    func parts(self: DateTime) : Parts
+    {
+        let wall: int64 = self->wall()
+        let parts: Parts = days_to_date((wall / DAY) as int)
+        let rest: int64 = wall % DAY
+        let seconds: int = (rest / SECOND) as int
+        parts.hour = seconds / 3600
+        parts.minute = seconds / 60 % 60
+        parts.second = seconds % 60
+        parts.fraction = (rest % SECOND) as int
+        return parts
+    }
+
+    func year(self: DateTime) : int { return self->parts().year }
+    func month(self: DateTime) : int { return self->parts().month }
+    func day(self: DateTime) : int { return self->parts().day }
+    func hour(self: DateTime) : int { return self->parts().hour }
+    func minute(self: DateTime) : int { return self->parts().minute }
+    func second(self: DateTime) : int { return self->parts().second }
+    func millisecond(self: DateTime) : int { return self->parts().fraction / 10000 }
+    func microsecond(self: DateTime) : int { return self->parts().fraction / 10 }
+
+    // A `Weekday`: 1 for Monday to 7 for Sunday.
+    func weekday(self: DateTime) : int { return (self->wall() / DAY % 7) as int + 1 }
+
+    // 1 for the first of January.
+    func day_of_year(self: DateTime) : int
+    {
+        return (self->wall() / DAY) as int - date_to_days(self->year(), 1, 1) + 1
+    }
+
+    // The week of ISO 8601, 1 to 53. It begins on a Monday and belongs to the year its Thursday is in,
+    // which for the first and the last days of a year can be another one: `week_year`.
+    func week(self: DateTime) : int
+    {
+        let thursday: int = (self->wall() / DAY) as int - self->weekday() + 4
+        return (thursday - date_to_days(self->week_year(), 1, 1)) / 7 + 1
+    }
+
+    func week_year(self: DateTime) : int
+    {
+        let thursday: int = (self->wall() / DAY) as int - self->weekday() + 4
+        return days_to_date(thursday).year
+    }
+
+    func is_leap_year(self: DateTime) : bool { return is_leap_year(self->year()) }
+
+    // ── The same moment elsewhere ─────────────────────────────────────────────
+
+    func to_utc(self: DateTime) : DateTime { return DateTime->utc(self.ticks) }
+    func to_local(self: DateTime) : DateTime { return DateTime->local(self.ticks) }
+
+    // As a clock shows it that is `minutes` ahead of UTC.
+    func to_offset(self: DateTime, minutes: int) : DateTime
+    {
+        assert(is_offset(minutes), "time::DateTime.to_offset: more than a day away from UTC")
+        return DateTime { ticks: self.ticks, offset: minutes, is_local: false }
+    }
+
+    // The moment when clocks here show what this one shows. For a time that came without saying where
+    // it was, as from an input field of a web page.
+    func as_local(self: DateTime) : DateTime { return at_local(self->wall()) }
+
+    // ── Calculating ───────────────────────────────────────────────────────────
+
+    // The moment `ticks`, for the same clock.
+    func at(self: DateTime, ticks: int64) : DateTime
+    {
+        let moment: int64 = limited(ticks)
+        if (self.is_local) { return DateTime->local(moment) }
+        return DateTime { ticks: moment, offset: self.offset, is_local: false }
+    }
+
+    // The moment when the same clock shows `wall`.
+    func at_wall(self: DateTime, wall: int64) : DateTime
+    {
+        if (self.is_local) { return at_local(limited(wall)) }
+        return self->at(limited(wall) - (self.offset as int64) * MINUTE)
+    }
+
+    // After the time has passed, or before it when it is negative.
+    func add(self: DateTime, time: Duration) : DateTime { return self->at(sum(self.ticks, time.ticks)) }
+    func subtract(self: DateTime, time: Duration) : DateTime { return self->at(sum(self.ticks, 0 - time.ticks)) }
+    func add_hours(self: DateTime, n: int64) : DateTime { return self->add(hours(n)) }
+    func add_minutes(self: DateTime, n: int64) : DateTime { return self->add(minutes(n)) }
+    func add_seconds(self: DateTime, n: int64) : DateTime { return self->add(seconds(n)) }
+    func add_ms(self: DateTime, n: int64) : DateTime { return self->add(ms(n)) }
+
+    // The same time of day so many days later.
+    func add_days(self: DateTime, n: int64) : DateTime { return self->at_wall(sum(self->wall(), scaled(n, DAY))) }
+    func add_weeks(self: DateTime, n: int64) : DateTime { return self->at_wall(sum(self->wall(), scaled(n, DAY * 7))) }
+
+    // The same day so many months later, or the last one of a month that is shorter.
+    func add_months(self: DateTime, n: int) : DateTime
+    {
+        let p: Parts = self->parts()
+        let month: int64 = (p.year * 12 + p.month - 1) as int64 + n as int64
+        if (month < 12) { return self->at(0) }
+        if (month >= 120000) { return self->at(LAST_TICK) }
+        let year: int = (month / 12) as int
+        let of_year: int = (month % 12) as int + 1
+        let day: int = p.day
+        if (day > days_in_month(year, of_year)) { day = days_in_month(year, of_year) }
+        return self->at_wall((date_to_days(year, of_year, day) as int64) * DAY + self->wall() % DAY)
+    }
+
+    func add_years(self: DateTime, n: int) : DateTime
+    {
+        if (n > 9999) { return self->add_months(120000) }
+        if (n < 0 - 9999) { return self->add_months(0 - 120000) }
+        return self->add_months(n * 12)
+    }
+
+    // The time that has passed since `earlier`; negative when that is still to come.
+    func since(self: DateTime, earlier: DateTime) : Duration { return Duration { ticks: self.ticks - earlier.ticks } }
+
+    // How many days of the calendar this day is after that of `other`, whatever the time of day.
+    func days_since(self: DateTime, other: DateTime) : int
+    {
+        return (self->wall() / DAY) as int - (other->wall() / DAY) as int
+    }
+
+    // Whole months or years since `other`, by the calendar and the clock: what an age is counted in.
+    // Someone born on a 29 February is a year older on the last of February.
+    func months_since(self: DateTime, other: DateTime) : int
+    {
+        let a: Parts = self->parts()
+        let b: Parts = other->parts()
+        let months: int = (a.year - b.year) * 12 + a.month - b.month
+        let reached: int64 = DateTime->utc(other->wall())->add_months(months).ticks
+        if (months > 0 && reached > self->wall()) { return months - 1 }
+        if (months < 0 && reached < self->wall()) { return months + 1 }
+        return months
+    }
+
+    func years_since(self: DateTime, other: DateTime) : int { return self->months_since(other) / 12 }
+
+    // The beginning of what this moment is in. Weeks begin on Mondays.
+    func start_of_day(self: DateTime) : DateTime
+    {
+        let wall: int64 = self->wall()
+        return self->at_wall(wall - wall % DAY)
+    }
+
+    func start_of_week(self: DateTime) : DateTime
+    {
+        let day: int64 = self->wall() / DAY
+        return self->at_wall((day - day % 7) * DAY)
+    }
+
+    func start_of_month(self: DateTime) : DateTime
+    {
+        let p: Parts = self->parts()
+        return self->at_wall((date_to_days(p.year, p.month, 1) as int64) * DAY)
+    }
+
+    func start_of_year(self: DateTime) : DateTime
+    {
+        return self->at_wall((date_to_days(self->year(), 1, 1) as int64) * DAY)
+    }
+
+    // ── Comparing ─────────────────────────────────────────────────────────────
+
+    // Below 0 when it is before `other`, above 0 when it is after it.
+    func compare(self: DateTime, other: DateTime) : int
+    {
+        if (self.ticks < other.ticks) { return 0 - 1 }
+        if (self.ticks > other.ticks) { return 1 }
+        return 0
+    }
+
+    func is_before(self: DateTime, other: DateTime) : bool { return self.ticks < other.ticks }
+    func is_after(self: DateTime, other: DateTime) : bool { return self.ticks > other.ticks }
+    func equals(self: DateTime, other: DateTime) : bool { return self.ticks == other.ticks }
+
+    // ── As a number ───────────────────────────────────────────────────────────
+
+    // Whole seconds or milliseconds since the beginning of 1970; before it they are negative.
+    func to_unix(self: DateTime) : int64 { return self.ticks / SECOND - UNIX_START / SECOND }
+    func to_unix_ms(self: DateTime) : int64 { return self.ticks / MILLISECOND - UNIX_START / MILLISECOND }
+    func to_file_time(self: DateTime) : int64 { return self.ticks - FILE_TIME_START }
+
+    // ── As text ───────────────────────────────────────────────────────────────
+
+    // As RFC 3339 and ISO 8601 have it, which `parse` reads: "2026-12-23T14:03:40.123+03:00", with as
+    // many digits behind the point as it takes, and Z for UTC.
+    func to_string(self: DateTime) : string
+    {
+        let out: ByteBuffer = ByteBuffer->with_capacity(40)
+        self->append_to(out, "yyyy-MM-ddTHH:mm:ss.FFFFFFFK")
+        return text_of(out)
+    }
+
+    // As the header fields of HTTP have it: "Wed, 23 Dec 2026 11:03:40 GMT".
+    func to_http(self: DateTime) : string { return self->to_utc()->format("ddd, dd MMM yyyy HH:mm:ss 'GMT'") }
+
+    // By a pattern in which these letters stand for parts of it, and all others for themselves:
+    //
+    //     yyyy yy             2026  26
+    //     MMMM MMM MM M       December  Dec  12  12
+    //     dddd ddd dd d       Wednesday  Wed  23  23
+    //     HH H hh h tt        14  14  02  2  PM
+    //     mm m ss s           03  3  40  40
+    //     fff                 as many digits of the second's fraction, 1 to 7: 123
+    //     FFF                 the same without zeros at the end; without the point when nothing is left
+    //     zzz K               +03:00; K writes Z for UTC
+    //     'at' \h             letters that stand for themselves
+    func format(self: DateTime, pattern: string) : string
+    {
+        let out: ByteBuffer = ByteBuffer->with_capacity(pattern.length() + 24)
+        self->append_to(out, pattern)
+        return text_of(out)
+    }
+
+    func append_to(self: DateTime, out: ByteBuffer, pattern: string)
+    {
+        let p: Parts = self->parts()
+        let n: int = pattern.length()
+        let i: int = 0
+        while (i < n)
+        {
+            let c: int = pattern.charCode(i)
+            let count: int = run_length(pattern, i)
+            i = i + count
+            switch (c)
+            {
+                'y' if (count == 2) => put_number(out, (p.year % 100) as int64, 2)
+                'y' => put_number(out, p.year as int64, count)
+                'M' if (count > 2) => put_name(out, month_name(p.month), count)
+                'M' => put_number(out, p.month as int64, count)
+                'd' if (count > 2) => put_name(out, day_name(self->weekday()), count)
+                'd' => put_number(out, p.day as int64, count)
+                'H' => put_number(out, p.hour as int64, count)
+                'h' => put_number(out, ((p.hour + 11) % 12 + 1) as int64, count)
+                'm' => put_number(out, p.minute as int64, count)
+                's' => put_number(out, p.second as int64, count)
+                't' =>
+                {
+                    let half: string = "AM"
+                    if (p.hour >= 12) { half = "PM" }
+                    if (count == 1) { half = half.substring(0, 1) }
+                    out->push_ascii(half)
+                }
+                'f' if (count <= 7) => put_number(out, (p.fraction / fraction_unit(count)) as int64, count)
+                'F' if (count <= 7) =>
+                {
+                    let shown: int = p.fraction / fraction_unit(count)
+                    // The point is written together with the digits, or not at all
+                    let pointed: bool = out.size > 0 && i > count && pattern.charCode(i - count - 1) == '.'
+                    if (pointed) { out.size = out.size - 1 }
+                    let from: int = out.size
+                    put_fraction(out, shown as int64, count)
+                    if (!pointed && out.size > from) { drop_first(out, from) }
+                }
+                'K' if (self.offset == 0) => out->push_u8('Z')
+                'K' | 'z' => put_offset(out, self.offset)
+                '\\' if (i < n) =>
+                {
+                    out->push_u8(pattern.charCode(i - count + 1) as uint8)
+                    i = i - count + 2
+                }
+                '\'' =>
+                {
+                    i = i - count + 1
+                    while (i < n && pattern.charCode(i) != '\'')
+                    {
+                        out->push_u8(pattern.charCode(i) as uint8)
+                        i = i + 1
+                    }
+                    i = i + 1
+                }
+                _ =>
+                {
+                    let k: int = 0
+                    while (k < count)
+                    {
+                        out->push_u8(c as uint8)
+                        k = k + 1
+                    }
+                }
+            }
+        }
+    }
+
+    // In JSON it is the text of `to_string`. The types of the reader and the writer are left open, so
+    // that programs without JSON do not carry it.
+    func to_json<W>(self: DateTime, w: W) { w->write_text(self->to_string()) }
+
+    func from_json<R>(r: R) : DateTime
+    {
+        let read: Result<DateTime> = parse(r->read_text())
+        if (!read.ok) { r->fail("expected a date and time such as 2026-12-23T14:03:40Z") }
+        return read.value
+    }
+
+    func json_schema<W>(w: W) { w->put("{\"type\":\"string\",\"format\":\"date-time\"},") }
+}
+
+func is_offset(minutes: int) : bool { return minutes > 0 - 1440 && minutes < 1440 }
+
+// How often the character at `at` is there in a row.
+func run_length(pattern: string, at: int) : int
+{
+    let i: int = at + 1
+    while (i < pattern.length() && pattern.charCode(i) == pattern.charCode(at)) { i = i + 1 }
+    return i - at
+}
+
+// What the last of `digits` digits of a second's fraction counts, in units of 100 ns.
+func fraction_unit(digits: int) : int
+{
+    let unit: int = 1
+    let i: int = digits
+    while (i < 7)
+    {
+        unit = unit * 10
+        i = i + 1
+    }
+    return unit
+}
+
+// `name`, or its first three letters.
+func put_name(out: ByteBuffer, name: string, letters: int)
+{
+    if (letters == 3) { out->push_ascii(name.substring(0, 3)) }
+    else { out->push_ascii(name) }
+}
+
+func put_offset(out: ByteBuffer, offset: int)
+{
+    let minutes: int = offset
+    if (minutes < 0)
+    {
+        out->push_u8('-')
+        minutes = 0 - minutes
+    }
+    else { out->push_u8('+') }
+    put_number(out, (minutes / 60) as int64, 2)
+    out->push_u8(':')
+    put_number(out, (minutes % 60) as int64, 2)
+}
+
+func drop_first(out: ByteBuffer, from: int)
+{
+    let i: int = from + 1
+    while (i < out.size)
+    {
+        out.data[i - 1] = out.data[i]
+        i = i + 1
+    }
+    out.size = out.size - 1
+}
+
+// ── Reading ───────────────────────────────────────────────────────────────────
+
+// Reads a text from its start on. Once something is not as expected, `ok` is false for good.
+class Scan
+{
+    text: string;
+    at: int;
+    ok: bool;
+}
+
+imp Scan
+{
+    // The next character, or 0 at the end.
+    func next(self: Scan) : int
+    {
+        if (self.at < self.text.length()) { return self.text.charCode(self.at) }
+        return 0
+    }
+
+    // Steps over `c` if it is next.
+    func skip(self: Scan, c: int) : bool
+    {
+        if (!self.ok || self->next() != c || self.at >= self.text.length()) { return false }
+        self.at = self.at + 1
+        return true
+    }
+
+    func expect(self: Scan, c: int) { self.ok = self->skip(c) }
+
+    // A number of `least` to `most` digits.
+    func number(self: Scan, least: int, most: int) : int
+    {
+        let n: int = 0
+        let digits: int = 0
+        while (digits < most && is_digit(self->next()))
+        {
+            n = n * 10 + self->next() - '0'
+            self.at = self.at + 1
+            digits = digits + 1
+        }
+        if (digits < least) { self.ok = false }
+        return n
+    }
+
+    // `name`, in capitals or not.
+    func word(self: Scan, name: string) : bool
+    {
+        let n: int = name.length()
+        if (!self.ok || self.at + n > self.text.length()) { return false }
+        let i: int = 0
+        while (i < n)
+        {
+            if (lower(self.text.charCode(self.at + i)) != lower(name.charCode(i))) { return false }
+            i = i + 1
+        }
+        self.at = self.at + n
+        return true
+    }
+
+    // Which of the `count` months, or days of the week, is named in full or by three letters.
+    func name(self: Scan, months: bool, count: int, letters: int) : int
+    {
+        let i: int = 1
+        while (i <= count)
+        {
+            let name: string = day_name(i)
+            if (months) { name = month_name(i) }
+            if (letters == 3) { name = name.substring(0, 3) }
+            if (self->word(name)) { return i }
+            i = i + 1
+        }
+        self.ok = false
+        return 1
+    }
+
+    // The digits of a second's fraction, in units of 100 ns; what is smaller is left out.
+    func fraction(self: Scan, least: int, most: int) : int
+    {
+        let n: int = 0
+        let unit: int = SECOND as int
+        let digits: int = 0
+        while (digits < most && is_digit(self->next()))
+        {
+            unit = unit / 10
+            n = n + (self->next() - '0') * unit
+            self.at = self.at + 1
+            digits = digits + 1
+        }
+        if (digits < least) { self.ok = false }
+        return n
+    }
+
+    // "Z", "+03:00", "+0300" or "+03", in minutes.
+    func offset(self: Scan) : int
+    {
+        if (self->skip('Z') || self->skip('z')) { return 0 }
+        let sign: int = 1
+        if (self->skip('-')) { sign = 0 - 1 }
+        else { self->expect('+') }
+        let hours: int = self->number(2, 2)
+        let minutes: int = 0
+        if (self->skip(':') || is_digit(self->next())) { minutes = self->number(2, 2) }
+        self.ok = self.ok && hours < 24 && minutes < 60
+        return (hours * 60 + minutes) * sign
+    }
+
+    // What has been read, when it was a time and there is nothing behind it.
+    func result(self: Scan, p: Parts, offset: int) : Result<DateTime>
+    {
+        let none: Result<DateTime> = Result<DateTime> { ok: false, value: DateTime->utc(0) }
+        if (!self.ok || self.at != self.text.length()) { return none }
+        if (!is_date(p.year, p.month, p.day) || !is_time(p.hour, p.minute, p.second)) { return none }
+        let wall: int64 = clock_ticks(p.year, p.month, p.day, p.hour, p.minute, p.second) + p.fraction as int64
+        let ticks: int64 = wall - (offset as int64) * MINUTE
+        if (ticks != limited(ticks)) { return none }
+        return Result<DateTime> { ok: true, value: DateTime { ticks: ticks, offset: offset, is_local: false } }
+    }
+}
+
+func lower(c: int) : int
+{
+    if (c >= 'A' && c <= 'Z') { return c + 32 }
+    return c
+}
+
+func first_day() : Parts
+{
+    return Parts { year: 1, month: 1, day: 1, hour: 0, minute: 0, second: 0, fraction: 0 }
+}
+
+// Reads what `to_string` writes, and the other common forms of ISO 8601: "2026-12-23",
+// "2026-12-23T14:03", "2026-12-23 14:03:40.5+0300". Without an offset it is taken for UTC; `as_local`
+// makes a local time of it.
+func parse(text: string) : Result<DateTime>
+{
+    let s: Scan = Scan { text: text, at: 0, ok: true }
+    let p: Parts = first_day()
+    let offset: int = 0
+    p.year = s->number(4, 4)
+    s->expect('-')
+    p.month = s->number(2, 2)
+    s->expect('-')
+    p.day = s->number(2, 2)
+    if (s->skip('T') || s->skip('t') || s->skip(' '))
+    {
+        p.hour = s->number(2, 2)
+        s->expect(':')
+        p.minute = s->number(2, 2)
+        if (s->skip(':'))
+        {
+            p.second = s->number(2, 2)
+            if (s->skip('.') || s->skip(',')) { p.fraction = s->fraction(1, 1000) }
+        }
+        if (s.ok && s.at < text.length()) { offset = s->offset() }
+    }
+    return s->result(p, offset)
+}
+
+// Reads a text by a pattern as `DateTime.format` has them. Names are English, in capitals or not, and
+// a single letter such as `d` takes one or two digits. Of the years of two digits, 00 to 49 are in this
+// century. What the pattern does not have is as at the beginning of the year 1, and UTC.
+func parse_format(text: string, pattern: string) : Result<DateTime>
+{
+    let s: Scan = Scan { text: text, at: 0, ok: true }
+    let p: Parts = first_day()
+    let offset: int = 0
+    let weekday: int = 0
+    let half: int = 0 - 1       // 0 in the morning, 1 in the afternoon
+    let twelve: bool = false    // the hour goes up to 12
+    let n: int = pattern.length()
+    let i: int = 0
+    while (i < n && s.ok)
+    {
+        let c: int = pattern.charCode(i)
+        let count: int = run_length(pattern, i)
+        i = i + count
+        switch (c)
+        {
+            'y' if (count == 2) =>
+            {
+                p.year = 2000 + s->number(2, 2)
+                if (p.year >= 2050) { p.year = p.year - 100 }
+            }
+            'y' => p.year = s->number(count, 4)
+            'M' if (count > 2) => p.month = s->name(true, 12, count)
+            'M' => p.month = s->number(count, 2)
+            'd' if (count > 2) => weekday = s->name(false, 7, count)
+            'd' => p.day = s->number(count, 2)
+            'H' => p.hour = s->number(count, 2)
+            'h' =>
+            {
+                p.hour = s->number(count, 2)
+                twelve = true
+            }
+            'm' => p.minute = s->number(count, 2)
+            's' => p.second = s->number(count, 2)
+            't' =>
+            {
+                let letters: string = "AMPM"
+                if (count == 1) { letters = "AP" }
+                let length: int = letters.length() / 2
+                if (s->word(letters.substring(0, length))) { half = 0 }
+                else if (s->word(letters.substring(length, length * 2))) { half = 1 }
+                else { s.ok = false }
+            }
+            'f' if (count <= 7) => p.fraction = s->fraction(count, count)
+            'F' if (count <= 7) => p.fraction = s->fraction(0, count)
+            'z' | 'K' => offset = s->offset()
+            '\\' if (i < n) =>
+            {
+                s->expect(pattern.charCode(i - count + 1))
+                i = i - count + 2
+            }
+            '\'' =>
+            {
+                i = i - count + 1
+                while (i < n && pattern.charCode(i) != '\'')
+                {
+                    s->expect(pattern.charCode(i))
+                    i = i + 1
+                }
+                i = i + 1
+            }
+            '.' if (count == 1 && i < n && pattern.charCode(i) == 'F' && s->next() != '.') => i = i + run_length(pattern, i)
+            _ =>
+            {
+                let k: int = 0
+                while (k < count)
+                {
+                    s->expect(c)
+                    k = k + 1
+                }
+            }
+        }
+    }
+    if (twelve)
+    {
+        s.ok = s.ok && p.hour >= 1 && p.hour <= 12
+        p.hour = p.hour % 12
+    }
+    if (half == 1 && p.hour < 12) { p.hour = p.hour + 12 }
+    else if (half == 0 && p.hour >= 12) { s.ok = false }
+    let read: Result<DateTime> = s->result(p, offset)
+    if (read.ok && weekday != 0 && read.value->weekday() != weekday) { read.ok = false }
+    return read
+}

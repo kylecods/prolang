@@ -1,0 +1,459 @@
+/*
+ * Where records go (`log/output`)
+ *
+ *     log::Output->console()                                  the console, in colours if it has any
+ *     log::Output->errors()                                   the same, on the error stream
+ *     log::Output->file("app.log")                            the end of a file
+ *     log::Output->rolling_file("app.log", 10485760, 5)       a new one after 10 MB: app.log is the newest,
+ *                                                             app.1.log to app.5.log are the ones before
+ *     log::Output->daily_file("logs/app.log", 14)             a file for each day, the last 14 of them:
+ *                                                             logs/app-2026-12-23.log
+ *     log::Output->call(send)                                 func send(record: log::Record)
+ *
+ * and how, each answering the output itself:
+ *
+ *     ->at_least(log::Level.WARN)         nothing below that level
+ *     ->as_json()                         an object on a line of its own for each record
+ *     ->in_utc()                          times in UTC, which also decides when a day begins
+ *
+ * The folders of a file are made if there are none. Several processes can write to the same file, also to
+ * one that is rolled: each record is added at the end in one piece. A file that is moved away or removed
+ * by someone else is replaced by a new one within a second.
+ *
+ * A log that cannot be written does not stop the program. The first record that is lost is reported on the
+ * error stream, `error` says what is wrong, and it is tried again every second. After `Output->file` and
+ * its like, `error` tells whether the file could be opened.
+ */
+
+import "collections/list"
+import "collections/bytebuf"
+import "path"
+import "os/win32"
+import "os/fs"
+import "time/datetime"
+import "time/stopwatch"
+import "log/record"
+
+namespace log
+
+@[extern(lib = "kernel32.dll", symbol = "GetStdHandle")]
+extern func os_std_handle(which: int) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "GetConsoleMode")]
+extern func os_console_mode(console: uint64, mode: *mut uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "SetConsoleMode")]
+extern func os_set_console_mode(console: uint64, mode: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetEnvironmentVariableW")]
+extern func os_environment_variable(name: *uint16, value: *mut uint16, size: uint32) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "GetFileInformationByHandle")]
+extern func os_file_information(file: uint64, information: *mut uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "LockFileEx")]
+extern func os_lock_file(file: uint64, flags: uint32, reserved: uint32, low: uint32, high: uint32, overlapped: *mut uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "UnlockFileEx")]
+extern func os_unlock_file(file: uint64, reserved: uint32, low: uint32, high: uint32, overlapped: *mut uint64) : int
+
+enum Target { STREAM, FILE, ROLLING, DAILY, CALL }
+
+class Output
+{
+    target: int;                // a `Target`
+    level: int;                 // the lowest one it takes
+    json: bool;
+    utc: bool;
+    error: string;              // why the last record could not be written, "" when it was
+
+    stream: int;                // -11 for the output of the program, -12 for its errors
+    colours: bool;
+    path: string;               // as it was given
+    limit: int64;               // the size a rolling file may have
+    keep: int;                  // how many earlier files there are
+    work: func(Record);
+
+    handle: uint64;             // 0 while there is none
+    current: string;            // the file that is open
+    day: int;                   // the day it is for, from the first of the year 1
+    retry_at: int64;            // when to try again, by `time::clock`
+    checked_at: int64;          // when `path` was seen to be that file still
+}
+
+// The record that is being written, as it goes out. One is enough, as nothing else runs meanwhile
+global line: ByteBuffer = ByteBuffer->with_capacity(512)
+global calling: bool = false
+
+// How long a file is left alone after something went wrong, and how often it is looked at whether it
+// still is where it was
+global patience: int64 = time::SECOND
+
+imp Output
+{
+    func new(target: int) : Output
+    {
+        return Output {
+            target: target, level: Level.TRACE, json: false, utc: false, error: "",
+            stream: 0, colours: false, path: "", limit: 0, keep: 0, work: null,
+            handle: 0, current: "", day: 0 - 1, retry_at: 0, checked_at: 0
+        }
+    }
+
+    func console() : Output { return Output->standard(0 - 11) }
+    func errors() : Output { return Output->standard(0 - 12) }
+
+    func standard(stream: int) : Output
+    {
+        let output: Output = Output->new(Target.STREAM)
+        output.stream = stream
+        // There is none for a program with windows
+        output.handle = os_std_handle(stream)
+        if (output.handle == win32::invalid_handle_value()) { output.handle = 0 }
+        output.colours = output.handle != 0 && takes_colours(output.handle)
+        return output
+    }
+
+    func file(path: string) : Output
+    {
+        let output: Output = Output->new(Target.FILE)
+        output.path = path
+        output->open(path)
+        return output
+    }
+
+    // `limit` is the size in bytes after which a new file is begun, `keep` how many of the earlier ones
+    // there are.
+    func rolling_file(path: string, limit: int64, keep: int) : Output
+    {
+        assert(limit > 0 && keep >= 0, "log::Output.rolling_file: the size has to be above 0, and the number of files not below it")
+        let output: Output = Output->new(Target.ROLLING)
+        output.path = path
+        output.limit = limit
+        output.keep = keep
+        output->open(path)
+        return output
+    }
+
+    // `keep` is how many files there are, today's included; 0 for all.
+    func daily_file(path: string, keep: int) : Output
+    {
+        assert(keep >= 0, "log::Output.daily_file: the number of files cannot be below 0")
+        let output: Output = Output->new(Target.DAILY)
+        output.path = path
+        output.keep = keep
+        output->open_day(time::now())
+        return output
+    }
+
+    // Records it writes itself do not come back to it.
+    func call(work: func(Record)) : Output
+    {
+        let output: Output = Output->new(Target.CALL)
+        output.work = work
+        return output
+    }
+
+    func at_least(self: Output, level: int) : Output
+    {
+        self.level = level
+        return self
+    }
+
+    func as_json(self: Output) : Output
+    {
+        self.json = true
+        return self
+    }
+
+    func in_utc(self: Output) : Output
+    {
+        self.utc = true
+        return self
+    }
+
+    // ── Writing ───────────────────────────────────────────────────────────────
+
+    func write(self: Output, record: Record)
+    {
+        if (self.target == Target.CALL)
+        {
+            if (calling) { return }
+            calling = true
+            let work: func(Record) = self.work
+            work(record)
+            calling = false
+            return
+        }
+        let shown: Record = record
+        if (self.utc)
+        {
+            shown = Record { time: record.time->to_utc(), level: record.level, logger: record.logger, message: record.message, fields: record.fields }
+        }
+        line->clear()
+        if (self.json) { shown->append_json(line) }
+        else { shown->append_text(line, self.colours) }
+        line->push_u8('\n')
+        if (self.target == Target.STREAM)
+        {
+            if (self.handle != 0) { self->put() }
+            return
+        }
+        if (self->is_ready(shown.time) && !self->put()) { self->failed(win32::get_last_error() as int) }
+    }
+
+    // Adds `line` to what is open.
+    func put(self: Output) : bool
+    {
+        let written: uint32 = 0
+        return win32::write_file(self.handle, &line.data[0], line.size as uint32, &mut written, 0 as *uint8) != 0
+    }
+
+    // Whether the right file is open, after all that has to be done for it.
+    func is_ready(self: Output, now: time::DateTime) : bool
+    {
+        let day: int = (now->wall() / time::DAY) as int
+        if (self.target == Target.DAILY && day != self.day) { self->close() }
+        let clock: int64 = time::clock().ticks
+        if (self.handle != 0 && clock - self.checked_at > patience)
+        {
+            // Others can have renamed or removed it since, also a process this log is shared with
+            if (same_file(self.handle, self.current)) { self.checked_at = clock }
+            else { self->close() }
+        }
+        if (self.handle == 0)
+        {
+            if (clock < self.retry_at) { return false }
+            if (self.target == Target.DAILY) { self->open_day(now) }
+            else { self->open(self.path) }
+        }
+        if (self.handle != 0 && self.target == Target.ROLLING) { self->roll() }
+        return self.handle != 0
+    }
+
+    // ── Files ─────────────────────────────────────────────────────────────────
+
+    func open(self: Output, path: string) : bool
+    {
+        self.current = path
+        self.handle = open_end(path)
+        if (self.handle == 0 && win32::get_last_error() == win32::ERROR_PATH_NOT_FOUND)
+        {
+            make_folders(path::dir_of(path))
+            self.handle = open_end(path)
+        }
+        if (self.handle == 0)
+        {
+            self->failed(win32::get_last_error() as int)
+            return false
+        }
+        self.error = ""
+        self.checked_at = time::clock().ticks
+        return true
+    }
+
+    // Reports what went wrong, unless it still is the same, and leaves the file alone for a while.
+    func failed(self: Output, code: int)
+    {
+        let reason: string = os::error_text(code)
+        if (self.error != reason)
+        {
+            let errors: uint64 = os_std_handle(0 - 12)
+            let report: ByteBuffer = ByteBuffer->new()
+            report->push_ascii("log: cannot write to " + self.current + ": " + reason + "\n")
+            let written: uint32 = 0
+            if (errors != 0) { win32::write_file(errors, &report.data[0], report.size as uint32, &mut written, 0 as *uint8) }
+        }
+        self->close()
+        self.error = reason
+        self.retry_at = time::clock().ticks + patience
+    }
+
+    // Closes the file; the next record opens it again.
+    func close(self: Output)
+    {
+        if (self.target == Target.STREAM || self.handle == 0) { return }
+        win32::close_handle(self.handle)
+        self.handle = 0
+    }
+
+    // ── A file for each day ───────────────────────────────────────────────────
+
+    func open_day(self: Output, now: time::DateTime)
+    {
+        self.day = (now->wall() / time::DAY) as int
+        let name: FileName = FileName->of(self.path)
+        if (self->open(name->with("-" + now->format("yyyy-MM-dd"))) && self.keep > 0) { name->remove_days(self.keep) }
+    }
+
+    // ── A new file after so many bytes ────────────────────────────────────────
+
+    // Begins a new file when `line` does not fit into this one any more. Other processes can come to
+    // the same conclusion at the same time: one of them does it, the others find the new file.
+    func roll(self: Output)
+    {
+        let size: int64 = 0
+        let tries: int = 0
+        while (tries < 100)
+        {
+            win32::get_file_size(self.handle, &mut size)
+            if (size == 0 || size + line.size as int64 <= self.limit) { return }
+            if (time::clock().ticks < self.retry_at) { return }
+
+            // Whoever has locked it is the one to rename it. The place is far beyond its end, so that
+            // nobody is kept from writing
+            let place: [uint64; 4] = [0; 4]
+            place[2] = 1 as uint64 << 62
+            let locked: bool = os_lock_file(self.handle, 2, 0, 1, 0, &mut place[0]) != 0
+            let moved: bool = true
+            if (same_file(self.handle, self.path)) { moved = FileName->of(self.path)->shift(self.keep) }
+            if (locked) { os_unlock_file(self.handle, 0, 1, 0, &mut place[0]) }
+            if (!moved)
+            {
+                // Someone has one of them open and does not let go: go on with the file there is
+                self.retry_at = time::clock().ticks + patience
+                return
+            }
+            self->close()
+            if (!self->open(self.path)) { return }
+            tries = tries + 1
+        }
+    }
+}
+
+// A path taken apart, to put something between the name and its extension.
+class FileName
+{
+    stem: string;
+    extension: string;
+}
+
+imp FileName
+{
+    func of(path: string) : FileName
+    {
+        let extension: string = path::extension(path)
+        return FileName { stem: path.substring(0, path.length() - extension.length()), extension: extension }
+    }
+
+    func with(self: FileName, part: string) : string { return self.stem + part + self.extension }
+
+    // Gives each file the next number: the last one goes, and the current one becomes the first. False
+    // when that is not possible; what has been done until then does no harm.
+    func shift(self: FileName, keep: int) : bool
+    {
+        let last: string = self->with("." + string(keep))
+        if (keep == 0) { return os::remove_file(self->with("")) }
+        if (os::exists(last) && !os::remove_file(last)) { return false }
+        let i: int = keep - 1
+        while (i >= 0)
+        {
+            let from: string = self->with("")
+            if (i > 0) { from = self->with("." + string(i)) }
+            if (i == 0 || os::exists(from))
+            {
+                if (!rename(from, self->with("." + string(i + 1)))) { return false }
+            }
+            i = i - 1
+        }
+        return true
+    }
+
+    // Removes the files of all days but the last `keep` there are.
+    func remove_days(self: FileName, keep: int)
+    {
+        let folder: string = path::dir_of(self.stem)
+        let start: string = path::file_name(self.stem) + "-"
+        let listed: string = folder
+        if (listed == "") { listed = "." }
+        let files: List<os::DirEntry> = os::list_dir(listed)
+        let days: List<string> = List<string>->new()
+        let i: int = 0
+        while (i < files->len())
+        {
+            let name: string = files->get(i).name
+            let to_end: int = start.length() + 10
+            if (!files->get(i).is_dir && name.length() == to_end + self.extension.length())
+            {
+                // Nothing but what this output can have written
+                let day: string = name.substring(start.length(), to_end)
+                if (name.substring(0, start.length()) == start && name.substring(to_end, name.length()) == self.extension && time::parse_format(day, "yyyy-MM-dd").ok)
+                {
+                    days->push(day)
+                }
+            }
+            i = i + 1
+        }
+        // They are in the order of their names, which is that of the days
+        i = 0
+        while (i < days->len() - keep)
+        {
+            os::remove_file(self->with("-" + days->get(i)))
+            i = i + 1
+        }
+    }
+}
+
+// ── The system ────────────────────────────────────────────────────────────────
+
+func takes_colours(stream: uint64) : bool
+{
+    let mode: uint32 = 0
+    if (os_console_mode(stream, &mut mode) == 0) { return false }
+    // Whoever does not want colours says so by this variable (no-color.org)
+    let name: mut [uint16] = win32::to_wstr("NO_COLOR")
+    let value: [uint16; 4] = [0; 4]
+    if (os_environment_variable(&name[0], &mut value[0], 4) > 0) { return false }
+    // ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    return (mode & 4) != 0 || os_set_console_mode(stream, mode | 4) != 0
+}
+
+// Opens the file `path`, or creates it, to add to its end. Others can read, write and rename it. The
+// answer is 0 when that is not possible.
+func open_end(path: string) : uint64
+{
+    let name: mut [uint16] = win32::to_wstr(path)
+    // To read is needed for the lock
+    let handle: uint64 = win32::create_file(
+        &name[0],
+        win32::GENERIC_READ | win32::FILE_APPEND_DATA | win32::SYNCHRONIZE,
+        win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE | win32::FILE_SHARE_DELETE,
+        0 as *uint8,
+        win32::OPEN_ALWAYS,
+        win32::FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (handle == win32::invalid_handle_value()) { return 0 }
+    return handle
+}
+
+func make_folders(path: string)
+{
+    if (path == "" || path == "." || os::is_dir(path)) { return }
+    let parent: string = path::dir_of(path)
+    if (parent != path) { make_folders(parent) }
+    os::create_dir(path)
+}
+
+func rename(from: string, to_path: string) : bool
+{
+    let old: mut [uint16] = win32::to_wstr(from)
+    let new: mut [uint16] = win32::to_wstr(to_path)
+    return win32::move_file(&old[0], &new[0], 0) != 0
+}
+
+// Whether `path` still is the file that is open as `handle`, and has not been renamed since.
+func same_file(handle: uint64, path: string) : bool
+{
+    let name: mut [uint16] = win32::to_wstr(path)
+    let there: uint64 = win32::create_file(
+        &name[0], 0, win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE | win32::FILE_SHARE_DELETE,
+        0 as *uint8, win32::OPEN_EXISTING, win32::FILE_ATTRIBUTE_NORMAL, 0)
+    if (there == win32::invalid_handle_value()) { return false }
+    // BY_HANDLE_FILE_INFORMATION: word 7 is the volume, 11 and 12 are the file on it
+    let a: [uint32; 13] = [0; 13]
+    let b: [uint32; 13] = [0; 13]
+    let same: bool = os_file_information(handle, &mut a[0]) != 0 && os_file_information(there, &mut b[0]) != 0
+        && a[7] == b[7] && a[11] == b[11] && a[12] == b[12]
+    win32::close_handle(there)
+    return same
+}
