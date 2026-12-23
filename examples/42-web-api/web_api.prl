@@ -1,0 +1,349 @@
+/*
+ * Example 42: REST API and Web Application (`std/web`)
+ *
+ * Demonstrates:
+ *   - `WebApp`: typed REST routes (`get`, `post_json`, `put_json`, `delete`), route parameters
+ *     with constraints (`/tasks/{id:int}`), and route groups (`app->group("/api")`)
+ *   - Automatic JSON serialization/deserialization via `json/convert`, with RFC 9457
+ *     `application/problem+json` error replies on invalid JSON or missing required fields
+ *   - Middleware: fast synchronous `use_before` (security headers, bearer auth) and `use_cors`
+ *   - WebApp HTML rendering with XSS-safe `WebHtml` (`ctx->html_writer()`)
+ *   - `use_openapi`: a description of the API that Swagger UI, Postman or a client generator reads,
+ *     made from the routes and the types of their handlers
+ *   - `use_etags` and `use_compression`: 304 for a client that has a reply already, gzip for others
+ *
+ * Endpoints:
+ *   GET    /                       HTML dashboard listing all tasks
+ *   GET    /api/ping               JSON health check
+ *   GET    /api/tasks              JSON list of tasks (optional ?done=true|false)
+ *   GET    /api/tasks/{id:int}     single task as JSON (404 Problem Details if missing)
+ *   POST   /api/tasks              create a task from JSON body (201 Created)
+ *   PUT    /api/tasks/{id:int}     update a task from JSON body
+ *   DELETE /api/tasks/{id:int}     delete a task (204 No Content, requires Bearer token)
+ *   GET    /openapi.json           the description of all of these
+ *
+ * Build & run with native prolangc:
+ *   prolangc build examples/42-web-api/web_api.prl --target x86_64 -o web_api.exe
+ *   .\web_api.exe 8080             then open http://127.0.0.1:8080/
+ *   .\web_api.exe --self-test      exercises every route over loopback and exits
+ */
+
+import "io"
+import "async"
+import "collections/list"
+import "collections/bytebuf"
+import "net/tcp"
+import "http/message"
+import "http/transfer"
+import "json/convert"
+import "web/app"
+
+class Ping
+{
+    status: string;
+    tasks: int;
+}
+
+class TodoItem
+{
+    id: int;
+    title: string;
+    done: bool;
+}
+
+class CreateTodo
+{
+    @[JsonRequired] title: string;
+    done: bool;
+}
+
+global todos: List<TodoItem> = List<TodoItem>->new()
+global next_todo_id: int = 1
+
+func seed_todos()
+{
+    todos->clear()
+    next_todo_id = 1
+    todos->push(TodoItem { id: 1, title: "Build native HTTP/1.1 server", done: true })
+    todos->push(TodoItem { id: 2, title: "Add reflection-free JSON", done: true })
+    todos->push(TodoItem { id: 3, title: "Ship std/web REST framework", done: false })
+    next_todo_id = 4
+}
+
+func find_todo_index(id: int) : int
+{
+    let i: int = 0
+    while (i < todos->len())
+    {
+        if (todos->get(i).id == id) { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// ── Middleware ────────────────────────────────────────────────────────────────
+
+func require_admin(ctx: WebContext) : bool
+{
+    if (ctx->bearer_token() != "demo-token")
+    {
+        ctx->unauthorized("send Authorization: Bearer demo-token")
+        return false
+    }
+    return true
+}
+
+// ── REST API handlers ─────────────────────────────────────────────────────────
+
+func ping(ctx: WebContext) : Ping
+{
+    return Ping { status: "ok", tasks: todos->len() }
+}
+
+func list_todos(ctx: WebContext) : List<TodoItem>
+{
+    let filter: string = ctx->query("done")
+    if (filter == "") { return todos }
+    let want: bool = filter == "true" || filter == "1"
+    let out: List<TodoItem> = List<TodoItem>->new()
+    let i: int = 0
+    while (i < todos->len())
+    {
+        let item: TodoItem = todos->get(i)
+        if (item.done == want) { out->push(item) }
+        i = i + 1
+    }
+    return out
+}
+
+func get_todo(ctx: WebContext) : TodoItem
+{
+    let id: int = ctx->param_int("id")
+    let idx: int = find_todo_index(id)
+    if (idx < 0)
+    {
+        ctx->not_found("task " + string(id) + " not found")
+        return null
+    }
+    return todos->get(idx)
+}
+
+func create_todo(ctx: WebContext, input: CreateTodo) : TodoItem
+{
+    if (input.title == "")
+    {
+        ctx->bad_request("title must not be empty")
+        return null
+    }
+    let item: TodoItem = TodoItem { id: next_todo_id, title: input.title, done: input.done }
+    next_todo_id = next_todo_id + 1
+    todos->push(item)
+    ctx->created("/api/tasks/" + string(item.id), item)
+    return item
+}
+
+func update_todo(ctx: WebContext, input: CreateTodo) : TodoItem
+{
+    let id: int = ctx->param_int("id")
+    let idx: int = find_todo_index(id)
+    if (idx < 0)
+    {
+        ctx->not_found("task " + string(id) + " not found")
+        return null
+    }
+    let item: TodoItem = todos->get(idx)
+    item.title = input.title
+    item.done = input.done
+    return item
+}
+
+func delete_todo(ctx: WebContext)
+{
+    let id: int = ctx->param_int("id")
+    let idx: int = find_todo_index(id)
+    if (idx < 0)
+    {
+        ctx->not_found("task " + string(id) + " not found")
+        return
+    }
+    // Remove preserving order
+    let i: int = idx
+    while (i + 1 < todos->len())
+    {
+        todos->set(i, todos->get(i + 1))
+        i = i + 1
+    }
+    todos->pop()
+    ctx->no_content()
+}
+
+// ── WebApp HTML page ──────────────────────────────────────────────────────────
+
+func home_page(ctx: WebContext)
+{
+    let h: WebHtml = ctx->html_writer()
+    h->raw("<!doctype html><html><head><meta charset=\"utf-8\"><title>ProLang Tasks</title></head><body><h1>Tasks (")
+    h->int_val(todos->len() as int64)
+    h->raw(")</h1><ul>")
+    let i: int = 0
+    while (i < todos->len())
+    {
+        let item: TodoItem = todos->get(i)
+        h->raw("<li>#")
+        h->int_val(item.id as int64)
+        h->raw(" ")
+        if (item.done) { h->raw("[x] ") }
+        else { h->raw("[ ] ") }
+        h->text(item.title)
+        h->raw("</li>")
+        i = i + 1
+    }
+    h->raw("</ul></body></html>")
+}
+
+func build_app() : WebApp
+{
+    let app: WebApp = WebApp->new()
+    app->use_cors(WebCors->permissive())
+    app->use_before(web_security_headers)
+    app->use_etags()
+    app->use_compression()
+    app->get("/", home_page)->hide()
+
+    // What is said about a route here is only for the description
+    let api: WebGroup = app->group("/api")->tag("tasks")
+    api->get("/ping", ping)->summary("Whether the server is up")
+    api->get("/tasks", list_todos)->summary("All tasks")->query<bool>("done", "Only those that are done, or are not")
+    api->get("/tasks/{id:int}", get_todo)->summary("One task")
+    api->post_json("/tasks", create_todo)->summary("Adds a task")->succeeds_with(201)
+    api->put_json("/tasks/{id:int}", update_todo)->summary("Changes a task")
+
+    let admin: WebGroup = api->group("/tasks")
+    admin->use_before(require_admin)
+    admin->delete("/{id:int}", delete_todo)->summary("Removes a task")->succeeds_with(204)->needs_bearer()->replies(404, "There is no such task")
+
+    app->use_openapi("/openapi.json", "Tasks", "1.0")
+    return app
+}
+
+// ── Self-test ─────────────────────────────────────────────────────────────────
+
+// The whole reply to a request.
+async func exchange(port: int, method: string, target: string, extra_headers: string, body: string) : Task<string>
+{
+    let conn: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
+    assert(conn.ok, "cannot connect")
+    let req: ByteBuffer = ByteBuffer->new()
+    http_append(req, method + " " + target + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+    if (extra_headers != "") { http_append(req, extra_headers) }
+    if (body != "")
+    {
+        http_append(req, "Content-Type: application/json\r\nContent-Length: " + string(body.length()) + "\r\n")
+    }
+    http_append(req, "\r\n" + body)
+    await conn->write(req->as_slice())
+
+    let all: ByteBuffer = ByteBuffer->new()
+    let buf: mut [uint8] = slice_alloc<uint8>(4096)
+    let n: int = await conn->read(buf)
+    while (n > 0)
+    {
+        http_append_bytes(all, buf[0..n])
+        n = await conn->read(buf)
+    }
+    conn->close()
+    let text: string = http_text(all->as_slice(), 0, all.size)
+    let head_end: int = text.indexOf("\r\n\r\n")
+    assert(head_end > 12, "malformed reply")
+    return text
+}
+
+// Its status and body.
+async func send_http(port: int, method: string, target: string, extra_headers: string, body: string) : Task<string>
+{
+    let text: string = await exchange(port, method, target, extra_headers, body)
+    return text.substring(9, 12) + " " + text.substring(text.indexOf("\r\n\r\n") + 4, text.length())
+}
+
+// The value of the field `name` of the reply to a GET, "" when it has none.
+async func get_field(port: int, target: string, extra_headers: string, name: string) : Task<string>
+{
+    let text: string = await exchange(port, "GET", target, extra_headers, "")
+    let at: int = text.indexOf("\r\n" + name + ": ")
+    if (at < 0) { return "" }
+    let rest: string = text.substring(at + name.length() + 4, text.length())
+    return rest.substring(0, rest.indexOf("\r\n"))
+}
+
+async func self_test()
+{
+    seed_todos()
+    let app: WebApp = build_app()
+    assert(app->listen("127.0.0.1", 0), "listen failed: " + app.error)
+    let port: int = app->port()
+    let running: Task<void> = spawn(app->serve())
+
+    let r1: string = await send_http(port, "GET", "/api/ping", "", "")
+    print("GET /api/ping => " + r1)
+    assert(r1 == "200 {\"status\":\"ok\",\"tasks\":3}", "unexpected ping: " + r1)
+
+    let r2: string = await send_http(port, "GET", "/api/tasks/2", "", "")
+    print("GET /api/tasks/2 => " + r2)
+    assert(r2 == "200 {\"id\":2,\"title\":\"Add reflection-free JSON\",\"done\":true}", "unexpected task 2")
+
+    let r3: string = await send_http(port, "POST", "/api/tasks", "", "{\"title\":\"Compare with <ASP.NET>\",\"done\":false}")
+    print("POST /api/tasks => " + r3)
+    assert(r3 == "201 {\"id\":4,\"title\":\"Compare with <ASP.NET>\",\"done\":false}", "unexpected create")
+
+    let r4: string = await send_http(port, "POST", "/api/tasks", "", "{\"done\":true}")
+    print("POST /api/tasks (missing title) => " + r4)
+    assert(r4.substring(0, 3) == "400" && r4.indexOf("title") >= 0, "expected 400 problem")
+
+    let r5: string = await send_http(port, "GET", "/", "", "")
+    assert(r5.substring(0, 3) == "200" && r5.indexOf("Compare with &lt;ASP.NET&gt;") >= 0, "HTML escaping failed")
+
+    let r6: string = await send_http(port, "DELETE", "/api/tasks/4", "", "")
+    assert(r6.substring(0, 3) == "401", "expected 401 without token")
+
+    let r7: string = await send_http(port, "DELETE", "/api/tasks/4", "Authorization: Bearer demo-token\r\n", "")
+    assert(r7 == "204 ", "expected 204 on authorized delete")
+
+    let r8: string = await send_http(port, "GET", "/api/tasks/4", "", "")
+    assert(r8.substring(0, 3) == "404", "expected 404 after delete")
+
+    // A client that has the list already is not sent it again
+    let tag: string = await get_field(port, "/api/tasks", "", "ETag")
+    let r9: string = await send_http(port, "GET", "/api/tasks", "If-None-Match: " + tag + "\r\n", "")
+    print("GET /api/tasks with the ETag it had => " + r9)
+    assert(r9 == "304 ", "expected 304")
+
+    let api: string = await send_http(port, "GET", "/openapi.json", "", "")
+    print("GET /openapi.json => " + string(api.length() - 4) + " bytes")
+    assert(api.indexOf("\"/api/tasks/{id}\":{\"get\":{\"summary\":\"One task\"") > 0, "the description lacks a route")
+    let coding: string = await get_field(port, "/openapi.json", "Accept-Encoding: gzip\r\n", "Content-Encoding")
+    assert(coding == "gzip", "expected a compressed reply")
+
+    app->stop()
+    await running
+    print("self-test passed")
+}
+
+async func main(args: [string])
+{
+    if (args.len > 0 && args[0] == "--self-test")
+    {
+        await self_test()
+        return
+    }
+    seed_todos()
+    let port: int = 8080
+    if (args.len > 0) { web_parse_int(args[0], &mut port) }
+    let app: WebApp = build_app()
+    if (!app->listen("127.0.0.1", port))
+    {
+        print("cannot listen: " + app.error)
+        return
+    }
+    print("listening on http://127.0.0.1:" + string(app->port()) + "/")
+    await app->serve()
+}

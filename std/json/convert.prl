@@ -1,0 +1,432 @@
+/*
+ * JSON from classes, and classes from JSON (`json/convert`).
+ *
+ *     class Person
+ *     {
+ *         id: int;
+ *         name: string;
+ *         tags: List<string>;
+ *     }
+ *
+ *     print(json_text(person))                    // {"id":7,"name":"Ada","tags":["new"]}
+ *
+ *     let read: JsonResult<Person> = json_read<Person>(text)
+ *     if (!read.ok) { print(read.error) }         // tags[2]: expected text, got a number (line 1, column 40)
+ *     else { print(read.value.name) }
+ *
+ * The code for every type is written by the compiler from the type's fields, so nothing is looked
+ * up while a program runs, and a type that has no JSON is an error of the compiler.
+ *
+ *     bool, text, numbers    as they are; whole numbers have to fit into the type
+ *     char                   text of one ASCII character
+ *     f32, f64               the shortest text that gives the same number; NaN and infinity as null
+ *     [uint8]                base64 text
+ *     List<T>, [T], [T; N]   a list
+ *     HashMap<string, T>     an object, with its members in no particular order
+ *     classes, structs       an object with a member for each field; a class that is null as null
+ *
+ * Fields can say more:
+ *
+ *     @[JsonName("e-mail")] email: string;        // another name in the JSON
+ *     @[JsonIgnore] password: string;             // neither written nor read
+ *     @[JsonRequired] id: int;                    // reading fails when it is missing or null
+ *
+ * When reading, a member that is missing leaves its field alone, and so does null in a field that
+ * cannot be null; members that no field asks for are skipped. Lists and maps are never null
+ * afterwards: a missing one is empty, and one that was never set is written as empty.
+ *
+ * A type can also do it itself, for instance a date that is text in the JSON:
+ *
+ *     func to_json(self: Date, w: JsonWriter) { w->write_text(self->text()) }
+ *     func from_json(r: JsonReader) : Date { ... r->read_text() ... r->fail("this is not a date") ... }
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "collections/bytebuf"
+import "json/writer"
+import "json/reader"
+
+@[attribute_usage(targets = "field")]
+attribute JsonName(name: string)
+@[attribute_usage(targets = "field")]
+attribute JsonIgnore()
+@[attribute_usage(targets = "field")]
+attribute JsonRequired()
+
+class JsonResult<T>
+{
+    ok: bool;
+    error: string;      // what was wrong and where, or ""
+    value: T;
+}
+
+// JSON that is passed on as it stands, for members of any shape. Empty is written as null.
+struct JsonRaw
+{
+    text: string;
+}
+
+imp JsonRaw
+{
+    func to_json(self: JsonRaw, w: JsonWriter)
+    {
+        if (self.text == "") { w->write_null() }
+        else { w->write_raw(self.text) }
+    }
+
+    func from_json(r: JsonReader) : JsonRaw { return JsonRaw { text: r->read_raw() } }
+}
+
+// ── Writing ───────────────────────────────────────────────────────────────────
+
+// The JSON of a value. A value that contains itself is a mistake in the program and stops it.
+func json_text<T>(value: T) : string
+{
+    let w: JsonWriter = JsonWriter->new()
+    json_write_value(w, value)
+    assert(w.error == "", "json_text: " + w.error)
+    return w->finish()
+}
+
+// Appends the JSON of a value to `out`. The answer is "", or what was wrong.
+func json_write<T>(out: ByteBuffer, value: T) : string
+{
+    let w: JsonWriter = JsonWriter->into(out)
+    json_write_value(w, value)
+    w->end()
+    return w.error
+}
+
+func json_write_value<T>(w: JsonWriter, value: T)
+{
+    if (type_kind<T>() == "class")
+    {
+        if (type_base<T>() != "List" && type_base<T>() != "HashMap")
+        {
+            if (value == null)
+            {
+                w->write_null()
+                return
+            }
+        }
+    }
+    if (has_method<T>("to_json")) { value->to_json(w) }
+    else if (type_kind<T>() == "string") { w->write_text(value) }
+    else if (type_kind<T>() == "int" || type_kind<T>() == "int64" || type_kind<T>() == "int16" || type_kind<T>() == "int8") { w->write_int(value as int64) }
+    else if (type_kind<T>() == "uint32" || type_kind<T>() == "uint64" || type_kind<T>() == "uint16" || type_kind<T>() == "uint8") { w->write_uint(value as uint64) }
+    else if (type_kind<T>() == "bool") { w->write_bool(value) }
+    else if (type_kind<T>() == "float64") { w->write_float(value) }
+    else if (type_kind<T>() == "float32") { w->write_float32(value) }
+    else if (type_kind<T>() == "char") { w->write_char(value) }
+    else if (type_base<T>() == "List") { json_write_list(w, value) }
+    else if (type_base<T>() == "HashMap") { json_write_map(w, value) }
+    else if (type_name<T>() == "[uint8]" || type_name<T>() == "mut [uint8]") { w->write_bytes(value) }
+    else if (type_kind<T>() == "slice") { json_write_items(w, value) }
+    else if (type_kind<T>() == "array") { json_write_items(w, value[0..value.len]) }
+    else if (type_kind<T>() == "class" || type_kind<T>() == "struct") { json_write_members(w, value) }
+    else { compile_error("only values can be JSON, not pointers, functions or tasks") }
+}
+
+func json_write_members<T>(w: JsonWriter, value: T)
+{
+    if (!w->begin_object()) { return }
+    for (let f in fields<T>())
+    {
+        if (has_attr(f.key, "JsonIgnore")) { continue }
+        if (has_attr(f.key, "JsonName")) { w->name(attr_get_string(f.key, "JsonName", "name")) }
+        else { w->put("\"" + f.name + "\":") }
+        json_write_value(w, value[f])
+    }
+    w->end_object()
+}
+
+func json_write_list<T>(w: JsonWriter, list: List<T>)
+{
+    if (list == null) { w->put("[],") }
+    else { json_write_items(w, list.data[0..list.size]) }
+}
+
+func json_write_items<T>(w: JsonWriter, items: [T])
+{
+    if (!w->begin_list()) { return }
+    let i: int = 0
+    while (i < items.len)
+    {
+        json_write_value(w, items[i])
+        i = i + 1
+    }
+    w->end_list()
+}
+
+func json_write_map<K, V>(w: JsonWriter, map: HashMap<K, V>)
+{
+    if (type_kind<K>() != "string") { compile_error("the keys of a map have to be text in JSON") }
+    else
+    {
+        if (map == null)
+        {
+            w->put("{},")
+            return
+        }
+        if (!w->begin_object()) { return }
+        let i: int = 0
+        while (i < map.states.len)
+        {
+            if (map.states[i] == 1)
+            {
+                w->name(map.keys[i])
+                json_write_value(w, map.values[i])
+            }
+            i = i + 1
+        }
+        w->end_object()
+    }
+}
+
+// ── Reading ───────────────────────────────────────────────────────────────────
+
+func json_read<T>(text: string) : JsonResult<T>
+{
+    return json_read_from<T>(JsonReader->of_text(text))
+}
+
+func json_read_bytes<T>(bytes: [uint8]) : JsonResult<T>
+{
+    return json_read_from<T>(JsonReader->new(bytes))
+}
+
+// Everything from here to the end of the text as one value.
+func json_read_from<T>(r: JsonReader) : JsonResult<T>
+{
+    let result: JsonResult<T> = JsonResult<T> { ok: false, error: "" }
+    // A null would be a value without a single field
+    if (type_kind<T>() == "class")
+    {
+        if (r->next_is_null()) { r->expected("a value") }
+    }
+    let value: T = json_read_value(r, json_nothing<T>())
+    r->end()
+    if (r.error != "")
+    {
+        result.error = r->message()
+        return result
+    }
+    result.ok = true
+    result.value = value
+    return result
+}
+
+// Reads into an object that is there already: only the members in the text change. The answer is
+// "", or what was wrong; members read before the mistake have changed then.
+func json_read_into<T>(text: string, value: T) : string
+{
+    if (type_kind<T>() != "class") { compile_error("json_read_into needs an object of a class") }
+    let r: JsonReader = JsonReader->of_text(text)
+    if (r->next_is_null()) { r->expected("an object") }
+    json_read_value(r, value)
+    r->end()
+    return r->message()
+}
+
+func json_nothing<T>() : T
+{
+    if (type_kind<T>() == "class") { return null }
+    else { return T {} }
+}
+
+// Reads the next value. `current` is what the field holds so far: objects are filled in rather
+// than replaced, so that members that are missing keep their values.
+func json_read_value<T>(r: JsonReader, current: T) : T
+{
+    if (type_kind<T>() == "class")
+    {
+        if (r->read_null())
+        {
+            if (type_base<T>() == "List" || type_base<T>() == "HashMap") { return T->new() }
+            else { return null }
+        }
+    }
+    if (has_method<T>("from_json")) { return T->from_json(r) }
+    else if (type_kind<T>() == "string") { return r->read_text() }
+    else if (type_kind<T>() == "int") { return r->read_signed(32) as int }
+    else if (type_kind<T>() == "int64") { return r->read_signed(64) }
+    else if (type_kind<T>() == "int16") { return r->read_signed(16) as int16 }
+    else if (type_kind<T>() == "int8") { return r->read_signed(8) as int8 }
+    else if (type_kind<T>() == "uint32") { return r->read_unsigned(32) as uint32 }
+    else if (type_kind<T>() == "uint64") { return r->read_unsigned(64) }
+    else if (type_kind<T>() == "uint16") { return r->read_unsigned(16) as uint16 }
+    else if (type_kind<T>() == "uint8") { return r->read_unsigned(8) as uint8 }
+    else if (type_kind<T>() == "bool") { return r->read_bool() }
+    else if (type_kind<T>() == "float64") { return r->read_float() }
+    else if (type_kind<T>() == "float32") { return r->read_float32() }
+    else if (type_kind<T>() == "char") { return r->read_char() }
+    else if (type_base<T>() == "List") { return json_read_list(r, current) }
+    else if (type_base<T>() == "HashMap") { return json_read_map(r, current) }
+    else if (type_name<T>() == "[uint8]" || type_name<T>() == "mut [uint8]") { return r->read_bytes() }
+    else if (type_kind<T>() == "slice") { return json_read_slice(r, current) }
+    else if (type_kind<T>() == "array")
+    {
+        let items: T = current
+        json_read_items(r, items[0..items.len])
+        return items
+    }
+    else if (type_kind<T>() == "class" || type_kind<T>() == "struct") { return json_read_members(r, current) }
+    else { compile_error("only values can be JSON, not pointers, functions or tasks") }
+}
+
+func json_read_members<T>(r: JsonReader, current: T) : T
+{
+    let value: T = current
+    if (!r->begin_object()) { return value }
+    let start: int = r.value_at
+    if (type_kind<T>() == "class")
+    {
+        if (value == null) { value = T {} }
+    }
+    // Which fields have been read: a bit for each, those from the 65th on in further words
+    let seen: uint64 = 0
+    let seen_more: mut [uint64] = json_nothing<mut [uint64]>()
+    for (let f in fields<T>())
+    {
+        if (f.index > 0 && f.index % 64 == 0) { seen_more = slice_alloc<uint64>(f.index / 64) }
+    }
+    let inside: bool = true
+    let named: bool = false     // a name has been read that no field has claimed yet
+    while (inside)
+    {
+        // Members mostly come in the order of the fields. Then a single round finds them all, and
+        // each name is compared once
+        let known: bool = false
+        for (let f in fields<T>())
+        {
+            if (has_attr(f.key, "JsonIgnore")) { continue }
+            let mine: bool = false
+            if (inside && !named)
+            {
+                if (has_attr(f.key, "JsonName")) { mine = r->next_is("\"" + attr_get_string(f.key, "JsonName", "name") + "\":") }
+                else { mine = r->next_is("\"" + f.name + "\":") }
+                if (!mine)
+                {
+                    inside = r->next_member()
+                    named = inside
+                }
+            }
+            if (named)
+            {
+                if (has_attr(f.key, "JsonName")) { mine = r->name_is(attr_get_string(f.key, "JsonName", "name")) }
+                else { mine = r->name_is(f.name) }
+            }
+            if (mine)
+            {
+                named = false
+                known = true
+                let bit: uint64 = (1 as uint64) << (f.index % 64)
+                let before: uint64 = 0
+                if (f.index < 64)
+                {
+                    before = seen
+                    seen = seen | bit
+                }
+                else
+                {
+                    before = seen_more[f.index / 64 - 1]
+                    seen_more[f.index / 64 - 1] = before | bit
+                }
+                if ((before & bit) != 0) { r->fail_at(r.name_at - 1, "this member stands twice") }
+                if (has_attr(f.key, "JsonRequired"))
+                {
+                    if (r->next_is_null()) { r->expected("a value") }
+                }
+                // Null in a field that cannot be null says as much as leaving the member out
+                if (type_kind(value[f]) == "class") { value[f] = json_read_value(r, value[f]) }
+                else if (!r->read_null()) { value[f] = json_read_value(r, value[f]) }
+            }
+        }
+        if (!known)
+        {
+            // No field asks for this member
+            if (inside && !named) { inside = r->next_member() }
+            if (inside) { r->skip_value() }
+            named = false
+        }
+    }
+    for (let f in fields<T>())
+    {
+        if (has_attr(f.key, "JsonIgnore")) { continue }
+        if (has_attr(f.key, "JsonRequired"))
+        {
+            let word: uint64 = seen
+            if (f.index >= 64) { word = seen_more[f.index / 64 - 1] }
+            if (((word >> (f.index % 64)) & 1) == 0)
+            {
+                if (has_attr(f.key, "JsonName")) { json_missing(r, start, attr_get_string(f.key, "JsonName", "name")) }
+                else { json_missing(r, start, f.name) }
+            }
+        }
+        if (type_base(value[f]) == "List" || type_base(value[f]) == "HashMap")
+        {
+            if (value[f] == null) { value[f] = json_empty(value[f]) }
+        }
+    }
+    return value
+}
+
+func json_missing(r: JsonReader, at: int, name: string)
+{
+    r->fail_at(at, "the member '" + name + "' is missing")
+}
+
+func json_empty<T>(like: T) : T { return T->new() }
+
+func json_read_list<T>(r: JsonReader, like: List<T>) : List<T>
+{
+    let list: List<T> = List<T>->new()
+    if (!r->begin_list()) { return list }
+    while (r->next_item()) { list->push(json_read_value(r, json_nothing<T>())) }
+    return list
+}
+
+func json_read_slice<T>(r: JsonReader, like: [T]) : mut [T]
+{
+    let list: List<T> = json_read_list(r, null as List<T>)
+    return list.data[0..list.size]
+}
+
+// Fills all of `items`, for arrays whose size is part of their type.
+func json_read_items<T>(r: JsonReader, items: mut [T])
+{
+    if (!r->begin_list()) { return }
+    let start: int = r.value_at
+    let count: int = 0
+    while (r->next_item())
+    {
+        if (count < items.len) { items[count] = json_read_value(r, items[count]) }
+        else { r->skip_value() }
+        count = count + 1
+    }
+    if (count != items.len) { r->fail_at(start, "expected a list of " + string(items.len) + " items, got " + string(count)) }
+}
+
+func json_read_map<K, V>(r: JsonReader, like: HashMap<K, V>) : HashMap<K, V>
+{
+    if (type_kind<K>() != "string")
+    {
+        compile_error("the keys of a map have to be text in JSON")
+        return like
+    }
+    else
+    {
+        let map: HashMap<K, V> = HashMap<K, V>->new()
+        if (!r->begin_object()) { return map }
+        while (r->next_member())
+        {
+            let at: int = r.name_at - 1
+            let key: K = r->name()
+            let value: V = json_read_value(r, json_nothing<V>())
+            if (map->contains(key)) { r->fail_at(at, "this member stands twice") }
+            map->set(key, value)
+        }
+        return map
+    }
+}

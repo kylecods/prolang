@@ -66,10 +66,10 @@ struct ScIrInst { op: int; dst: int; a: int; b: int; imm: int; aux: int; aux2: i
 | ID | Enum Name | Mnemonic | Operands & Exact Semantics |
 | --- | --- | --- | --- |
 | 27 | `IR_LOAD` | `load` | `dst = mem[a + imm]`, byte width `aux` (`1/2/4/8`), `aux2 = 1` for sign-extension. |
-| 28 | `IR_STORE` | `store` | `mem[a + imm] = b`, byte width `aux` (`1/2/4/8`). |
+| 28 | `IR_STORE` | `store` | `mem[a + imm] = b`, byte width `aux` (`1/2/4/8`). `aux2 = 1`, shown as ` guarded`: `b` may be the address of an object in a request's arena and `[a]` outside of it, so the x86-64 backend checks (set by `ir_arena.prl`, only in programs with arenas). |
 | 29 | `IR_LOADF` | `loadf` | `dst = frame[a] + imm`, byte width `aux`, `aux2 = 1` for sign-extension. Note `a` is a **frame object ID**, not a vreg! |
 | 30 | `IR_STOREF` | `storef` | `frame[a] + imm = b`, byte width `aux`. `a` is a frame object ID; `b` is a vreg. |
-| 31 | `IR_COPY` | `copy` | Copy `imm` bytes from `[b]` to `[a]`. |
+| 31 | `IR_COPY` | `copy` | Copy `imm` bytes from `[b]` to `[a]`. `aux2 = 1`, shown as ` guarded`: as for `IR_STORE`, for each 8 bytes. |
 | 32 | `IR_ZERO` | `zero` | Zero `imm` bytes at `[a]`. |
 | 33 | `IR_CALL` | `call` | Call `fn.calls[aux]`; primary result in `dst` (or `-1`), optional second result (slice length) in `aux2` (or `-1`). |
 | 34 | `IR_RET` | `ret` | Return `a` (and optional second word `b`); `a == -1` returns 0/void. |

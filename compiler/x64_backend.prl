@@ -32,6 +32,7 @@ import "ir.prl"
 import "ir_lower.prl"
 import "ir_regalloc.prl"
 import "ir_liveness.prl"
+import "ir_arena.prl"
 
 func sc_x64b_cc(cc: int) : int
 {
@@ -82,6 +83,7 @@ class ScX64Backend
     frame_size: int;
     dbg_func: int;              // debug record of the current function, or -1
     ir_map: ScDbgIrMap;         // what its IR becomes, when that is to be described
+    arena: ScX64Arena;          // where the arena's bounds are, in a program that uses `runtime/arena`
     line_file: int;             // the source position last recorded for it in a `--listing` build
     line_no: int;
     last_was_terminator: bool;
@@ -126,6 +128,7 @@ imp ScX64Backend
             frame_size: 0,
             dbg_func: 0 - 1,
             ir_map: ScDbgIrMap { symbol: "", start: 0, sizes: List<int>->new(), live: List<ScDbgLive>->new() },
+            arena: ScX64Arena { used: false, low: 0, len: 0, top: 0 },
             line_file: 0,
             line_no: 0,
             last_was_terminator: false
@@ -319,6 +322,14 @@ imp ScX64Backend
         {
             sc_x64_emit_win64_runtime(self.out, self.labels, rt, true, lw.mod.main_takes_args, lw.mod.has_init_globals)
             sc_x64_emit_win64_gc(self.out, self.labels, rt)
+            if (prog->find_func("__prl_arena_begin") >= 0)
+            {
+                self.arena = ScX64Arena {
+                    used: true, low: lw->global_offset("__prl_rt_arena_low"),
+                    len: lw->global_offset("__prl_rt_arena_len"), top: lw->global_offset("__prl_rt_arena_top")
+                }
+                sc_x64_emit_win64_arena(self.out, self.labels, self.arena)
+            }
             let rt_names: List<string> = self.out.func_offsets->keys()
             let ri: int = 0
             while (ri < rt_names->len())
@@ -330,7 +341,20 @@ imp ScX64Backend
 
         lw->lower_program()
         self.mod = lw.mod
+        if (self.arena.used) { self->guard_stores(prog) }
         self.out.dbg = lw.mod.dbg
+    }
+
+    // Marks the stores an arena has to know about, in all code but the memory manager's own.
+    func guard_stores(self: ScX64Backend, prog: ScProgram)
+    {
+        let i: int = 0
+        while (i < self.mod.funcs->len())
+        {
+            let fn: ScIrFunc = self.mod.funcs->get(i)
+            if (!prog.memory_funcs->contains(fn.name)) { sc_ir_guard_stores(fn) }
+            i = i + 1
+        }
     }
 
     // Back half: machine code for every IR function, then label and call resolution.
@@ -1057,6 +1081,7 @@ imp ScX64Backend
             let ra: int = self->use_reg(ins.a, X64Reg.RAX)
             let rb: int = self->use_reg(ins.b, X64Reg.RCX)
             self->emit_store(ra, ins.imm, rb, ins.aux)
+            if (ins.aux2 != 0) { self->emit_store_guard(ra, ins.imm, rb) }
             return
         }
 
@@ -1070,6 +1095,7 @@ imp ScX64Backend
         if (op == ScIrOp.IR_COPY)
         {
             self->emit_copy(ins)
+            if (ins.aux2 != 0) { self->emit_copy_guard(ins) }
             return
         }
 
@@ -1128,6 +1154,30 @@ imp ScX64Backend
         else if (size == 4) { x64_mov_mr32(code, base, disp, src) }
         else if (size == 2) { x64_mov_mr16(code, base, disp, src) }
         else { x64_mov_mr8(code, base, disp, src) }
+    }
+
+    // After a store of `src` to [base + disp]: has the arena kept when `src` is an address in it and
+    // the store went elsewhere. Overwrites RAX and RCX.
+    func emit_store_guard(self: ScX64Backend, base: int, disp: int, src: int)
+    {
+        let code: ByteBuffer = self.out.code
+        if (src != X64Reg.RCX) { x64_mov_rr(code, X64Reg.RCX, src) }
+        sc_rt_patch_data(self.out, x64_sub_r_rip(code, X64Reg.RCX, 0), self.arena.low)
+        sc_rt_patch_data(self.out, x64_cmp_r_rip(code, X64Reg.RCX, 0), self.arena.len)
+        let done: int = self->new_label()
+        self->emit_jcc(X64Cc.AE, done)
+        if (disp != 0 || base != X64Reg.RAX) { x64_lea_disp(code, X64Reg.RAX, base, disp) }
+        self->emit_call_func("__prl_arena_stored")
+        self->bind_label(done)
+    }
+
+    // The same after a copy, whose every word may be such an address. Overwrites all scratch registers.
+    func emit_copy_guard(self: ScX64Backend, ins: ScIrInst)
+    {
+        let code: ByteBuffer = self.out.code
+        self->load_into(X64Reg.RAX, ins.a)
+        x64_mov_ri32z(code, X64Reg.RCX, ins.imm / 8)
+        self->emit_call_func("__prl_arena_copied")
     }
 
     func emit_rr(self: ScX64Backend, op: int, dst: int, src: int)
@@ -1275,6 +1325,11 @@ imp ScX64Backend
         let op: int = ins.op
         let wide: bool = (ins.aux == 8)
         let is_signed: bool = (op == ScIrOp.IR_DIVS || op == ScIrOp.IR_REMS)
+        if (ins.b < 0 && ins.imm > 1)
+        {
+            self->emit_divide_const(ins)
+            return
+        }
 
         // Dividend in RDX:RAX; the divisor is never in RAX or RDX
         self->load_into(X64Reg.RAX, ins.a)
@@ -1308,6 +1363,141 @@ imp ScX64Backend
         if (is_signed && !wide) { x64_movsxd_rr(code, rd, res) }
         else if (rd != res) { x64_mov_rr(code, rd, res) }
         self->def_done(ins.dst, rd)
+    }
+
+    // Divides by a constant above 1 without a division, which takes the processor many times as long
+    // as a multiplication: `a / d` is the upper part of `a * m` for an `m` just above 2^p / d.
+    // (Granlund and Montgomery, "Division by Invariant Integers using Multiplication".)
+    func emit_divide_const(self: ScX64Backend, ins: ScIrInst)
+    {
+        let code: ByteBuffer = self.out.code
+        let op: int = ins.op
+        let d: int = ins.imm
+        let wide: bool = (ins.aux == 8)
+        let is_signed: bool = (op == ScIrOp.IR_DIVS || op == ScIrOp.IR_REMS)
+        let is_rem: bool = (op == ScIrOp.IR_REMS || op == ScIrOp.IR_REMU)
+        let k: int = 31 - allegrex_clz(d)       // 2^k <= d < 2^(k+1)
+        let power_of_two: bool = ((d & (d - 1)) == 0)
+        let ra: int = self->use_reg(ins.a, X64Reg.R8)
+
+        if (power_of_two && !is_signed)
+        {
+            x64_mov_rr(code, X64Reg.RAX, ra)
+            if (is_rem) { x64_alu_ri(code, 4, X64Reg.RAX, d - 1) }
+            else { x64_shr_imm(code, X64Reg.RAX, k) }
+        }
+        else if (power_of_two)
+        {
+            // Rounded towards zero: a negative dividend is raised by d - 1 before it is shifted
+            x64_mov_rr(code, X64Reg.RDX, ra)
+            x64_sar_imm(code, X64Reg.RDX, 63)
+            x64_shr_imm(code, X64Reg.RDX, 64 - k)
+            x64_mov_rr(code, X64Reg.RAX, ra)
+            x64_add_rr(code, X64Reg.RAX, X64Reg.RDX)
+            if (is_rem)
+            {
+                x64_alu_ri(code, 4, X64Reg.RAX, d - 1)
+                x64_sub_rr(code, X64Reg.RAX, X64Reg.RDX)
+            }
+            else { x64_sar_imm(code, X64Reg.RAX, k) }
+        }
+        else if (!wide)
+        {
+            // The dividend fits into 33 bits with its sign, so that everything fits into 64
+            if (is_signed)
+            {
+                x64_mov_ri64(code, X64Reg.RDX, sc_x64_reciprocal(32 + k, d as uint64).quotient + 1)
+                x64_imul_rr(code, X64Reg.RDX, ra)
+                x64_sar_imm(code, X64Reg.RDX, 32 + k)
+                x64_mov_rr(code, X64Reg.RAX, ra)
+                x64_sar_imm(code, X64Reg.RAX, 63)
+                x64_sub_rr(code, X64Reg.RDX, X64Reg.RAX)
+            }
+            else
+            {
+                x64_mov_ri64(code, X64Reg.RAX, sc_x64_reciprocal(64, d as uint64).quotient + 1)
+                x64_mul64(code, ra)
+            }
+            self->emit_const_quotient(ra, d, is_rem)
+        }
+        else if (is_signed)
+        {
+            // The quotient and the remainder of the absolute value, with the sign put back
+            x64_mov_rr(code, X64Reg.R9, ra)
+            x64_sar_imm(code, X64Reg.R9, 63)
+            if (ra != X64Reg.R8) { x64_mov_rr(code, X64Reg.R8, ra) }
+            x64_xor_rr(code, X64Reg.R8, X64Reg.R9)
+            x64_sub_rr(code, X64Reg.R8, X64Reg.R9)
+            self->emit_wide_quotient(X64Reg.R8, d, k)
+            self->emit_const_quotient(X64Reg.R8, d, is_rem)
+            x64_xor_rr(code, X64Reg.RAX, X64Reg.R9)
+            x64_sub_rr(code, X64Reg.RAX, X64Reg.R9)
+        }
+        else
+        {
+            self->emit_wide_quotient(ra, d, k)
+            self->emit_const_quotient(ra, d, is_rem)
+        }
+        self->store_from(ins.dst, X64Reg.RAX)
+    }
+
+    // With the quotient in RDX, puts it or the remainder of `ra / d` into RAX.
+    func emit_const_quotient(self: ScX64Backend, ra: int, d: int, is_rem: bool)
+    {
+        let code: ByteBuffer = self.out.code
+        if (!is_rem)
+        {
+            x64_mov_rr(code, X64Reg.RAX, X64Reg.RDX)
+            return
+        }
+        x64_mov_ri32z(code, X64Reg.RAX, d)
+        x64_imul_rr(code, X64Reg.RDX, X64Reg.RAX)
+        x64_mov_rr(code, X64Reg.RAX, ra)
+        x64_sub_rr(code, X64Reg.RAX, X64Reg.RDX)
+    }
+
+    // RDX = ra / d for any 64-bit dividend without a sign. `ra` is none of RAX, RCX and RDX.
+    func emit_wide_quotient(self: ScX64Backend, ra: int, d_in: int, k_in: int)
+    {
+        let code: ByteBuffer = self.out.code
+        let d: uint64 = d_in as uint64
+        let k: int = k_in
+        let one: uint64 = 1
+        let r: ScX64Reciprocal = sc_x64_reciprocal(64 + k, d)
+        if (d - r.remainder <= (one << k))
+        {
+            // 64 bits are precise enough
+            x64_mov_ri64(code, X64Reg.RAX, r.quotient + 1)
+            x64_mul64(code, ra)
+            x64_shr_imm(code, X64Reg.RDX, k)
+            return
+        }
+        if (d_in % 2 == 0)
+        {
+            // They are for the odd part of `d`, as the dividend gets shorter by the rest
+            let twos: int = 0
+            while ((d & 1) == 0)
+            {
+                d = d >> 1
+                twos = twos + 1
+            }
+            k = k - twos
+            x64_mov_ri64(code, X64Reg.RCX, sc_x64_reciprocal(64 + k, d).quotient + 1)
+            x64_mov_rr(code, X64Reg.RAX, ra)
+            x64_shr_imm(code, X64Reg.RAX, twos)
+            x64_mul64(code, X64Reg.RCX)
+            if (k > 0) { x64_shr_imm(code, X64Reg.RDX, k) }
+            return
+        }
+        // The number to multiply with has 65 bits; its highest one is an addition, which is halved
+        // on the way, for it could go beyond 64 bits
+        x64_mov_ri64(code, X64Reg.RAX, sc_x64_reciprocal(65 + k, d).quotient + 1)
+        x64_mul64(code, ra)
+        x64_mov_rr(code, X64Reg.RAX, ra)
+        x64_sub_rr(code, X64Reg.RAX, X64Reg.RDX)
+        x64_shr_imm(code, X64Reg.RAX, 1)
+        x64_add_rr(code, X64Reg.RDX, X64Reg.RAX)
+        x64_shr_imm(code, X64Reg.RDX, k)
     }
 
     func emit_extend(self: ScX64Backend, ins: ScIrInst)
@@ -1813,6 +2003,14 @@ imp ScX64Backend
     func emit_intrinsic(self: ScX64Backend, ins: ScIrInst)
     {
         let code: ByteBuffer = self.out.code
+        if (ins.aux == ScBuiltinKind.BI_MUL_HIGH && ins.imm == 2)
+        {
+            let rb: int = self->use_reg(self.fn.args->get(ins.aux2 + 1), X64Reg.RCX)
+            self->load_into(X64Reg.RAX, self.fn.args->get(ins.aux2))
+            x64_mul64(code, rb)
+            self->store_from(ins.dst, X64Reg.RDX)
+            return
+        }
         if (ins.aux != ScBuiltinKind.BI_ALLEGREX_CLZ || ins.imm != 1)
         {
             self.out.errors->push("internal error: unsupported x86_64 intrinsic " + string(ins.aux) + " in '" + self.fn.name + "'")
@@ -1833,6 +2031,32 @@ imp ScX64Backend
         self->bind_label(lbl_done)
         self->store_from(ins.dst, X64Reg.RAX)
     }
+}
+
+struct ScX64Reciprocal
+{
+    quotient: uint64;       // the lowest 64 bits of 2^power / d
+    remainder: uint64;
+}
+
+// Divides 2^power by `d` bit by bit.
+func sc_x64_reciprocal(power: int, d: uint64) : ScX64Reciprocal
+{
+    let q: uint64 = 0
+    let r: uint64 = 1
+    let i: int = 0
+    while (i < power)
+    {
+        q = q << 1
+        r = r << 1
+        if (r >= d)
+        {
+            r = r - d
+            q = q | 1
+        }
+        i = i + 1
+    }
+    return ScX64Reciprocal { quotient: q, remainder: r }
 }
 
 // Compiles `prog` to x86-64 machine code through the IR.

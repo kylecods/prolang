@@ -1,0 +1,898 @@
+/*
+ * Compressing bytes (`compress/deflate`, RFC 1951).
+ *
+ *     let small: ByteBuffer = gzip_bytes(data, deflate_FAST)      // see compress/gzip
+ *
+ * Text that repeats itself, such as JSON and HTML, gets to a fraction of its size. What has been
+ * compressed before, such as pictures, does not get smaller, and is then passed on in stored blocks
+ * that add 5 bytes for every 65535 at the most.
+ *
+ * A `Deflater` has all the memory it works with from the start and can be used again and again. `run`
+ * allocates nothing and calls nothing of the system, so that it can also be done on another thread
+ * (`AioOp.run`) as long as nobody else uses the same one.
+ *
+ * How it works: the data is searched for sequences of at least 4 bytes that have occurred in the 32 KB
+ * before, by way of a table of where each such beginning was seen last. Bytes and (length, distance)
+ * pairs are gathered until a block of them is full, which is then written with the shortest of the three
+ * forms the format has for it.
+ */
+
+import "collections/bytebuf"
+
+// How much work to put into a small result.
+global deflate_FAST: int = 1        // the last place alone is tried
+global deflate_SMALL: int = 2       // many places are tried, and whether starting a byte later is better
+
+global deflate_HASH_BITS: int = 15
+global deflate_FEW_HASH_BITS: int = 13
+global deflate_TRIES: int = 48      // for `deflate_SMALL`
+global deflate_WINDOW: int = 32768
+global deflate_BLOCK: int = 16384   // symbols in one block
+global deflate_LONGEST: int = 258
+// Positions count up from one run to the next (see `base`), and have to fit into an int
+global deflate_MOST: int = 1073741824
+
+global deflate_length_base: [int; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+global deflate_length_extra: [int; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+global deflate_distance_base: [int; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+global deflate_distance_extra: [int; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+// The order in which the lengths of the codes for code lengths are sent
+global deflate_order: [int; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// The most bytes `n` bytes can come to, with room for `run` to write whole words.
+func deflate_bound(n: int) : int
+{
+    return n + (n / deflate_BLOCK + n / 65535 + 2) * 5 + 16
+}
+
+// A Huffman code for `most` symbols: how often each occurs, and what stands for it.
+class DeflateCode
+{
+    most: int;
+    longest: int;           // bits a code may have
+    counts: mut [int];      // the last one is a scrap: see `clear`
+    lengths: mut [uint8];
+    codes: mut [uint32];    // the bits, the first one lowest; their number from bit 16 on
+    order: mut [int];       // the symbols that occur, the rarest first
+    work: mut [int];
+}
+
+imp DeflateCode
+{
+    func new(most: int, longest: int) : DeflateCode
+    {
+        return DeflateCode {
+            most: most, longest: longest, counts: slice_alloc<int>(most), lengths: slice_alloc<uint8>(most),
+            codes: slice_alloc<uint32>(most), order: slice_alloc<int>(most), work: slice_alloc<int>(most)
+        }
+    }
+
+    func clear(self: DeflateCode)
+    {
+        let i: int = 0
+        while (i < self.most)
+        {
+            self.counts[i] = 0
+            i = i + 1
+        }
+    }
+
+    // Puts the symbols that occur into `order`, by how often they do. Shell's method: there are few.
+    func sort(self: DeflateCode) : int
+    {
+        let n: int = 0
+        let i: int = 0
+        while (i < self.most)
+        {
+            self.lengths[i] = 0
+            if (self.counts[i] > 0)
+            {
+                self.order[n] = i
+                n = n + 1
+            }
+            i = i + 1
+        }
+        let gap: int = 121
+        while (gap > 0)
+        {
+            i = gap
+            while (i < n)
+            {
+                let symbol: int = self.order[i]
+                let count: int = self.counts[symbol]
+                let k: int = i
+                while (k >= gap && self.counts[self.order[k - gap]] > count)
+                {
+                    self.order[k] = self.order[k - gap]
+                    k = k - gap
+                }
+                self.order[k] = symbol
+                i = i + 1
+            }
+            gap = gap / 3
+        }
+        return n
+    }
+
+    // Decides how many bits each symbol gets, from `counts`.
+    func assign(self: DeflateCode)
+    {
+        // There are always two at least: not every reader accepts a code with a single symbol
+        let used: int = 0
+        let i: int = 0
+        while (i < self.most && used < 2)
+        {
+            if (self.counts[i] > 0) { used = used + 1 }
+            i = i + 1
+        }
+        i = 0
+        while (used < 2)
+        {
+            if (self.counts[i] == 0)
+            {
+                self.counts[i] = 1
+                used = used + 1
+            }
+            i = i + 1
+        }
+
+        let n: int = self->sort()
+        // Huffman's tree in place, after Moffat and Katajainen. First `w` holds the weights of the leaves
+        // not yet joined on its right and of the inner nodes on its left, then for those that are joined
+        // the number of their parent, then depths.
+        let w: mut [int] = self.work
+        i = 0
+        while (i < n)
+        {
+            w[i] = self.counts[self.order[i]]
+            i = i + 1
+        }
+        let leaf: int = 0
+        let root: int = 0
+        let next: int = 0
+        while (next < n - 1)
+        {
+            let sum: int = 0
+            let part: int = 0
+            while (part < 2)
+            {
+                if (leaf < n && (root >= next || w[leaf] <= w[root]))
+                {
+                    sum = sum + w[leaf]
+                    leaf = leaf + 1
+                }
+                else
+                {
+                    sum = sum + w[root]
+                    w[root] = next
+                    root = root + 1
+                }
+                part = part + 1
+            }
+            w[next] = sum
+            next = next + 1
+        }
+        // From the root down: how deep each inner node is
+        w[n - 2] = 0
+        i = n - 3
+        while (i >= 0)
+        {
+            w[i] = w[w[i]] + 1
+            i = i - 1
+        }
+        // How many leaves there are at each depth; what is deeper than allowed counts for the deepest
+        let at_depth: [int; 32] = [0; 32]
+        let open: int = 1
+        let depth: int = 0
+        root = n - 2
+        while (open > 0)
+        {
+            let inner: int = 0
+            while (root >= 0 && w[root] == depth)
+            {
+                inner = inner + 1
+                root = root - 1
+            }
+            let kept: int = depth
+            if (kept > self.longest) { kept = self.longest }
+            at_depth[kept] = at_depth[kept] + open - inner
+            open = inner * 2
+            depth = depth + 1
+        }
+        // Too many of the longest then: each step makes room for one by moving another one down
+        let total: int = 0
+        i = 1
+        while (i <= self.longest)
+        {
+            total = total + (at_depth[i] << (self.longest - i))
+            i = i + 1
+        }
+        while (total > (1 << self.longest))
+        {
+            i = self.longest - 1
+            while (at_depth[i] == 0) { i = i - 1 }
+            at_depth[i] = at_depth[i] - 1
+            at_depth[i + 1] = at_depth[i + 1] + 2
+            at_depth[self.longest] = at_depth[self.longest] - 1
+            total = total - 1
+        }
+        // The rarest get the longest
+        i = 0
+        depth = self.longest
+        while (depth > 0)
+        {
+            let k: int = at_depth[depth]
+            while (k > 0)
+            {
+                self.lengths[self.order[i]] = depth as uint8
+                i = i + 1
+                k = k - 1
+            }
+            depth = depth - 1
+        }
+        self->number()
+    }
+
+    // The bits of each symbol, which follow from the lengths alone.
+    func number(self: DeflateCode)
+    {
+        let next: [int; 17] = [0; 17]
+        let i: int = 0
+        while (i < self.most)
+        {
+            let bits: int = self.lengths[i] as int
+            next[bits + 1] = next[bits + 1] + 1
+            i = i + 1
+        }
+        next[0] = 0
+        next[1] = 0
+        i = 1
+        while (i < 16)
+        {
+            next[i + 1] = (next[i] + next[i + 1]) * 2
+            i = i + 1
+        }
+        i = 0
+        while (i < self.most)
+        {
+            let bits: int = self.lengths[i] as int
+            if (bits > 0)
+            {
+                let code: int = next[bits]
+                next[bits] = code + 1
+                let turned: int = 0
+                let k: int = 0
+                while (k < bits)
+                {
+                    turned = (turned << 1) | (code & 1)
+                    code = code >> 1
+                    k = k + 1
+                }
+                self.codes[i] = (turned | (bits << 16)) as uint32
+            }
+            else { self.codes[i] = 0 }
+            i = i + 1
+        }
+    }
+
+    // The bits that all symbols take together, extra bits not counted.
+    func cost(self: DeflateCode) : int
+    {
+        let bits: int = 0
+        let i: int = 0
+        while (i < self.most)
+        {
+            bits = bits + self.counts[i] * (self.lengths[i] as int)
+            i = i + 1
+        }
+        return bits
+    }
+}
+
+class Deflater
+{
+    last: mut [int];        // by the hash of 4 bytes: where they were seen last
+    before: mut [int];      // by position: the place with the same hash before that
+    base: int;              // where the positions of this run start: smaller ones are from another run
+
+    symbols: mut [uint32];  // of the block: distance, 0 for a byte; from bit 16 on the byte or length
+    count: int;
+    letters: DeflateCode;   // bytes, the end of the block, and lengths
+    distances: DeflateCode;
+    lengths: DeflateCode;   // of the lengths of the codes of those two
+    fixed_letters: DeflateCode;
+    fixed_distances: DeflateCode;
+    runs: mut [int];        // the lengths of all codes, with runs of the same taken together
+    run_count: int;
+    length_code: mut [uint8];       // by length
+    distance_code: mut [uint8];     // by distance - 1 up to 256, by (distance - 1) / 128 + 256 beyond
+
+    // Where the bits go
+    out: uint64;
+    bits: uint64;
+    bit_count: int;
+}
+
+imp Deflater
+{
+    func new() : Deflater
+    {
+        let d: Deflater = Deflater {
+            last: slice_alloc<int>(1 << deflate_HASH_BITS), before: slice_alloc<int>(deflate_WINDOW), base: 1,
+            symbols: slice_alloc<uint32>(deflate_BLOCK), count: 0,
+            letters: DeflateCode->new(286, 15), distances: DeflateCode->new(30, 15), lengths: DeflateCode->new(19, 7),
+            fixed_letters: DeflateCode->new(288, 15), fixed_distances: DeflateCode->new(30, 15),
+            runs: slice_alloc<int>(320), run_count: 0,
+            length_code: slice_alloc<uint8>(deflate_LONGEST + 1), distance_code: slice_alloc<uint8>(512),
+            out: 0, bits: 0, bit_count: 0
+        }
+        let i: int = 0
+        while (i < 288)
+        {
+            let bits: int = 8
+            if (i >= 144 && i < 256) { bits = 9 }
+            else if (i >= 256 && i < 280) { bits = 7 }
+            d.fixed_letters.lengths[i] = bits as uint8
+            i = i + 1
+        }
+        d.fixed_letters->number()
+        i = 0
+        while (i < 30)
+        {
+            d.fixed_distances.lengths[i] = 5
+            i = i + 1
+        }
+        d.fixed_distances->number()
+
+        let code: int = 0
+        i = 3
+        while (i <= deflate_LONGEST)
+        {
+            while (code < 28 && deflate_length_base[code + 1] <= i) { code = code + 1 }
+            d.length_code[i] = code as uint8
+            i = i + 1
+        }
+        code = 0
+        i = 1
+        while (i <= deflate_WINDOW)
+        {
+            while (code < 29 && deflate_distance_base[code + 1] <= i) { code = code + 1 }
+            if (i <= 256) { d.distance_code[i - 1] = code as uint8 }
+            else { d.distance_code[256 + ((i - 1) >> 7)] = code as uint8 }
+            i = i + 1
+        }
+        return d
+    }
+
+    func distance_code_of(self: Deflater, distance: int) : int
+    {
+        if (distance <= 256) { return self.distance_code[distance - 1] as int }
+        return self.distance_code[256 + ((distance - 1) >> 7)] as int
+    }
+
+    // ── Writing ──
+
+    func put(self: Deflater, value: int, count: int)
+    {
+        self.bits = self.bits | ((value as uint64) << self.bit_count)
+        self.bit_count = self.bit_count + count
+        self->flush()
+    }
+
+    // Moves whole bytes out. The word it writes reaches up to 8 bytes beyond them.
+    func flush(self: Deflater)
+    {
+        let place: *mut uint64 = self.out as *mut uint64
+        place.* = self.bits
+        self.out = self.out + (self.bit_count >> 3) as uint64
+        self.bits = self.bits >> (self.bit_count & 56)
+        self.bit_count = self.bit_count & 7
+    }
+
+    // Takes the lengths of both codes together the way they are sent: 16 repeats the one before 3 to 6
+    // times, 17 and 18 are 3 to 10 and 11 to 138 zeros. The number of times is in the bits from 8 on.
+    func gather_runs(self: Deflater, letter_count: int, distance_count: int)
+    {
+        self.lengths->clear()
+        self.run_count = 0
+        let total: int = letter_count + distance_count
+        let i: int = 0
+        while (i < total)
+        {
+            let bits: int = self->length_at(i, letter_count)
+            let same: int = 1
+            while (i + same < total && self->length_at(i + same, letter_count) == bits) { same = same + 1 }
+            i = i + same
+            if (bits == 0)
+            {
+                while (same >= 3)
+                {
+                    let part: int = same
+                    if (part > 138) { part = 138 }
+                    if (part <= 10) { self->add_run(17, part - 3) }
+                    else { self->add_run(18, part - 11) }
+                    same = same - part
+                }
+            }
+            else
+            {
+                self->add_run(bits, 0)
+                same = same - 1
+                while (same >= 3)
+                {
+                    let part: int = same
+                    if (part > 6) { part = 6 }
+                    self->add_run(16, part - 3)
+                    same = same - part
+                }
+            }
+            while (same > 0)
+            {
+                self->add_run(bits, 0)
+                same = same - 1
+            }
+        }
+    }
+
+    func length_at(self: Deflater, i: int, letter_count: int) : int
+    {
+        if (i < letter_count) { return self.letters.lengths[i] as int }
+        return self.distances.lengths[i - letter_count] as int
+    }
+
+    func add_run(self: Deflater, symbol: int, times: int)
+    {
+        self.runs[self.run_count] = symbol | (times << 8)
+        self.run_count = self.run_count + 1
+        self.lengths.counts[symbol] = self.lengths.counts[symbol] + 1
+    }
+
+    // Writes the block of the symbols gathered, which stand for `src[from..to_end]`.
+    func write_block(self: Deflater, src: [uint8], from: int, to_end: int, is_last: int)
+    {
+        let extra: int = 0
+        let i: int = 0
+        while (i < 29)
+        {
+            extra = extra + self.letters.counts[257 + i] * deflate_length_extra[i]
+            i = i + 1
+        }
+        i = 0
+        while (i < 30)
+        {
+            extra = extra + self.distances.counts[i] * deflate_distance_extra[i]
+            i = i + 1
+        }
+        self.letters.counts[256] = 1
+        i = 0
+        let fixed: int = 3 + extra
+        while (i < 286)
+        {
+            fixed = fixed + self.letters.counts[i] * (self.fixed_letters.lengths[i] as int)
+            i = i + 1
+        }
+        i = 0
+        while (i < 30)
+        {
+            fixed = fixed + self.distances.counts[i] * 5
+            i = i + 1
+        }
+
+        self.letters->assign()
+        self.distances->assign()
+        let letter_count: int = 286
+        while (letter_count > 257 && self.letters.lengths[letter_count - 1] == 0) { letter_count = letter_count - 1 }
+        let distance_count: int = 30
+        while (distance_count > 1 && self.distances.lengths[distance_count - 1] == 0) { distance_count = distance_count - 1 }
+        self->gather_runs(letter_count, distance_count)
+        self.lengths->assign()
+        let order_count: int = 19
+        while (order_count > 4 && self.lengths.lengths[deflate_order[order_count - 1]] == 0) { order_count = order_count - 1 }
+        let own: int = 17 + order_count * 3 + self.lengths->cost()
+            + self.lengths.counts[16] * 2 + self.lengths.counts[17] * 3 + self.lengths.counts[18] * 7
+            + self.letters->cost() + self.distances->cost() + extra
+
+        let size: int = to_end - from
+        let stored: int = (size + (size / 65535 + 1) * 5) * 8
+        if (stored <= own && stored <= fixed)
+        {
+            self->write_stored(src, from, to_end, is_last)
+        }
+        else if (fixed <= own)
+        {
+            self->put(is_last | 2, 3)
+            self->write_symbols(self.fixed_letters, self.fixed_distances)
+        }
+        else
+        {
+            self->put(is_last | 4, 3)
+            self->put(letter_count - 257, 5)
+            self->put(distance_count - 1, 5)
+            self->put(order_count - 4, 4)
+            i = 0
+            while (i < order_count)
+            {
+                self->put(self.lengths.lengths[deflate_order[i]] as int, 3)
+                i = i + 1
+            }
+            i = 0
+            while (i < self.run_count)
+            {
+                let symbol: int = self.runs[i] & 255
+                let code: int = self.lengths.codes[symbol] as int
+                self->put(code & 65535, code >> 16)
+                if (symbol == 16) { self->put(self.runs[i] >> 8, 2) }
+                else if (symbol == 17) { self->put(self.runs[i] >> 8, 3) }
+                else if (symbol == 18) { self->put(self.runs[i] >> 8, 7) }
+                i = i + 1
+            }
+            self->write_symbols(self.letters, self.distances)
+        }
+        self.letters->clear()
+        self.distances->clear()
+        self.count = 0
+    }
+
+    func write_symbols(self: Deflater, letters: DeflateCode, distances: DeflateCode)
+    {
+        let letter_codes: *uint32 = &letters.codes[0]
+        let distance_codes: *uint32 = &distances.codes[0]
+        let symbols: *uint32 = &self.symbols[0]
+        let low: *uint8 = &self.distance_code[0]
+        let out: uint64 = self.out
+        let bits: uint64 = self.bits
+        let have: int = self.bit_count
+        let n: int = self.count
+        let i: int = 0
+        while (i < n)
+        {
+            let symbol: uint32 = symbols[i]
+            let value: int = (symbol >> 16) as int
+            let distance: int = (symbol & 65535) as int
+            if (distance == 0)
+            {
+                let code: uint32 = letter_codes[value]
+                bits = bits | ((code & 65535) as uint64 << have)
+                have = have + (code >> 16) as int
+            }
+            else
+            {
+                let k: int = self.length_code[value] as int
+                let code: uint32 = letter_codes[257 + k]
+                bits = bits | ((code & 65535) as uint64 << have)
+                have = have + (code >> 16) as int
+                bits = bits | ((value - deflate_length_base[k]) as uint64 << have)
+                have = have + deflate_length_extra[k]
+                if (distance <= 256) { k = low[distance - 1] as int }
+                else { k = low[256 + ((distance - 1) >> 7)] as int }
+                code = distance_codes[k]
+                bits = bits | ((code & 65535) as uint64 << have)
+                have = have + (code >> 16) as int
+                bits = bits | ((distance - deflate_distance_base[k]) as uint64 << have)
+                have = have + deflate_distance_extra[k]
+            }
+            // 7 bits left over and at most 48 of a pair stay below 64
+            let place: *mut uint64 = out as *mut uint64
+            place.* = bits
+            out = out + (have >> 3) as uint64
+            bits = bits >> (have & 56)
+            have = have & 7
+            i = i + 1
+        }
+        self.out = out
+        self.bits = bits
+        self.bit_count = have
+        let end: int = letter_codes[256] as int
+        self->put(end & 65535, end >> 16)
+    }
+
+    func write_stored(self: Deflater, src: [uint8], from: int, to_end: int, is_last: int)
+    {
+        let at: int = from
+        while (true)
+        {
+            let size: int = to_end - at
+            if (size > 65535) { size = 65535 }
+            let final: int = 0
+            if (at + size == to_end) { final = is_last }
+            self->put(final, 3)
+            if (self.bit_count > 0) { self->put(0, 8 - self.bit_count) }
+            self->put(size, 16)
+            self->put(size ^ 65535, 16)
+            if (size > 0)
+            {
+                __prl_rt_copy(self.out, (&src[at]) as uint64, size as uint64)
+                self.out = self.out + size as uint64
+            }
+            at = at + size
+            if (at >= to_end) { break }
+        }
+    }
+
+    // ── Searching ──
+
+    // Notes that `position` starts with the 4 bytes at `data + position`, and looks for the longest
+    // sequence before it that is the same, longer than `least`. Returns its length and, from bit 16 on,
+    // its distance; 0 when there is none.
+    func find(self: Deflater, data: uint64, size: int, position: int, least: int) : int
+    {
+        let here: uint64 = data + position as uint64
+        let word: uint32 = __prl_rt_r32(here)
+        let slot: int = ((word * 0x9E3779B1) >> (32 - deflate_HASH_BITS)) as int
+        let last: *mut int = &mut self.last[0]
+        let before: *mut int = &mut self.before[0]
+        let base: int = self.base
+        let mask: int = deflate_WINDOW - 1
+        let place: int = last[slot] - base
+        last[slot] = position + base
+        before[position & mask] = place + base
+
+        let most: int = size - position
+        if (most > deflate_LONGEST) { most = deflate_LONGEST }
+        let best: int = least
+        let found: int = 0
+        let left: int = deflate_TRIES
+        while (place >= 0 && position - place <= mask && left > 0)
+        {
+            let there: uint64 = data + place as uint64
+            // To be longer than the best it has to have the byte after that, too
+            if (__prl_rt_r32(there) == word && (best < 4 || (best < most && __prl_rt_r8(there + best as uint64) == __prl_rt_r8(here + best as uint64))))
+            {
+                let n: int = 4
+                let going: bool = true
+                while (going && n + 8 <= most)
+                {
+                    let differ: uint64 = __prl_rt_r64(there + n as uint64) ^ __prl_rt_r64(here + n as uint64)
+                    if (differ == 0) { n = n + 8 }
+                    else
+                    {
+                        // The lowest byte that is not the same
+                        while ((differ & 255) == 0)
+                        {
+                            differ = differ >> 8
+                            n = n + 1
+                        }
+                        going = false
+                    }
+                }
+                while (going && n < most && __prl_rt_r8(there + n as uint64) == __prl_rt_r8(here + n as uint64)) { n = n + 1 }
+                if (n > best)
+                {
+                    best = n
+                    found = n | ((position - place) << 16)
+                    if (n == most) { return found }
+                }
+            }
+            let next: int = before[place & mask] - base
+            if (next >= place) { break }
+            place = next
+            left = left - 1
+        }
+        return found
+    }
+
+    // Notes the positions [from, to_end) without looking for anything.
+    func note(self: Deflater, data: uint64, from: int, to_end: int)
+    {
+        let last: *mut int = &mut self.last[0]
+        let before: *mut int = &mut self.before[0]
+        let base: int = self.base
+        let i: int = from
+        while (i < to_end)
+        {
+            let slot: int = ((__prl_rt_r32(data + i as uint64) * 0x9E3779B1) >> (32 - deflate_HASH_BITS)) as int
+            before[i & (deflate_WINDOW - 1)] = last[slot]
+            last[slot] = i + base
+            i = i + 1
+        }
+    }
+
+    // Gathers symbols for `src` from `from` on, until a block is full or there is no more, and returns
+    // where that is. This is all of `deflate_FAST`: only the last place with the same beginning is
+    // tried, so there is no need for `before`, and up to 64 KB of data get by with a part of `last` that
+    // stays in the processor's nearest cache. Everything is in one loop, for it runs for every byte.
+    func gather_fast(self: Deflater, src: [uint8], from: int) : int
+    {
+        let size: int = src.len
+        let data: uint64 = (&src[0]) as uint64
+        let last: *mut int = &mut self.last[0]
+        let symbols: *mut uint32 = &mut self.symbols[0]
+        let letters: *mut int = &mut self.letters.counts[0]
+        let distances: *mut int = &mut self.distances.counts[0]
+        let length_codes: *uint8 = &self.length_code[0]
+        let distance_codes: *uint8 = &self.distance_code[0]
+        let base: int = self.base
+        let shift: int = 32 - deflate_HASH_BITS
+        if (size <= 65536) { shift = 32 - deflate_FEW_HASH_BITS }
+        let count: int = 0
+        let missed: int = 0
+        let i: int = from
+        while (i + 4 <= size && count < deflate_BLOCK)
+        {
+            let here: uint64 = data + i as uint64
+            let word: uint32 = __prl_rt_r32(here)
+            let slot: int = ((word * 0x9E3779B1) >> shift) as int
+            let place: int = last[slot] - base
+            last[slot] = i + base
+            let there: uint64 = data + place as uint64
+            if (place < 0 || i - place >= deflate_WINDOW || __prl_rt_r32(there) != word)
+            {
+                let value: int = src[i] as int
+                symbols[count] = (value << 16) as uint32
+                letters[value] = letters[value] + 1
+                count = count + 1
+                i = i + 1
+                missed = missed + 1
+                // Where nothing repeats, not every byte is looked at
+                let skip: int = missed >> 6
+                while (skip > 0 && i < size && count < deflate_BLOCK)
+                {
+                    value = src[i] as int
+                    symbols[count] = (value << 16) as uint32
+                    letters[value] = letters[value] + 1
+                    count = count + 1
+                    i = i + 1
+                    skip = skip - 1
+                }
+                continue
+            }
+            missed = 0
+            let most: int = size - i
+            if (most > deflate_LONGEST) { most = deflate_LONGEST }
+            let n: int = 4
+            let going: bool = true
+            while (going && n + 8 <= most)
+            {
+                let differ: uint64 = __prl_rt_r64(there + n as uint64) ^ __prl_rt_r64(here + n as uint64)
+                if (differ == 0) { n = n + 8 }
+                else
+                {
+                    // The lowest byte that is not the same
+                    while ((differ & 255) == 0)
+                    {
+                        differ = differ >> 8
+                        n = n + 1
+                    }
+                    going = false
+                }
+            }
+            while (going && n < most && __prl_rt_r8(there + n as uint64) == __prl_rt_r8(here + n as uint64)) { n = n + 1 }
+            let distance: int = i - place
+            symbols[count] = (distance | (n << 16)) as uint32
+            count = count + 1
+            let letter: int = 257 + length_codes[n] as int
+            letters[letter] = letters[letter] + 1
+            let k: int = 0
+            if (distance <= 256) { k = distance_codes[distance - 1] as int }
+            else { k = distance_codes[256 + ((distance - 1) >> 7)] as int }
+            distances[k] = distances[k] + 1
+            // Some of the places inside are noted: of a short one all, of a long one the last two
+            let at: int = i + 1
+            i = i + n
+            if (n > 8) { at = i - 2 }
+            while (at < i && at + 4 <= size)
+            {
+                last[((__prl_rt_r32(data + at as uint64) * 0x9E3779B1) >> shift) as int] = at + base
+                at = at + 1
+            }
+        }
+        while (i < size && count < deflate_BLOCK)
+        {
+            let value: int = src[i] as int
+            symbols[count] = (value << 16) as uint32
+            letters[value] = letters[value] + 1
+            count = count + 1
+            i = i + 1
+        }
+        self.count = count
+        return i
+    }
+
+    // The same for `deflate_SMALL`: many places are tried, and whether a byte later there is something
+    // longer still.
+    func gather_small(self: Deflater, src: [uint8], from: int) : int
+    {
+        let size: int = src.len
+        let data: uint64 = (&src[0]) as uint64
+        let missed: int = 0
+        let i: int = from
+        while (i < size && self.count < deflate_BLOCK)
+        {
+            let pair: int = 0
+            if (i + 4 <= size) { pair = self->find(data, size, i, 3) }
+            if (pair == 0)
+            {
+                self->add_byte(src[i] as int)
+                i = i + 1
+                missed = missed + 1
+                let skip: int = missed >> 6
+                while (skip > 0 && i < size && self.count < deflate_BLOCK)
+                {
+                    self->add_byte(src[i] as int)
+                    i = i + 1
+                    skip = skip - 1
+                }
+                continue
+            }
+            missed = 0
+            let length: int = pair & 65535
+            while (length < 32 && i + 5 <= size && self.count + 1 < deflate_BLOCK)
+            {
+                let later: int = self->find(data, size, i + 1, length)
+                if (later == 0) { break }
+                self->add_byte(src[i] as int)
+                i = i + 1
+                pair = later
+                length = pair & 65535
+            }
+            self->add_pair(length, pair >> 16)
+            let noted: int = i + length
+            if (noted > size - 3) { noted = size - 3 }
+            self->note(data, i + 2, noted)
+            i = i + length
+        }
+        return i
+    }
+
+    func add_byte(self: Deflater, value: int)
+    {
+        self.symbols[self.count] = (value << 16) as uint32
+        self.count = self.count + 1
+        self.letters.counts[value] = self.letters.counts[value] + 1
+    }
+
+    func add_pair(self: Deflater, length: int, distance: int)
+    {
+        self.symbols[self.count] = (distance | (length << 16)) as uint32
+        self.count = self.count + 1
+        let letter: int = 257 + self.length_code[length] as int
+        self.letters.counts[letter] = self.letters.counts[letter] + 1
+        let k: int = self->distance_code_of(distance)
+        self.distances.counts[k] = self.distances.counts[k] + 1
+    }
+
+    // Compresses `src` into `out` from `at` on, where `deflate_bound(src.len)` bytes have to be. Returns
+    // where it ends.
+    func run(self: Deflater, src: [uint8], out: mut [uint8], at: int, effort: int) : int
+    {
+        let size: int = src.len
+        assert(size < deflate_MOST && at >= 0 && out.len - at >= deflate_bound(size), "Deflater: no room for the result")
+        if (self.base > deflate_MOST)
+        {
+            let i: int = 0
+            while (i < self.last.len)
+            {
+                self.last[i] = 0
+                i = i + 1
+            }
+            self.base = 1
+        }
+        let start: uint64 = (&out[0]) as uint64
+        self.out = start + at as uint64
+        self.bits = 0
+        self.bit_count = 0
+        self.count = 0
+        self.letters->clear()
+        self.distances->clear()
+        if (size == 0)
+        {
+            self->write_block(src, 0, 0, 1)
+        }
+        else
+        {
+            let i: int = 0
+            while (i < size)
+            {
+                let from: int = i
+                if (effort >= deflate_SMALL) { i = self->gather_small(src, i) }
+                else { i = self->gather_fast(src, i) }
+                let is_last: int = 0
+                if (i == size) { is_last = 1 }
+                self->write_block(src, from, i, is_last)
+            }
+        }
+        if (self.bit_count > 0) { self->put(0, 8 - self.bit_count) }
+        self.base = self.base + size
+        return (self.out - start) as int
+    }
+}

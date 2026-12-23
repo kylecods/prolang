@@ -62,7 +62,7 @@ imp HttpInput
 {
     func new(stream: TcpStream) : HttpInput
     {
-        return HttpInput { stream: stream, buf: slice_alloc<uint8>(4096), from: 0, size: 0 }
+        return HttpInput { stream: stream, buf: slice_alloc<uint8>(8192), from: 0, size: 0 }
     }
 
     // Makes room to read into: at least one byte after `size`, moving or growing the buffer.
@@ -599,6 +599,40 @@ imp HttpBody
             return null
         }
         return all
+    }
+
+    // Fast path: when the whole fixed-length body is already in `input` and fits within the
+    // limits and budget, copies it out without suspending. Returns null otherwise so the caller
+    // can fall back to `read_all`.
+    func try_take_ready(self: HttpBody) : mut [uint8]
+    {
+        if (self.chunks != null || self.is_awaited || self.status != 0 || self.done)
+        {
+            return self.input.buf[0..0]
+        }
+        let max_mem: int64 = http_MOST_IN_MEMORY as int64
+        if (self.left <= 0 || self.left > self.most || self.left > max_mem)
+        {
+            return self.input.buf[0..0]
+        }
+        let avail: int = self.input.size - self.input.from
+        if ((avail as int64) < self.left)
+        {
+            return self.input.buf[0..0]
+        }
+        if (self.budget.used + self.left - self.held > self.budget.most)
+        {
+            return self.input.buf[0..0]
+        }
+        let n: int = self.left as int
+        self.budget.used = self.budget.used + self.left - self.held
+        self.held = self.left
+        let out: mut [uint8] = slice_alloc<uint8>(n)
+        http_copy(out, self.input.buf[self.input.from..self.input.size], n)
+        self.input.from = self.input.from + n
+        self.left = 0
+        self.done = true
+        return out
     }
 
     // A larger buffer with what is in `all`, or the first one. It grows as the body arrives, so that

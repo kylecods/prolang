@@ -1,0 +1,139 @@
+/*
+ * Pure unit tests for `web/router`: pattern validation, static/param/constrained/catch-all
+ * matching, priority, backtracking, HEAD fallback, and 405 Allow generation.
+ */
+
+import "testing"
+import "web/router"
+
+func tweb_param_str(path: string, m: WebMatch, index: int) : string
+{
+    return path.substring(m.param_starts[index], m.param_ends[index])
+}
+
+func tweb_router()
+{
+    t_begin_module()
+
+    // Pattern joining
+    t_eq_str("join empty + /users", web_join_pattern("", "/users"), "/users")
+    t_eq_str("join / + /users", web_join_pattern("/", "/users"), "/users")
+    t_eq_str("join /api/ + /users", web_join_pattern("/api/", "/users"), "/api/users")
+    t_eq_str("join /api + /", web_join_pattern("/api", "/"), "/api")
+    t_eq_str("join api + users", web_join_pattern("api", "users"), "/api/users")
+
+    // Pattern validation
+    t_eq_str("valid root", web_validate_pattern("/"), "")
+    t_eq_str("valid params", web_validate_pattern("/orgs/{org}/users/{id:int}"), "")
+    t_eq_str("valid catch-all", web_validate_pattern("/files/{*path}"), "")
+    t_true("reject missing slash", web_validate_pattern("users") != "")
+    t_true("reject empty seg", web_validate_pattern("/a//b") != "")
+    t_true("reject unclosed brace", web_validate_pattern("/users/{id") != "")
+    t_true("reject empty brace", web_validate_pattern("/users/{}") != "")
+    t_true("reject unknown constraint", web_validate_pattern("/users/{id:bogus}") != "")
+    t_true("reject catch-all mid", web_validate_pattern("/{*a}/more") != "")
+    t_true("reject duplicate param", web_validate_pattern("/a/{id}/b/{id}") != "")
+    t_true("reject partial brace", web_validate_pattern("/user-{id}") != "")
+
+    let r: WebRouter = WebRouter->new()
+    t_true("add /", r->add("GET", "/", 1))
+    t_true("add /ping", r->add("GET", "/ping", 2))
+    // Register catch-all and unconstrained BEFORE static/constrained to prove priority is order-independent
+    t_true("add /users/{*rest}", r->add("GET", "/users/{*rest}", 10))
+    t_true("add /users/{slug}", r->add("GET", "/users/{slug}", 11))
+    t_true("add /users/{id:int}", r->add("GET", "/users/{id:int}", 12))
+    t_true("add /users/{tag:alpha}", r->add("GET", "/users/{tag:alpha}", 13))
+    t_true("add /users/me", r->add("GET", "/users/me", 14))
+    t_true("add POST /users/{id}", r->add("POST", "/users/{id}", 15))
+    t_true("add /u/{n:uint}", r->add("GET", "/u/{n:uint}", 20))
+    t_true("add /b/{v:bool}", r->add("GET", "/b/{v:bool}", 21))
+    t_true("add /big/{n:int64}", r->add("GET", "/big/{n:int64}", 22))
+    t_true("add /orgs/{org}/repos/{repo}", r->add("GET", "/orgs/{org}/repos/{repo}", 30))
+    t_true("add /any", r->add("", "/any", 40))
+    t_true("add POST /onlypost", r->add("POST", "/onlypost", 41))
+    t_true("add PUT /onlypost", r->add("PUT", "/onlypost", 42))
+    t_true("add HEAD /headcustom", r->add("HEAD", "/headcustom", 50))
+    t_true("add GET /headcustom", r->add("GET", "/headcustom", 51))
+    t_true("add /files/{*path}", r->add("GET", "/files/{*path}", 60))
+
+    // Root and static
+    let m: WebMatch = r->match_path("GET", "/")
+    t_eq_int("match /", m.route_id, 1)
+    t_eq_int("match / status", m.status, 200)
+    t_eq_int("match /ping", r->match_path("GET", "/ping").route_id, 2)
+    t_eq_int("HEAD falls back to GET", r->match_path("HEAD", "/ping").route_id, 2)
+    t_eq_int("explicit HEAD beats GET", r->match_path("HEAD", "/headcustom").route_id, 50)
+    t_eq_int("GET still hits GET", r->match_path("GET", "/headcustom").route_id, 51)
+    t_eq_int("wildcard method matches DELETE", r->match_path("DELETE", "/any").route_id, 40)
+
+    // Priority: static > constrained > unconstrained > catch-all
+    t_eq_int("static /users/me wins", r->match_path("GET", "/users/me").route_id, 14)
+    m = r->match_path("GET", "/users/42")
+    t_eq_int("int constraint wins for 42", m.route_id, 12)
+    t_eq_int("param count 1", m.param_count, 1)
+    t_eq_str("param name id", m.param_names[0], "id")
+    t_eq_str("param val 42", tweb_param_str("/users/42", m, 0), "42")
+
+    m = r->match_path("GET", "/users/-2147483648")
+    t_eq_int("int min matches", m.route_id, 12)
+    m = r->match_path("GET", "/users/2147483648")
+    t_eq_int("int overflow falls to unconstrained", m.route_id, 11)
+    m = r->match_path("GET", "/users/hello")
+    t_eq_int("alpha constraint matches hello", m.route_id, 13)
+    m = r->match_path("GET", "/users/hello-123")
+    t_eq_int("unconstrained matches hello-123", m.route_id, 11)
+    m = r->match_path("GET", "/users/a/b/c")
+    t_eq_int("catch-all matches multi-segment", m.route_id, 10)
+    t_eq_str("catch-all val", tweb_param_str("/users/a/b/c", m, 0), "a/b/c")
+
+    // Backtracking across methods: POST /users/me skips GET-only /users/me and matches POST /users/{id}
+    m = r->match_path("POST", "/users/me")
+    t_eq_int("POST /users/me backtracks to param", m.route_id, 15)
+    t_eq_str("POST /users/me captured me", tweb_param_str("/users/me", m, 0), "me")
+
+    // Constraints uint, bool, int64
+    t_eq_int("uint matches 0", r->match_path("GET", "/u/0").route_id, 20)
+    t_eq_int("uint rejects -1", r->match_path("GET", "/u/-1").status, 404)
+    t_eq_int("bool matches true", r->match_path("GET", "/b/true").route_id, 21)
+    t_eq_int("bool matches false", r->match_path("GET", "/b/false").route_id, 21)
+    t_eq_int("bool rejects 1", r->match_path("GET", "/b/1").status, 404)
+    t_eq_int("int64 matches huge", r->match_path("GET", "/big/9000000000000").route_id, 22)
+    t_eq_int("int64 rejects overflow", r->match_path("GET", "/big/99999999999999999999").status, 404)
+
+    // Multi-param
+    m = r->match_path("GET", "/orgs/prolang/repos/compiler")
+    t_eq_int("multi-param id", m.route_id, 30)
+    t_eq_int("multi-param count", m.param_count, 2)
+    t_eq_str("org param", tweb_param_str("/orgs/prolang/repos/compiler", m, 0), "prolang")
+    t_eq_str("repo param", tweb_param_str("/orgs/prolang/repos/compiler", m, 1), "compiler")
+
+    // Catch-all with empty tail
+    m = r->match_path("GET", "/files/")
+    t_eq_int("catch-all empty tail id", m.route_id, 60)
+    t_eq_str("catch-all empty tail val", tweb_param_str("/files/", m, 0), "")
+
+    // 404 and 405
+    t_eq_int("missing route is 404", r->match_path("GET", "/nope").status, 404)
+    m = r->match_path("DELETE", "/ping")
+    t_eq_int("wrong method is 405", m.status, 405)
+    t_eq_str("405 Allow includes GET and HEAD", m.allow, "GET, HEAD")
+    m = r->match_path("DELETE", "/onlypost")
+    t_eq_int("405 multi-method status", m.status, 405)
+    t_eq_str("405 Allow lists POST, PUT", m.allow, "POST, PUT")
+
+    // Route replacement
+    t_true("replace /ping", r->add("GET", "/ping", 200))
+    t_eq_int("replaced id", r->match_path("GET", "/ping").route_id, 200)
+
+    // Root catch-all
+    let r2: WebRouter = WebRouter->new()
+    t_true("add root catch-all", r2->add("GET", "/{*p}", 99))
+    m = r2->match_path("GET", "/")
+    t_eq_int("root catch-all matches /", m.route_id, 99)
+    t_eq_str("root catch-all val empty", tweb_param_str("/", m, 0), "")
+    m = r2->match_path("GET", "/a/b")
+    t_eq_int("root catch-all matches /a/b", m.route_id, 99)
+    t_eq_str("root catch-all val a/b", tweb_param_str("/a/b", m, 0), "a/b")
+
+    t_end_module("web/router")
+}

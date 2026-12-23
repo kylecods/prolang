@@ -1,0 +1,142 @@
+/*
+ * HTML escaping and fast HTML building (`web/html`)
+ *
+ * Native x86-64 only. Escapes untrusted text for HTML body and attribute contexts (`&`, `<`, `>`,
+ * `"`, `'`) directly into a `ByteBuffer` without intermediate strings, and provides `WebHtml`, a
+ * lightweight builder that can write straight into an `HttpResponse.body`.
+ */
+
+import "collections/bytebuf"
+import "text/digits"
+import "http/message"
+import "http/transfer"
+
+// Appends `text` to `out` with HTML special characters escaped (`&`, `<`, `>`, `"`, `'`).
+// Safe runs are copied in bulk so typical strings take a single memcpy.
+func web_html_append(out: ByteBuffer, text: string)
+{
+    let n: int = text.length()
+    if (n == 0)
+    {
+        return
+    }
+    let src: [uint8] = http_bytes(text)
+    let start: int = 0
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = src[i] as int
+        let esc: string = ""
+        if (c == '&') { esc = "&amp;" }
+        else if (c == '<') { esc = "&lt;" }
+        else if (c == '>') { esc = "&gt;" }
+        else if (c == '"') { esc = "&quot;" }
+        else if (c == '\'') { esc = "&#39;" }
+        if (esc != "")
+        {
+            if (i > start)
+            {
+                http_append_bytes(out, src[start..i])
+            }
+            http_append(out, esc)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if (start < n)
+    {
+        http_append_bytes(out, src[start..n])
+    }
+}
+
+// Returns `text` with HTML special characters escaped.
+func web_html_escape(text: string) : string
+{
+    let n: int = text.length()
+    if (n == 0)
+    {
+        return ""
+    }
+    let src: [uint8] = http_bytes(text)
+    let needs: bool = false
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = src[i] as int
+        if (c == '&' || c == '<' || c == '>' || c == '"' || c == '\'')
+        {
+            needs = true
+            break
+        }
+        i = i + 1
+    }
+    if (!needs)
+    {
+        return text
+    }
+    let out: ByteBuffer = ByteBuffer->with_capacity(n + 16)
+    web_html_append(out, text)
+    return http_text(out->as_slice(), 0, out.size)
+}
+
+// Fast HTML writer over a `ByteBuffer`: `raw` emits trusted markup, `text` escapes untrusted text.
+class WebHtml
+{
+    out: ByteBuffer;
+}
+
+imp WebHtml
+{
+    func new() : WebHtml
+    {
+        return WebHtml { out: ByteBuffer->with_capacity(1024) }
+    }
+
+    func with_capacity(cap: int) : WebHtml
+    {
+        return WebHtml { out: ByteBuffer->with_capacity(cap) }
+    }
+
+    // Writes straight into an existing buffer, such as `ctx.res.body`.
+    func into(out: ByteBuffer) : WebHtml
+    {
+        return WebHtml { out: out }
+    }
+
+    func raw(self: WebHtml, markup: string)
+    {
+        http_append(self.out, markup)
+    }
+
+    func text(self: WebHtml, value: string)
+    {
+        web_html_append(self.out, value)
+    }
+
+    func int_val(self: WebHtml, value: int64)
+    {
+        let v: int64 = value
+        if (v < 0)
+        {
+            self.out->push_u8('-' as uint8)
+            let min64: int64 = ((1 as uint64) << 63) as int64
+            if (v == min64)
+            {
+                http_append(self.out, "9223372036854775808")
+                return
+            }
+            v = 0 - v
+        }
+        let uv: uint64 = v as uint64
+        let len: int = digits_count(uv)
+        self.out->reserve(self.out.size + len)
+        let end_addr: uint64 = (&self.out.data[0]) as uint64 + (self.out.size + len) as uint64
+        digits_put(end_addr, uv)
+        self.out.size = self.out.size + len
+    }
+
+    func finish(self: WebHtml) : string
+    {
+        return http_text(self.out->as_slice(), 0, self.out.size)
+    }
+}

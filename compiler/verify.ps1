@@ -8,7 +8,8 @@
       2. Native IDE package build (`ide/prolang.json` -> `ide/ide.exe`)
       3. Native pure-ProLang test packages (`tests/edit`, `tests/lsp`, `tests/ide`,
          `tests/debug`, `tests/gfx`, `tests/gui`, `tests/async`, `tests/net`, `tests/http`,
-         `tests/xml`, `tests/soap`, `tests/os`)
+         `tests/xml`, `tests/soap`, `tests/os`, `tests/types`, `tests/json`, `tests/runtime`, `tests/web`,
+         `tests/compress`)
       4. All native examples in `examples/` (compile + execute, with interactive-only
          examples reported separately as build-only)
       5. Compiler CLI checks (`--debug --listing`, `disasm --validate`, `format`, MIPS VM)
@@ -138,7 +139,12 @@ try {
             "tests\http",
             "tests\xml",
             "tests\soap",
-            "tests\os"
+            "tests\os",
+            "tests\types",
+            "tests\json",
+            "tests\runtime",
+            "tests\web",
+            "tests\compress"
         )
         foreach ($pkg in $testPkgs) {
             $pkgPath = Join-Path $repoRoot $pkg
@@ -225,7 +231,10 @@ try {
             @{ Path = "examples\37-xml-writer\xml_writer.prl"; Args = @(); Interactive = $false },
             @{ Path = "examples\38-soap-server\soap_server.prl"; Args = @("--self-test"); Interactive = $false },
             @{ Path = "examples\39-http-streaming\http_streaming.prl"; Args = @("--self-test"); Interactive = $false },
-            @{ Path = "examples\40-http-files\http_files.prl"; Args = @("--self-test"); Interactive = $false }
+            @{ Path = "examples\40-http-files\http_files.prl"; Args = @("--self-test"); Interactive = $false },
+            @{ Path = "examples\41-json\json.prl"; Args = @(); Interactive = $false },
+            @{ Path = "examples\42-web-api\web_api.prl"; Args = @("--self-test"); Interactive = $false },
+            @{ Path = "examples\43-web-workers\web_workers.prl"; Args = @("--self-test"); Interactive = $false }
         )
 
         $idx = 0

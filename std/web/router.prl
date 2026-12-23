@@ -1,0 +1,706 @@
+/*
+ * Segment-tree HTTP router (`web/router`)
+ *
+ * Pure routing without I/O. Matches `(method, path)` in O(path segments) with zero heap
+ * allocations on the hot path:
+ *
+ *   - Static segments:        /ping, /api/v1/users
+ *   - Named parameters:       /users/{id}, /orgs/{org}/repos/{repo}
+ *   - Constrained parameters: {id:int}, {id:uint}, {id:int64}, {flag:bool}, {slug:alpha}
+ *   - Catch-all wildcards:    /files/{*path}  (must be the final segment; matches 0+ chars)
+ *
+ * Priority at every segment: static > constrained param > unconstrained param > catch-all.
+ * Automatic HEAD -> GET fallback when no explicit HEAD route is registered, and 405 Method Not
+ * Allowed with a deduplicated `Allow` list when the path matches other HTTP methods.
+ */
+
+import "collections/list"
+import "http/transfer"
+
+enum WebConstraint
+{
+    NONE = 0,
+    INT = 1,
+    UINT = 2,
+    INT64 = 3,
+    BOOL = 4,
+    ALPHA = 5
+}
+
+class WebRouteEntry
+{
+    method: string;         // "GET", "POST", ... or "" for any method
+    pattern: string;        // canonical template, e.g. "/users/{id:int}"
+    route_id: int;          // caller-assigned index
+    param_names: [string];  // parameter names in segment order
+}
+
+class WebRouteNode
+{
+    seg: string;            // static text, or param name (without braces / constraint)
+    seg_bytes: [uint8];     // raw bytes of `seg` for zero-copy static matching
+    constraint: int;        // WebConstraint
+    static_children: List<WebRouteNode>;
+    param_children: List<WebRouteNode>;     // constrained first, then unconstrained
+    catch_all: WebRouteNode;                // optional `{*name}` child
+    entries: List<WebRouteEntry>;           // terminal routes at this node
+}
+
+// Reusable match result buffer. Create one per context/request (or reuse across requests) so
+// `WebRouter.match_into` allocates nothing when matching a route.
+class WebMatch
+{
+    status: int;            // 200 (matched), 404, or 405
+    route_id: int;          // matched route_id when status == 200, else -1
+    pattern: string;        // matched pattern when status == 200
+    allow: string;          // populated when status == 405
+    param_names: [string];  // from matched WebRouteEntry
+    param_starts: mut [int];
+    param_ends: mut [int];
+    param_count: int;
+}
+
+class WebRouter
+{
+    root: WebRouteNode;
+    error: string;
+}
+
+// ── Constraint parsing & validation ───────────────────────────────────────────
+
+func web_parse_constraint(name: string) : int
+{
+    if (name == "") { return WebConstraint.NONE }
+    if (name == "int") { return WebConstraint.INT }
+    if (name == "uint") { return WebConstraint.UINT }
+    if (name == "int64") { return WebConstraint.INT64 }
+    if (name == "bool") { return WebConstraint.BOOL }
+    if (name == "alpha") { return WebConstraint.ALPHA }
+    return 0 - 1
+}
+
+// Parses a signed 32-bit decimal integer from `raw[from..to_end]`. No whitespace, no leading '+'.
+func web_parse_int32_bytes(raw: [uint8], from: int, to_end: int, out: *mut int) : bool
+{
+    if (to_end <= from) { return false }
+    let i: int = from
+    let neg: bool = false
+    if (raw[i] == '-')
+    {
+        neg = true
+        i = i + 1
+        if (i >= to_end) { return false }
+    }
+    let val: int64 = 0
+    let limit: int64 = 2147483647
+    if (neg) { limit = (1 as int64) << 31 }
+    while (i < to_end)
+    {
+        let d: int = (raw[i] as int) - '0'
+        if (d < 0 || d > 9) { return false }
+        val = val * 10 + d as int64
+        if (val > limit) { return false }
+        i = i + 1
+    }
+    if (neg) { *out = (0 - val) as int }
+    else { *out = val as int }
+    return true
+}
+
+// Parses a signed 64-bit decimal integer from `raw[from..to_end]`.
+func web_parse_int64_bytes(raw: [uint8], from: int, to_end: int, out: *mut int64) : bool
+{
+    if (to_end <= from) { return false }
+    let i: int = from
+    let neg: bool = false
+    if (raw[i] == '-')
+    {
+        neg = true
+        i = i + 1
+        if (i >= to_end) { return false }
+    }
+    let val: uint64 = 0
+    let high_bit: uint64 = (1 as uint64) << 63
+    let limit: uint64 = high_bit - 1
+    if (neg) { limit = high_bit }
+    while (i < to_end)
+    {
+        let d: int = (raw[i] as int) - '0'
+        if (d < 0 || d > 9) { return false }
+        if (val > (limit - d as uint64) / 10) { return false }
+        val = val * 10 + d as uint64
+        i = i + 1
+    }
+    if (neg)
+    {
+        if (val == high_bit) { *out = high_bit as int64 }
+        else { *out = 0 - (val as int64) }
+    }
+    else
+    {
+        *out = val as int64
+    }
+    return true
+}
+
+func web_check_constraint(raw: [uint8], from: int, to_end: int, constraint: int) : bool
+{
+    let n: int = to_end - from
+    if (n <= 0) { return false }
+    if (constraint == WebConstraint.NONE) { return true }
+    if (constraint == WebConstraint.INT)
+    {
+        let v: int = 0
+        return web_parse_int32_bytes(raw, from, to_end, &mut v)
+    }
+    if (constraint == WebConstraint.UINT)
+    {
+        if (raw[from] == '-') { return false }
+        let v: int = 0
+        return web_parse_int32_bytes(raw, from, to_end, &mut v)
+    }
+    if (constraint == WebConstraint.INT64)
+    {
+        let v: int64 = 0
+        return web_parse_int64_bytes(raw, from, to_end, &mut v)
+    }
+    if (constraint == WebConstraint.BOOL)
+    {
+        if (n == 4 && raw[from] == 't' && raw[from + 1] == 'r' && raw[from + 2] == 'u' && raw[from + 3] == 'e')
+        {
+            return true
+        }
+        if (n == 5 && raw[from] == 'f' && raw[from + 1] == 'a' && raw[from + 2] == 'l' && raw[from + 3] == 's' && raw[from + 4] == 'e')
+        {
+            return true
+        }
+        return false
+    }
+    if (constraint == WebConstraint.ALPHA)
+    {
+        let i: int = from
+        while (i < to_end)
+        {
+            let c: int = raw[i] as int
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')))
+            {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    return false
+}
+
+func web_bytes_equal_slice(raw: [uint8], from: int, to_end: int, other: [uint8]) : bool
+{
+    let n: int = to_end - from
+    if (n != other.len) { return false }
+    let i: int = 0
+    while (i < n)
+    {
+        if (raw[from + i] != other[i]) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+func web_is_param_name(name: string) : bool
+{
+    let n: int = name.length()
+    if (n == 0) { return false }
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = name.charCode(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if (!ok) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Joins a prefix and a sub-path cleanly ("/api" + "/users" -> "/api/users", "/api" + "/" -> "/api").
+func web_join_pattern(prefix: string, sub: string) : string
+{
+    let a: string = prefix
+    let b: string = sub
+    if (a == "" || a == "/")
+    {
+        if (b == "") { return "/" }
+        if (b.charCode(0) != '/') { return "/" + b }
+        return b
+    }
+    if (a.charCode(0) != '/') { a = "/" + a }
+    while (a.length() > 1 && a.charCode(a.length() - 1) == '/')
+    {
+        a = a.substring(0, a.length() - 1)
+    }
+    if (b == "" || b == "/") { return a }
+    if (b.charCode(0) != '/') { return a + "/" + b }
+    return a + b
+}
+
+// Validates a route pattern without modifying a router. Returns "" when valid, else an error message.
+func web_validate_pattern(pattern: string) : string
+{
+    if (pattern.length() == 0 || pattern.charCode(0) != '/')
+    {
+        return "route pattern must start with '/'"
+    }
+    if (pattern == "/") { return "" }
+    let seen: List<string> = List<string>->new()
+    let n: int = pattern.length()
+    let pos: int = 1
+    while (pos <= n)
+    {
+        let end: int = pos
+        while (end < n && pattern.charCode(end) != '/') { end = end + 1 }
+        let seg: string = pattern.substring(pos, end)
+        let is_last: bool = end >= n
+        if (seg.length() == 0 && !is_last)
+        {
+            return "empty segment in route pattern '" + pattern + "'"
+        }
+        if (seg.length() > 0 && seg.charCode(0) == '{')
+        {
+            if (seg.charCode(seg.length() - 1) != '}')
+            {
+                return "unclosed parameter in '" + pattern + "'"
+            }
+            let inner: string = seg.substring(1, seg.length() - 1)
+            if (inner.length() == 0)
+            {
+                return "empty parameter '{}' in '" + pattern + "'"
+            }
+            if (inner.charCode(0) == '*')
+            {
+                if (!is_last)
+                {
+                    return "catch-all parameter '" + seg + "' must be the last segment"
+                }
+                let cname: string = inner.substring(1, inner.length())
+                if (!web_is_param_name(cname))
+                {
+                    return "invalid catch-all parameter name '" + cname + "'"
+                }
+                let k: int = 0
+                while (k < seen->len())
+                {
+                    if (seen->get(k) == cname) { return "duplicate parameter name '" + cname + "'" }
+                    k = k + 1
+                }
+                seen->push(cname)
+            }
+            else
+            {
+                let colon: int = inner.indexOf(":")
+                let pname: string = inner
+                let cname: string = ""
+                if (colon >= 0)
+                {
+                    pname = inner.substring(0, colon)
+                    cname = inner.substring(colon + 1, inner.length())
+                }
+                if (!web_is_param_name(pname))
+                {
+                    return "invalid parameter name '" + pname + "' in '" + pattern + "'"
+                }
+                if (web_parse_constraint(cname) < 0)
+                {
+                    return "unknown parameter constraint '" + cname + "' in '" + pattern + "'"
+                }
+                let k: int = 0
+                while (k < seen->len())
+                {
+                    if (seen->get(k) == pname) { return "duplicate parameter name '" + pname + "'" }
+                    k = k + 1
+                }
+                seen->push(pname)
+            }
+        }
+        else if (seg.indexOf("{") >= 0 || seg.indexOf("}") >= 0)
+        {
+            return "parameter braces must span a full segment in '" + pattern + "'"
+        }
+        if (is_last) { break }
+        pos = end + 1
+    }
+    return ""
+}
+
+// ── Node & Match helpers ──────────────────────────────────────────────────────
+
+func web_empty_str_slice() : [string]
+{
+    let s: mut [string] = slice_alloc<string>(0)
+    return s
+}
+
+imp WebRouteNode
+{
+    func new(seg: string, constraint: int) : WebRouteNode
+    {
+        return WebRouteNode {
+            seg: seg, seg_bytes: http_bytes(seg), constraint: constraint,
+            static_children: List<WebRouteNode>->new(),
+            param_children: List<WebRouteNode>->new(),
+            catch_all: null,
+            entries: List<WebRouteEntry>->new()
+        }
+    }
+
+    func get_or_add_static(self: WebRouteNode, seg: string) : WebRouteNode
+    {
+        let i: int = 0
+        while (i < self.static_children->len())
+        {
+            let child: WebRouteNode = self.static_children->get(i)
+            if (child.seg == seg) { return child }
+            i = i + 1
+        }
+        let added: WebRouteNode = WebRouteNode->new(seg, WebConstraint.NONE)
+        self.static_children->push(added)
+        return added
+    }
+
+    func get_or_add_param(self: WebRouteNode, constraint: int) : WebRouteNode
+    {
+        let i: int = 0
+        while (i < self.param_children->len())
+        {
+            let child: WebRouteNode = self.param_children->get(i)
+            if (child.constraint == constraint) { return child }
+            i = i + 1
+        }
+        let added: WebRouteNode = WebRouteNode->new("", constraint)
+        // Keep constrained parameters ahead of unconstrained ones so they always win priority.
+        if (constraint != WebConstraint.NONE)
+        {
+            self.param_children->push(added)
+            let k: int = self.param_children->len() - 1
+            while (k > 0 && self.param_children->get(k - 1).constraint == WebConstraint.NONE)
+            {
+                let prev: WebRouteNode = self.param_children->get(k - 1)
+                self.param_children->set(k - 1, added)
+                self.param_children->set(k, prev)
+                k = k - 1
+            }
+        }
+        else
+        {
+            self.param_children->push(added)
+        }
+        return added
+    }
+
+    func get_or_add_catch_all(self: WebRouteNode) : WebRouteNode
+    {
+        if (self.catch_all == null)
+        {
+            self.catch_all = WebRouteNode->new("", WebConstraint.NONE)
+        }
+        return self.catch_all
+    }
+}
+
+imp WebMatch
+{
+    func new() : WebMatch
+    {
+        return WebMatch {
+            status: 404, route_id: 0 - 1, pattern: "", allow: "",
+            param_names: web_empty_str_slice(),
+            param_starts: slice_alloc<int>(16),
+            param_ends: slice_alloc<int>(16),
+            param_count: 0
+        }
+    }
+
+    func reset(self: WebMatch)
+    {
+        self.status = 404
+        self.route_id = 0 - 1
+        self.pattern = ""
+        self.allow = ""
+        self.param_count = 0
+    }
+
+    func set_param(self: WebMatch, depth: int, from: int, to_end: int)
+    {
+        if (depth >= self.param_starts.len)
+        {
+            let next_len: int = self.param_starts.len * 2
+            let ns: mut [int] = slice_alloc<int>(next_len)
+            let ne: mut [int] = slice_alloc<int>(next_len)
+            let i: int = 0
+            while (i < self.param_starts.len)
+            {
+                ns[i] = self.param_starts[i]
+                ne[i] = self.param_ends[i]
+                i = i + 1
+            }
+            self.param_starts = ns
+            self.param_ends = ne
+        }
+        self.param_starts[depth] = from
+        self.param_ends[depth] = to_end
+    }
+}
+
+func web_allow_contains(allow: string, method: string) : bool
+{
+    let n: int = allow.length()
+    let m: int = method.length()
+    let pos: int = 0
+    while (pos <= n)
+    {
+        let end: int = pos
+        while (end < n && allow.charCode(end) != ',') { end = end + 1 }
+        let start: int = pos
+        while (start < end && allow.charCode(start) == ' ') { start = start + 1 }
+        if (end - start == m && allow.substring(start, end) == method)
+        {
+            return true
+        }
+        pos = end + 1
+    }
+    return false
+}
+
+func web_allow_add(allow: string, method: string) : string
+{
+    if (method == "" || web_allow_contains(allow, method)) { return allow }
+    if (allow == "") { return method }
+    return allow + ", " + method
+}
+
+// ── WebRouter ─────────────────────────────────────────────────────────────────
+
+imp WebRouter
+{
+    func new() : WebRouter
+    {
+        return WebRouter { root: WebRouteNode->new("", WebConstraint.NONE), error: "" }
+    }
+
+    // Registers `(method, pattern) -> route_id`. Returns false and sets `error` on an invalid
+    // pattern. Registering the same `(method, pattern)` again replaces its `route_id`.
+    func add(self: WebRouter, method: string, pattern: string, route_id: int) : bool
+    {
+        let err: string = web_validate_pattern(pattern)
+        if (err != "")
+        {
+            self.error = err
+            return false
+        }
+        self.error = ""
+        let node: WebRouteNode = self.root
+        let pnames: List<string> = List<string>->new()
+        let n: int = pattern.length()
+        if (n > 1)
+        {
+            let pos: int = 1
+            while (pos <= n)
+            {
+                let end: int = pos
+                while (end < n && pattern.charCode(end) != '/') { end = end + 1 }
+                let seg: string = pattern.substring(pos, end)
+                let is_last: bool = end >= n
+                if (seg.length() == 0 && is_last)
+                {
+                    // Trailing slash on non-root pattern ("/files/"): treat as terminal static ""
+                    node = node->get_or_add_static("")
+                    break
+                }
+                if (seg.length() > 0 && seg.charCode(0) == '{')
+                {
+                    let inner: string = seg.substring(1, seg.length() - 1)
+                    if (inner.charCode(0) == '*')
+                    {
+                        pnames->push(inner.substring(1, inner.length()))
+                        node = node->get_or_add_catch_all()
+                        break
+                    }
+                    let colon: int = inner.indexOf(":")
+                    let pname: string = inner
+                    let constraint: int = WebConstraint.NONE
+                    if (colon >= 0)
+                    {
+                        pname = inner.substring(0, colon)
+                        constraint = web_parse_constraint(inner.substring(colon + 1, inner.length()))
+                    }
+                    pnames->push(pname)
+                    node = node->get_or_add_param(constraint)
+                }
+                else
+                {
+                    node = node->get_or_add_static(seg)
+                }
+                if (is_last) { break }
+                pos = end + 1
+            }
+        }
+
+        let names_slice: mut [string] = slice_alloc<string>(pnames->len())
+        let i: int = 0
+        while (i < pnames->len())
+        {
+            names_slice[i] = pnames->get(i)
+            i = i + 1
+        }
+
+        // Replace existing entry for the same method if present
+        i = 0
+        while (i < node.entries->len())
+        {
+            let e: WebRouteEntry = node.entries->get(i)
+            if (e.method == method)
+            {
+                node.entries->set(i, WebRouteEntry { method: method, pattern: pattern, route_id: route_id, param_names: names_slice })
+                return true
+            }
+            i = i + 1
+        }
+        node.entries->push(WebRouteEntry { method: method, pattern: pattern, route_id: route_id, param_names: names_slice })
+        return true
+    }
+
+    // Matches `(method, path)` into `out` without allocating when a route matches.
+    func match_into(self: WebRouter, method: string, path: string, out: WebMatch)
+    {
+        out->reset()
+        let raw: [uint8] = http_bytes(path)
+        let n: int = raw.len
+        if (n == 0 || raw[0] != '/')
+        {
+            return
+        }
+        if (n == 1)
+        {
+            if (!self->pick_entry(self.root, method, 0, out) && self.root.catch_all != null)
+            {
+                out->set_param(0, 1, 1)
+                self->pick_entry(self.root.catch_all, method, 1, out)
+            }
+            return
+        }
+        self->match_node(self.root, raw, 1, n, method, 0, out)
+    }
+
+    // Convenience allocating variant for tests and one-off lookups.
+    func match_path(self: WebRouter, method: string, path: string) : WebMatch
+    {
+        let out: WebMatch = WebMatch->new()
+        self->match_into(method, path, out)
+        return out
+    }
+
+    // Picks an entry at terminal `node` matching `method`. Returns true on a 200 match.
+    // On a path match with wrong methods, records 405 and accumulates `out.allow`.
+    func pick_entry(self: WebRouter, node: WebRouteNode, method: string, param_depth: int, out: WebMatch) : bool
+    {
+        let count: int = node.entries->len()
+        if (count == 0) { return false }
+        let best: int = 0 - 1
+        let best_rank: int = 0 - 1
+        let i: int = 0
+        while (i < count)
+        {
+            let e: WebRouteEntry = node.entries->get(i)
+            let rank: int = 0 - 1
+            if (e.method == method) { rank = 3 }
+            else if (method == "HEAD" && e.method == "GET") { rank = 2 }
+            else if (e.method == "") { rank = 1 }
+            if (rank > best_rank)
+            {
+                best = i
+                best_rank = rank
+            }
+            i = i + 1
+        }
+        if (best >= 0)
+        {
+            let matched: WebRouteEntry = node.entries->get(best)
+            out.status = 200
+            out.route_id = matched.route_id
+            out.pattern = matched.pattern
+            out.param_names = matched.param_names
+            out.param_count = param_depth
+            out.allow = ""
+            return true
+        }
+        out.status = 405
+        i = 0
+        while (i < count)
+        {
+            let m: string = node.entries->get(i).method
+            out.allow = web_allow_add(out.allow, m)
+            if (m == "GET")
+            {
+                out.allow = web_allow_add(out.allow, "HEAD")
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    func match_node(self: WebRouter, node: WebRouteNode, raw: [uint8], pos: int, n: int, method: string, pdepth: int, out: WebMatch) : bool
+    {
+        let end: int = pos
+        while (end < n && raw[end] != '/') { end = end + 1 }
+        let is_last: bool = end >= n
+
+        // 1. Exact static child
+        let i: int = 0
+        while (i < node.static_children->len())
+        {
+            let child: WebRouteNode = node.static_children->get(i)
+            if (web_bytes_equal_slice(raw, pos, end, child.seg_bytes))
+            {
+                if (is_last)
+                {
+                    if (self->pick_entry(child, method, pdepth, out)) { return true }
+                }
+                else
+                {
+                    if (self->match_node(child, raw, end + 1, n, method, pdepth, out)) { return true }
+                }
+                break
+            }
+            i = i + 1
+        }
+
+        // 2. Parameter children (constrained before unconstrained; non-empty segment only)
+        if (end > pos)
+        {
+            i = 0
+            while (i < node.param_children->len())
+            {
+                let child: WebRouteNode = node.param_children->get(i)
+                if (web_check_constraint(raw, pos, end, child.constraint))
+                {
+                    out->set_param(pdepth, pos, end)
+                    if (is_last)
+                    {
+                        if (self->pick_entry(child, method, pdepth + 1, out)) { return true }
+                    }
+                    else
+                    {
+                        if (self->match_node(child, raw, end + 1, n, method, pdepth + 1, out)) { return true }
+                    }
+                }
+                i = i + 1
+            }
+        }
+
+        // 3. Catch-all child `{*name}` (captures everything from `pos` to `n`, including empty)
+        if (node.catch_all != null)
+        {
+            out->set_param(pdepth, pos, n)
+            if (self->pick_entry(node.catch_all, method, pdepth + 1, out)) { return true }
+        }
+        return false
+    }
+}

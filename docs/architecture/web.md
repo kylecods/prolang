@@ -1,0 +1,170 @@
+# Web Framework (`std/web`)
+
+How ProLang builds REST APIs and web applications on top of `std/http`, `std/json`, and `std/os/file`, how compile-time handler specialization eliminates boilerplate and reflection, and how it measures against ASP.NET Core 11. Windows x86-64 only. See [examples/42-web-api](../../examples/42-web-api/web_api.prl) for a complete runnable application, and [examples/43-web-workers](../../examples/43-web-workers/web_workers.prl) for one in several processes.
+
+```prolang
+import "json/convert"
+import "web/app"
+
+class Ping { status: string; }
+class CreateUser { @[JsonRequired] name: string; @[JsonRequired] email: string; }
+class User { id: int; name: string; email: string; }
+
+func ping(ctx: WebContext) : Ping { return Ping { status: "ok" } }
+func get_user(ctx: WebContext) : User { ... }
+func create_user(ctx: WebContext, body: CreateUser) : User { ... }
+
+async func main()
+{
+    let app: WebApp = WebApp->new()
+    app->use_cors(WebCors->permissive())
+    app->use_before(web_security_headers)
+    app->get("/ping", ping)
+    app->get("/users/{id:int}", get_user)
+    app->post_json("/users", create_user)
+    app->static_files("/static", "./wwwroot")
+    await app->run("127.0.0.1", 8080)
+}
+```
+
+## Modules
+
+| Module | Part |
+| --- | --- |
+| [`web/router`](../../std/web/router.prl) | Pure segment-tree router without I/O: static paths, `{name}`, typed constraints (`:int`, `:uint`, `:int64`, `:bool`, `:alpha`), catch-alls (`{*path}`), priority & backtracking, `HEAD` -> `GET` fallback, and `405 Allow` |
+| [`web/html`](../../std/web/html.prl) | XSS-safe HTML escaping (`web_html_escape`, `web_html_append`) and `WebHtml`, a zero-copy builder writing straight into a `ByteBuffer` |
+| [`web/static`](../../std/web/static.prl) | MIME detection, strict path sanitization (blocking `..`, encoded traversal, backslashes, NUL, Windows device names), files with a leading dot left out, async `FileStream` serving (buffered `<= 64 KB`, streamed in 64 KB chunks above), `ETag`, `Last-Modified`, 304, 412, and byte ranges |
+| [`web/context`](../../std/web/context.prl) | `WebContext` (route/query/header/cookie/bearer/form/JSON binding, inline parameter spans for up to 8 params, direct `ByteBuffer` JSON writing, `WebHtml` writer, RFC 9457 `application/problem+json` errors) |
+| [`web/middleware`](../../std/web/middleware.prl) | `WebNext` async around-middleware, zero-Task synchronous `use_before` pre-middleware, `WebCors`, `web_security_headers`, `web_access_log` |
+| [`web/app`](../../std/web/app.prl) | `WebApp`, `WebGroup`, compile-time handler adapters, sync fast-path dispatch, in-memory `handle()` for socket-free unit tests |
+| [`web/encoding`](../../std/web/encoding.prl) | gzip for replies and files (`WebCompression`), entity tags for replies |
+| [`web/openapi`](../../std/web/openapi.prl) | an OpenAPI 3.1 description made from the routes and the types of their handlers (`WebRoute`, `WebOpenApi`, `web_schema<T>`) |
+| [`compress/gzip`](../../std/compress/gzip.prl) | the compressor and decompressor themselves; no I/O |
+
+## Zero-Reflection Handler Inference
+
+`WebApp` and `WebGroup` route registration methods (`get`, `post`, `put`, `patch`, `delete`, `post_json`, `put_json`, `patch_json`, `stream`, `map`, `map_json`) are generic over the handler's return type `R` (and request body type `B` for `*_json`). The compiler infers `B` and `R` from the function pointer and specializes a tiny static adapter:
+
+- `func(WebContext)` and `func(WebContext) : R` register as **synchronous** handlers.
+- `async func(WebContext)` and `async func(WebContext) : Task<R>` register as **async** handlers.
+- Returning a value writes `text/plain; charset=utf-8` for `string`, `404 application/problem+json` for a `null` class (when the handler hasn't already settled the reply), and `application/json; charset=utf-8` directly into `res.body` for any other JSON-serializable type.
+- `post_json` / `put_json` / `patch_json` enforce a JSON `Content-Type` (`415` Problem Details otherwise), decode `B` directly from `req.body` bytes (`400` Problem Details with field path, line, and column on invalid JSON or missing `@[JsonRequired]`), and invoke the handler.
+- `stream` starts before the request body is received so large uploads/downloads and SSE use constant memory (`ctx.req->limit_body`, `ctx.req->read`, `ctx->send`).
+
+## Not sending what the client has
+
+A file from `static_files` has an `ETag` and a `Last-Modified`, and a request that knows either gets a 304.
+By default it also says `Cache-Control: no-cache`, with which clients keep it but ask each time, so a new
+version is seen at once. For files whose name changes with their content, set
+`WebStaticMount.cache_control` to `public, max-age=31536000, immutable`. A `Range` gets a 206, which is how
+players skip and downloads resume; several ranges in one request get the whole file.
+
+Replies of handlers have two ways:
+
+```prolang
+app->use_etags()        // for every GET: a tag made from the reply, 304 when the client has the same
+
+func get_doc(ctx: WebContext) : Doc
+{
+    // Without making the reply first
+    if (!ctx->check_version(string(doc.revision))) { return null }
+    return doc
+}
+
+func put_doc(ctx: WebContext, change: Doc)
+{
+    // 412 when the client's If-Match names another version: somebody else was faster
+    if (!ctx->check_version(string(doc.revision))) { return }
+    ...
+}
+```
+
+`use_etags` saves sending, not work: the handler has run by the time there is something to compare.
+
+## Compression
+
+`app->use_compression()` compresses with gzip what gets smaller by it (text, JSON, XML, SVG, scripts, fonts
+without compression of their own) for clients that ask for it, from 1 KB to 8 MB; the fields of the
+`WebCompression` it returns change that. It leaves alone what is sent in pieces, what has a `Content-Encoding`, and
+`Cache-Control: no-transform`. Up to 64 KB is compressed on the spot and more on another thread, so that
+nobody has to wait for it. Files are compressed once, with more effort, and kept until they change or 64 MB
+are full. The tag of a compressed reply is a weak one, since its bytes are others.
+
+Do not compress replies that hold a secret next to something the client has a say in. Over TLS their size
+tells a listener whether the two are alike (BREACH).
+
+## OpenAPI
+
+```prolang
+app->get("/users/{id:int}", get_user)->summary("One user")
+app->post_json("/users", create_user)->summary("Adds a user")->succeeds_with(201)
+app->get("/users", list_users)->query<int>("limit", "How many at most")
+app->use_openapi("/openapi.json", "Users", "1.0")
+```
+
+The parameters come from the pattern, and the compiler makes the schemas of bodies and replies from the
+fields of the types, by the rules of `json/convert`: `@[JsonName]`, `@[JsonIgnore]`, `@[JsonRequired]`, null for objects
+that may be missing. A type with JSON of its own describes it with `json_schema`. What only a person knows
+is added to the `WebRoute` that each registration returns: `summary`, `describe`, `tag`, `named`, `query<T>`,
+`needs_query<T>`, `replies`, `replies_with<T>`, `needs_bearer`, `hide`. None of it changes what the
+route does. Routes for any method (`any`) are left out, for which the format has no word. `api->json()` gives the text without a
+server, for a file in the repository or a test.
+
+## Several processes
+
+`app->run_workers("0.0.0.0", 8080, 0)` in place of `run` serves with as many processes as there are processors.
+They share nothing but the port; see [networking.md](networking.md#several-processes) for what that means
+for a program, and how crashes and stopping work.
+
+## Performance Design
+
+- **Zero-Task synchronous fast path:** `HttpServer` exposes an optional per-instance `raw_sync_handler` / `raw_handler` hook (so multiple `WebApp` instances run concurrently without global state). When a matched route and its middleware are synchronous and the fixed-length body (if any) has already arrived with the headers (`HttpRequest.try_take_ready`), the entire request executes synchronously with zero `Task` heap-frame allocations.
+- **Zero-allocation routing & inline params:** `WebRouter.match_into` matches path bytes directly against the segment tree into a reusable `WebMatch`, and `WebContext` stores up to 8 parameter spans inline (`[int; 8]`). `ctx->param_int` parses digits straight out of `req.path` bytes.
+- **Pipelined response coalescing & buffer reuse:** `http_serve` coalesces replies in `HttpConnection.pending` while additional pipelined requests are already buffered in `conn.input`, flushes before any socket read/async wait/yield, uses synchronous `WSASend` fast paths when Winsock completes immediately, formats status/lengths directly via `text/digits`, and recycles the memory of per-connection buffers. A response gives that memory up once it is sent (`HttpResponse.detach`), so a task the handler left behind cannot write into the next reply.
+- **No garbage from most requests:** what a handler allocates that does not wait for anything is taken back at once when the reply is sent, unless something was kept; see [memory.md](memory.md).
+
+## Measured against ASP.NET Core 11
+
+Two servers with the same endpoints and byte-identical bodies (.NET 11.0.101, `CreateSlimBuilder`, minimal APIs with
+source-generated JSON, Release, server GC, warmed up), on a laptop with an Intel i5-10210U (4 cores, 8 logical
+processors) under Windows 11. Server and load generator ran on processors of their own: the server on one
+logical processor, or on four (two cores), and the generator on two other cores. It kept 32 connections busy with 16
+requests in flight on each. Every figure is the median of three rounds in which the four servers took
+turns: requests per second, and in brackets the microseconds of processor time one request took. Bold is
+ahead by more than 5%.
+
+| Request | Reply | ProLang, 1 processor | ASP.NET Core, 1 processor | ProLang, 4 workers | ASP.NET Core, 4 processors |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `GET /ping` | 15 B JSON | **75.6k** (11.6) | 59.9k (13.6) | **156.6k** (15.2) | 132.6k (23.6) |
+| `GET /users/42` | 81 B JSON | **68.1k** (12.2) | 54.0k (15.5) | **153.6k** (15.8) | 120.2k (25.5) |
+| `GET /users?limit=20` | 1,614 B JSON | **31.4k** (26.9) | 29.4k (30.5) | **73.3k** (45.2) | 60.0k (51.2) |
+| `POST /users` | JSON in, 79 B JSON out, 201 | **59.2k** (13.7) | 30.0k (27.1) | **129.6k** (26.0) | 86.3k (36.6) |
+| `GET /` | 886 B HTML, escaped | **35.2k** (25.3) | 28.2k (31.6) | 72.1k (45.4) | **81.2k** (30.4) |
+| `GET /static/app.js` | 4,096 B from disk | 2.7k (353) | **3.2k** (316) | **6.3k** (238) | 6.0k (199) |
+| `GET /users?limit=200` | 16,677 B JSON | **5.4k** (193) | 4.9k (181) | **11.2k** (329) | 10.6k (328) |
+| the same, gzip | ProLang 1,609 B, .NET 2,458 B | 3.0k (332) | **4.8k** (193) | 6.7k (550) | **10.3k** (343) |
+
+- Small requests are where the framework itself counts, and ProLang needs less for them, most of all for
+  JSON that comes in.
+- With larger JSON both spend their time on writing it, and with files on opening them, and are close.
+- .NET is ahead with gzip, by about a half. Its compressor is vectorized; ours makes the reply a third smaller.
+- Four workers did 2.0 to 2.3 times what one did on a quarter of the processors.
+
+Read ratios, not figures. The same server varied by a third from one round to the next. Without
+requests in flight at the same time none of this can be seen on this machine: security software takes about a millisecond for each exchange over loopback (see [networking.md](networking.md)).
+
+| | ProLang | ASP.NET Core 11 |
+| --- | ---: | ---: |
+| Start to first connection accepted (5 runs) | 25–54 ms | 228–313 ms |
+| Start to first reply (5 runs) | 28–57 ms | 388–549 ms |
+| Memory when idle (working set / private) | 5.1 / 7.3 MB | 46.3 / 20.0 MB |
+| Memory after load, one process | 15.2 / 15.7 MB | 91.7 / 65.8 MB |
+| To deploy | one 320 KB `.exe` | 101 KB and the ASP.NET Core runtime |
+
+## Limits
+
+- **One thread per process:** a handler that computes for long stalls the other connections of its process. `run_workers` spreads connections over processes, not requests over threads.
+- **No TLS / HTTP/2 / WebSockets:** put a reverse proxy (Caddy, nginx, Envoy) in front for TLS termination and HTTP/2.
+- **gzip only:** no Brotli or Zstandard, and requests with a compressed body are not unpacked.
+- **No template engine:** HTML is written with `WebHtml` (safe escaping, zero runtime parsing).
+- **Static files are read from disk each time;** only their compressed form is kept in memory.

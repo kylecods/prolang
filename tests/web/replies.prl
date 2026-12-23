@@ -1,0 +1,463 @@
+/*
+ * Tests for what `std/web` does with replies beyond what a handler puts into them: entity tags and
+ * conditions, ranges, compression, CORS and cookies, static files that are not for everyone, and what
+ * is sent for a request that cannot be served. All over real connections.
+ */
+
+import "testing"
+import "async"
+import "path"
+import "collections/list"
+import "collections/bytebuf"
+import "os/aio"
+import "os/fs"
+import "os/file"
+import "net/tcp"
+import "http/message"
+import "http/parse"
+import "http/transfer"
+import "http/conditional"
+import "compress/gzip"
+import "json/convert"
+import "web/app"
+import "context.prl"
+
+class TWRNote
+{
+    @[JsonRequired] title: string;
+}
+
+global twr_version: int = 1
+global twr_cookie_ok: bool = false
+
+func twr_h_length(ctx: WebContext) : string { return "len=" + string(ctx.req.body.len) }
+func twr_h_create(ctx: WebContext, note: TWRNote) : TWRNote { return note }
+
+func twr_h_text(ctx: WebContext) : string
+{
+    let out: ByteBuffer = ByteBuffer->new()
+    let n: int = ctx->query_int("n", 100)
+    while (out.size < n) { out->push_ascii("line " + string(out.size % 1000) + "; ") }
+    return http_text(out->as_slice(), 0, n)
+}
+
+func twr_h_picture(ctx: WebContext) { ctx->bytes("image/png", slice_alloc<uint8>(5000)) }
+
+func twr_h_as_is(ctx: WebContext)
+{
+    ctx->set_header("Cache-Control", "no-transform")
+    ctx->text(twr_h_text(ctx))
+}
+
+func twr_h_strong(ctx: WebContext)
+{
+    ctx->set_header("ETag", "\"mine\"")
+    ctx->text(twr_h_text(ctx))
+}
+
+func twr_h_get_doc(ctx: WebContext) : TWRNote
+{
+    if (!ctx->check_version("r" + string(twr_version))) { return null }
+    return TWRNote { title: "version " + string(twr_version) }
+}
+
+func twr_h_put_doc(ctx: WebContext, note: TWRNote)
+{
+    if (!ctx->check_version("r" + string(twr_version))) { return }
+    twr_version = twr_version + 1
+    ctx->no_content()
+}
+
+func twr_h_cookie(ctx: WebContext) : string
+{
+    let c: WebCookie = web_cookie("sid", ctx->query("v"))
+    twr_cookie_ok = ctx->set_cookie(c)
+    return "x"
+}
+
+// Leaves a task behind that goes on with the reply once that has been sent.
+async func twr_late(ctx: WebContext)
+{
+    await sleep_async(30)
+    ctx->json(TWRNote { title: "SECRET-OF-FIRST" })
+    let w: WebHtml = ctx->html_writer()
+    w->raw("<LATE-HTML>")
+}
+
+func twr_h_first(ctx: WebContext) : string
+{
+    spawn(twr_late(ctx))
+    return "first"
+}
+
+// Has written more than all of the first reply when that task goes on with it.
+async func twr_h_second(ctx: WebContext)
+{
+    ctx.res->write("this is the first half ")
+    await sleep_async(80)
+    ctx.res->write("of the second")
+}
+
+// ── A client ──────────────────────────────────────────────────────────────────
+
+class TWRReply
+{
+    head: string;       // the status line and the fields, each line ending in "\r\n"
+    body: [uint8];
+}
+
+imp TWRReply
+{
+    func status(self: TWRReply) : string { return self.head.substring(9, 12) }
+
+    func field(self: TWRReply, name: string) : string
+    {
+        let at: int = self.head.indexOf("\r\n" + name + ": ")
+        if (at < 0) { return "" }
+        let from: int = at + name.length() + 4
+        let rest: string = self.head.substring(from, self.head.length())
+        return rest.substring(0, rest.indexOf("\r\n"))
+    }
+
+    func text(self: TWRReply) : string { return http_text(self.body, 0, self.body.len) }
+
+    // The body as it was before it was compressed.
+    func unpacked(self: TWRReply) : string
+    {
+        let r: GzipResult = gunzip_bytes(self.body, 10000000)
+        if (!r.ok) { return "not gzip: " + r.error }
+        return http_text(r.bytes, 0, r.bytes.len)
+    }
+}
+
+async func twr_send(port: int, raw: string) : Task<TWRReply>
+{
+    let conn: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
+    await conn->write(http_bytes(raw))
+    conn.read_timeout_ms = 10000
+    let all: ByteBuffer = ByteBuffer->new()
+    let buf: mut [uint8] = slice_alloc<uint8>(16384)
+    let n: int = await conn->read(buf)
+    while (n > 0)
+    {
+        all->push_bytes(buf[0..n])
+        n = await conn->read(buf)
+    }
+    conn->close()
+    let stop: int = http_find_head_end(all->as_slice(), 0, 0, all.size)
+    if (stop < 0) { return TWRReply { head: "HTTP/1.1 000 nothing\r\n\r\n", body: all->as_slice() } }
+    return TWRReply { head: http_text(all->as_slice(), 0, stop), body: all.data[stop..all.size] }
+}
+
+// `fields` are lines that end in "\r\n".
+async func twr_ask(port: int, method: string, target: string, fields: string, body: string) : Task<TWRReply>
+{
+    let raw: string = method + " " + target + " HTTP/1.1\r\nHost: a\r\nConnection: close\r\n" + fields
+    if (body != "") { raw = raw + "Content-Length: " + string(body.length()) + "\r\n" }
+    return await twr_send(port, raw + "\r\n" + body)
+}
+
+async func twr_get(port: int, target: string, fields: string) : Task<TWRReply>
+{
+    return await twr_ask(port, "GET", target, fields, "")
+}
+
+// ── The tests ─────────────────────────────────────────────────────────────────
+
+global twr_GZIP: string = "Accept-Encoding: gzip, deflate, br\r\n"
+
+async func twr_files(port: int)
+{
+    let all: TWRReply = await twr_get(port, "/s/a.txt", "")
+    let tag: string = all->field("ETag")
+    let changed: string = all->field("Last-Modified")
+    t_eq_str("a file", all->status() + " " + all->text(), "200 0123456789")
+    t_true("has a strong tag", http_is_tag(tag) && !http_tag_is_weak(tag))
+    t_true("and a time", http_date_read(changed, http_this_year()) > 0)
+    t_eq_str("takes ranges", all->field("Accept-Ranges"), "bytes")
+    t_eq_str("clients ask again before they use what they have", all->field("Cache-Control"), "no-cache")
+
+    let same: TWRReply = await twr_get(port, "/s/a.txt", "If-None-Match: " + tag + "\r\n")
+    t_eq_str("304 for the same tag", same->status() + " " + same->text(), "304 ")
+    t_eq_str("304 has the tag", same->field("ETag"), tag)
+    t_eq_str("304 has no Content-Type", same->field("Content-Type"), "")
+    t_eq_str("304 for the same time", (await twr_get(port, "/s/a.txt", "If-Modified-Since: " + changed + "\r\n"))->status(), "304")
+    t_eq_str("200 for another tag", (await twr_get(port, "/s/a.txt", "If-None-Match: \"x\"\r\n"))->status(), "200")
+    t_eq_str("412 for another version", (await twr_get(port, "/s/a.txt", "If-Match: \"x\"\r\n"))->status(), "412")
+
+    let part: TWRReply = await twr_get(port, "/s/a.txt", "Range: bytes=2-4\r\n")
+    t_eq_str("206", part->status() + " " + part->text() + " " + part->field("Content-Range") + " " + part->field("Content-Length"), "206 234 bytes 2-4/10 3")
+    let tail: TWRReply = await twr_get(port, "/s/a.txt", "Range: bytes=-3\r\n")
+    t_eq_str("206 of the end", tail->text() + " " + tail->field("Content-Range"), "789 bytes 7-9/10")
+    let none: TWRReply = await twr_get(port, "/s/a.txt", "Range: bytes=10-\r\n")
+    t_eq_str("416", none->status() + " " + none->text() + none->field("Content-Range") + " " + none->field("Content-Length"), "416 bytes */10 0")
+    t_eq_str("If-Range that holds", (await twr_get(port, "/s/a.txt", "Range: bytes=2-4\r\nIf-Range: " + tag + "\r\n"))->status(), "206")
+    let other: TWRReply = await twr_get(port, "/s/a.txt", "Range: bytes=2-4\r\nIf-Range: \"x\"\r\n")
+    t_eq_str("If-Range that does not", other->status() + " " + other->text(), "200 0123456789")
+    let head: TWRReply = await twr_ask(port, "HEAD", "/s/a.txt", "Range: bytes=2-4\r\n", "")
+    t_eq_str("HEAD has no ranges", head->status() + " " + head->field("Content-Length") + head->text(), "200 10")
+
+    // A part that is larger than what is read at once, from the middle of a file
+    let large: TWRReply = await twr_get(port, "/s/large.bin", "Range: bytes=100001-299999\r\n")
+    t_eq_int("a long part", large.body.len, 199999)
+    let wrong: int = 0
+    let i: int = 0
+    while (i < large.body.len)
+    {
+        if (large.body[i] != ((i + 100001) % 251) as uint8) { wrong = wrong + 1 }
+        i = i + 1
+    }
+    t_eq_int("of the right bytes", wrong, 0)
+
+    t_eq_str("a file whose name starts with a dot", (await twr_get(port, "/s/.env", ""))->status(), "404")
+    t_eq_str("a file in such a folder", (await twr_get(port, "/s/.git/config", ""))->status(), "404")
+    t_eq_str("the same, written another way", (await twr_get(port, "/s/%2Eenv", ""))->status(), "404")
+    t_eq_str("unless that is wanted", (await twr_get(port, "/open/.env", ""))->text(), "SECRET=1")
+    t_eq_str("what is meant to be public", (await twr_get(port, "/s/.well-known/a.txt", ""))->text(), "known")
+    t_eq_str("a device", (await twr_get(port, "/s/nul%20.txt", ""))->status(), "404")
+}
+
+async func twr_packed(port: int, app: WebApp, page_path: string, page: string)
+{
+    // Files
+    let plain: TWRReply = await twr_get(port, "/s/page.html", "")
+    t_eq_str("a file for a client that takes no gzip", plain->text(), page)
+    t_eq_str("depends on what is taken", plain->field("Content-Encoding") + plain->field("Vary"), "Accept-Encoding")
+    let packed: TWRReply = await twr_get(port, "/s/page.html", twr_GZIP)
+    t_eq_str("a file for one that does", packed->unpacked(), page)
+    t_eq_str("says so", packed->field("Content-Encoding") + " " + packed->field("Vary"), "gzip Accept-Encoding")
+    t_eq_str("and its length", packed->field("Content-Length"), string(packed.body.len))
+    t_true("is smaller", packed.body.len * 3 < page.length())
+    t_eq_str("its tag is a weak one", packed->field("ETag"), "W/" + plain->field("ETag"))
+    t_eq_int("is kept", app.compression.files.by_path->len(), 1)
+    t_eq_str("comes from there the second time", (await twr_get(port, "/s/page.html", twr_GZIP))->unpacked(), page)
+    t_eq_str("304 for either tag", (await twr_get(port, "/s/page.html", twr_GZIP + "If-None-Match: " + packed->field("ETag") + "\r\n"))->status()
+        + (await twr_get(port, "/s/page.html", "If-None-Match: " + packed->field("ETag") + "\r\n"))->status(), "304304")
+    let part: TWRReply = await twr_get(port, "/s/page.html", twr_GZIP + "Range: bytes=0-4\r\n")
+    t_eq_str("a range is one of the file itself", part->status() + part->field("Content-Encoding") + " " + part->text(), "206 " + page.substring(0, 5))
+    let head: TWRReply = await twr_ask(port, "HEAD", "/s/page.html", twr_GZIP, "")
+    t_eq_str("HEAD says the same", head->field("Content-Length") + head->field("Content-Encoding") + head->text(), string(packed.body.len) + "gzip")
+    t_eq_str("not worth it for a few bytes", (await twr_get(port, "/s/a.txt", twr_GZIP))->field("Content-Encoding"), "")
+    let noise: TWRReply = await twr_get(port, "/s/noise.txt", twr_GZIP)
+    t_eq_str("nor when it gets no smaller", noise->field("Content-Encoding") + string(noise.body.len), "5000")
+
+    // Another version of the file is not answered with the old one
+    t_eq_int("that is remembered as well", app.compression.files.by_path->len(), 2)
+    await sleep_async(20)
+    let changed: string = page + "<!-- changed -->"
+    t_true("the file is changed", os_fs_write_file(page_path, http_bytes(changed)))
+    t_eq_str("a changed file", (await twr_get(port, "/s/page.html", twr_GZIP))->unpacked(), changed)
+    t_eq_int("takes the place of the old one", app.compression.files.by_path->len(), 2)
+
+    // Many at once ask for one that is not there yet
+    app.compression.files->drop(page_path)
+    app.compression.files = WebPackedFiles->new(1000000)
+    let asked: List<Task<TWRReply>> = List<Task<TWRReply>>->new()
+    let i: int = 0
+    while (i < 20)
+    {
+        asked->push(spawn(twr_get(port, "/s/page.html", twr_GZIP)))
+        i = i + 1
+    }
+    let right: int = 0
+    i = 0
+    while (i < 20)
+    {
+        let r: TWRReply = await asked->get(i)
+        if (r->text() == changed || r->unpacked() == changed) { right = right + 1 }
+        i = i + 1
+    }
+    t_eq_int("twenty at once", right, 20)
+
+    // Replies of handlers
+    let sizes: [int; 4] = [100, 1024, 60000, 300000]
+    i = 0
+    while (i < 4)
+    {
+        let target: string = "/text?n=" + string(sizes[i])
+        let whole: TWRReply = await twr_get(port, target, "")
+        let small: TWRReply = await twr_get(port, target, twr_GZIP)
+        t_eq_int("a reply of " + string(sizes[i]), whole.body.len, sizes[i])
+        if (i == 0) { t_eq_str("too short to compress", small->field("Content-Encoding") + small->field("Vary") + small->text(), whole->text()) }
+        else
+        {
+            t_eq_str("compressed, " + string(sizes[i]), small->field("Content-Encoding") + small->unpacked(), "gzip" + whole->text())
+            t_eq_str("both depend on what is taken", whole->field("Vary") + small->field("Vary"), "Accept-EncodingAccept-Encoding")
+        }
+        i = i + 1
+    }
+    t_eq_str("gzip refused", (await twr_get(port, "/text?n=5000", "Accept-Encoding: gzip;q=0, *\r\n"))->field("Content-Encoding"), "")
+    t_eq_str("gzip liked less", (await twr_get(port, "/text?n=5000", "Accept-Encoding: gzip;q=0.5, identity\r\n"))->field("Content-Encoding"), "")
+    t_eq_str("anything taken", (await twr_get(port, "/text?n=5000", "Accept-Encoding: *\r\n"))->field("Content-Encoding"), "gzip")
+    t_eq_str("a picture stays", (await twr_get(port, "/picture", twr_GZIP))->field("Content-Encoding"), "")
+    t_eq_str("one that must not be changed, too", (await twr_get(port, "/as-is?n=5000", twr_GZIP))->field("Content-Encoding"), "")
+    t_eq_str("a handler's strong tag gets weak", (await twr_get(port, "/strong?n=5000", twr_GZIP))->field("ETag") + (await twr_get(port, "/strong?n=5000", ""))->field("ETag"), "W/\"mine\"\"mine\"")
+}
+
+async func twr_versions(port: int)
+{
+    // Tags the framework makes
+    let first: TWRReply = await twr_get(port, "/text?n=200", "")
+    let tag: string = first->field("ETag")
+    t_true("a reply gets a weak tag", http_is_tag(tag) && http_tag_is_weak(tag))
+    let again: TWRReply = await twr_get(port, "/text?n=200", "If-None-Match: " + tag + "\r\n")
+    t_eq_str("304 for the same", again->status() + again->text() + again->field("Content-Type") + again->field("ETag"), "304" + tag)
+    t_eq_str("200 for something else", (await twr_get(port, "/text?n=201", "If-None-Match: " + tag + "\r\n"))->status(), "200")
+    let packed: TWRReply = await twr_get(port, "/text?n=5000", twr_GZIP)
+    t_eq_str("the same tag compressed or not", packed->field("ETag"), (await twr_get(port, "/text?n=5000", ""))->field("ETag"))
+    t_eq_str("not for errors", (await twr_get(port, "/nothing", ""))->field("ETag"), "")
+    t_eq_str("not for what is not read", (await twr_ask(port, "POST", "/len", "", "abc"))->field("ETag"), "")
+
+    // Tags the handler makes
+    let doc: TWRReply = await twr_get(port, "/doc", "")
+    t_eq_str("a version", doc->field("ETag") + doc->text(), "\"r1\"{\"title\":\"version 1\"}")
+    t_eq_str("the client has it", (await twr_get(port, "/doc", "If-None-Match: \"r1\"\r\n"))->status(), "304")
+    let json: string = "Content-Type: application/json\r\n"
+    t_eq_str("a change of what is there", (await twr_ask(port, "PUT", "/doc", json + "If-Match: \"r1\"\r\n", "{\"title\":\"a\"}"))->status(), "204")
+    let lost: TWRReply = await twr_ask(port, "PUT", "/doc", json + "If-Match: \"r1\"\r\n", "{\"title\":\"b\"}")
+    t_eq_str("a change of what is gone", lost->status() + " " + lost->field("Content-Type"), "412 application/problem+json; charset=utf-8")
+    t_eq_int("which is not done", twr_version, 2)
+    t_eq_str("then what the client has is old", (await twr_get(port, "/doc", "If-None-Match: \"r1\"\r\n"))->text(), "{\"title\":\"version 2\"}")
+}
+
+async func twr_requests(port: int, app: WebApp)
+{
+    t_eq_str("a route for any method gets the body", (await twr_ask(port, "POST", "/any", "", "abc"))->text(), "len=3")
+    t_eq_str("and so does DELETE", (await twr_ask(port, "DELETE", "/len", "", "abcd"))->text(), "len=4")
+    let large: TWRReply = await twr_ask(port, "POST", "/notes", "Content-Type: application/json\r\n", "{\"title\":\"" + twr_page(30) + "\"}")
+    t_eq_str("too large a body", large->status() + " " + large->field("Content-Type"), "413 application/problem+json; charset=utf-8")
+
+    // Each of two requests on one connection gets its own reply, whatever the first left running
+    let two: TWRReply = await twr_send(port, "GET /first HTTP/1.1\r\nHost: a\r\n\r\nGET /second HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    let text: string = two->text()
+    t_true("the first reply", text.indexOf("first") == 0)
+    t_true("the second reply", web_ends_with(text, "\r\n\r\nthis is the first half of the second"))
+    t_true("has nothing of the first", text.indexOf("SECRET") < 0 && text.indexOf("LATE") < 0)
+
+    // Cookies
+    let good: TWRReply = await twr_get(port, "/cookie?v=abc", "")
+    t_true("a cookie", twr_cookie_ok && good->field("Set-Cookie").indexOf("sid=abc") == 0)
+    let bad: TWRReply = await twr_get(port, "/cookie?v=a%3B%20Domain%3Devil.example", "")
+    t_eq_str("one that would be more than a value", string(twr_cookie_ok) + bad->field("Set-Cookie"), "False")
+}
+
+async func twr_cors(app: WebApp)
+{
+    app->use_cors(WebCors->for_origin("https://ok.example"))
+    let res: HttpResponse = HttpResponse->new()
+    await app->handle(tweb_make_req("GET /any HTTP/1.1\r\nHost: a\r\nOrigin: https://evil.example\r\n\r\n"), res)
+    t_eq_str("another origin is not let in", res->field("Access-Control-Allow-Origin"), "")
+    t_eq_str("and a cache must know that it counts", res->field("Vary"), "Origin")
+    res = HttpResponse->new()
+    await app->handle(tweb_make_req("GET /any HTTP/1.1\r\nHost: a\r\n\r\n"), res)
+    t_eq_str("also when none was given", res->field("Vary"), "Origin")
+    res = HttpResponse->new()
+    await app->handle(tweb_make_req("GET /any HTTP/1.1\r\nHost: a\r\nOrigin: https://ok.example\r\n\r\n"), res)
+    t_eq_str("the right one is", res->field("Access-Control-Allow-Origin"), "https://ok.example")
+}
+
+func twr_page(lines: int) : string
+{
+    let out: ByteBuffer = ByteBuffer->new()
+    let i: int = 0
+    while (i < lines)
+    {
+        out->push_ascii("<li>Item number " + string(i) + "</li>")
+        i = i + 1
+    }
+    return http_text(out->as_slice(), 0, out.size)
+}
+
+func twr_put(folder: string, name: string, data: [uint8]) : string
+{
+    let path: string = path_join(folder, name)
+    t_true("write " + name, os_fs_write_file(path, data))
+    return path
+}
+
+async func tweb_replies()
+{
+    t_begin_module()
+    let folder: string = path_join(path_dir_of(os_fs_exe_path()), "_web_test_replies")
+    let git: string = path_join(folder, ".git")
+    let known: string = path_join(folder, ".well-known")
+    t_true("folders", os_fs_create_dir(folder) && os_fs_create_dir(git) && os_fs_create_dir(known))
+    let large: mut [uint8] = slice_alloc<uint8>(400000)
+    let noise: mut [uint8] = slice_alloc<uint8>(5000)
+    let x: uint32 = 7
+    let i: int = 0
+    while (i < large.len)
+    {
+        large[i] = (i % 251) as uint8
+        x = x * 1664525 + 1013904223
+        if (i < noise.len) { noise[i] = (x >> 16) as uint8 }
+        i = i + 1
+    }
+    let page: string = twr_page(500)
+    let files: List<string> = List<string>->new()
+    files->push(twr_put(folder, "a.txt", http_bytes("0123456789")))
+    files->push(twr_put(folder, "large.bin", large))
+    files->push(twr_put(folder, "noise.txt", noise))
+    files->push(twr_put(folder, ".env", http_bytes("SECRET=1")))
+    files->push(twr_put(git, "config", http_bytes("x")))
+    files->push(twr_put(known, "a.txt", http_bytes("known")))
+    let page_path: string = twr_put(folder, "page.html", http_bytes(page))
+    files->push(page_path)
+
+    let app: WebApp = WebApp->new()
+    app->use_compression()
+    app->any("/any", twr_h_length)
+    app->post("/len", twr_h_length)
+    app->delete("/len", twr_h_length)
+    app->post_json("/notes", twr_h_create)
+    app->get("/cookie", twr_h_cookie)
+    app->get("/first", twr_h_first)
+    app->get("/second", twr_h_second)
+    app->get("/text", twr_h_text)
+    app->get("/picture", twr_h_picture)
+    app->get("/as-is", twr_h_as_is)
+    app->get("/strong", twr_h_strong)
+    app->static_files("/s", folder)
+    let open: WebStaticMount = app->static_files("/open", folder)
+    open.serves_hidden = true
+    app.server.max_body_bytes = 500
+    t_true("listens", app->listen("127.0.0.1", 0))
+    let running: Task<void> = spawn(app->serve())
+    await twr_files(app->port())
+    await twr_packed(app->port(), app, page_path, page)
+    await twr_requests(app->port(), app)
+
+    let tagged: WebApp = WebApp->new()
+    tagged->use_etags()
+    tagged->use_compression()
+    tagged->get("/text", twr_h_text)
+    tagged->post("/len", twr_h_length)
+    tagged->get("/doc", twr_h_get_doc)
+    tagged->put_json("/doc", twr_h_put_doc)
+    t_true("listens", tagged->listen("127.0.0.1", 0))
+    let running_too: Task<void> = spawn(tagged->serve())
+    await twr_versions(tagged->port())
+    tagged->stop()
+    await running_too
+
+    // Stopping does not wait for a client that only sent an empty line too many
+    let conn: TcpStream = await tcp_connect("127.0.0.1", app->port(), 5000)
+    await conn->write(http_bytes("GET /any HTTP/1.1\r\nHost: a\r\n\r\n\r\n"))
+    await sleep_async(50)
+    let t0: uint64 = aio_now_us()
+    app->stop()
+    await running
+    let ms: int = ((aio_now_us() - t0) / 1000) as int
+    t_true("stops at once with an empty line left over (" + string(ms) + " ms)", ms < 2000)
+    conn->close()
+    await twr_cors(app)
+
+    i = 0
+    while (i < files->len())
+    {
+        await file_remove(files->get(i))
+        i = i + 1
+    }
+    t_true("cleaned up", os_fs_remove_dir(git) && os_fs_remove_dir(known) && os_fs_remove_dir(folder))
+    t_end_module("web/encoding")
+}

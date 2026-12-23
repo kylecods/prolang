@@ -1,0 +1,120 @@
+/*
+ * Stores an Arena has to Know About (`compiler/ir_arena.prl`)
+ *
+ * A program that imports `runtime/arena` can take the memory a piece of work has allocated back at
+ * once, provided that nothing outside refers to it. `sc_ir_guard_stores` finds the instructions
+ * that could make something do so, and marks them (`aux2` = 1); the backend has each followed by a
+ * check that keeps the arena's memory when an address in it has been stored outside of it.
+ *
+ * A marked instruction is a store of eight bytes, or a copy that has room for that many. Left alone
+ * are those that cannot matter: a value that is a constant, the address of a literal or of a
+ * function, a truth value, or the result of arithmetic on floats or narrower integers, and a
+ * destination in the function's own frame, which is gone before the arena is. So are stores into an
+ * object the function itself has allocated: that is in the arena when there is one, for an arena
+ * begins and ends in one and the same function, and that function has all its stores checked. The type
+ * of the value does not matter: programs keep addresses in `uint64` too.
+ */
+
+import "collections/list"
+import "ir.prl"
+
+// What all definitions of a virtual register have in common.
+enum ScIrOrigin
+{
+    ORIGIN_NONE = 0,        // none seen yet
+    ORIGIN_PLAIN = 1,       // never an address in the heap
+    ORIGIN_FRAME = 2,       // an address in the frame
+    ORIGIN_NEW = 3,         // a small object that has been allocated here
+    ORIGIN_ANY = 4
+}
+
+// Up to this size objects always come from the open area, where the arena is (`__prl_gc_alloc_slow`).
+enum ScIrArena
+{
+    MOST_IN_AREA = 2032
+}
+
+func sc_ir_origin(op: int) : int
+{
+    if (op == ScIrOp.IR_CONST || op == ScIrOp.IR_CONST64 || op == ScIrOp.IR_LEA_STR || op == ScIrOp.IR_LEA_FUNC
+        || op == ScIrOp.IR_SETCC || op == ScIrOp.IR_EXT || (op >= ScIrOp.IR_FADD && op <= ScIrOp.IR_F64_TO_F32 && op != ScIrOp.IR_F2I))
+    {
+        return ScIrOrigin.ORIGIN_PLAIN
+    }
+    if (op == ScIrOp.IR_LEA_FRAME) { return ScIrOrigin.ORIGIN_FRAME }
+    return ScIrOrigin.ORIGIN_ANY
+}
+
+func sc_ir_note_origin(origins: List<int>, vreg: int, origin: int)
+{
+    if (vreg < 0) { return }
+    let before: int = origins->get(vreg)
+    if (before == ScIrOrigin.ORIGIN_NONE) { origins->set(vreg, origin) }
+    else if (before != origin) { origins->set(vreg, ScIrOrigin.ORIGIN_ANY) }
+}
+
+func sc_ir_guard_stores(fn: ScIrFunc)
+{
+    let n: int = fn.insts->len()
+    let has_arena: bool = false     // one of its own
+    let origins: List<int> = List<int>->new()
+    let sizes: List<int> = List<int>->new()     // what a constant is, else more than fits
+    let i: int = 0
+    while (i < fn.vreg_count)
+    {
+        origins->push(ScIrOrigin.ORIGIN_NONE)
+        sizes->push(ScIrArena.MOST_IN_AREA + 1)
+        i = i + 1
+    }
+    i = 0
+    while (i < n)
+    {
+        let ins: ScIrInst = fn.insts->get(i)
+        let origin: int = sc_ir_origin(ins.op)
+        if (ins.op == ScIrOp.IR_CONST && origins->get(ins.dst) == ScIrOrigin.ORIGIN_NONE && ins.aux == 0 && ins.imm >= 0)
+        {
+            sizes->set(ins.dst, ins.imm)
+        }
+        else if (ins.dst >= 0) { sizes->set(ins.dst, ScIrArena.MOST_IN_AREA + 1) }
+        if (ins.op == ScIrOp.IR_CALL)
+        {
+            let call: ScIrCall = fn.calls->get(ins.aux)
+            if (call.name == "__prl_arena_begin") { has_arena = true }
+            if (call.name == "__prl_alloc" && sizes->get(fn.args->get(call.arg_start)) <= ScIrArena.MOST_IN_AREA)
+            {
+                origin = ScIrOrigin.ORIGIN_NEW
+            }
+        }
+        sc_ir_note_origin(origins, ins.dst, origin)
+        if (ins.op == ScIrOp.IR_CALL || ins.op == ScIrOp.IR_CALL_IND)
+        {
+            sc_ir_note_origin(origins, ins.aux2, ScIrOrigin.ORIGIN_ANY)
+        }
+        i = i + 1
+    }
+    i = 0
+    while (i < n)
+    {
+        let ins: ScIrInst = fn.insts->get(i)
+        let guarded: bool = false
+        if (ins.op == ScIrOp.IR_STORE)
+        {
+            guarded = ins.aux == 8 && origins->get(ins.b) != ScIrOrigin.ORIGIN_PLAIN
+        }
+        else if (ins.op == ScIrOp.IR_COPY)
+        {
+            guarded = ins.imm >= 8
+        }
+        if (guarded)
+        {
+            let place: int = origins->get(ins.a)
+            guarded = place != ScIrOrigin.ORIGIN_FRAME && (place != ScIrOrigin.ORIGIN_NEW || has_arena)
+        }
+        if (guarded)
+        {
+            ins.aux2 = 1
+            fn.insts->set(i, ins)
+        }
+        i = i + 1
+    }
+}

@@ -150,10 +150,13 @@ imp ScIrLower
         if (!self.mono_seen->contains(mangled))
         {
             self.mono_seen->set(mangled, 1)
+            let shown: string = self->source_func_name(callee) + "<" + self->type_display_name(rc1)
+            if (rc2 >= 0) { shown = shown + ", " + self->type_display_name(rc2) }
             self.mono_queue->push(ScIrMonoReq {
                 func_idx: fidx, mangled_name: mangled,
                 tp1: callee.type_param, c1: rc1,
-                tp2: callee.type_param2, c2: rc2
+                tp2: callee.type_param2, c2: rc2,
+                shown_name: shown + ">", asked_by: self.cur_shown, asked_by_inst: self.cur_inst
             })
         }
         return mangled
@@ -395,9 +398,11 @@ imp ScIrLower
             self->report("undefined static method '" + rtn.name + "->" + e.text + "'")
             return self->e_const(0)
         }
-        let target_sym: string = self->enqueue_mono_and_mangle(fidx, rtn.type_arg, rtn.type_arg2)
+        let targs: ScIrPair = self->checked_type_args(fidx, e, 0 - 1, rtn.type_arg, rtn.type_arg2)
+        if (targs.a == 0 - 2) { return self->e_const(0) }
+        let target_sym: string = self->enqueue_mono_and_mangle(fidx, targs.a, targs.b)
         let args: List<int> = self.prog->get_expr_list(e.list_idx)
-        return self->invoke(fidx, target_sym, 0 - 1, args, rtn.type_arg, rtn.type_arg2)
+        return self->invoke(fidx, target_sym, 0 - 1, args, targs.a, targs.b)
     }
 
     func lower_method_call(self: ScIrLower, e: ScExprNode) : int
@@ -405,17 +410,22 @@ imp ScIrLower
         let args: List<int> = self.prog->get_expr_list(e.list_idx)
         let lhs_node: ScExprNode = self.prog.exprs->get(e.lhs)
 
-        // Non-generic static call `TypeName->method(args...)` (e.g. `ByteBuffer->new()`)
-        if (lhs_node.kind == ScExprKind.EX_IDENT && self->find_local(lhs_node.text) < 0 && self.prog->find_struct(lhs_node.text) >= 0)
+        // Static call on a type named without arguments (`ByteBuffer->new()`), or on a type
+        // parameter (`T->new()`)
+        if (self->is_type_receiver(lhs_node))
         {
-            let static_name: string = lhs_node.text + "__" + e.text
-            let sfidx: int = self.prog->find_func(static_name)
+            let stid: int = self->receiver_type(lhs_node)
+            let stn: ScTypeNode = self.prog.types->get(stid)
+            let sfidx: int = 0 - 1
+            if (stn.kind == ScTypeKind.TY_NAMED) { sfidx = self.prog->find_func(stn.name + "__" + e.text) }
             if (sfidx < 0)
             {
-                self->report("undefined static method '" + lhs_node.text + "->" + e.text + "'")
+                self->report("undefined static method '" + self->type_display_name(stid) + "->" + e.text + "'")
                 return self->e_const(0)
             }
-            return self->invoke(sfidx, static_name, 0 - 1, args, 0 - 1, 0 - 1)
+            let stargs: ScIrPair = self->checked_type_args(sfidx, e, 0 - 1, stn.type_arg, stn.type_arg2)
+            if (stargs.a == 0 - 2) { return self->e_const(0) }
+            return self->invoke(sfidx, self->enqueue_mono_and_mangle(sfidx, stargs.a, stargs.b), 0 - 1, args, stargs.a, stargs.b)
         }
 
         let rtid: int = self->infer_expr_type(e.lhs)
@@ -432,8 +442,10 @@ imp ScIrLower
             self->report("undefined method '" + rtn.name + "->" + e.text + "'")
             return self->e_const(0)
         }
-        let target_sym: string = self->enqueue_mono_and_mangle(fidx, rtn.type_arg, rtn.type_arg2)
-        return self->invoke(fidx, target_sym, e.lhs, args, rtn.type_arg, rtn.type_arg2)
+        let targs: ScIrPair = self->checked_type_args(fidx, e, e.lhs, rtn.type_arg, rtn.type_arg2)
+        if (targs.a == 0 - 2) { return self->e_const(0) }
+        let target_sym: string = self->enqueue_mono_and_mangle(fidx, targs.a, targs.b)
+        return self->invoke(fidx, target_sym, e.lhs, args, targs.a, targs.b)
     }
 
     // ── Builtins ──────────────────────────────────────────────────────────────
@@ -442,7 +454,7 @@ imp ScIrLower
     {
         let args: List<int> = self.prog->get_expr_list(e.list_idx)
         let name: string = e.text
-        let bi: int = sc_lookup_builtin(name)
+        let bi: int = self->builtin_called(name)
 
         if (bi != ScBuiltinKind.BI_NONE)
         {
@@ -517,6 +529,31 @@ imp ScIrLower
         if (bi == ScBuiltinKind.BI_F64_FROM_BITS && args->len() == 1)
         {
             return self->lower_expr(args->get(0))
+        }
+
+        if (bi == ScBuiltinKind.BI_MUL_HIGH)
+        {
+            // The upper half of a 64x64-bit product
+            if (args->len() != 2)
+            {
+                self->report("builtin 'mul_high' expects 2 arguments, got " + string(args->len()))
+                return self->e_const(0)
+            }
+            if (self.tgt.ptr_size == 4)
+            {
+                self->report("builtin 'mul_high' is not supported on a 32-bit target")
+                return self->e_const(0)
+            }
+            let ha: int = self->hold_args(self->coerce_typed(self->lower_expr(args->get(0)), self->infer_expr_type(args->get(0)), self.ty_u64), args, 1)
+            let hb: int = self->coerce_typed(self->lower_expr(args->get(1)), self->infer_expr_type(args->get(1)), self.ty_u64)
+            let first: int = self.fn.args->len()
+            self.fn.args->push(ha)
+            self.fn.arg_kinds->push(0)
+            self.fn.args->push(hb)
+            self.fn.arg_kinds->push(0)
+            let high: int = self->nv()
+            self.fn->emit(ScIrOp.IR_INTRIN, high, 0 - 1, 0 - 1, 2, ScBuiltinKind.BI_MUL_HIGH, first)
+            return high
         }
 
         // 2a. string_from_chars(chars: [char]) : string — a native char is one byte, so the
@@ -673,6 +710,12 @@ imp ScIrLower
             return self->lower_attr_query(bi, name, args)
         }
 
+        // 5d. Questions about types, answered while compiling
+        if (bi >= ScBuiltinKind.BI_TYPE_NAME && bi <= ScBuiltinKind.BI_COMPILE_ERROR)
+        {
+            return self->lower_type_query(bi, e)
+        }
+
         // 5c. Async/await cooperative executor builtins
         if (bi >= ScBuiltinKind.BI_BLOCK_ON && bi <= ScBuiltinKind.BI_TASK_IS_READY)
         {
@@ -731,19 +774,23 @@ imp ScIrLower
 
         // 8. User or extern function (instantiated on demand when generic)
         let fidx: int = self.prog->find_func(name)
+        if (fidx < 0 && name == "fields" && e.type_idx >= 0)
+        {
+            self->report("'fields<T>()' is only used by a loop: for (let f in fields<T>())")
+            return self->e_const(0)
+        }
         let target_sym: string = name
-        let c1: int = 0 - 1
+        let targs: ScIrPair = ScIrPair { a: 0 - 1, b: 0 - 1 }
         if (fidx >= 0)
         {
-            let callee: ScFuncDecl = self.prog.funcs->get(fidx)
-            if (callee.type_param != "")
+            if (self.prog.funcs->get(fidx).type_param != "")
             {
-                c1 = self->resolve_type(e.type_idx)
-                if (c1 < 0) { c1 = self.ty_int }
-                target_sym = self->enqueue_mono_and_mangle(fidx, c1, 0 - 1)
+                targs = self->checked_type_args(fidx, e, 0 - 1, 0 - 1, 0 - 1)
+                if (targs.a == 0 - 2) { return self->e_const(0) }
+                target_sym = self->enqueue_mono_and_mangle(fidx, targs.a, targs.b)
             }
         }
-        return self->invoke(fidx, target_sym, 0 - 1, args, c1, 0 - 1)
+        return self->invoke(fidx, target_sym, 0 - 1, args, targs.a, targs.b)
     }
 
     // ── Allegrex intrinsics ───────────────────────────────────────────────────

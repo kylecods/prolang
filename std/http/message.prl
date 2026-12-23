@@ -29,6 +29,7 @@
 import "runtime/string"
 import "collections/bytebuf"
 import "text/builder"
+import "text/digits"
 import "async"
 import "os/aio"
 import "net/addr"
@@ -282,7 +283,7 @@ imp HttpHeaders
 {
     func new(raw: [uint8]) : HttpHeaders
     {
-        return HttpHeaders { raw: raw, spans: slice_alloc<int>(64), count: 0 }
+        return HttpHeaders { raw: raw, spans: slice_alloc<int>(32), count: 0 }
     }
 
     func add(self: HttpHeaders, name_from: int, name_to: int, value_from: int, value_to: int)
@@ -435,6 +436,29 @@ imp HttpRequest
         return true
     }
 
+    // Synchronous fast path for `read_all`: returns true when the full body is already buffered
+    // without awaiting I/O, false when `read_all` is needed.
+    func try_take_ready(self: HttpRequest) : bool
+    {
+        if (self.source == null)
+        {
+            if (self.read_to > 0)
+            {
+                self.body = self.body[self.read_to..self.body.len]
+                self.read_to = 0
+            }
+            return true
+        }
+        let ready: mut [uint8] = self.source->try_take_ready()
+        if (self.source.done && self.source.status == 0)
+        {
+            self.body = ready
+            self.source = null
+            return true
+        }
+        return false
+    }
+
     // True when nothing of the body is still to be received: it is in `body`.
     func is_complete(self: HttpRequest) : bool
     {
@@ -538,7 +562,9 @@ func http_reason(status: int) : string
     if (status == 411) { return "Length Required" }
     if (status == 413) { return "Content Too Large" }
     if (status == 414) { return "URI Too Long" }
+    if (status == 412) { return "Precondition Failed" }
     if (status == 415) { return "Unsupported Media Type" }
+    if (status == 416) { return "Range Not Satisfiable" }
     if (status == 417) { return "Expectation Failed" }
     if (status == 422) { return "Unprocessable Content" }
     if (status == 429) { return "Too Many Requests" }
@@ -551,6 +577,15 @@ func http_reason(status: int) : string
     if (status == 505) { return "HTTP Version Not Supported" }
     if (status == 507) { return "Insufficient Storage" }
     return "Status"
+}
+
+// Where the line after the one that has `at` in it begins.
+func http_line_end(raw: [uint8], at: int) : int
+{
+    let i: int = at
+    while (i < raw.len && raw[i] != '\n') { i = i + 1 }
+    if (i < raw.len) { i = i + 1 }
+    return i
 }
 
 global http_date_text: string = ""
@@ -597,6 +632,7 @@ class HttpResponse
     body: ByteBuffer;       // what has not been sent of it
     length: int64;          // of a body that is sent in pieces, -1 when it is not known beforehand
     close: bool;            // close the connection after this response
+    unfinished: bool;       // see `HttpServer.raw_finish`
 
     output: HttpOutput;     // null when it is not for a connection
 }
@@ -607,12 +643,34 @@ imp HttpResponse
     {
         return HttpResponse {
             status: 200, content_type: "", fields: ByteBuffer->with_capacity(128),
-            body: ByteBuffer->with_capacity(256), length: 0 - 1, close: false, output: null
+            body: ByteBuffer->with_capacity(256), length: 0 - 1, close: false, unfinished: false, output: null
         }
+    }
+
+    // One that starts out with memory an earlier one has been done with. The buffers themselves are new
+    // each time: whoever still holds those of an earlier response cannot write into this one.
+    func with_storage(fields: mut [uint8], body: mut [uint8]) : HttpResponse
+    {
+        return HttpResponse {
+            status: 200, content_type: "", fields: ByteBuffer { data: fields, size: 0 },
+            body: ByteBuffer { data: body, size: 0 }, length: 0 - 1, close: false, unfinished: false, output: null
+        }
+    }
+
+    // Takes the memory away from the response, for the next one. What is written to it from now on goes
+    // into memory of its own, and nowhere.
+    func detach(self: HttpResponse)
+    {
+        let none: mut [uint8] = self.body.data[0..0]
+        self.fields.data = none
+        self.fields.size = 0
+        self.body.data = none
+        self.body.size = 0
     }
 
     func reset(self: HttpResponse)
     {
+        if (self.output != null && self.output.ended) { return }
         self.status = 200
         self.content_type = ""
         self.fields->clear()
@@ -627,6 +685,7 @@ imp HttpResponse
     // from a request cannot add fields or end the header.
     func header(self: HttpResponse, name: string, value: string) : bool
     {
+        if (self.output != null && self.output.ended) { return false }
         let n: int = name.length()
         let i: int = 0
         while (i < n)
@@ -651,32 +710,80 @@ imp HttpResponse
         return true
     }
 
+    // Where the line of the field `name` starts in `fields`, or -1.
+    func find_field(self: HttpResponse, name: string) : int
+    {
+        let raw: [uint8] = self.fields->as_slice()
+        let n: int = name.length()
+        let at: int = 0
+        while (at < raw.len)
+        {
+            if (at + n < raw.len && raw[at + n] == ':' && http_same(raw, at, at + n, name)) { return at }
+            at = http_line_end(raw, at)
+        }
+        return 0 - 1
+    }
+
+    // The value that has been given to the field `name` with `header`, "" when none has.
+    func field(self: HttpResponse, name: string) : string
+    {
+        let at: int = self->find_field(name)
+        if (at < 0) { return "" }
+        let raw: [uint8] = self.fields->as_slice()
+        return http_text(raw, at + name.length() + 2, http_line_end(raw, at) - 2)
+    }
+
+    // Takes back every field called `name`.
+    func drop_field(self: HttpResponse, name: string)
+    {
+        if (self.output != null && self.output.ended) { return }
+        let at: int = self->find_field(name)
+        while (at >= 0)
+        {
+            let raw: mut [uint8] = self.fields->as_mut_slice()
+            let next: int = http_line_end(raw, at)
+            self.fields.size = raw.len - (next - at)
+            while (next < raw.len)
+            {
+                raw[at] = raw[next]
+                at = at + 1
+                next = next + 1
+            }
+            at = self->find_field(name)
+        }
+    }
+
     // Appends to the body.
     func write(self: HttpResponse, text: string)
     {
+        if (self.output != null && self.output.ended) { return }
         http_append(self.body, text)
     }
 
     func write_bytes(self: HttpResponse, bytes: [uint8])
     {
+        if (self.output != null && self.output.ended) { return }
         http_append_bytes(self.body, bytes)
     }
 
     // Appends to the body and says what kind of text it is.
     func text(self: HttpResponse, text: string)
     {
+        if (self.output != null && self.output.ended) { return }
         self.content_type = "text/plain; charset=utf-8"
         http_append(self.body, text)
     }
 
     func html(self: HttpResponse, text: string)
     {
+        if (self.output != null && self.output.ended) { return }
         self.content_type = "text/html; charset=utf-8"
         http_append(self.body, text)
     }
 
     func json(self: HttpResponse, text: string)
     {
+        if (self.output != null && self.output.ended) { return }
         self.content_type = "application/json"
         http_append(self.body, text)
     }
@@ -686,6 +793,7 @@ imp HttpResponse
     // finished, for the client to see that what it got is not all.
     func fail(self: HttpResponse, status: int)
     {
+        if (self.output != null && self.output.ended) { return }
         if (self->has_begun())
         {
             self.output.failed = true
@@ -715,6 +823,10 @@ imp HttpResponse
         {
             http_append_bytes(self.body, data)
             return true
+        }
+        if (self.output.ended || self.output.failed)
+        {
+            return false
         }
         let ok: bool = true
         if (self.body.size > 0 && data.len > 4096)
@@ -808,12 +920,11 @@ imp HttpResponse
         return !out.failed && out.has_body
     }
 
-    // Writes the header into the frame, and settles how the client is to find the end of the body.
+    // Writes the header into `target`, and settles how the client is to find the end of the body.
     // `size` is that of the first piece, or of all of it when it `is_last`.
-    func begin(self: HttpResponse, size: int, is_last: bool)
+    func begin_into(self: HttpResponse, target: ByteBuffer, size: int, is_last: bool)
     {
         let out: HttpOutput = self.output
-        let frame: ByteBuffer = out.frame
         out.begun = true
         let length: int64 = self.length
         if (length < 0 && is_last)
@@ -830,38 +941,78 @@ imp HttpResponse
             out.keep = false
         }
 
-        http_append(frame, "HTTP/1.1 ")
-        http_append(frame, string(self.status))
-        http_append(frame, " ")
-        http_append(frame, http_reason(self.status))
-        http_append(frame, "\r\nDate: ")
-        http_append(frame, http_date())
-        http_append(frame, "\r\n")
-        if (out.chunked)
+        if (self.status == 200)
         {
-            http_append(frame, "Transfer-Encoding: chunked\r\n")
+            http_append(target, "HTTP/1.1 200 OK\r\nDate: ")
         }
-        else if (!has_none && !out.to_end)
+        else if (self.status == 201)
         {
-            http_append(frame, "Content-Length: ")
-            http_append(frame, string(length))
-            http_append(frame, "\r\n")
+            http_append(target, "HTTP/1.1 201 Created\r\nDate: ")
         }
-        if (self.content_type != "")
+        else if (self.status == 204)
         {
-            http_append_field(frame, "Content-Type", self.content_type)
+            http_append(target, "HTTP/1.1 204 No Content\r\nDate: ")
         }
-        http_append_bytes(frame, self.fields->as_slice())
-        if (out.keep)
+        else if (self.status == 400)
         {
-            // What HTTP/1.1 means without saying, but an HTTP/1.0 client needs to be told
-            http_append(frame, "Connection: keep-alive\r\n\r\n")
+            http_append(target, "HTTP/1.1 400 Bad Request\r\nDate: ")
+        }
+        else if (self.status == 404)
+        {
+            http_append(target, "HTTP/1.1 404 Not Found\r\nDate: ")
         }
         else
         {
-            http_append(frame, "Connection: close\r\n\r\n")
+            http_append(target, "HTTP/1.1 ")
+            http_append_u64(target, self.status as uint64)
+            http_append(target, " ")
+            http_append(target, http_reason(self.status))
+            http_append(target, "\r\nDate: ")
+        }
+        http_append(target, http_date())
+        http_append(target, "\r\n")
+        if (out.chunked)
+        {
+            http_append(target, "Transfer-Encoding: chunked\r\n")
+        }
+        else if (!has_none && !out.to_end)
+        {
+            http_append(target, "Content-Length: ")
+            http_append_u64(target, length as uint64)
+            http_append(target, "\r\n")
+        }
+        if (self.content_type != "")
+        {
+            http_append_field(target, "Content-Type", self.content_type)
+        }
+        if (self.fields.size > 0)
+        {
+            http_append_bytes(target, self.fields->as_slice())
+        }
+        if (out.keep)
+        {
+            // What HTTP/1.1 means without saying, but an HTTP/1.0 client needs to be told
+            http_append(target, "Connection: keep-alive\r\n\r\n")
+        }
+        else
+        {
+            http_append(target, "Connection: close\r\n\r\n")
         }
     }
+
+    func begin(self: HttpResponse, size: int, is_last: bool)
+    {
+        self->begin_into(self.output.frame, size, is_last)
+    }
+}
+
+func http_append_u64(out: ByteBuffer, value: uint64)
+{
+    let len: int = digits_count(value)
+    out->reserve(out.size + len)
+    let end_addr: uint64 = (&out.data[0]) as uint64 + (out.size + len) as uint64
+    digits_put(end_addr, value)
+    out.size = out.size + len
 }
 
 func http_append_hex(out: ByteBuffer, n: int)

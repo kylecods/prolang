@@ -1,0 +1,134 @@
+/*
+ * Unit tests for `web/html`, `web/static` path/MIME helpers, and `web/context`.
+ */
+
+import "testing"
+import "collections/hashmap"
+import "http/message"
+import "http/parse"
+import "http/transfer"
+import "web/html"
+import "web/static"
+import "web/router"
+import "web/context"
+
+func tweb_make_req(raw_text: string) : HttpRequest
+{
+    let raw: [uint8] = http_bytes(raw_text)
+    let stop: int = http_find_head_end(raw, 0, 0, raw.len)
+    let head: HttpHead = http_parse_head(raw[0..stop], 100)
+    let req: HttpRequest = head.request
+    if (stop < raw.len)
+    {
+        req.body = raw[stop..raw.len]
+    }
+    return req
+}
+
+func tweb_context()
+{
+    t_begin_module()
+
+    // HTML escaping & builder
+    t_eq_str("html safe unchanged", web_html_escape("hello world 123"), "hello world 123")
+    t_eq_str("html escape all 5", web_html_escape("<a href=\"x\" title='y'>a & b</a>"), "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;a &amp; b&lt;/a&gt;")
+    let hb: WebHtml = WebHtml->new()
+    hb->raw("<p>")
+    hb->text("<script>")
+    hb->raw(" #")
+    hb->int_val(0 - 42)
+    hb->raw("</p>")
+    t_eq_str("WebHtml builder", hb->finish(), "<p>&lt;script&gt; #-42</p>")
+
+    let hb2: WebHtml = WebHtml->new()
+    hb2->int_val(((1 as uint64) << 63) as int64)
+    t_eq_str("WebHtml int64 min", hb2->finish(), "-9223372036854775808")
+
+    // MIME types
+    t_eq_str("mime html", web_mime_type("index.HTML"), "text/html; charset=utf-8")
+    t_eq_str("mime js", web_mime_type("/static/app.js"), "text/javascript; charset=utf-8")
+    t_eq_str("mime css", web_mime_type("style.css"), "text/css; charset=utf-8")
+    t_eq_str("mime svg", web_mime_type("logo.svg"), "image/svg+xml")
+    t_eq_str("mime unknown", web_mime_type("data.bin"), "application/octet-stream")
+
+    // Static path sanitization
+    t_eq_str("safe normal", web_safe_subpath("/js/app.js"), "js/app.js")
+    t_eq_str("safe root", web_safe_subpath(""), "/")
+    t_eq_str("safe dir trailing slash", web_safe_subpath("/docs/"), "docs/")
+    t_eq_str("reject dotdot", web_safe_subpath("/../secret.txt"), "")
+    t_eq_str("reject encoded dotdot", web_safe_subpath("/%2e%2e/secret.txt"), "")
+    t_eq_str("reject encoded slash dotdot", web_safe_subpath("/sub%2f..%2fsecret"), "")
+    t_eq_str("reject backslash", web_safe_subpath("/a\\b"), "")
+    t_eq_str("reject colon", web_safe_subpath("/C:/windows/win.ini"), "")
+    t_eq_str("reject nul", web_safe_subpath("/a%00b.txt"), "")
+    t_eq_str("reject windows device CON", web_safe_subpath("/CON"), "")
+    t_eq_str("reject windows device nul.txt", web_safe_subpath("/sub/nul.txt"), "")
+    t_eq_str("reject windows device COM1", web_safe_subpath("/COM1"), "")
+    t_eq_str("reject trailing dot", web_safe_subpath("/file."), "")
+
+    let mount: WebStaticMount = WebStaticMount->new("/static", "D:/site/wwwroot")
+    t_eq_str("mount resolves file", mount->resolve("/static/app.js"), "D:/site/wwwroot/app.js")
+    t_eq_str("mount resolves dir index", mount->resolve("/static/"), "D:/site/wwwroot/index.html")
+    t_eq_str("mount rejects prefix collision", mount->resolve("/static2/app.js"), "")
+    t_eq_str("mount rejects traversal", mount->resolve("/static/../secret.txt"), "")
+
+    // Media types
+    t_true("json media plain", web_is_json_media_type("application/json"))
+    t_true("json media charset", web_is_json_media_type("Application/JSON; charset=utf-8"))
+    t_true("json media +json", web_is_json_media_type("application/problem+json"))
+    t_true("json media rejects text/plain", !web_is_json_media_type("text/plain"))
+    t_true("json media rejects empty", !web_is_json_media_type(""))
+
+    // Context: query, cookies, bearer, items, >8 params overflow, problem details
+    let req: HttpRequest = tweb_make_req("GET /items/Ada%20Lovelace?page=3&active=true&bad=xyz HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok_123\r\nCookie: a=1; session=\"s_99\"\r\nCookie: theme=dark\r\n\r\n")
+    let res: HttpResponse = HttpResponse->new()
+    let router: WebRouter = WebRouter->new()
+    router->add("GET", "/items/{name}", 1)
+    let m: WebMatch = router->match_path(req.method, req.path)
+    let ctx: WebContext = WebContext->from_match(req, res, m)
+
+    t_eq_str("ctx param decoded", ctx->param("name"), "Ada Lovelace")
+    t_eq_str("ctx param raw", ctx->param_raw("name"), "Ada%20Lovelace")
+    t_true("ctx has_param", ctx->has_param("name") && !ctx->has_param("missing"))
+    t_eq_int("ctx query_int", ctx->query_int("page", 1), 3)
+    t_eq_int("ctx query_int fallback", ctx->query_int("bad", 9), 9)
+    t_true("ctx query_bool", ctx->query_bool("active", false))
+    t_eq_str("ctx bearer", ctx->bearer_token(), "tok_123")
+    t_eq_str("ctx cookie a", ctx->cookie("a"), "1")
+    t_eq_str("ctx cookie quoted", ctx->cookie("session"), "s_99")
+    t_eq_str("ctx cookie second header", ctx->cookie("theme"), "dark")
+    t_eq_str("ctx cookie missing", ctx->cookie("nope"), "")
+
+    t_true("ctx item empty initially", !ctx->has_item("user") && ctx->item("user") == "")
+    ctx->set_item("user", "ada")
+    t_true("ctx item stored", ctx->has_item("user") && ctx->item("user") == "ada")
+
+    // Set-Cookie
+    let ck: WebCookie = web_cookie("sid", "abc")
+    ck.max_age = 3600
+    ck.secure = true
+    t_true("set_cookie ok", ctx->set_cookie(ck))
+    let fields_str: string = http_text(res.fields->as_slice(), 0, res.fields.size)
+    t_true("Set-Cookie header formatted", fields_str.indexOf("Set-Cookie: sid=abc; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax") >= 0)
+
+    // >8 route parameters (tests extra_starts/extra_ends overflow slice)
+    let r10: WebRouter = WebRouter->new()
+    r10->add("GET", "/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}/{p10}", 1)
+    let req10: HttpRequest = tweb_make_req("GET /1/2/3/4/5/6/7/8/9/10 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let ctx10: WebContext = WebContext->from_match(req10, HttpResponse->new(), r10->match_path("GET", req10.path))
+    t_eq_int("param 1", ctx10->param_int("p1"), 1)
+    t_eq_int("param 8", ctx10->param_int("p8"), 8)
+    t_eq_int("param 9 overflow", ctx10->param_int("p9"), 9)
+    t_eq_int("param 10 overflow", ctx10->param_int("p10"), 10)
+
+    // RFC 9457 Problem Details
+    let pres: HttpResponse = HttpResponse->new()
+    let pctx: WebContext = WebContext->new(req, pres)
+    pctx->not_found("item \"x\" missing")
+    t_eq_int("problem status", pres.status, 404)
+    t_eq_str("problem content-type", pres.content_type, "application/problem+json; charset=utf-8")
+    t_eq_str("problem body", http_text(pres.body->as_slice(), 0, pres.body.size), "{\"title\":\"Not Found\",\"status\":404,\"detail\":\"item \\\"x\\\" missing\"}")
+    t_true("problem sets handled", pctx.handled)
+
+    t_end_module("web/context")
+}

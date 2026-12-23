@@ -466,12 +466,13 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
         }
     }
 
-    // Unary/div F7 (/2 not, /3 neg, /6 div, /7 idiv)
+    // Unary/mul/div F7 (/2 not, /3 neg, /4 mul, /6 div, /7 idiv)
     if (op == 0xF7 && m == 3)
     {
         let subop: int = (modrm >> 3) & 7
         if (subop == 2) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.NOT64, rm_f, 0, 0, 0, 0, 0, 0) }
         if (subop == 3) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.NEG64, rm_f, 0, 0, 0, 0, 0, 0) }
+        if (subop == 4 && rex_w != 0) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.MUL64, rm_f, 0, 0, 0, 0, 0, 0) }
         if (subop == 6)
         {
             let dkind: int = X64OpKind.DIV32
@@ -516,6 +517,21 @@ func x64_decode_one(bytes: [uint8], off: int, pc: uint64) : X64Inst
         if (op == 0x31) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.XOR_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
         if (op == 0x39) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.CMP_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
         if (op == 0x85) { return x64_make_inst(pc, (pos + 1) - start, X64OpKind.TEST_RR, rm_f, reg_f, 0, 0, 0, 0, 0) }
+    }
+
+    // 64-bit MOV store (0x89), SUB (0x2B) and CMP (0x3B) with [rip + disp32]
+    if (m != 3 && rex_w != 0 && (op == 0x89 || op == 0x2B || op == 0x3B))
+    {
+        let mem: X64MemDecode = x64_decode_modrm_mem(bytes, pos, rex_b)
+        if (mem.ok && mem.is_rip)
+        {
+            let ilen: int = mem.next_off - start
+            let kind: int = X64OpKind.MOV_M_RIP
+            if (op == 0x2B) { kind = X64OpKind.SUB_R_RIP }
+            else if (op == 0x3B) { kind = X64OpKind.CMP_R_RIP }
+            let target: uint64 = pc + ilen + mem.disp
+            return x64_make_inst(pc, ilen, kind, reg_f, reg_f, 5, mem.disp, 0, 0, target)
+        }
     }
 
     // Memory operands: LEA (0x8D), MOV load (0x8B), MOV store (0x89 / 0x88)
@@ -599,6 +615,9 @@ func x64_format_inst(inst: X64Inst) : string
     if (k == X64OpKind.MOVSX_BM) { return "movsx " + x64_reg64_name(inst.dst) + ", byte ptr " + x64_format_mem(inst.base, inst.disp) }
     if (k == X64OpKind.MOVSX_WM) { return "movsx " + x64_reg64_name(inst.dst) + ", word ptr " + x64_format_mem(inst.base, inst.disp) }
     if (k == X64OpKind.LEA_DISP) { return "lea " + x64_reg64_name(inst.dst) + ", " + x64_format_mem(inst.base, inst.disp) }
+    if (k == X64OpKind.MOV_M_RIP) { return "mov qword ptr [rip + " + string(inst.disp) + "], " + x64_reg64_name(inst.src) + " ; 0x" + x64_hex_u64(inst.target) }
+    if (k == X64OpKind.SUB_R_RIP) { return "sub " + x64_reg64_name(inst.dst) + ", qword ptr [rip + " + string(inst.disp) + "] ; 0x" + x64_hex_u64(inst.target) }
+    if (k == X64OpKind.CMP_R_RIP) { return "cmp " + x64_reg64_name(inst.dst) + ", qword ptr [rip + " + string(inst.disp) + "] ; 0x" + x64_hex_u64(inst.target) }
     if (k == X64OpKind.LEA_RIP)  { return "lea " + x64_reg64_name(inst.dst) + ", [rip + " + string(inst.disp) + "] ; 0x" + x64_hex_u64(inst.target) }
 
     if (k == X64OpKind.ADD_RR)  { return "add " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
@@ -608,6 +627,7 @@ func x64_format_inst(inst: X64Inst) : string
     if (k == X64OpKind.IMUL_RR) { return "imul " + x64_reg64_name(inst.dst) + ", " + x64_reg64_name(inst.src) }
     if (k == X64OpKind.IDIV64)  { return "idiv " + x64_reg64_name(inst.dst) }
     if (k == X64OpKind.IDIV32)  { return "idiv " + x64_reg32_name(inst.dst) }
+    if (k == X64OpKind.MUL64)   { return "mul " + x64_reg64_name(inst.dst) }
     if (k == X64OpKind.DIV64)   { return "div " + x64_reg64_name(inst.dst) }
     if (k == X64OpKind.DIV32)   { return "div " + x64_reg32_name(inst.dst) }
     if (k == X64OpKind.OR_RI)   { return "or " + x64_reg64_name(inst.dst) + ", " + string(inst.imm) }

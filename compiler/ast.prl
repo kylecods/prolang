@@ -6,6 +6,7 @@
  */
 
 import "collections/list"
+import "collections/hashmap"
 
 enum ScTypeKind
 {
@@ -83,7 +84,13 @@ enum ScBuiltinKind
     BI_SPAWN = 48,
     BI_YIELD_NOW = 49,
     BI_TASK_READY = 50,
-    BI_TASK_IS_READY = 51
+    BI_TASK_IS_READY = 51,
+    BI_TYPE_NAME = 52,      // the questions about types: see `ir_lower_types.prl`
+    BI_TYPE_KIND = 53,
+    BI_TYPE_BASE = 54,
+    BI_HAS_METHOD = 55,
+    BI_COMPILE_ERROR = 56,
+    BI_MUL_HIGH = 57        // mul_high(a, b): the upper 64 bits of the product
 }
 
 enum ScExprKind
@@ -287,12 +294,12 @@ struct ScFuncDecl
 struct ScExprNode
 {
     kind: int;
-    op: int;            // TokKind for unary/binary/assign
+    op: int;            // TokKind for unary/binary/assign; 1 on a literal that stands for `f.name` and the like
     u32_val: uint32;
     text: string;       // identifier, field name, struct name, callee name
     lhs: int;           // child expr index (or -1)
     rhs: int;           // child expr index (or -1)
-    extra: int;         // third expr index (e.g. value in index_assign, end in slice) or repeat count
+    extra: int;         // third expr index (e.g. value in index_assign, end in slice), repeat count, or second type arg of a call
     type_idx: int;      // explicit type arg / cast target / struct type
     is_mut: bool;       // for &mut
     list_idx: int;      // index into prog.expr_lists for call args / array elements / struct field values
@@ -303,11 +310,11 @@ struct ScStmtNode
     kind: int;
     text: string;       // variable name for let/for, or first asm line
     type_idx: int;      // declared type for let (-1 if inferred)
-    expr1: int;         // initializer / condition / return expr / for start
-    expr2: int;         // for end
+    expr1: int;         // initializer / condition / return expr / for start / `fields<T>()`
+    expr2: int;         // for end; -1 in a loop over fields
     body1: int;         // then-branch / loop body
     body2: int;         // else-branch (-1 if none)
-    list_idx: int;      // index into prog.stmt_lists (block) or prog.str_lists (asm lines)
+    list_idx: int;      // index into prog.stmt_lists (block, bodies of a written-out field loop) or prog.str_lists (asm lines)
 }
 
 struct ScIntList
@@ -341,6 +348,9 @@ class ScProgram
     // Index of the first global declared by a `runtime/` module, or -1 when none is loaded.
     // Globals from there on are runtime bookkeeping, not GC roots.
     runtime_globals_from: int;
+    // The functions of `runtime/gc`, `runtime/string` and `runtime/arena`: what they store in memory
+    // is never a reference to an object that is in use.
+    memory_funcs: HashMap<string, int>;
     // Source positions, kept beside the nodes. A file is numbered from 1 in `source_files`; file 0
     // is a `runtime/` module or a program parsed without the loader, which has no positions.
     source_files: List<string>;
@@ -376,6 +386,7 @@ imp ScProgram
             imports: List<string>->new(),
             errors: List<string>->new(),
             runtime_globals_from: 0 - 1,
+            memory_funcs: HashMap<string, int>->new(),
             source_files: List<string>->new(),
             cur_file: 0,
             stmt_lines: List<int>->new(),
@@ -612,6 +623,12 @@ func sc_lookup_builtin(name: string) : int
     if (name == "yield_now") { return ScBuiltinKind.BI_YIELD_NOW }
     if (name == "task_ready") { return ScBuiltinKind.BI_TASK_READY }
     if (name == "task_is_ready") { return ScBuiltinKind.BI_TASK_IS_READY }
+    if (name == "type_name") { return ScBuiltinKind.BI_TYPE_NAME }
+    if (name == "type_kind") { return ScBuiltinKind.BI_TYPE_KIND }
+    if (name == "type_base") { return ScBuiltinKind.BI_TYPE_BASE }
+    if (name == "has_method") { return ScBuiltinKind.BI_HAS_METHOD }
+    if (name == "compile_error") { return ScBuiltinKind.BI_COMPILE_ERROR }
+    if (name == "mul_high") { return ScBuiltinKind.BI_MUL_HIGH }
     return ScBuiltinKind.BI_NONE
 }
 
@@ -921,6 +938,10 @@ func sc_validate_expr_types(prog: ScProgram, root_expr: int, tp1: string, tp2: s
         if (e.type_idx >= 0)
         {
             sc_validate_type_node(prog, e.type_idx, tp1, tp2, errors)
+            if (e.kind == ScExprKind.EX_CALL || e.kind == ScExprKind.EX_METHOD_CALL || e.kind == ScExprKind.EX_IDENT)
+            {
+                sc_validate_type_node(prog, e.extra, tp1, tp2, errors)
+            }
         }
         if (e.lhs >= 0) { work->push(e.lhs) }
         if (e.rhs >= 0) { work->push(e.rhs) }
