@@ -1,0 +1,71 @@
+/*
+ * Tests for `WebApp.run_workers`: an application in several processes, which are this program again.
+ */
+
+import "testing"
+import "async"
+import "net/workers"
+import "web/app"
+import "replies.prl"
+
+func tww_h_who(ctx: WebContext) : string { return "worker " + string(workers_index()) }
+
+global tww_app: WebApp = null
+
+func tww_h_stop(ctx: WebContext) : string
+{
+    tww_app->stop()
+    return "stopping"
+}
+
+func tww_make() : WebApp
+{
+    tww_app = WebApp->new()
+    tww_app->get("/who", tww_h_who)
+    tww_app->post("/stop", tww_h_stop)
+    return tww_app
+}
+
+// What `main` does in a worker. It takes the address from the first process, whatever is given here.
+async func tweb_worker()
+{
+    await tww_make()->run_workers("127.0.0.1", 0, 2)
+}
+
+async func tweb_workers()
+{
+    t_begin_module()
+    let app: WebApp = tww_make()
+    let running: Task<bool> = spawn(app->run_workers("127.0.0.1", 0, 2))
+    await yield_now()
+    let port: int = app->port()
+    t_true("listens before a worker is ready", port > 0)
+    let one: int = 0
+    let two: int = 0
+    let i: int = 0
+    while (i < 20)
+    {
+        let r: TWRReply = await twr_get(port, "/who", "")
+        if (r->text() == "worker 1") { one = one + 1 }
+        else if (r->text() == "worker 2") { two = two + 1 }
+        i = i + 1
+    }
+    t_true("two processes reply: " + string(one) + " and " + string(two), one > 0 && two > 0 && one + two == 20)
+
+    let other: WebApp = WebApp->new()
+    t_false("the port is taken", await other->run_workers("127.0.0.1", port, 2))
+    t_true("and it says so: " + other.error, other.error != "")
+
+    t_eq_str("a request that stops one", (await twr_ask(port, "POST", "/stop", "", ""))->text(), "stopping")
+    t_true("stops them all", await running)
+    t_eq_str("without an error", app.error, "")
+
+    // The same from the first process
+    let again: WebApp = tww_make()
+    let running_again: Task<bool> = spawn(again->run_workers("127.0.0.1", 0, 1))
+    await yield_now()
+    t_eq_str("one process", (await twr_get(again->port(), "/who", ""))->text(), "worker 1")
+    again->stop()
+    t_true("is stopped from outside", await running_again)
+    t_end_module("http/workers")
+}

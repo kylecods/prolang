@@ -1,0 +1,147 @@
+/*
+ * Tests for `http/conditional`: dates, entity tags, preconditions and ranges.
+ */
+
+import "testing"
+import "http/message"
+import "http/parse"
+import "http/transfer"
+import "http/conditional"
+
+// The request with these lines after the first two, each ending in "\r\n".
+func thc_request(method: string, fields: string) : HttpRequest
+{
+    let raw: [uint8] = http_bytes(method + " /x HTTP/1.1\r\nHost: a\r\n" + fields + "\r\n")
+    return http_parse_head(raw, 100).request
+}
+
+func thc_dates()
+{
+    // The time RFC 9110 has as its example in all three forms (section 5.6.7)
+    let known: int64 = (143849 as int64) * 86400 + 31777
+    t_eq_str("a date", http_date_of(known), "Sun, 06 Nov 1994 08:49:37 GMT")
+    t_true("the form to use", http_date_read("Sun, 06 Nov 1994 08:49:37 GMT", 2026) == known)
+    t_true("the RFC 850 form", http_date_read("Sunday, 06-Nov-94 08:49:37 GMT", 2026) == known)
+    t_true("the form of asctime", http_date_read("Sun Nov  6 08:49:37 1994", 2026) == known)
+    t_eq_str("the beginning", http_date_of(0), "Mon, 01 Jan 1601 00:00:00 GMT")
+    t_eq_str("a leap day", http_date_of(http_date_read("Thu, 29 Feb 2024 23:59:59 GMT", 2026)), "Thu, 29 Feb 2024 23:59:59 GMT")
+    t_true("the day after it", http_date_read("Fri, 01 Mar 2024 00:00:00 GMT", 2026) == http_date_read("Thu, 29 Feb 2024 23:59:59 GMT", 2026) + 1)
+    t_eq_str("two digits of a year in the future", http_date_of(http_date_read("Friday, 01-Jan-76 00:00:00 GMT", 2026)).substring(12, 16), "2076")
+    t_eq_str("two digits of a year in the past", http_date_of(http_date_read("Friday, 01-Jan-77 00:00:00 GMT", 2026)).substring(12, 16), "1977")
+
+    let wrong: int = 0
+    let i: int = 0
+    while (i < 20000)
+    {
+        let s: int64 = (i as int64) * 1000003 % ((265000 as int64) * 60000)
+        if (http_date_read(http_date_of(s), 2026) != s) { wrong = wrong + 1 }
+        i = i + 1
+    }
+    t_eq_int("there and back", wrong, 0)
+
+    let none: [string; 14] = [
+        "", "now", "0", "Sun, 06 Nov 1994 08:49:37 GMT ", "Sun, 06 Nov 1994 08:49:37", "Sun, 31 Feb 1994 08:49:37 GMT",
+        "Sun, 00 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 24:49:37 GMT", "Sun, 06 Nov 1994 08:60:37 GMT",
+        "Sun, 06 Nov 1994 08:49:61 GMT", "Sun, 06 nov 1994 08:49:37 GMT", "Son, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 6 Nov 1994 08:49:37 GMT", "Sun, 29 Feb 1900 08:49:37 GMT"
+    ]
+    i = 0
+    while (i < 14)
+    {
+        t_true("not a date: '" + none[i] + "'", http_date_read(none[i], 2026) == 0 - 1)
+        i = i + 1
+    }
+}
+
+func thc_tags()
+{
+    t_true("a tag", http_is_tag("\"v7\"") && http_is_tag("W/\"v7\"") && http_is_tag("\"\""))
+    t_false("no tag", http_is_tag("v7") || http_is_tag("\"v7") || http_is_tag("w/\"v7\"") || http_is_tag("\"a b\"") || http_is_tag("\"a\"b") || http_is_tag(""))
+    t_true("weakly the same", http_same_tag("\"a\"", "W/\"a\"", false))
+    t_false("but not strongly", http_same_tag("\"a\"", "W/\"a\"", true) || http_same_tag("W/\"a\"", "W/\"a\"", true))
+    t_true("strongly the same", http_same_tag("\"a\"", "\"a\"", true))
+    t_eq_str("made weak", http_weak_tag("\"a\"") + http_weak_tag("W/\"a\"") + http_weak_tag(""), "W/\"a\"W/\"a\"")
+
+    t_true("in a list", http_has_tag("\"a\", W/\"b\" ,\"c\"", "\"c\"", true))
+    t_true("weak in a list", http_has_tag("\"a\", W/\"b\"", "\"b\"", false))
+    t_false("weak in a list, strongly", http_has_tag("\"a\", W/\"b\"", "\"b\"", true))
+    t_true("a comma inside a tag", http_has_tag("\"a,b\", \"c\"", "\"a,b\"", true))
+    t_false("half of such a tag", http_has_tag("\"a,b\"", "\"b\"", false))
+    t_true("anything", http_has_tag(" * ", "\"zz\"", true))
+    t_false("nothing behind what is no tag", http_has_tag("a, \"b\"", "\"b\"", false))
+}
+
+func thc_verdict(name: string, method: string, fields: string, want: int)
+{
+    let changed_at: int64 = http_date_read("Sun, 06 Nov 1994 08:49:37 GMT", 2026)
+    t_eq_int(name, http_precondition(thc_request(method, fields), "\"v7\"", changed_at), want)
+}
+
+func thc_preconditions()
+{
+    thc_verdict("no condition", "GET", "", 0)
+    thc_verdict("the client has it", "GET", "If-None-Match: \"v7\"\r\n", 304)
+    thc_verdict("weakly is enough", "HEAD", "If-None-Match: W/\"v7\"\r\n", 304)
+    thc_verdict("the client has another", "GET", "If-None-Match: \"v6\"\r\n", 0)
+    thc_verdict("there must be none yet, and there is", "PUT", "If-None-Match: *\r\n", 412)
+    thc_verdict("the version to change", "PUT", "If-Match: \"v7\"\r\n", 0)
+    thc_verdict("another version", "PUT", "If-Match: \"v6\"\r\n", 412)
+    thc_verdict("If-Match compares strongly", "PUT", "If-Match: W/\"v7\"\r\n", 412)
+    thc_verdict("not changed since", "GET", "If-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\n", 304)
+    thc_verdict("changed since", "GET", "If-Modified-Since: Sun, 06 Nov 1994 08:49:36 GMT\r\n", 0)
+    thc_verdict("a time that is none", "GET", "If-Modified-Since: yesterday\r\n", 0)
+    thc_verdict("only for reading", "POST", "If-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\n", 0)
+    thc_verdict("the tag comes before the time", "GET", "If-None-Match: \"v6\"\r\nIf-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\n", 0)
+    thc_verdict("unmodified since", "DELETE", "If-Unmodified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\n", 0)
+    thc_verdict("modified since", "DELETE", "If-Unmodified-Since: Sun, 06 Nov 1994 08:49:36 GMT\r\n", 412)
+    thc_verdict("If-Match comes before the time", "DELETE", "If-Match: \"v7\"\r\nIf-Unmodified-Since: Sun, 06 Nov 1994 08:49:36 GMT\r\n", 0)
+}
+
+func thc_part(name: string, fields: string, size: int, want: string)
+{
+    let changed_at: int64 = http_date_read("Sun, 06 Nov 1994 08:49:37 GMT", 2026)
+    let r: HttpRange = http_range(thc_request("GET", fields), size as int64, "\"v7\"", changed_at)
+    let got: string = "all"
+    if (r.status != 200) { got = http_content_range(r, size as int64) }
+    t_eq_str(name, got, want)
+}
+
+func thc_ranges()
+{
+    thc_part("no range", "", 1000, "all")
+    thc_part("the first ones", "Range: bytes=0-99\r\n", 1000, "bytes 0-99/1000")
+    thc_part("a single one", "Range: bytes=5-5\r\n", 1000, "bytes 5-5/1000")
+    thc_part("from one on", "Range: bytes=990-\r\n", 1000, "bytes 990-999/1000")
+    thc_part("the last ones", "Range: bytes=-10\r\n", 1000, "bytes 990-999/1000")
+    thc_part("more of the last than there are", "Range: bytes=-5000\r\n", 1000, "bytes 0-999/1000")
+    thc_part("beyond the end", "Range: bytes=990-5000\r\n", 1000, "bytes 990-999/1000")
+    thc_part("one beyond the end", "Range: bytes=990-1000\r\n", 1000, "bytes 990-999/1000")
+    thc_part("a number too large for any integer", "Range: bytes=990-99999999999999999999999\r\n", 1000, "bytes 990-999/1000")
+    thc_part("starts at the end", "Range: bytes=1000-\r\n", 1000, "bytes */1000")
+    thc_part("starts too far for any integer", "Range: bytes=99999999999999999999999-\r\n", 1000, "bytes */1000")
+    thc_part("the last none", "Range: bytes=-0\r\n", 1000, "bytes */1000")
+    thc_part("backwards", "Range: bytes=9-5\r\n", 1000, "all")
+    thc_part("several", "Range: bytes=0-1,5-6\r\n", 1000, "all")
+    thc_part("another unit", "Range: items=0-1\r\n", 1000, "all")
+    thc_part("no numbers", "Range: bytes=a-b\r\n", 1000, "all")
+    thc_part("a number that is none", "Range: bytes=0-1x\r\n", 1000, "all")
+    thc_part("only a dash", "Range: bytes=-\r\n", 1000, "all")
+    thc_part("nothing", "Range: bytes=\r\n", 1000, "all")
+    thc_part("of nothing", "Range: bytes=0-\r\n", 0, "all")
+    thc_part("the unit in capitals", "Range: Bytes=0-1\r\n", 1000, "bytes 0-1/1000")
+
+    thc_part("still that version", "Range: bytes=0-1\r\nIf-Range: \"v7\"\r\n", 1000, "bytes 0-1/1000")
+    thc_part("another version", "Range: bytes=0-1\r\nIf-Range: \"v6\"\r\n", 1000, "all")
+    thc_part("a weak tag promises too little", "Range: bytes=0-1\r\nIf-Range: W/\"v7\"\r\n", 1000, "all")
+    thc_part("still of that time", "Range: bytes=0-1\r\nIf-Range: Sun, 06 Nov 1994 08:49:37 GMT\r\n", 1000, "bytes 0-1/1000")
+    thc_part("of another time", "Range: bytes=0-1\r\nIf-Range: Sun, 06 Nov 1994 08:49:38 GMT\r\n", 1000, "all")
+    t_eq_int("only for GET", http_range(thc_request("HEAD", "Range: bytes=0-1\r\n"), 1000, "", 0 - 1).status, 200)
+}
+
+func test_http_conditional()
+{
+    thc_dates()
+    thc_tags()
+    thc_preconditions()
+    thc_ranges()
+}

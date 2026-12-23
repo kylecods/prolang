@@ -24,9 +24,11 @@
  */
 
 import "collections/list"
+import "async"
 import "os/aio"
 import "net/winsock"
 import "net/addr"
+import "net/share"
 
 // ── TcpStream ─────────────────────────────────────────────────────────────────
 
@@ -386,11 +388,31 @@ class TcpListener
     sock: uint64;
     skips: bool;
     addr: NetAddr;          // where it listens, with the port the system chose if that was 0
+    share: NetShare;        // for a socket other processes accept on as well, else null
 }
 
 func tcp_failed_listener(code: int) : TcpListener
 {
-    return TcpListener { ok: false, open: false, code: code, sock: ws2_INVALID_SOCKET, skips: false, addr: null }
+    return TcpListener { ok: false, open: false, code: code, sock: ws2_INVALID_SOCKET, skips: false, addr: null, share: null }
+}
+
+// Where a socket is bound, or null.
+func tcp_address_of(sock: uint64) : NetAddr
+{
+    let bound: mut [uint8] = slice_alloc<uint8>(128)
+    let n: int = 128
+    if (ws2_get_sock_name(sock, &mut bound[0], &mut n) != 0)
+    {
+        return null
+    }
+    return net_addr_from_sockaddr(bound[0..n])
+}
+
+// Accepts connections on a listening socket that other processes accept on as well. A socket can report
+// to the completion port of one process only, so this one reports to the event `share.signal`.
+func tcp_shared_listener(sock: uint64, share: NetShare) : TcpListener
+{
+    return TcpListener { ok: true, open: true, code: 0, sock: sock, skips: false, addr: tcp_address_of(sock), share: share }
 }
 
 // Listens on `host` and `port`. Port 0 lets the system pick a free one (see `addr`).
@@ -427,14 +449,13 @@ func tcp_listen(host: string, port: int) : TcpListener
         ws2_close_socket(sock)
         return tcp_failed_listener(err)
     }
-    let bound: mut [uint8] = slice_alloc<uint8>(128)
-    let n: int = 128
-    if (ws2_get_sock_name(sock, &mut bound[0], &mut n) == 0)
+    let bound: NetAddr = tcp_address_of(sock)
+    if (bound != null)
     {
-        addr = net_addr_from_sockaddr(bound[0..n])
+        addr = bound
     }
     let skips: bool = aio_os_set_completion_modes(sock, aio_SKIP_ON_SUCCESS) != 0
-    return TcpListener { ok: true, open: true, code: 0, sock: sock, skips: skips, addr: addr }
+    return TcpListener { ok: true, open: true, code: 0, sock: sock, skips: skips, addr: addr, share: null }
 }
 
 imp TcpListener
@@ -445,6 +466,14 @@ imp TcpListener
     {
         while (self.open)
         {
+            if (self.share != null)
+            {
+                if (self.share->is_to_keep_back())
+                {
+                    await self.share->wait_to_look()
+                    continue
+                }
+            }
             let sock: uint64 = tcp_new_socket(self.addr->family())
             if (sock == ws2_INVALID_SOCKET)
             {
@@ -454,10 +483,12 @@ imp TcpListener
             let err: int = self->start_accept(op, sock)
             if (err == 0)
             {
-                await op->wait(0)
+                if (self.share == null) { await op->wait(0) }
+                else { await self->wait_for_signal(op) }
                 if (self.open)
                 {
                     err = tcp_op_error(op)
+                    if (err != 0) { self->one_is_over() }
                 }
             }
             if (!self.open)
@@ -486,6 +517,12 @@ imp TcpListener
         let n: uint32 = 0
         op->begin(self.sock)
         op.buf = buf
+        // An odd one keeps it from any completion port
+        if (self.share != null)
+        {
+            op.event = self.share.signal | 1
+            self.share->set_waiting(true)
+        }
         if (ws2_accept_ex(self.sock, sock, &mut buf[0], 0, 44, 44, &mut n, op->address()) != 0)
         {
             if (self.skips)
@@ -500,7 +537,22 @@ imp TcpListener
             return 0
         }
         op->end()
+        if (self.share != null) { self.share->set_waiting(false) }
         return err
+    }
+
+    async func wait_for_signal(self: TcpListener, op: AioOp)
+    {
+        let watch: AioOp = AioOp->new()
+        watch.context = self.share as uint64
+        while (!watch->watch(self.share.signal, share_accepted))
+        {
+            await sleep_async(20)
+            watch.context = self.share as uint64
+        }
+        await watch->wait(0)
+        op.status = op.internal as uint32
+        op->end()
     }
 
     func accepted(self: TcpListener, sock: uint64) : TcpStream
@@ -513,12 +565,28 @@ imp TcpListener
         return tcp_stream_over(sock, skips)
     }
 
+    // A connection from `accept` has been closed. Only of interest when other processes accept on the
+    // same socket: they share the connections evenly, and without this evenly means all there ever were.
+    func one_is_over(self: TcpListener)
+    {
+        if (self.share != null)
+        {
+            self.share->one_is_over()
+        }
+    }
+
     // Stops listening. Tasks waiting in `accept` continue without a connection.
     func close(self: TcpListener)
     {
         if (self.open)
         {
             self.open = false
+            // Closing it would leave the operations alone while other processes have it open
+            if (self.share != null)
+            {
+                aio_os_cancel(self.sock, 0)
+                self.share->look_again()
+            }
             ws2_close_socket(self.sock)
         }
     }

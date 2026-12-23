@@ -1,0 +1,92 @@
+/*
+ * A second opinion on arenas, for tests (`runtime/arena_check`)
+ *
+ * `runtime/arena` takes memory back when no store has put an address in it anywhere else.
+ * `arena_check_on()` has the same question answered in another way each time, which is much slower:
+ * everything the collector would look at is searched for addresses in the memory in question. When
+ * one is found, the memory is kept and `arena_check_misses` counts it, so a test that runs with this
+ * on ends with a check that there were none.
+ */
+
+import "runtime/gc"
+import "runtime/arena"
+
+global __prl_arena_misses: int = 0
+global __prl_arena_missed_at: uint64 = 0        // where the last such address was
+global __prl_arena_checked: int = 0
+
+// How often an arena was about to be taken back that something still referred to.
+func arena_check_misses() : int { return __prl_arena_misses }
+
+// How often one was about to be taken back at all.
+func arena_check_count() : int { return __prl_arena_checked }
+
+func arena_check_on()
+{
+    // Tells where the data section is, for one thing (see `__prl_gc_collect_impl`)
+    gc_collect()
+    __prl_arena_check = __prl_arena_search
+}
+
+func arena_check_off() { __prl_arena_check = null }
+
+func __prl_arena_search_words(from: uint64, to_end: uint64, low: uint64, size: uint64) : bool
+{
+    let at: uint64 = from
+    while (at + 8 <= to_end)
+    {
+        if (__prl_rt_r64(at) - low < size)
+        {
+            __prl_arena_missed_at = at
+            __prl_arena_misses = __prl_arena_misses + 1
+            return true
+        }
+        at = at + 8
+    }
+    return false
+}
+
+func __prl_arena_search(low: uint64, end: uint64) : bool
+{
+    __prl_arena_checked = __prl_arena_checked + 1
+    let size: uint64 = end - low
+    let data: uint64 = __prl_rt_fl_base - 128
+    if (__prl_arena_search_words(__prl_rt_r64(data + 56), __prl_rt_r64(data + 64), low, size)) { return false }
+
+    // The frames above that of the function that began the arena, whose own may hold anything. It ends
+    // with the address of the next frame, and the address to return to.
+    let stack_end: uint64 = __prl_rt_r64(data + 48)
+    let at: uint64 = __prl_rt_arena_top
+    let z64: uint64 = 0
+    at = at & (z64 - 8)
+    while (at + 16 <= stack_end)
+    {
+        let next: uint64 = __prl_rt_r64(at)
+        if (next > at && next < stack_end && (next & 7) == 0) { break }
+        at = at + 8
+    }
+    if (__prl_arena_search_words(at + 16, stack_end, low, size)) { return false }
+
+    let mask16: uint64 = z64 - 16
+    let chunk: uint64 = __prl_rt_chunks_head
+    while (chunk != 0)
+    {
+        let block: uint64 = chunk + 32832
+        let blocks_end: uint64 = __prl_rt_r64(chunk + 16)
+        if (__prl_rt_r64(chunk + 24) != 0) { block = chunk + 64 }
+        while (block < blocks_end)
+        {
+            // Within the open area there are no blocks yet, and those of the arena may do as they like
+            if (block == low) { block = __prl_rt_bump_end; continue }
+            let head: uint64 = __prl_rt_r64(block)
+            let block_end: uint64 = block + (head & mask16)
+            if ((head & 10) == 0)
+            {
+                if (__prl_arena_search_words(block + 16, block_end, low, size)) { return false }
+            }
+            block = block_end
+        }
+        chunk = __prl_rt_r64(chunk)
+    }
+    return true
+}

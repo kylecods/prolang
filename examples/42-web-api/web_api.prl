@@ -8,6 +8,9 @@
  *     `application/problem+json` error replies on invalid JSON or missing required fields
  *   - Middleware: fast synchronous `use_before` (security headers, bearer auth) and `use_cors`
  *   - WebApp HTML rendering with XSS-safe `WebHtml` (`ctx->html_writer()`)
+ *   - `use_openapi`: a description of the API that Swagger UI, Postman or a client generator reads,
+ *     made from the routes and the types of their handlers
+ *   - `use_etags` and `use_compression`: 304 for a client that has a reply already, gzip for others
  *
  * Endpoints:
  *   GET    /                       HTML dashboard listing all tasks
@@ -17,6 +20,7 @@
  *   POST   /api/tasks              create a task from JSON body (201 Created)
  *   PUT    /api/tasks/{id:int}     update a task from JSON body
  *   DELETE /api/tasks/{id:int}     delete a task (204 No Content, requires Bearer token)
+ *   GET    /openapi.json           the description of all of these
  *
  * Build & run with native prolangc:
  *   prolangc build examples/42-web-api/web_api.prl --target x86_64 -o web_api.exe
@@ -202,24 +206,30 @@ func build_app() : WebApp
     let app: WebApp = WebApp->new()
     app->use_cors(WebCors->permissive())
     app->use_before(web_security_headers)
-    app->get("/", home_page)
+    app->use_etags()
+    app->use_compression()
+    app->get("/", home_page)->hide()
 
-    let api: WebGroup = app->group("/api")
-    api->get("/ping", ping)
-    api->get("/tasks", list_todos)
-    api->get("/tasks/{id:int}", get_todo)
-    api->post_json("/tasks", create_todo)
-    api->put_json("/tasks/{id:int}", update_todo)
+    // What is said about a route here is only for the description
+    let api: WebGroup = app->group("/api")->tag("tasks")
+    api->get("/ping", ping)->summary("Whether the server is up")
+    api->get("/tasks", list_todos)->summary("All tasks")->query<bool>("done", "Only those that are done, or are not")
+    api->get("/tasks/{id:int}", get_todo)->summary("One task")
+    api->post_json("/tasks", create_todo)->summary("Adds a task")->succeeds_with(201)
+    api->put_json("/tasks/{id:int}", update_todo)->summary("Changes a task")
 
     let admin: WebGroup = api->group("/tasks")
     admin->use_before(require_admin)
-    admin->delete("/{id:int}", delete_todo)
+    admin->delete("/{id:int}", delete_todo)->summary("Removes a task")->succeeds_with(204)->needs_bearer()->replies(404, "There is no such task")
+
+    app->use_openapi("/openapi.json", "Tasks", "1.0")
     return app
 }
 
 // ── Self-test ─────────────────────────────────────────────────────────────────
 
-async func send_http(port: int, method: string, target: string, extra_headers: string, body: string) : Task<string>
+// The whole reply to a request.
+async func exchange(port: int, method: string, target: string, extra_headers: string, body: string) : Task<string>
 {
     let conn: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
     assert(conn.ok, "cannot connect")
@@ -245,7 +255,24 @@ async func send_http(port: int, method: string, target: string, extra_headers: s
     let text: string = http_text(all->as_slice(), 0, all.size)
     let head_end: int = text.indexOf("\r\n\r\n")
     assert(head_end > 12, "malformed reply")
-    return text.substring(9, 12) + " " + text.substring(head_end + 4, text.length())
+    return text
+}
+
+// Its status and body.
+async func send_http(port: int, method: string, target: string, extra_headers: string, body: string) : Task<string>
+{
+    let text: string = await exchange(port, method, target, extra_headers, body)
+    return text.substring(9, 12) + " " + text.substring(text.indexOf("\r\n\r\n") + 4, text.length())
+}
+
+// The value of the field `name` of the reply to a GET, "" when it has none.
+async func get_field(port: int, target: string, extra_headers: string, name: string) : Task<string>
+{
+    let text: string = await exchange(port, "GET", target, extra_headers, "")
+    let at: int = text.indexOf("\r\n" + name + ": ")
+    if (at < 0) { return "" }
+    let rest: string = text.substring(at + name.length() + 4, text.length())
+    return rest.substring(0, rest.indexOf("\r\n"))
 }
 
 async func self_test()
@@ -283,6 +310,18 @@ async func self_test()
 
     let r8: string = await send_http(port, "GET", "/api/tasks/4", "", "")
     assert(r8.substring(0, 3) == "404", "expected 404 after delete")
+
+    // A client that has the list already is not sent it again
+    let tag: string = await get_field(port, "/api/tasks", "", "ETag")
+    let r9: string = await send_http(port, "GET", "/api/tasks", "If-None-Match: " + tag + "\r\n", "")
+    print("GET /api/tasks with the ETag it had => " + r9)
+    assert(r9 == "304 ", "expected 304")
+
+    let api: string = await send_http(port, "GET", "/openapi.json", "", "")
+    print("GET /openapi.json => " + string(api.length() - 4) + " bytes")
+    assert(api.indexOf("\"/api/tasks/{id}\":{\"get\":{\"summary\":\"One task\"") > 0, "the description lacks a route")
+    let coding: string = await get_field(port, "/openapi.json", "Accept-Encoding: gzip\r\n", "Content-Encoding")
+    assert(coding == "gzip", "expected a compressed reply")
 
     app->stop()
     await running

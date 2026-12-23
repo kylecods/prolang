@@ -1,0 +1,604 @@
+/*
+ * One server, several processes (`net/workers`)
+ *
+ * Native x86-64 only. A program has one thread, so one process uses one processor. A server that needs
+ * more runs as several processes that accept connections on the same port. A new connection goes to one
+ * that has the fewest (`net/share`), and there it stays.
+ *
+ * The first process, the supervisor, serves nobody. It listens, starts the workers, which are the same
+ * program again with the same arguments, and starts another when one crashes. Clients that connect in
+ * between wait; they are not refused, for the port stays open. Everything the program does before it
+ * gets here, every worker does, too. `http/workers` and `web/app` build `run_workers` on this:
+ *
+ *   if (workers_index() > 0)
+ *   {
+ *       let listener: TcpListener = workers_listener()      // a worker
+ *       workers_ready()
+ *       spawn(stop_when(workers_stopped()))
+ *       await serve(listener)
+ *       return
+ *   }
+ *   let listener: TcpListener = tcp_listen("0.0.0.0", 8080)
+ *   let group: WorkerGroup = WorkerGroup->new(0)
+ *   await group->run(listener)
+ *
+ * Workers share nothing but the port. What one keeps in memory the others do not see: a session, a
+ * cache, the to-do list of an example. That belongs in a file, a database or another service.
+ *
+ * How a worker is told things: its environment names two handles it inherits. One is the memory all of
+ * them share, which `net/share` describes; what the worker needs to make its own handle of the socket
+ * comes after that. The other is a pipe. A byte from it means that it is to stop, and so does the end
+ * of the pipe, for then the supervisor is gone.
+ */
+
+import "runtime/string"
+import "collections/list"
+import "async"
+import "os/aio"
+import "net/winsock"
+import "net/addr"
+import "net/share"
+import "net/tcp"
+
+@[extern(lib = "kernel32.dll", symbol = "GetEnvironmentVariableA")]
+extern func workers_os_get_env(name: string, buf: *mut uint8, size: uint32) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "SetEnvironmentVariableA")]
+extern func workers_os_set_env(name: string, value: string) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetCommandLineW")]
+extern func workers_os_command_line() : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "GetModuleFileNameW")]
+extern func workers_os_module_name(module: uint64, buf: *mut uint16, size: uint32) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "GetActiveProcessorCount")]
+extern func workers_os_processor_count(group: uint16) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "CreatePipe")]
+extern func workers_os_create_pipe(read: *mut uint64, write: *mut uint64, attributes: *uint32, size: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CreateEventW")]
+extern func workers_os_create_event(attributes: uint64, by_hand: int, initial: int, name: uint64) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "CreateFileMappingW")]
+extern func workers_os_create_memory(file: uint64, attributes: *uint32, protect: uint32, size_high: uint32, size: uint32, name: uint64) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "MapViewOfFile")]
+extern func workers_os_map(memory: uint64, access: uint32, offset_high: uint32, offset: uint32, size: uint64) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "UnmapViewOfFile")]
+extern func workers_os_unmap(at: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "SetHandleInformation")]
+extern func workers_os_set_handle(handle: uint64, mask: uint32, flags: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CreateProcessW")]
+extern func workers_os_create_process(
+    name: *uint16,
+    command_line: *mut uint16,
+    process_attributes: uint64,
+    thread_attributes: uint64,
+    inherit: int,
+    flags: uint32,
+    environment: uint64,
+    directory: uint64,
+    startup: *uint64,
+    information: *mut uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "ResumeThread")]
+extern func workers_os_resume(thread: uint64) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "TerminateProcess")]
+extern func workers_os_terminate(process: uint64, exit_code: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetExitCodeProcess")]
+extern func workers_os_exit_code(process: uint64, exit_code: *mut uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "ReadFile")]
+extern func workers_os_read(file: uint64, buf: uint64, size: uint32, moved: *mut uint32, overlapped: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "WriteFile")]
+extern func workers_os_write(file: uint64, buf: uint64, size: uint32, moved: *mut uint32, overlapped: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CloseHandle")]
+extern func workers_os_close(handle: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CreateJobObjectW")]
+extern func workers_os_create_job(attributes: uint64, name: uint64) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "SetInformationJobObject")]
+extern func workers_os_set_job(job: uint64, kind: int, information: *uint32, size: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "AssignProcessToJobObject")]
+extern func workers_os_assign_job(job: uint64, process: uint64) : int
+
+global workers_VARIABLE: string = "PROLANG_WORKER"
+
+// Bytes of a WSAPROTOCOL_INFOW, and what each takes in the shared memory.
+global workers_SOCKET_INFO: int = 628
+global workers_INFO_ROOM: int = 640
+
+// More would not fit into the 64 handles a thread can wait for, among other things.
+global workers_MOST: int = 256
+
+global workers_HANDLE_INHERIT: uint32 = 1
+global workers_CREATE_SUSPENDED: uint32 = 4
+
+// ── In a worker ───────────────────────────────────────────────────────────────
+
+global workers_here: int = 0 - 1        // `workers_index`, -1 while that is not known
+global workers_pipe: uint64 = 0
+global workers_memory: uint64 = 0       // where the shared memory is in this process
+
+// Which worker this process is, from 1 on, or 0 when it is none.
+func workers_index() : int
+{
+    if (workers_here >= 0)
+    {
+        return workers_here
+    }
+    workers_here = 0
+    let buf: mut [uint8] = slice_alloc<uint8>(100)
+    let n: int = workers_os_get_env(workers_VARIABLE, &mut buf[0], 100) as int
+    if (n <= 0 || n >= 100)
+    {
+        return 0
+    }
+    // Three numbers: the index, the pipe and the memory
+    let numbers: [uint64; 3] = [0; 3]
+    let at: int = 0
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = buf[i] as int
+        if (c == ' ') { at = at + 1 }
+        else if (c < '0' || c > '9') { return 0 }
+        else { numbers[at] = numbers[at] * 10 + (c - '0') as uint64 }
+        if (at > 2) { return 0 }
+        i = i + 1
+    }
+    if (at != 2 || numbers[0] == 0 || numbers[0] > 100000)
+    {
+        return 0
+    }
+    workers_memory = workers_os_map(numbers[2], 0xF001F, 0, 0, 0)
+    if (workers_memory == 0)
+    {
+        return 0
+    }
+    workers_here = numbers[0] as int
+    workers_pipe = numbers[1]
+    // None of it is for the programs this one may start
+    workers_os_set_env(workers_VARIABLE, 0 as string)
+    workers_os_set_handle(workers_pipe, workers_HANDLE_INHERIT, 0)
+    workers_os_set_handle(numbers[2], workers_HANDLE_INHERIT, 0)
+    let count: *uint64 = workers_memory as *uint64
+    i = 1
+    while (i <= count.* as int)
+    {
+        workers_os_set_handle(share_word(workers_memory, i, ShareWord.EVENT).*, workers_HANDLE_INHERIT, 0)
+        i = i + 1
+    }
+    return workers_here
+}
+
+// Where the shared memory has what worker `index` makes its socket of.
+func workers_info_at(memory: uint64, index: int) : uint64
+{
+    let count: *uint64 = memory as *uint64
+    return memory + (count.* + 1) * 64 + ((index - 1) * workers_INFO_ROOM) as uint64
+}
+
+// The listener all workers share. To be called once, and in a worker only.
+func workers_listener() : TcpListener
+{
+    let err: int = net_start()
+    if (err != 0)
+    {
+        return tcp_failed_listener(err)
+    }
+    let any: int = 0 - 1        // FROM_PROTOCOL_INFO
+    let sock: uint64 = ws2_socket(any, any, any, workers_info_at(workers_memory, workers_here), 0, ws2_SOCKET_FLAGS)
+    if (sock == ws2_INVALID_SOCKET)
+    {
+        return tcp_failed_listener(ws2_last_error())
+    }
+    let signal: uint64 = workers_os_create_event(0, 1, 0, 0)
+    if (signal == 0)
+    {
+        ws2_close_socket(sock)
+        return tcp_failed_listener(aio_os_last_error() as int)
+    }
+    return tcp_shared_listener(sock, NetShare { at: workers_memory, index: workers_here, signal: signal })
+}
+
+// Tells the supervisor that this worker is up.
+func workers_ready()
+{
+    let ready: *mut uint64 = share_word(workers_memory, workers_here, ShareWord.READY)
+    ready.* = 1
+}
+
+class WorkersWait
+{
+    pipe: uint64;
+    byte: uint64;
+    count: uint32;
+}
+
+func workers_read_byte(at: uint64)
+{
+    let wait: WorkersWait = at as WorkersWait
+    workers_os_read(wait.pipe, at + 8, 1, &mut wait.count, 0)
+}
+
+// Returns when the supervisor says that this worker is to stop, or has ended itself.
+async func workers_stopped()
+{
+    let wait: WorkersWait = WorkersWait { pipe: workers_pipe, byte: 0, count: 0 }
+    let op: AioOp = AioOp->new()
+    op->run(wait as uint64, workers_read_byte)
+    await op->wait(0)
+}
+
+// ── In the supervisor ─────────────────────────────────────────────────────────
+
+class WorkerProcess
+{
+    index: int;
+    id: int;                // the system's number for the process
+    process: uint64;
+    pipe: uint64;
+}
+
+class WorkerGroup
+{
+    count: int;
+    stop_timeout_ms: int;   // how long a worker may take to finish what it is on once it is to stop
+    on_end: func(int, int); // told the index and the exit code of each worker that ends, null for nobody
+
+    error: string;          // why `run` returned false
+    restarts: int;          // how many workers have been replaced
+    stopping: bool;
+    live: List<WorkerProcess>;  // by index, null for one that is not running
+    listener: TcpListener;
+    job: uint64;
+    memory: uint64;         // the handle of what the workers share,
+    memory_at: uint64;      // and where it is in this process
+    left: int;              // tasks that look after a worker
+    one_left: AsyncEvent;
+    was_ready: bool;        // at least one worker has ever been
+    failed: int;            // how many ended before they were
+}
+
+func workers_processors() : int
+{
+    let n: int = workers_os_processor_count(0xFFFF) as int
+    if (n < 1)
+    {
+        return 1
+    }
+    return n
+}
+
+// SECURITY_ATTRIBUTES of a handle that new processes inherit.
+func workers_inherited() : mut [uint32]
+{
+    let attributes: mut [uint32] = slice_alloc<uint32>(6)
+    attributes[0] = 24
+    attributes[4] = 1
+    return attributes
+}
+
+imp WorkerGroup
+{
+    // `count` workers, or with 0 as many as the computer has processors.
+    func new(count: int) : WorkerGroup
+    {
+        let n: int = count
+        if (n <= 0)
+        {
+            n = workers_processors()
+        }
+        if (n > workers_MOST)
+        {
+            n = workers_MOST
+        }
+        let live: List<WorkerProcess> = List<WorkerProcess>->new()
+        let i: int = 0
+        while (i < n)
+        {
+            live->push(null)
+            i = i + 1
+        }
+        return WorkerGroup {
+            count: n, stop_timeout_ms: 10000, on_end: null, error: "", restarts: 0, stopping: false, live: live,
+            listener: null, job: 0, memory: 0, memory_at: 0, left: 0, one_left: AsyncEvent->new(), was_ready: false, failed: 0
+        }
+    }
+
+    // How many workers are ready for connections.
+    func ready_count(self: WorkerGroup) : int
+    {
+        let n: int = 0
+        let i: int = 0
+        while (i < self.live->len())
+        {
+            if (self.live->get(i) != null)
+            {
+                if (share_word(self.memory_at, i + 1, ShareWord.READY).* != 0) { n = n + 1 }
+            }
+            i = i + 1
+        }
+        return n
+    }
+
+    // Keeps the workers running that accept on `listener`, until `stop` is called, or one of them ends
+    // because it was stopped itself. False when they cannot be started; `error` says why.
+    async func run(self: WorkerGroup, listener: TcpListener) : Task<bool>
+    {
+        self.listener = listener
+        if (!self->make_memory())
+        {
+            return false
+        }
+        // All of them end with this process, however that ends: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        // in a JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        self.job = workers_os_create_job(0, 0)
+        if (self.job != 0)
+        {
+            let limits: mut [uint32] = slice_alloc<uint32>(36)
+            limits[4] = 0x2000
+            workers_os_set_job(self.job, 9, &limits[0], 144)
+        }
+        let i: int = 1
+        while (i <= self.count)
+        {
+            self.left = self.left + 1
+            spawn(workers_look_after(self, i))
+            i = i + 1
+        }
+        while (self.left > 0)
+        {
+            self.one_left->reset()
+            await self.one_left->wait()
+        }
+        if (self.job != 0)
+        {
+            workers_os_close(self.job)
+            self.job = 0
+        }
+        i = 1
+        while (i <= self.count)
+        {
+            workers_os_close(share_word(self.memory_at, i, ShareWord.EVENT).*)
+            i = i + 1
+        }
+        workers_os_unmap(self.memory_at)
+        workers_os_close(self.memory)
+        return self.error == ""
+    }
+
+    // Makes what the workers share. Its handles are inherited, so they are the same in all of them.
+    func make_memory(self: WorkerGroup) : bool
+    {
+        let inherited: mut [uint32] = workers_inherited()
+        let size: int = (self.count + 1) * 64 + self.count * workers_INFO_ROOM
+        self.memory = workers_os_create_memory(aio_INVALID_HANDLE, &inherited[0], 4, 0, size as uint32, 0)
+        if (self.memory != 0) { self.memory_at = workers_os_map(self.memory, 0xF001F, 0, 0, 0) }
+        if (self.memory_at == 0)
+        {
+            self->cannot_start("CreateFileMapping")
+            return false
+        }
+        let count: *mut uint64 = self.memory_at as *mut uint64
+        count.* = self.count as uint64
+        let i: int = 1
+        while (i <= self.count)
+        {
+            let event: *mut uint64 = share_word(self.memory_at, i, ShareWord.EVENT)
+            event.* = workers_os_create_event((&inherited[0]) as uint64, 0, 0, 0)
+            if (event.* == 0)
+            {
+                self->cannot_start("CreateEvent")
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    // Has every worker finish the requests it is on and end. `run` returns when all have.
+    func stop(self: WorkerGroup)
+    {
+        if (self.stopping)
+        {
+            return
+        }
+        self.stopping = true
+        let i: int = 0
+        while (i < self.live->len())
+        {
+            let worker: WorkerProcess = self.live->get(i)
+            if (worker != null)
+            {
+                let n: uint32 = 0
+                let byte: uint64 = 1
+                let p: *mut uint64 = &mut byte
+                workers_os_write(worker.pipe, p as uint64, 1, &mut n, 0)
+            }
+            i = i + 1
+        }
+        spawn(workers_end_late(self))
+    }
+
+    // Starts worker `index`. Null when that is not possible, and `error` says why.
+    func start(self: WorkerGroup, index: int) : WorkerProcess
+    {
+        // Nothing of the one before it
+        share_word(self.memory_at, index, ShareWord.GIVEN).* = 0
+        share_word(self.memory_at, index, ShareWord.OVER).* = 0
+        share_word(self.memory_at, index, ShareWord.WAITING).* = 0
+        share_word(self.memory_at, index, ShareWord.READY).* = 0
+        let inherited: mut [uint32] = workers_inherited()
+        let theirs: uint64 = 0
+        let ours: uint64 = 0
+        if (workers_os_create_pipe(&mut theirs, &mut ours, &inherited[0], 0) == 0)
+        {
+            return self->cannot_start("CreatePipe")
+        }
+        workers_os_set_handle(ours, workers_HANDLE_INHERIT, 0)
+
+        let name: mut [uint16] = slice_alloc<uint16>(32768)
+        workers_os_module_name(0, &mut name[0], 32767)
+        // The system may write to the command line it is given
+        let given: *uint16 = workers_os_command_line() as *uint16
+        let length: int = 0
+        while (given[length] != 0) { length = length + 1 }
+        let line: mut [uint16] = slice_alloc<uint16>(length + 1)
+        let i: int = 0
+        while (i < length)
+        {
+            line[i] = given[i]
+            i = i + 1
+        }
+        let startup: mut [uint64] = slice_alloc<uint64>(13)     // STARTUPINFOW
+        startup[0] = 104
+        let made: mut [uint64] = slice_alloc<uint64>(3)         // PROCESS_INFORMATION
+        workers_os_set_env(workers_VARIABLE, string(index) + " " + string(theirs as int64) + " " + string(self.memory as int64))
+        let ok: bool = workers_os_create_process(&name[0], &mut line[0], 0, 0, 1, workers_CREATE_SUSPENDED, 0, 0, &startup[0], &mut made[0]) != 0
+        if (!ok)
+        {
+            self->cannot_start("CreateProcess")
+        }
+        workers_os_set_env(workers_VARIABLE, 0 as string)
+        workers_os_close(theirs)
+        if (!ok)
+        {
+            workers_os_close(ours)
+            return null
+        }
+
+        let id: uint32 = made[2] as uint32
+        if (self.job != 0)
+        {
+            workers_os_assign_job(self.job, made[0])
+        }
+        ok = ws2_duplicate_socket(self.listener.sock, id, workers_info_at(self.memory_at, index) as *mut uint8) == 0
+        if (ok) { workers_os_resume(made[1]) }
+        else
+        {
+            self.error = "worker " + string(index) + " cannot be given the socket: " + net_error_text(ws2_last_error())
+            workers_os_terminate(made[0], 1)
+        }
+        workers_os_close(made[1])
+        if (!ok)
+        {
+            workers_os_close(made[0])
+            workers_os_close(ours)
+            return null
+        }
+        return WorkerProcess { index: index, id: id as int, process: made[0], pipe: ours }
+    }
+
+    func cannot_start(self: WorkerGroup, what: string) : WorkerProcess
+    {
+        self.error = "a worker cannot be started: " + what + " failed (" + string(aio_os_last_error() as int) + ")"
+        return null
+    }
+}
+
+// Starts worker `index`, and another each time it crashes.
+async func workers_look_after(group: WorkerGroup, index: int)
+{
+    let pause_ms: int = 0
+    while (!group.stopping)
+    {
+        let began: uint64 = aio_now_us()
+        let worker: WorkerProcess = group->start(index)
+        if (worker == null)
+        {
+            if (!group.was_ready)
+            {
+                group->stop()
+                break
+            }
+            // Short of memory, say. The others are still there
+        }
+        else
+        {
+            group.live->set(index - 1, worker)
+            let ended: AioOp = AioOp->new()
+            while (!ended->watch(worker.process, aio_watched)) { await sleep_async(100) }
+            await ended->wait(0)
+            group.live->set(index - 1, null)
+
+            let code: uint32 = 0
+            workers_os_exit_code(worker.process, &mut code)
+            workers_os_close(worker.process)
+            workers_os_close(worker.pipe)
+            let was_ready: bool = share_word(group.memory_at, index, ShareWord.READY).* != 0
+            // The others may be keeping back for it
+            share_word(group.memory_at, index, ShareWord.WAITING).* = 0
+            share_tell_others(group.memory_at, index)
+            if (group.on_end != null)
+            {
+                let on_end: func(int, int) = group.on_end
+                on_end(index, code as int)
+            }
+            if (group.stopping)
+            {
+                break
+            }
+            if (was_ready)
+            {
+                group.was_ready = true
+                group.error = ""
+                if (code == 0)
+                {
+                    // Its server was stopped, not by us but from within. That goes for all of them
+                    group->stop()
+                    break
+                }
+            }
+            else if (!group.was_ready && group->ready_count() == 0)
+            {
+                group.failed = group.failed + 1
+                if (group.failed >= group.count)
+                {
+                    // It is the program that does not start, and trying again would not change it
+                    group.error = "worker " + string(index) + " ended before it was ready, with exit code " + string(code as int)
+                    group->stop()
+                    break
+                }
+            }
+        }
+        // One that crashes again and again is given more and more time
+        if (aio_now_us() - began > 10000000) { pause_ms = 0 }
+        else if (pause_ms == 0) { pause_ms = 100 }
+        else if (pause_ms < 5000) { pause_ms = pause_ms * 2 }
+        let waited: int = 0
+        while (waited < pause_ms && !group.stopping)
+        {
+            await sleep_async(50)
+            waited = waited + 50
+        }
+        if (!group.stopping) { group.restarts = group.restarts + 1 }
+    }
+    group.left = group.left - 1
+    group.one_left->set()
+}
+
+// Ends the workers that take too long to stop.
+async func workers_end_late(group: WorkerGroup)
+{
+    await sleep_async(group.stop_timeout_ms)
+    let i: int = 0
+    while (i < group.live->len())
+    {
+        let worker: WorkerProcess = group.live->get(i)
+        if (worker != null) { workers_os_terminate(worker.process, 1) }
+        i = i + 1
+    }
+}

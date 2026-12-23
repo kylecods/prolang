@@ -462,6 +462,74 @@ class TfsWork
     result: TfsResult;
 }
 
+@[extern(lib = "kernel32.dll", symbol = "CreateEventW")]
+extern func tfs_os_create_event(attributes: uint64, by_hand: int, initial: int, name: uint64) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "SetEvent")]
+extern func tfs_os_set_event(event: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CloseHandle")]
+extern func tfs_os_close(handle: uint64) : int
+
+async func tfs_set_later(event: uint64)
+{
+    await sleep_async(20)
+    tfs_os_set_event(event)
+}
+
+// Waiting for something else than a transfer: here for events that are set, and one that never is.
+async func tfs_run_watching()
+{
+    let event: uint64 = tfs_os_create_event(0, 0, 0, 0)
+    let op: AioOp = AioOp->new()
+    let seen: int = 0
+    let i: int = 0
+    while (i < 20)
+    {
+        t_true("watches", op->watch(event, aio_watched))
+        if (i % 3 == 0) { tfs_os_set_event(event) }     // before anybody waits
+        else if (i % 3 == 1) { spawn(tfs_set_later(event)) }
+        else
+        {
+            // Without waiting for more than the others get done meanwhile
+            tfs_os_set_event(event)
+            await yield_now()
+            gc_collect()
+        }
+        await op->wait(0)
+        if (op.signalled && !op.cancelled) { seen = seen + 1 }
+        i = i + 1
+    }
+    t_eq_int("each time it is set", seen, 20)
+
+    op->watch(event, aio_watched)
+    let t0: uint64 = aio_now_us()
+    await op->wait(30)
+    let ms: int = ((aio_now_us() - t0) / 1000) as int
+    t_true("gives up after " + string(ms) + " ms", op.cancelled && !op.signalled && ms >= 30 && ms < 1000)
+
+    // Cancelled just when it happens: it ends once, one way or the other
+    let ended: int = 0
+    i = 0
+    while (i < 200)
+    {
+        if (op->watch(event, aio_watched))
+        {
+            tfs_os_set_event(event)
+            op->cancel()
+            await op->wait(0)
+            if (!op.busy) { ended = ended + 1 }
+            // So that the next one starts without it
+            if (!op.signalled) { op->watch(event, aio_watched); await op->wait(0) }
+        }
+        i = i + 1
+    }
+    t_eq_int("cancelled while it happens", ended, 200)
+    tfs_os_close(event)
+    t_false("nothing to watch", AioOp->new()->watch(0, aio_watched))
+    t_eq_int("nothing is left over", aio_pending_count, 0)
+}
+
 // For another thread: a call that blocks, and after that a look at what it was given.
 func tfs_block(at: uint64)
 {
@@ -611,6 +679,7 @@ async func tfs_run()
     await tfs_run_appending()
     await tfs_run_moving()
     await tfs_run_tasks()
+    await tfs_run_watching()
 }
 
 func tfs_clean_up()

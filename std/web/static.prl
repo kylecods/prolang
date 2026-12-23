@@ -4,13 +4,19 @@
  * Native x86-64 only. Serves files from a directory asynchronously via `std/os/file` (`FileStream`):
  * small files go out in one write, large files stream in 64 KB chunks so memory stays bounded.
  * Paths are sanitized strictly (rejecting `..`, backslashes, drive prefixes, control characters
- * and Windows device names).
+ * and Windows device names), and files whose name starts with a dot, such as `.env`, are not served.
+ *
+ * Every file gets an entity tag and a Last-Modified, so a client that has it gets a 304, and one that
+ * wants a part of it (a film from the middle, the rest of a download) gets a 206. With
+ * `WebApp.use_compression` files that get smaller are sent compressed; see `web/encoding`.
  */
 
 import "path"
 import "collections/bytebuf"
 import "os/file"
 import "http/message"
+import "http/conditional"
+import "web/encoding"
 
 // Returns the Content-Type for a file path based on its extension (case-insensitive).
 func web_mime_type(file_path: string) : string
@@ -42,6 +48,8 @@ func web_is_windows_device(seg: string) : bool
     let low: string = path_ascii_lower(seg)
     let dot: int = low.indexOf(".")
     if (dot >= 0) { low = low.substring(0, dot) }
+    // "nul .txt" is the device as well
+    low = http_trimmed(low, 0, low.length())
     if (low == "con" || low == "prn" || low == "aux" || low == "nul") { return true }
     if (low.length() == 4)
     {
@@ -97,7 +105,27 @@ class WebStaticMount
     prefix: string;         // URL prefix without trailing slash, e.g. "/static" or ""
     root: string;           // directory on disk
     index_file: string;     // served for directory URLs, e.g. "index.html", "" to disable
-    cache_control: string;  // Cache-Control header value, "" to omit
+    // Cache-Control header value, "" to omit. "no-cache" lets clients keep a file but has them ask each
+    // time whether it is still the same. For names that change with the content: "public, max-age=31536000,
+    // immutable"
+    cache_control: string;
+    serves_hidden: bool;    // also files and folders whose name starts with a dot
+}
+
+// Whether a part of `path` starts with a dot. "/.well-known/" is meant to be public (RFC 8615).
+func web_is_hidden_path(path: string) : bool
+{
+    let i: int = 0
+    while (i < path.length())
+    {
+        if (path.charCode(i) == '.' && (i == 0 || path.charCode(i - 1) == '/'))
+        {
+            let rest: string = path.substring(i, path.length())
+            if (i > 0 || !web_starts_with(rest, ".well-known/")) { return true }
+        }
+        i = i + 1
+    }
+    return false
 }
 
 imp WebStaticMount
@@ -115,7 +143,8 @@ imp WebStaticMount
             prefix: p,
             root: path_normalize(root),
             index_file: "index.html",
-            cache_control: "public, max-age=3600"
+            cache_control: "no-cache",
+            serves_hidden: false
         }
     }
 
@@ -142,7 +171,7 @@ imp WebStaticMount
             rel = url_path.substring(plen, url_path.length())
         }
         let safe: string = web_safe_subpath(rel)
-        if (safe == "") { return "" }
+        if (safe == "" || (!self.serves_hidden && web_is_hidden_path(safe))) { return "" }
         if (safe == "/")
         {
             if (self.index_file == "") { return "" }
@@ -162,50 +191,127 @@ imp WebStaticMount
     }
 }
 
-// Streams `disk_path` into `res`. Returns true if the file existed and was served, false if it
-// could not be opened. Small files (<= 64 KB) are buffered directly into `res.body`; larger files
-// stream in 64 KB chunks without holding the file in memory.
-async func web_send_file(req: HttpRequest, res: HttpResponse, disk_path: string, cache_control: string) : Task<bool>
+// What names the version of a file: when it was last written to and how large it is.
+func web_file_tag(changed_at: int64, size: int64) : string
+{
+    return "\"" + web_hex(changed_at as uint64) + "-" + web_hex(size as uint64) + "\""
+}
+
+// Reads `buf.len` bytes of `f` from where it is. False when there are fewer.
+async func web_read_whole(f: FileStream, buf: mut [uint8]) : Task<bool>
+{
+    if (buf.len == 0) { return true }
+    return (await f->read(buf)) == buf.len
+}
+
+// Replies with the file `disk_path`, or with what the conditions and the range of the request come to: 304,
+// 412, 206 or 416. Returns false when it cannot be opened; nothing has been done then. Files up to 64 KB go
+// into `res.body`, larger ones are sent in pieces of that size. `options` is null for no compression.
+async func web_send_file(req: HttpRequest, res: HttpResponse, disk_path: string, cache_control: string, options: WebCompression) : Task<bool>
 {
     let f: FileStream = await file_open(disk_path)
     if (!f.ok)
     {
         return false
     }
+    // Nobody can write to the file while it is open here, so these go with what is read
     let size: int64 = f->size()
-    if (size < 0)
+    let changed_at: int64 = f->changed_at()
+    if (size < 0 || changed_at < 0)
     {
         await f->close()
         return false
     }
-    res.status = 200
-    res.content_type = web_mime_type(disk_path)
+    let seconds: int64 = changed_at / 10000000
+    let tag: string = web_file_tag(changed_at, size)
+    let type: string = web_mime_type(disk_path)
+    let packed: WebPackedFile = null
+    if (options != null && size >= options.min_bytes as int64 && size <= options.max_bytes as int64 && web_is_compressible(type))
+    {
+        res->header("Vary", "Accept-Encoding")
+        // A range is one of the file's own bytes
+        if (web_accepts_gzip(req->header("Accept-Encoding")) && !req.headers->has("Range"))
+        {
+            packed = options.files->find(disk_path, tag)
+            if (packed == null && !options.files.in_work->contains(disk_path))
+            {
+                options.files.in_work->set(disk_path, true)
+                let whole: mut [uint8] = slice_alloc<uint8>(size as int)
+                if (await web_read_whole(f, whole))
+                {
+                    let bytes: [uint8] = await web_pack(whole, options.file_effort, options.here_bytes)
+                    // Not worth it for less than a tenth
+                    if (bytes.len > whole.len - whole.len / 10) { bytes = bytes[0..0] }
+                    options.files->keep(disk_path, tag, bytes)
+                    packed = WebPackedFile { tag: tag, bytes: bytes, used_at: 0 }
+                }
+                options.files.in_work->remove(disk_path)
+                f.position = 0
+            }
+            if (packed != null && packed.bytes.len == 0) { packed = null }
+        }
+    }
+
+    if (packed == null)
+    {
+        res->header("ETag", tag)
+        res->header("Accept-Ranges", "bytes")
+    }
+    else
+    {
+        res->header("ETag", http_weak_tag(tag))
+    }
+    res->header("Last-Modified", http_date_of(seconds))
     if (cache_control != "")
     {
         res->header("Cache-Control", cache_control)
     }
-    res.length = size
+    let verdict: int = http_precondition(req, tag, seconds)
+    if (verdict != 0)
+    {
+        await f->close()
+        res.status = verdict
+        res.content_type = ""
+        return true
+    }
+    res.status = 200
+    res.content_type = type
+    if (packed != null)
+    {
+        await f->close()
+        res->header("Content-Encoding", "gzip")
+        res.length = packed.bytes.len as int64
+        if (req.method == "HEAD") { return true }
+        if (packed.bytes.len <= 65536) { res->write_bytes(packed.bytes) }
+        else { await res->send(packed.bytes) }
+        return true
+    }
 
-    if (req.method == "HEAD" || size == 0)
+    let range: HttpRange = http_range(req, size, tag, seconds)
+    if (range.status != 200)
+    {
+        res.status = range.status
+        res->header("Content-Range", http_content_range(range, size))
+    }
+    if (range.status == 416) { res.content_type = "" }
+    let left: int64 = range.to_end - range.from
+    f.position = range.from
+    res.length = left
+
+    if (req.method == "HEAD" || left == 0)
     {
         await f->close()
         return true
     }
 
-    if (size <= 65536)
+    if (left <= 65536)
     {
-        let need: int = size as int
+        let need: int = left as int
         res.body->reserve(res.body.size + need)
-        let got: int = 0
-        while (got < need)
-        {
-            let n: int = await f->read(res.body.data[res.body.size + got..res.body.size + need])
-            if (n <= 0) { break }
-            got = got + n
-        }
-        res.body.size = res.body.size + got
+        let is_whole: bool = await web_read_whole(f, res.body.data[res.body.size..res.body.size + need])
+        res.body.size = res.body.size + need
         await f->close()
-        if (got < need)
+        if (!is_whole)
         {
             res->fail(500)
         }
@@ -213,7 +319,6 @@ async func web_send_file(req: HttpRequest, res: HttpResponse, disk_path: string,
     }
 
     let buf: mut [uint8] = slice_alloc<uint8>(65536)
-    let left: int64 = size
     while (left > 0)
     {
         let want: int = buf.len

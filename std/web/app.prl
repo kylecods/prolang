@@ -36,12 +36,15 @@
 import "collections/list"
 import "http/message"
 import "http/server"
+import "http/workers"
 import "json/convert"
 import "web/router"
 import "web/context"
 import "web/static"
+import "web/encoding"
 import "web/middleware"
 import "web/html"
+import "web/openapi"
 
 // ── Generic handler adapters (monomorphized per signature at compile time) ────
 
@@ -146,7 +149,7 @@ class WebHandler
     sync_fn: func(WebContext, uint64) : void;
     async_fn: func(WebContext, uint64) : Task<void>;
     raw_fn: uint64;
-    reads_body: bool;
+    reads_body: bool;                   // the body is there when it starts: not so for `stream`
     group_mws: List<WebMiddleware>;     // null when registered outside a group with middleware
     has_async_group_mw: bool;
 }
@@ -197,9 +200,39 @@ func web_make_json_async_handler<B, T>(handler: func(WebContext, B) : Task<T>, g
     }
 }
 
-func web_method_reads_body(method: string) : bool
+// ── What the types of a handler say about its route ──────────────────────────
+
+// Notes what `handler` returns.
+func web_note_reply<R>(route: WebRoute, handler: func(WebContext) : R) : WebRoute
 {
-    return method == "POST" || method == "PUT" || method == "PATCH"
+    if (type_base<R>() == "Task") { web_note_task(route, null as R) }
+    else { web_note_result<R>(route) }
+    return route
+}
+
+func web_note_json<B, R>(route: WebRoute, handler: func(WebContext, B) : R) : WebRoute
+{
+    route.body = web_schema<B>
+    if (type_base<R>() == "Task") { web_note_task(route, null as R) }
+    else { web_note_result<R>(route) }
+    return route
+}
+
+func web_note_task<T>(route: WebRoute, like: Task<T>)
+{
+    web_note_result<T>(route)
+}
+
+func web_note_result<R>(route: WebRoute)
+{
+    if (type_name<R>() == "void") { route.reply_kind = WebReplyKind.OWN }
+    else if (type_kind<R>() == "string") { route.reply_kind = WebReplyKind.TEXT }
+    else
+    {
+        route.reply_kind = WebReplyKind.JSON
+        route.reply = web_schema<R>
+        route.may_miss = type_kind<R>() == "class" && type_base<R>() != "List" && type_base<R>() != "HashMap"
+    }
 }
 
 // ── WebApp & WebGroup ─────────────────────────────────────────────────────────
@@ -209,10 +242,13 @@ class WebApp
     server: HttpServer;
     router: WebRouter;
     handlers: List<WebHandler>;
+    routes: List<WebRoute>;         // what there is to say about each of `handlers`
     middlewares: List<WebMiddleware>;
     has_async_mw: bool;
     statics: List<WebStaticMount>;
     cors: WebCors;
+    compression: WebCompression;    // null: replies are sent as they are
+    tags_replies: bool;             // see `use_etags`
     error: string;
     sync_match: WebMatch;   // reusable scratch match for the single-threaded sync fast path
 }
@@ -223,6 +259,7 @@ class WebGroup
     prefix: string;
     middlewares: List<WebMiddleware>;
     has_async_mw: bool;
+    tag_name: string;       // see `tag`
 }
 
 // Active async pipeline state kept alive on the async call frame of `web_run_async`.
@@ -265,6 +302,13 @@ func web_find_static_mount(app: WebApp, url_path: string) : int
     return 0 - 1
 }
 
+func web_serve_openapi(ctx: WebContext, raw_api: uint64)
+{
+    let api: WebOpenApi = raw_api as WebOpenApi
+    ctx.res->json(api->json())
+    ctx.handled = true
+}
+
 func web_reply_unmatched(ctx: WebContext, m: WebMatch)
 {
     if (ctx.handled || ctx.res->has_begun()) { return }
@@ -303,16 +347,37 @@ func web_dispatch_sync(raw_app: uint64, req: HttpRequest, res: HttpResponse) : b
         if (web_find_static_mount(app, req.path) >= 0) { return false }
     }
 
+    web_run_sync(app, m, h, req, res)
+    if (app.tags_replies) { web_tag_reply(req, res) }
+    if (app.compression != null && web_is_to_pack(app.compression, req, res))
+    {
+        if (res.body.size <= app.compression.here_bytes) { web_pack_reply_here(app.compression, res) }
+        else { res.unfinished = true }
+    }
+    return true
+}
+
+// Continues with a reply of the fast path that takes longer (`HttpServer.raw_finish`).
+async func web_finish_later(raw_app: uint64, req: HttpRequest, res: HttpResponse)
+{
+    let app: WebApp = raw_app as WebApp
+    await web_pack_reply(app.compression, res)
+}
+
+// Middleware and handler of a request that need not wait for anything. `h` is null when there is no route.
+func web_run_sync(app: WebApp, m: WebMatch, h: WebHandler, req: HttpRequest, res: HttpResponse)
+{
     let ctx: WebContext = WebContext->from_match(req, res, m)
+    ctx.compression = app.compression
     if (app.cors != null)
     {
-        if (!web_apply_cors(ctx, app.cors)) { return true }
+        if (!web_apply_cors(ctx, app.cors)) { return }
     }
     let i: int = 0
     while (i < app.middlewares->len())
     {
         let bf: func(WebContext) : bool = app.middlewares->get(i).before_fn
-        if (!bf(ctx)) { return true }
+        if (!bf(ctx)) { return }
         i = i + 1
     }
     if (h != null)
@@ -323,16 +388,15 @@ func web_dispatch_sync(raw_app: uint64, req: HttpRequest, res: HttpResponse) : b
             while (i < h.group_mws->len())
             {
                 let gbf: func(WebContext) : bool = h.group_mws->get(i).before_fn
-                if (!gbf(ctx)) { return true }
+                if (!gbf(ctx)) { return }
                 i = i + 1
             }
         }
         let sf: func(WebContext, uint64) : void = h.sync_fn
         sf(ctx, h.raw_fn)
-        return true
+        return
     }
     web_reply_unmatched(ctx, m)
-    return true
 }
 
 async func web_run_terminal(st: WebRunState, ctx: WebContext)
@@ -344,7 +408,11 @@ async func web_run_terminal(st: WebRunState, ctx: WebContext)
         {
             if (!ctx.req->try_take_ready())
             {
-                if (!(await ctx.req->read_all())) { return }
+                if (!(await ctx.req->read_all()))
+                {
+                    ctx->refuse_body()
+                    return
+                }
             }
         }
         if (h.sync_fn != null)
@@ -361,7 +429,7 @@ async func web_run_terminal(st: WebRunState, ctx: WebContext)
     }
     if (st.static_path != "")
     {
-        if (await web_send_file(ctx.req, ctx.res, st.static_path, st.static_cache))
+        if (await web_send_file(ctx.req, ctx.res, st.static_path, st.static_cache, ctx.compression))
         {
             ctx.handled = true
             return
@@ -417,64 +485,71 @@ imp WebApp
             server: HttpServer->new(),
             router: WebRouter->new(),
             handlers: List<WebHandler>->new(),
+            routes: List<WebRoute>->new(),
             middlewares: List<WebMiddleware>->new(),
             has_async_mw: false,
             statics: List<WebStaticMount>->new(),
             cors: null,
+            compression: null,
+            tags_replies: false,
             error: "",
             sync_match: WebMatch->new()
         }
         app.server.raw_handler = web_dispatch_async
         app.server.raw_sync_handler = web_dispatch_sync
+        app.server.raw_finish = web_finish_later
         app.server.raw_ctx = app as uint64
         return app
     }
 
-    func register_handler(self: WebApp, method: string, pattern: string, h: WebHandler)
+    func register_handler(self: WebApp, method: string, pattern: string, h: WebHandler) : WebRoute
     {
         let id: int = self.handlers->len()
         self.handlers->push(h)
         let ok: bool = self.router->add(method, pattern, id)
         assert(ok, "WebApp: " + self.router.error)
+        let route: WebRoute = WebRoute->new(method, pattern)
+        self.routes->push(route)
+        return route
     }
 
     // Registers a handler for `method` and `pattern`. Infers sync vs async and return type `R`.
-    func map<R>(self: WebApp, method: string, pattern: string, handler: func(WebContext) : R)
+    func map<R>(self: WebApp, method: string, pattern: string, handler: func(WebContext) : R) : WebRoute
     {
-        self->register_handler(method, pattern, web_make_handler(handler, web_method_reads_body(method), null, false))
+        return web_note_reply(self->register_handler(method, pattern, web_make_handler(handler, true, null, false)), handler)
     }
 
     // Registers a streaming route whose handler starts before the request body is received.
-    func stream<R>(self: WebApp, method: string, pattern: string, handler: func(WebContext) : R)
+    func stream<R>(self: WebApp, method: string, pattern: string, handler: func(WebContext) : R) : WebRoute
     {
-        self->register_handler(method, pattern, web_make_handler(handler, false, null, false))
+        return web_note_reply(self->register_handler(method, pattern, web_make_handler(handler, false, null, false)), handler)
     }
 
     // Registers a JSON-body route that decodes `B` automatically (415/400 on error) and serializes `R`.
-    func map_json<B, R>(self: WebApp, method: string, pattern: string, handler: func(WebContext, B) : R)
+    func map_json<B, R>(self: WebApp, method: string, pattern: string, handler: func(WebContext, B) : R) : WebRoute
     {
-        self->register_handler(method, pattern, web_make_json_handler(handler, null, false))
+        return web_note_json(self->register_handler(method, pattern, web_make_json_handler(handler, null, false)), handler)
     }
 
-    func get<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("GET", pattern, handler) }
-    func post<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("POST", pattern, handler) }
-    func put<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("PUT", pattern, handler) }
-    func patch<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("PATCH", pattern, handler) }
-    func delete<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("DELETE", pattern, handler) }
-    func head<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("HEAD", pattern, handler) }
-    func options<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("OPTIONS", pattern, handler) }
-    func any<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) { self->map("", pattern, handler) }
+    func get<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("GET", pattern, handler) }
+    func post<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("POST", pattern, handler) }
+    func put<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("PUT", pattern, handler) }
+    func patch<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("PATCH", pattern, handler) }
+    func delete<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("DELETE", pattern, handler) }
+    func head<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("HEAD", pattern, handler) }
+    func options<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("OPTIONS", pattern, handler) }
+    func any<R>(self: WebApp, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("", pattern, handler) }
 
-    func post_json<B, R>(self: WebApp, pattern: string, handler: func(WebContext, B) : R) { self->map_json("POST", pattern, handler) }
-    func put_json<B, R>(self: WebApp, pattern: string, handler: func(WebContext, B) : R) { self->map_json("PUT", pattern, handler) }
-    func patch_json<B, R>(self: WebApp, pattern: string, handler: func(WebContext, B) : R) { self->map_json("PATCH", pattern, handler) }
+    func post_json<B, R>(self: WebApp, pattern: string, handler: func(WebContext, B) : R) : WebRoute { return self->map_json("POST", pattern, handler) }
+    func put_json<B, R>(self: WebApp, pattern: string, handler: func(WebContext, B) : R) : WebRoute { return self->map_json("PUT", pattern, handler) }
+    func patch_json<B, R>(self: WebApp, pattern: string, handler: func(WebContext, B) : R) : WebRoute { return self->map_json("PATCH", pattern, handler) }
 
     // Creates a route group with a shared URL prefix and optional group-scoped middleware.
     func group(self: WebApp, prefix: string) : WebGroup
     {
         return WebGroup {
             app: self, prefix: web_join_pattern("", prefix),
-            middlewares: List<WebMiddleware>->new(), has_async_mw: false
+            middlewares: List<WebMiddleware>->new(), has_async_mw: false, tag_name: ""
         }
     }
 
@@ -493,12 +568,49 @@ imp WebApp
 
     func use_cors(self: WebApp, cors: WebCors)
     {
+        assert(cors.allow_origin != "*" || !cors.allow_credentials,
+            "WebCors: with allow_credentials every site could act for the user, name the origin instead of \"*\"")
         self.cors = cors
     }
 
-    func static_files(self: WebApp, prefix: string, root: string)
+    // The description of all routes (`web/openapi`), whichever have been registered when it is asked for.
+    func openapi(self: WebApp, title: string, version: string) : WebOpenApi
     {
-        self.statics->push(WebStaticMount->new(prefix, root))
+        return WebOpenApi->new(title, version, self.routes)
+    }
+
+    // Serves it at `pattern`. The result can be used to say more about the API.
+    func use_openapi(self: WebApp, pattern: string, title: string, version: string) : WebOpenApi
+    {
+        let api: WebOpenApi = self->openapi(title, version)
+        self->register_handler("GET", pattern, WebHandler {
+            sync_fn: web_serve_openapi, async_fn: null, raw_fn: api as uint64,
+            reads_body: true, group_mws: null, has_async_group_mw: false
+        })->hide()
+        return api
+    }
+
+    // Compresses replies and files for clients that take gzip. The result can be used to change the limits.
+    func use_compression(self: WebApp) : WebCompression
+    {
+        if (self.compression == null) { self.compression = WebCompression->new() }
+        return self.compression
+    }
+
+    // Gives every reply to a GET that has none an entity tag made from its bytes, and replies 304 to a client
+    // that has them already. That saves sending them, not making them; for that see `check_version`.
+    func use_etags(self: WebApp)
+    {
+        self.tags_replies = true
+    }
+
+    // Serves the files in the folder `root` for the addresses below `prefix`. The result can be used to change
+    // how, for instance its `cache_control`.
+    func static_files(self: WebApp, prefix: string, root: string) : WebStaticMount
+    {
+        let mount: WebStaticMount = WebStaticMount->new(prefix, root)
+        self.statics->push(mount)
+        return mount
     }
 
     func static_mount(self: WebApp, mount: WebStaticMount)
@@ -535,6 +647,7 @@ imp WebApp
             }
         }
         let ctx: WebContext = WebContext->from_match(req, res, m)
+        ctx.compression = self.compression
         if (self.cors != null)
         {
             if (!web_apply_cors(ctx, self.cors)) { return }
@@ -543,6 +656,8 @@ imp WebApp
             app: self, matched: m, handler: h, static_path: spath, static_cache: scache
         }
         await web_step_pipeline(st as uint64, 0, ctx)
+        if (self.tags_replies) { web_tag_reply(req, res) }
+        if (self.compression != null && web_is_to_pack(self.compression, req, res)) { await web_pack_reply(self.compression, res) }
     }
 
     func listen(self: WebApp, host: string, port: int) : bool
@@ -570,6 +685,17 @@ imp WebApp
         return true
     }
 
+    // The same with `count` processes that share the port, or with 0 with as many as the computer has
+    // processors. The program is started again for each of them and gets here once more, so all of it but
+    // the port exists as many times: what a handler keeps in memory the other processes do not see.
+    // `workers_index()` tells them apart. See `net/workers`.
+    async func run_workers(self: WebApp, host: string, port: int, count: int) : Task<bool>
+    {
+        let ok: bool = await self.server->run_workers(host, port, count)
+        self.error = self.server.error
+        return ok
+    }
+
     func stop(self: WebApp)
     {
         self.server->stop()
@@ -591,47 +717,61 @@ imp WebGroup
         self.middlewares->push(WebMiddleware { before_fn: mw, around_fn: null })
     }
 
+    // Puts the routes that are added to the group from here on under this heading in the description of the
+    // API (`WebRoute.tag`).
+    func tag(self: WebGroup, name: string) : WebGroup
+    {
+        self.tag_name = name
+        return self
+    }
+
+    func label(self: WebGroup, route: WebRoute) : WebRoute
+    {
+        if (self.tag_name != "") { route->tag(self.tag_name) }
+        return route
+    }
+
     func group(self: WebGroup, sub_prefix: string) : WebGroup
     {
         let copy: List<WebMiddleware> = web_clone_middlewares(self.middlewares)
         if (copy == null) { copy = List<WebMiddleware>->new() }
         return WebGroup {
             app: self.app, prefix: web_join_pattern(self.prefix, sub_prefix),
-            middlewares: copy, has_async_mw: self.has_async_mw
+            middlewares: copy, has_async_mw: self.has_async_mw, tag_name: self.tag_name
         }
     }
 
-    func map<R>(self: WebGroup, method: string, pattern: string, handler: func(WebContext) : R)
+    func map<R>(self: WebGroup, method: string, pattern: string, handler: func(WebContext) : R) : WebRoute
     {
         let full: string = web_join_pattern(self.prefix, pattern)
         let gmws: List<WebMiddleware> = web_clone_middlewares(self.middlewares)
-        self.app->register_handler(method, full, web_make_handler(handler, web_method_reads_body(method), gmws, self.has_async_mw))
+        return web_note_reply(self->label(self.app->register_handler(method, full, web_make_handler(handler, true, gmws, self.has_async_mw))), handler)
     }
 
-    func stream<R>(self: WebGroup, method: string, pattern: string, handler: func(WebContext) : R)
+    func stream<R>(self: WebGroup, method: string, pattern: string, handler: func(WebContext) : R) : WebRoute
     {
         let full: string = web_join_pattern(self.prefix, pattern)
         let gmws: List<WebMiddleware> = web_clone_middlewares(self.middlewares)
-        self.app->register_handler(method, full, web_make_handler(handler, false, gmws, self.has_async_mw))
+        return web_note_reply(self->label(self.app->register_handler(method, full, web_make_handler(handler, false, gmws, self.has_async_mw))), handler)
     }
 
-    func map_json<B, R>(self: WebGroup, method: string, pattern: string, handler: func(WebContext, B) : R)
+    func map_json<B, R>(self: WebGroup, method: string, pattern: string, handler: func(WebContext, B) : R) : WebRoute
     {
         let full: string = web_join_pattern(self.prefix, pattern)
         let gmws: List<WebMiddleware> = web_clone_middlewares(self.middlewares)
-        self.app->register_handler(method, full, web_make_json_handler(handler, gmws, self.has_async_mw))
+        return web_note_json(self->label(self.app->register_handler(method, full, web_make_json_handler(handler, gmws, self.has_async_mw))), handler)
     }
 
-    func get<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("GET", pattern, handler) }
-    func post<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("POST", pattern, handler) }
-    func put<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("PUT", pattern, handler) }
-    func patch<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("PATCH", pattern, handler) }
-    func delete<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("DELETE", pattern, handler) }
-    func head<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("HEAD", pattern, handler) }
-    func options<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("OPTIONS", pattern, handler) }
-    func any<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) { self->map("", pattern, handler) }
+    func get<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("GET", pattern, handler) }
+    func post<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("POST", pattern, handler) }
+    func put<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("PUT", pattern, handler) }
+    func patch<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("PATCH", pattern, handler) }
+    func delete<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("DELETE", pattern, handler) }
+    func head<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("HEAD", pattern, handler) }
+    func options<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("OPTIONS", pattern, handler) }
+    func any<R>(self: WebGroup, pattern: string, handler: func(WebContext) : R) : WebRoute { return self->map("", pattern, handler) }
 
-    func post_json<B, R>(self: WebGroup, pattern: string, handler: func(WebContext, B) : R) { self->map_json("POST", pattern, handler) }
-    func put_json<B, R>(self: WebGroup, pattern: string, handler: func(WebContext, B) : R) { self->map_json("PUT", pattern, handler) }
-    func patch_json<B, R>(self: WebGroup, pattern: string, handler: func(WebContext, B) : R) { self->map_json("PATCH", pattern, handler) }
+    func post_json<B, R>(self: WebGroup, pattern: string, handler: func(WebContext, B) : R) : WebRoute { return self->map_json("POST", pattern, handler) }
+    func put_json<B, R>(self: WebGroup, pattern: string, handler: func(WebContext, B) : R) : WebRoute { return self->map_json("PUT", pattern, handler) }
+    func patch_json<B, R>(self: WebGroup, pattern: string, handler: func(WebContext, B) : R) : WebRoute { return self->map_json("PATCH", pattern, handler) }
 }

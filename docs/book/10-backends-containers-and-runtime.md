@@ -81,6 +81,7 @@ Almost the entire memory manager is written in ordinary ProLang inside `std/runt
 - **Assembly trampoline (`compiler/x64_gc.prl`):** Only `__prl_gc_collect` stays in assembly (~20 instructions) because it must push Win64 callee-saved registers (`RBX, RSI, RDI, R12..R15, RBP`) onto the stack and pass `RCX = RSP` (`stack_low`) and `RDX = &.data[0]` to `__prl_gc_collect_impl`.
 - **Conservative mark-and-sweep:** Scans `[stack_low, RT_GC_STACK_TOP)`, `[RT_GC_GLOBALS_START, RT_GC_GLOBALS_END)`, and any active scoped region slab; skips payload scanning on `OBJ_FLAG_ATOMIC` objects (strings, primitive slices); sweeps unmarked blocks onto coalesced free lists. Chunks without a living object stay as far as the memory allocated until the next collection needs them (`max(8 MB, 2 * live bytes)`); the others go back to Windows.
 - **Scoped regions (`region_begin()` / `region_end()`):** Fast arena bump allocation released in bulk on `region_end()`.
+- **Request arenas (`std/runtime/arena.prl`, `compiler/ir_arena.prl`):** `__prl_arena_begin` notes where the open area starts, `__prl_arena_end` moves it back there. In a program that has them, every `IR_STORE` and `IR_COPY` that may put a heap address into memory that outlives the function gets a compare with the arena's bounds; the first address that leaves it calls `__prl_arena_stored` / `__prl_arena_copied` (`x64_gc.prl`), which ends the arena, so that everything in it stays for the collector. See [memory.md](../architecture/memory.md).
 
 ---
 

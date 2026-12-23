@@ -18,6 +18,8 @@ import "json/convert"
 import "web/router"
 import "web/html"
 import "web/static"
+import "web/encoding"
+import "http/conditional"
 
 // Options for `WebContext.set_cookie`.
 struct WebCookie
@@ -38,6 +40,41 @@ func web_cookie(name: string, value: string) : WebCookie
         name: name, value: value, path: "/", domain: "", max_age: 0 - 1,
         http_only: true, secure: false, same_site: "Lax"
     }
+}
+
+// True when `text` can be part of a cookie as it is (`cookie-octet` in RFC 6265): anything else could end
+// the value and add attributes of its own. Text of any kind has to be encoded first, for instance with
+// `base64_text`.
+func web_is_cookie_text(text: string) : bool
+{
+    let i: int = 0
+    while (i < text.length())
+    {
+        let c: int = text.charCode(i)
+        if (c <= 32 || c >= 127 || c == '"' || c == ',' || c == ';' || c == '\\') { return false }
+        i = i + 1
+    }
+    return true
+}
+
+func web_is_cookie_name(name: string) : bool
+{
+    let i: int = 0
+    while (i < name.length() && http_is_token_char(name.charCode(i))) { i = i + 1 }
+    return i > 0 && i == name.length()
+}
+
+// The same for the path and the domain, which a semicolon ends as well.
+func web_is_cookie_attribute(text: string) : bool
+{
+    let i: int = 0
+    while (i < text.length())
+    {
+        let c: int = text.charCode(i)
+        if (c < 32 || c >= 127 || c == ';') { return false }
+        i = i + 1
+    }
+    return true
 }
 
 // True when `content_type` is a JSON media type (`application/json`, `text/json`, or `*/*+json`).
@@ -92,6 +129,7 @@ class WebContext
     extra_ends: mut [int];
     param_count: int;
     items: HashMap<string, string>;     // allocated lazily on first `set_item`
+    compression: WebCompression;        // of the app, null when it does not compress
 }
 
 imp WebContext
@@ -106,7 +144,8 @@ imp WebContext
             extra_starts: web_empty_int_slice(),
             extra_ends: web_empty_int_slice(),
             param_count: 0,
-            items: null
+            items: null,
+            compression: null
         }
     }
 
@@ -122,7 +161,8 @@ imp WebContext
             extra_starts: web_empty_int_slice(),
             extra_ends: web_empty_int_slice(),
             param_count: 0,
-            items: null
+            items: null,
+            compression: null
         }
         if (m != null && m.status == 200)
         {
@@ -365,6 +405,18 @@ imp WebContext
         return self.req.body
     }
 
+    // Says why the body could not be read: too large, too slow, too many of them at a time. For a client
+    // that is gone there is nothing to say.
+    func refuse_body(self: WebContext)
+    {
+        let status: int = self.req->body_status()
+        self.error = "could not read the request body"
+        if (status == 413) { self.error = "the request body is larger than allowed" }
+        else if (status == 408) { self.error = "the request body took too long to arrive" }
+        if (status > 0) { self->problem(status, self.error) }
+        self.handled = true
+    }
+
     async func read_text(self: WebContext) : Task<string>
     {
         let raw: [uint8] = await self->read_bytes()
@@ -441,7 +493,7 @@ imp WebContext
         {
             if (!(await self.req->read_all()))
             {
-                self.handled = true
+                self->refuse_body()
                 return json_nothing<T>()
             }
         }
@@ -467,9 +519,12 @@ imp WebContext
         return self.res->header(name, value)
     }
 
+    // Sends a cookie. Returns false, sending none, when its name, value, path or domain has characters that
+    // are not allowed there.
     func set_cookie(self: WebContext, c: WebCookie) : bool
     {
-        if (c.name == "") { return false }
+        if (!web_is_cookie_name(c.name) || !web_is_cookie_text(c.value)) { return false }
+        if (!web_is_cookie_attribute(c.path) || !web_is_cookie_attribute(c.domain) || !web_is_cookie_attribute(c.same_site)) { return false }
         let val: string = c.name + "=" + c.value
         if (c.path != "") { val = val + "; Path=" + c.path }
         if (c.domain != "") { val = val + "; Domain=" + c.domain }
@@ -546,6 +601,31 @@ imp WebContext
         self.handled = true
     }
 
+    // Compares the version `tag` of what the request is about, any text of printable ASCII without quotes and spaces,
+    // with the one the client knows (If-None-Match, If-Match). Returns true to go on. Else the reply is
+    // settled: with a 304 for a GET, for the client has it, or with a 412 for a change that was based on another
+    // version:
+    //
+    //     if (!ctx->check_version(string(doc.revision))) { return null }
+    func check_version(self: WebContext, tag: string) : bool
+    {
+        let quoted: string = "\"" + tag + "\""
+        assert(http_is_tag(quoted), "check_version: a version cannot be called " + quoted)
+        let reads: bool = self.req.method == "GET" || self.req.method == "HEAD"
+        if (reads) { self.res->header("ETag", quoted) }
+        let verdict: int = http_precondition(self.req, quoted, 0 - 1)
+        if (verdict == 304)
+        {
+            web_make_unmodified(self.res)
+            self.handled = true
+        }
+        else if (verdict == 412)
+        {
+            self->problem(412, "it has been changed since you last had it")
+        }
+        return verdict == 0
+    }
+
     func redirect(self: WebContext, location: string, code: int)
     {
         let st: int = code
@@ -616,9 +696,11 @@ imp WebContext
         return self.res->flush()
     }
 
+    // Replies with a file, whole or the part that is asked for, or with a 304 when the client has it. False when
+    // it cannot be opened. `disk_path` is taken as it is: what a client may have must be decided before.
     async func file(self: WebContext, disk_path: string) : Task<bool>
     {
-        let ok: bool = await web_send_file(self.req, self.res, disk_path, "")
+        let ok: bool = await web_send_file(self.req, self.res, disk_path, "", self.compression)
         if (ok) { self.handled = true }
         return ok
     }

@@ -42,6 +42,7 @@
 import "collections/list"
 import "collections/bytebuf"
 import "async"
+import "runtime/arena"
 import "os/aio"
 import "net/addr"
 import "net/tcp"
@@ -52,6 +53,13 @@ import "http/parse"
 // How long a client may go on sending after the last reply of its connection. Hanging up on it
 // earlier could destroy that reply before it has been read.
 global http_LINGER_MS: int = 3000
+
+// What a connection keeps for the fields and the body of its responses to begin with, and how large
+// that may have grown to be kept for the next one.
+global http_FIELDS_ROOM: int = 128
+global http_BODY_ROOM: int = 512
+global http_MOST_FIELDS_KEPT: int = 4096
+global http_MOST_BODY_KEPT: int = 65536
 
 // ── HttpServer ────────────────────────────────────────────────────────────────
 
@@ -84,9 +92,15 @@ class HttpServer
     budget: HttpBudget;
     stopping: bool;         // `stop` has been called: handlers that never end by themselves should
     connection_ended: AsyncEvent;
+    // For a layer with a routing of its own, in place of `routes`; each is given `raw_ctx`. The second is
+    // tried first and returns false for a request that has to wait for something. A response that it leaves
+    // `unfinished` goes to the third before it is sent.
     raw_handler: func(uint64, HttpRequest, HttpResponse) : Task<void>;
     raw_sync_handler: func(uint64, HttpRequest, HttpResponse) : bool;
+    raw_finish: func(uint64, HttpRequest, HttpResponse) : Task<void>;
     raw_ctx: uint64;
+    on_stop: func(uint64);      // told when `stop` is called, with `on_stop_ctx` (`http/workers`)
+    on_stop_ctx: uint64;
 }
 
 // One client connection.
@@ -98,8 +112,48 @@ class HttpConnection
     input: HttpInput;
     frame: ByteBuffer;      // for the headers of replies
     pending: ByteBuffer;    // coalesced replies for pipelined requests already in `input`
-    res_fields: ByteBuffer; // recycled per-request response header buffer
-    res_body: ByteBuffer;   // recycled per-request response body buffer
+    res_fields: mut [uint8];    // memory for the header fields of the next response
+    res_body: mut [uint8];      // and for its body, which is here while it is being sent
+    body_size: int;
+    head_size: int;         // of the request at the start of `input`: 0 until the end of its header has come
+    scanned: int;           // how much of it is known not to contain that end
+    refused: int;           // the error status it is refused with, 0 for none
+    served: int;
+    work: HttpExchange;     // what `http_take_turn` could not finish
+}
+
+enum HttpStage
+{
+    NEW = 0,
+    ANSWERED = 1,           // the handler is done
+    SETTLED = 2             // and it is known what becomes of the connection
+}
+
+// A request and its reply.
+class HttpExchange
+{
+    head: HttpHead;
+    req: HttpRequest;       // null when it is refused
+    body: HttpBody;         // null when it has none
+    res: HttpResponse;
+    out: HttpOutput;
+    stage: int;
+    answer: Task<void>;     // the handler, when it has begun and waits for something
+    ok: bool;               // the client can be sent the reply
+    keep: bool;             // and the next request can follow
+    has_rest: bool;         // after what is left of this one's body
+}
+
+// What is next on a connection.
+enum HttpTurn
+{
+    READ = 0,               // there is no complete request
+    NEXT = 1,               // the next request
+    SEND = 2,               // the replies in `pending`, `frame` and `res_body`, then the next request
+    LAST = 3,               // the same, and then the end
+    WORK = 4,               // the exchange in `work` has to wait for something
+    CLOSE = 5,              // the end
+    GONE = 6                // the same, without waiting for the client
 }
 
 imp HttpServer
@@ -111,7 +165,8 @@ imp HttpServer
             idle_timeout_ms: 60000, head_timeout_ms: 10000, body_timeout_ms: 30000, write_timeout_ms: 30000,
             error: "", listener: tcp_failed_listener(0), routes: List<HttpRoute>->new(),
             connections: List<HttpConnection>->new(), budget: HttpBudget { most: 0, used: 0 }, stopping: false, connection_ended: AsyncEvent->new(),
-            raw_handler: null, raw_sync_handler: null, raw_ctx: 0
+            raw_handler: null, raw_sync_handler: null, raw_finish: null, raw_ctx: 0,
+            on_stop: null, on_stop_ctx: 0
         }
     }
 
@@ -191,8 +246,9 @@ imp HttpServer
                 stream: stream, index: self.connections->len(), is_idle: true,
                 input: HttpInput->new(stream), frame: ByteBuffer->with_capacity(256),
                 pending: ByteBuffer->with_capacity(512),
-                res_fields: ByteBuffer->with_capacity(128),
-                res_body: ByteBuffer->with_capacity(512)
+                res_fields: slice_alloc<uint8>(http_FIELDS_ROOM),
+                res_body: slice_alloc<uint8>(http_BODY_ROOM),
+                body_size: 0, head_size: 0, scanned: 0, refused: 0, served: 0, work: null
             }
             self.connections->push(conn)
             spawn(http_serve(self, conn))
@@ -216,6 +272,11 @@ imp HttpServer
     {
         self.stopping = true
         self.listener->close()
+        if (self.on_stop != null)
+        {
+            let on_stop: func(uint64) = self.on_stop
+            on_stop(self.on_stop_ctx)
+        }
         let i: int = 0
         while (i < self.connections->len())
         {
@@ -238,6 +299,7 @@ imp HttpServer
             self.connections->set(conn.index, last)
         }
         self.connection_ended->set()
+        self.listener->one_is_over()
     }
 
     // The route for `req`. When there is none the result is null, and `res` says so.
@@ -295,155 +357,190 @@ imp HttpServer
 }
 
 // ── Serving a connection ──────────────────────────────────────────────────────
+//
+// Most requests are answered without waiting for anything: they are here as a whole, their handler
+// returns, and the system takes the reply. `http_take_turn` does all that in a plain function, in an
+// arena, so that the next request finds the same memory again. What has to wait goes on in the
+// connection's task, `http_serve`, and with what the arena held, which is then kept.
 
-// Synchronous fast path: parses the next request header if it is already completely buffered
-// in `conn.input`. Returns null when more bytes must be awaited via `http_read_head`.
-func http_try_read_head(server: HttpServer, conn: HttpConnection) : HttpHead
+// Looks for the header of the next request. True when `http_next_head` can be called, false when more
+// has to be received first.
+func http_look_for_head(server: HttpServer, conn: HttpConnection) : bool
 {
+    if (conn.head_size > 0 || conn.refused != 0)
+    {
+        return true
+    }
     let input: HttpInput = conn.input
-    while (input.size - input.from >= 2 && input.buf[input.from] == '\r' && input.buf[input.from + 1] == '\n')
+    // Empty lines before a request are left over from the one before
+    while (conn.scanned == 0 && input.size - input.from >= 2 && input.buf[input.from] == '\r' && input.buf[input.from + 1] == '\n')
     {
         input.from = input.from + 2
     }
     let have: int = input.size - input.from
     if (have <= 0)
     {
-        return null
+        return false
     }
     conn.is_idle = false
-    let stop: int = http_find_head_end(input.buf[0..input.size], input.from, input.from, input.size)
+    let stop: int = http_find_head_end(input.buf[0..input.size], input.from, input.from + conn.scanned, input.size)
     if (stop < 0)
     {
-        return http_refused(400)
+        conn.refused = 400
+        return true
     }
     if (stop > 0 && stop - input.from <= server.max_head_bytes)
     {
-        let raw: mut [uint8] = slice_alloc<uint8>(stop - input.from)
-        http_copy(raw, input.buf[input.from..stop], raw.len)
-        input.from = stop
-        return http_parse_head(raw, server.max_fields)
-    }
-    return null
-}
-
-// Flushes any coalesced pipelined replies queued in `conn.pending`.
-async func http_flush_pending(conn: HttpConnection) : Task<bool>
-{
-    if (conn.pending.size == 0)
-    {
+        conn.head_size = stop - input.from
         return true
     }
-    let data: [uint8] = conn.pending->as_slice()
-    let empty: [uint8] = data[0..0]
-    let n: int = conn.stream->start_write(data, empty, empty, 0)
-    let ok: bool = true
-    if (n != data.len)
+    if (stop > 0 || have >= server.max_head_bytes)
     {
-        if (n == tcp_FAILED || n == 0) { ok = false }
-        else { ok = await conn.stream->finish_write_parts(data, empty, empty, n) }
+        // Without the end of even the first line, it is the target that is too long
+        let k: int = input.from
+        while (k < input.size && input.buf[k] != '\n')
+        {
+            k = k + 1
+        }
+        conn.refused = 431
+        if (k == input.size)
+        {
+            conn.refused = 414
+        }
+        return true
     }
-    conn.pending->clear()
-    return ok
+    // A lone CR may be the first half of an empty line that is to be skipped
+    if (have > 1 || input.buf[input.from] != '\r')
+    {
+        conn.scanned = have
+    }
+    return false
 }
 
-// Receives the next request's header. The result is null when the connection is over, and has a
-// `status` when the request is to be refused.
-async func http_read_head(server: HttpServer, conn: HttpConnection) : Task<HttpHead>
+func http_next_head(server: HttpServer, conn: HttpConnection) : HttpHead
 {
     let input: HttpInput = conn.input
-    let scanned: int = 0            // of the bytes from `input.from` on
-    let deadline: uint64 = 0        // set once the request has begun
-    while (true)
+    let head: HttpHead = null
+    if (conn.refused != 0)
     {
-        // Empty lines before a request are left over from the one before
-        while (scanned == 0 && input.size - input.from >= 2 && input.buf[input.from] == '\r' && input.buf[input.from + 1] == '\n')
-        {
-            input.from = input.from + 2
-        }
-        let have: int = input.size - input.from
-        if (have > 0)
-        {
-            conn.is_idle = false
-            let stop: int = http_find_head_end(input.buf[0..input.size], input.from, input.from + scanned, input.size)
-            if (stop < 0)
-            {
-                return http_refused(400)
-            }
-            if (stop > 0 && stop - input.from <= server.max_head_bytes)
-            {
-                // A copy: the request may outlive what the buffer holds now
-                let raw: mut [uint8] = slice_alloc<uint8>(stop - input.from)
-                http_copy(raw, input.buf[input.from..stop], raw.len)
-                input.from = stop
-                return http_parse_head(raw, server.max_fields)
-            }
-            if (stop > 0 || have >= server.max_head_bytes)
-            {
-                // Without the end of even the first line, it is the target that is too long
-                let k: int = input.from
-                while (k < input.size && input.buf[k] != '\n')
-                {
-                    k = k + 1
-                }
-                if (k == input.size)
-                {
-                    return http_refused(414)
-                }
-                return http_refused(431)
-            }
-            // A lone CR may be the first half of an empty line that is to be skipped
-            if (have > 1 || input.buf[input.from] != '\r')
-            {
-                scanned = have
-            }
-        }
-
-        let wait_ms: int = server.idle_timeout_ms
-        if (have > 0)
-        {
-            wait_ms = 0
-        }
-        if (have > 0 && server.head_timeout_ms > 0)
-        {
-            let now: uint64 = aio_now_us()
-            if (deadline == 0)
-            {
-                deadline = now + (server.head_timeout_ms as uint64) * 1000
-            }
-            if (now >= deadline)
-            {
-                return http_refused(408)
-            }
-            wait_ms = ((deadline - now) / 1000) as int + 1
-        }
-        if (have == 0 && server.stopping)
-        {
-            return null
-        }
-        let n: int = await input->fill(wait_ms)
-        if (n <= 0)
-        {
-            if (n < 0 && have > 0 && conn.stream.code == ws2_ETIMEDOUT)
-            {
-                return http_refused(408)
-            }
-            return null
-        }
+        head = http_refused(conn.refused)
     }
-    return null
+    else
+    {
+        // A copy: the request may outlive what the buffer holds now
+        let raw: mut [uint8] = slice_alloc<uint8>(conn.head_size)
+        http_copy(raw, input.buf[input.from..input.from + raw.len], raw.len)
+        input.from = input.from + raw.len
+        head = http_parse_head(raw, server.max_fields)
+    }
+    conn.refused = 0
+    conn.head_size = 0
+    conn.scanned = 0
+    return head
 }
 
-// Has the request of `head` answered: by its route's handler, or by saying what is wrong with it.
-// Returns whether the client has been told, or can be told now, and false when the connection is over.
-async func http_answer(server: HttpServer, head: HttpHead, res: HttpResponse) : Task<bool>
+// Receives until `http_next_head` can be called. False when the connection is over.
+async func http_receive(server: HttpServer, conn: HttpConnection) : Task<bool>
 {
-    if (head.status != 0)
+    let deadline: uint64 = 0        // set once the request has begun
+    while (!http_look_for_head(server, conn))
     {
-        res->fail(head.status)
-        return true
+        let has_begun: bool = conn.input.size > conn.input.from
+        let wait_ms: int = server.idle_timeout_ms
+        if (has_begun)
+        {
+            wait_ms = 0
+            if (server.head_timeout_ms > 0)
+            {
+                let now: uint64 = aio_now_us()
+                if (deadline == 0)
+                {
+                    deadline = now + (server.head_timeout_ms as uint64) * 1000
+                }
+                if (now >= deadline)
+                {
+                    conn.refused = 408
+                    return true
+                }
+                wait_ms = ((deadline - now) / 1000) as int + 1
+            }
+        }
+        else if (server.stopping)
+        {
+            return false
+        }
+        // Also when an empty line was all that came: `stop` does not wait for such a connection
+        conn.is_idle = !has_begun
+        let n: int = await conn.input->fill(wait_ms)
+        if (n <= 0)
+        {
+            if (n < 0 && has_begun && conn.stream.code == ws2_ETIMEDOUT)
+            {
+                conn.refused = 408
+                return true
+            }
+            return false
+        }
     }
+    return true
+}
+
+func http_new_exchange(server: HttpServer, conn: HttpConnection, head: HttpHead) : HttpExchange
+{
     let req: HttpRequest = head.request
-    let body: HttpBody = req.source
+    let body: HttpBody = null
+    // A new one each time: a task that the handler leaves behind must not get into the next reply
+    let res: HttpResponse = HttpResponse->with_storage(conn.res_fields, conn.res_body)
+    let out: HttpOutput = HttpOutput->new(conn.stream, conn.frame)
+    res.output = out
+    if (req != null)
+    {
+        out.minor = req.minor
+        out.is_head = req.method == "HEAD"
+        // What a reply says that begins before its handler has finished
+        out.keep = head.keep_alive && !server.stopping
+        req.stream = conn.stream
+        if (head.length != 0)
+        {
+            server.budget.most = server.max_buffered_bytes
+            body = HttpBody->new(conn.input, out, head.length, server.max_body_bytes, server.budget)
+            body.timeout_ms = server.body_timeout_ms
+            body.is_awaited = head.expects_continue
+            req.source = body
+        }
+    }
+    return HttpExchange {
+        head: head, req: req, body: body, res: res, out: out, stage: HttpStage.NEW, answer: null, ok: true, keep: false, has_rest: false
+    }
+}
+
+// The handler has returned. Whether the client has been told, or can be told now; it cannot when the
+// connection is over.
+func http_answered(x: HttpExchange)
+{
+    x.stage = HttpStage.ANSWERED
+    let body: HttpBody = x.body
+    if (body == null || !body.is_told)
+    {
+        return
+    }
+    if (body.status > 0 && !x.res->has_begun())
+    {
+        // The handler cannot have done what it was asked to, whatever it says
+        if (x.res.status < 400)
+        {
+            x.res->fail(body.status)
+        }
+        return
+    }
+    x.ok = false
+}
+
+// Has a request answered by its route's handler.
+async func http_answer(server: HttpServer, x: HttpExchange)
+{
+    let req: HttpRequest = x.req
+    let res: HttpResponse = x.res
     if (server.raw_handler != null)
     {
         let rf: func(uint64, HttpRequest, HttpResponse) : Task<void> = server.raw_handler
@@ -455,7 +552,7 @@ async func http_answer(server: HttpServer, head: HttpHead, res: HttpResponse) : 
         if (route != null)
         {
             let ready: bool = true
-            if (body != null && !route.streams)
+            if (x.body != null && !route.streams)
             {
                 if (!req->try_take_ready())
                 {
@@ -469,35 +566,271 @@ async func http_answer(server: HttpServer, head: HttpHead, res: HttpResponse) : 
             }
         }
     }
-    if (body == null)
+    http_answered(x)
+}
+
+// Decides what becomes of the connection after an exchange whose handler is done.
+func http_settle(server: HttpServer, x: HttpExchange)
+{
+    x.stage = HttpStage.SETTLED
+    // Without a request, or its whole body, where the next one would start is anyone's guess
+    x.keep = x.out.keep && !x.res.close && !server.stopping
+    if (x.body != null)
     {
-        return true
-    }
-    if (!body.is_told)
-    {
-        return true
-    }
-    if (body.status > 0 && !res->has_begun())
-    {
-        // The handler cannot have done what it was asked to, whatever it says
-        if (res.status < 400)
+        if (!x.req->is_complete())
         {
-            res->fail(body.status)
+            x.req.source = http_OVER
         }
+        x.keep = x.body->abandon() && x.keep
+        x.has_rest = !x.body.done
+    }
+}
+
+// Whether all of the reply is in memory, and the request over: `http_compose` can do the rest.
+func http_is_simple(x: HttpExchange) : bool
+{
+    if (!x.ok || x.has_rest || x.res.length >= 0 || x.out.begun || x.out.failed || x.out.busy)
+    {
+        return false
+    }
+    return x.body == null || !x.body.busy
+}
+
+// Puts the reply where it is sent from: after those before it when the next request is here already,
+// so that they go out together.
+func http_compose(conn: HttpConnection, x: HttpExchange) : int
+{
+    let out: HttpOutput = x.out
+    let res: HttpResponse = x.res
+    let size: int = res.body.size
+    out.keep = x.keep
+    if (x.keep && conn.input.from < conn.input.size && (conn.served + 1) % 32 != 0 && conn.pending.size + size + 256 < 32768)
+    {
+        res->begin_into(conn.pending, size, true)
+        if (out.has_body && size > 0)
+        {
+            http_append_bytes(conn.pending, res.body->as_slice())
+        }
+        http_end_exchange(conn, x)
+        return HttpTurn.NEXT
+    }
+    conn.frame->clear()
+    res->begin_into(conn.frame, size, true)
+    conn.body_size = 0
+    if (out.has_body)
+    {
+        conn.body_size = size
+    }
+    http_end_exchange(conn, x)
+    if (out.keep)
+    {
+        return HttpTurn.SEND
+    }
+    return HttpTurn.LAST
+}
+
+// The reply is on its way, or cannot be: nothing of the connection belongs to the exchange any more.
+func http_end_exchange(conn: HttpConnection, x: HttpExchange)
+{
+    let is_used: bool = x.out.busy      // by something the handler has left behind
+    x.out.ended = true
+    if (x.body != null)
+    {
+        is_used = is_used || x.body.busy
+        x.body->end()
+    }
+    if (is_used)
+    {
+        conn.res_fields = slice_alloc<uint8>(http_FIELDS_ROOM)
+        conn.res_body = slice_alloc<uint8>(http_BODY_ROOM)
+        return
+    }
+    if (x.res.fields.data.len <= http_MOST_FIELDS_KEPT)
+    {
+        conn.res_fields = x.res.fields.data
+    }
+    conn.res_body = x.res.body.data
+    x.res->detach()
+}
+
+// Answers the next request, if that can be done without waiting.
+func http_answer_now(server: HttpServer, conn: HttpConnection) : int
+{
+    if (!http_look_for_head(server, conn))
+    {
+        return HttpTurn.READ
+    }
+    let x: HttpExchange = http_new_exchange(server, conn, http_next_head(server, conn))
+    if (x.head.status != 0)
+    {
+        x.res->fail(x.head.status)
+        http_answered(x)
+    }
+    else if (server.raw_sync_handler != null)
+    {
+        let sf: func(uint64, HttpRequest, HttpResponse) : bool = server.raw_sync_handler
+        if (sf(server.raw_ctx, x.req, x.res))
+        {
+            http_answered(x)
+        }
+    }
+    if (x.stage == HttpStage.NEW)
+    {
+        if (conn.pending.size == 0)
+        {
+            // Many a handler that could wait does not
+            let answer: Task<void> = http_answer(server, x)
+            if (__prl_async_await(answer as uint64) == 0)
+            {
+                x.answer = answer
+            }
+        }
+        if (x.stage == HttpStage.NEW)
+        {
+            // The replies before it need not wait, too, and go first if it sends something itself
+            conn.work = x
+            return HttpTurn.WORK
+        }
+    }
+    if (!x.res.unfinished)
+    {
+        http_settle(server, x)
+        if (http_is_simple(x))
+        {
+            return http_compose(conn, x)
+        }
+    }
+    conn.work = x
+    return HttpTurn.WORK
+}
+
+// The same in an arena. Nothing of what has been allocated is known to this function, only what is next.
+func http_take_turn(server: HttpServer, conn: HttpConnection) : int
+{
+    let here: int = 0
+    let is_begun: bool = __prl_arena_begin((&here) as uint64)
+    let turn: int = http_answer_now(server, conn)
+    if (is_begun)
+    {
+        if (turn == HttpTurn.WORK) { __prl_arena_keep() }
+        else { __prl_arena_end() }
+    }
+    return turn
+}
+
+// Sends the replies in `conn.pending`.
+async func http_flush_pending(conn: HttpConnection) : Task<bool>
+{
+    if (conn.pending.size == 0)
+    {
         return true
     }
-    return false
+    let data: [uint8] = conn.pending->as_slice()
+    let empty: [uint8] = data[0..0]
+    let n: int = conn.stream->start_write(data, empty, empty, 0)
+    let ok: bool = true
+    if (n != data.len)
+    {
+        ok = n != tcp_FAILED && n != 0
+        if (ok) { ok = await conn.stream->finish_write_parts(data, empty, empty, n) }
+    }
+    conn.pending->clear()
+    return ok
+}
+
+// Goes on with `conn.work`, as long as it takes. Returns the `HttpTurn` that comes after it.
+async func http_work(server: HttpServer, conn: HttpConnection) : Task<int>
+{
+    let x: HttpExchange = conn.work
+    conn.work = null
+    let out: HttpOutput = x.out
+    let res: HttpResponse = x.res
+    if (x.stage == HttpStage.NEW)
+    {
+        if (!(await http_flush_pending(conn)))
+        {
+            out.failed = true
+            x.ok = false
+        }
+        else if (x.answer != null)
+        {
+            // It has been polled already, and whatever it waits for wakes this task
+            await __prl_async_suspend()
+            await x.answer
+        }
+        else
+        {
+            await http_answer(server, x)
+        }
+    }
+    if (x.ok && res.unfinished)
+    {
+        x.ok = await http_flush_pending(conn)
+        if (x.ok)
+        {
+            let finish: func(uint64, HttpRequest, HttpResponse) : Task<void> = server.raw_finish
+            await finish(server.raw_ctx, x.req, res)
+            res.unfinished = false
+        }
+    }
+    if (x.stage != HttpStage.SETTLED)
+    {
+        http_settle(server, x)
+    }
+    if (http_is_simple(x))
+    {
+        return http_compose(conn, x)
+    }
+
+    let keep: bool = x.keep
+    if (!(await http_flush_pending(conn)))
+    {
+        out.failed = true
+    }
+    if (x.ok && !out.failed && !out.busy)
+    {
+        if (!out.begun)
+        {
+            out.keep = keep
+        }
+        await res->put(res.body->as_slice(), true)
+        keep = keep && out.keep
+    }
+    else
+    {
+        out.failed = true
+    }
+    out.ended = true
+    if (keep && x.has_rest && !out.failed)
+    {
+        keep = await x.body->drain()
+    }
+    let is_used: bool = out.busy || (x.body != null && x.body.busy)
+    http_end_exchange(conn, x)
+    if (out.failed && out.begun && out.to_end)
+    {
+        // Closed like any other, the reply would look complete
+        conn.stream->abort()
+    }
+    if (keep && !out.failed)
+    {
+        return HttpTurn.NEXT
+    }
+    if (is_used)
+    {
+        return HttpTurn.GONE
+    }
+    return HttpTurn.CLOSE
 }
 
 // The task of one connection: its requests, one after the other.
 async func http_serve(server: HttpServer, conn: HttpConnection)
 {
-    let served: int = 0
     while (true)
     {
         conn.is_idle = conn.input.from == conn.input.size
-        let head: HttpHead = http_try_read_head(server, conn)
-        if (head == null)
+        let turn: int = http_take_turn(server, conn)
+        if (turn == HttpTurn.READ)
         {
             if (conn.pending.size > 0)
             {
@@ -506,200 +839,46 @@ async func http_serve(server: HttpServer, conn: HttpConnection)
                     break
                 }
             }
-            head = await http_read_head(server, conn)
-            if (head == null)
+            if (!(await http_receive(server, conn)))
             {
                 break
             }
+            continue
         }
-        let req: HttpRequest = head.request
-        let body: HttpBody = null
-        // A new one each time: a task that the handler leaves behind must not get into the next reply
-        let res: HttpResponse = HttpResponse->with_buffers(conn.res_fields, conn.res_body)
-        let out: HttpOutput = HttpOutput->new(conn.stream, conn.frame)
-        res.output = out
-        if (req != null)
+        if (turn == HttpTurn.WORK)
         {
-            out.minor = req.minor
-            out.is_head = req.method == "HEAD"
-            // What a reply says that begins before its handler has finished
-            out.keep = head.keep_alive && !server.stopping
-            req.stream = conn.stream
-            if (head.length != 0)
-            {
-                server.budget.most = server.max_buffered_bytes
-                body = HttpBody->new(conn.input, out, head.length, server.max_body_bytes, server.budget)
-                body.timeout_ms = server.body_timeout_ms
-                body.is_awaited = head.expects_continue
-                req.source = body
-            }
+            turn = await http_work(server, conn)
         }
-        let ok: bool = true
-        if (head.status == 0 && server.raw_sync_handler != null)
+        if (turn == HttpTurn.SEND || turn == HttpTurn.LAST)
         {
-            let sf: func(uint64, HttpRequest, HttpResponse) : bool = server.raw_sync_handler
-            if (!sf(server.raw_ctx, req, res))
+            let before: [uint8] = conn.pending->as_slice()
+            let head: [uint8] = conn.frame->as_slice()
+            let body: [uint8] = conn.res_body[0..conn.body_size]
+            let sent: int = conn.stream->start_write(before, head, body, 0)
+            if (sent != before.len + head.len + body.len)
             {
-                if (conn.pending.size > 0)
+                if (sent == tcp_FAILED || sent == 0 || !(await conn.stream->finish_write_parts(before, head, body, sent)))
                 {
-                    if (!(await http_flush_pending(conn)))
-                    {
-                        out.failed = true
-                        ok = false
-                    }
-                }
-                if (ok)
-                {
-                    ok = await http_answer(server, head, res)
+                    turn = HttpTurn.LAST
                 }
             }
-            else if (body != null && body.is_told)
-            {
-                if (body.status > 0 && !res->has_begun())
-                {
-                    if (res.status < 400) { res->fail(body.status) }
-                }
-                else
-                {
-                    ok = false
-                }
-            }
+            conn.pending->clear()
         }
-        else
+        if (conn.res_body.len > http_MOST_BODY_KEPT)
         {
-            if (conn.pending.size > 0)
-            {
-                if (!(await http_flush_pending(conn)))
-                {
-                    out.failed = true
-                    ok = false
-                }
-            }
-            if (ok)
-            {
-                ok = await http_answer(server, head, res)
-            }
+            conn.res_body = slice_alloc<uint8>(http_BODY_ROOM)
         }
-
-        // Without a request, or its whole body, where the next one would start is anyone's guess
-        let keep: bool = out.keep && !res.close && !server.stopping
-        let has_rest: bool = false
-        if (body != null)
+        if (turn == HttpTurn.LAST || turn == HttpTurn.CLOSE)
         {
-            if (!req->is_complete())
-            {
-                req.source = http_OVER
-            }
-            keep = body->abandon() && keep
-            has_rest = !body.done
-        }
-        if (ok && !out.failed && !out.busy)
-        {
-            if (!out.begun && res.length < 0)
-            {
-                out.keep = keep
-                let can_defer: bool = keep && !has_rest && conn.input.from < conn.input.size
-                    && ((served + 1) % 32 != 0) && (conn.pending.size + res.body.size + 256 < 32768)
-                if (can_defer)
-                {
-                    res->begin_into(conn.pending, res.body.size, true)
-                    if (out.has_body && res.body.size > 0)
-                    {
-                        http_append_bytes(conn.pending, res.body->as_slice())
-                    }
-                }
-                else
-                {
-                    conn.frame->clear()
-                    res->begin_into(conn.frame, res.body.size, true)
-                    let p0: [uint8] = conn.pending->as_slice()
-                    let p1: [uint8] = conn.frame->as_slice()
-                    let p2: [uint8] = res.body->as_slice()
-                    if (!out.has_body) { p2 = p2[0..0] }
-                    let total_send: int = p0.len + p1.len + p2.len
-                    if (total_send > 0)
-                    {
-                        let wn: int = conn.stream->start_write(p0, p1, p2, 0)
-                        if (wn != total_send)
-                        {
-                            if (wn == tcp_FAILED || wn == 0 || !(await conn.stream->finish_write_parts(p0, p1, p2, wn)))
-                            {
-                                out.failed = true
-                            }
-                        }
-                    }
-                    conn.pending->clear()
-                }
-                keep = keep && out.keep
-            }
-            else
-            {
-                if (conn.pending.size > 0)
-                {
-                    if (!(await http_flush_pending(conn)))
-                    {
-                        out.failed = true
-                    }
-                }
-                if (!out.failed)
-                {
-                    if (!out.begun)
-                    {
-                        out.keep = keep
-                    }
-                    await res->put(res.body->as_slice(), true)
-                    keep = keep && out.keep
-                }
-            }
-        }
-        else
-        {
-            if (conn.pending.size > 0 && !out.failed)
-            {
-                await http_flush_pending(conn)
-            }
-            out.failed = true
-        }
-        out.ended = true
-        if (keep && has_rest && !out.failed)
-        {
-            keep = await body->drain()
-        }
-        let is_used: bool = out.busy        // by something the handler has left behind
-        if (body != null)
-        {
-            is_used = is_used || body.busy
-            body->end()
-        }
-        if (is_used)
-        {
-            conn.res_fields = ByteBuffer->with_capacity(128)
-            conn.res_body = ByteBuffer->with_capacity(512)
-        }
-        else
-        {
-            if (conn.res_fields.data.len > 4096) { conn.res_fields = ByteBuffer->with_capacity(128) }
-            if (conn.res_body.data.len > 65536) { conn.res_body = ByteBuffer->with_capacity(512) }
-        }
-        if (out.failed && out.begun && out.to_end)
-        {
-            // Closed like any other, the reply would look complete
-            conn.stream->abort()
-        }
-        if (out.failed || !keep)
-        {
-            if (conn.pending.size > 0 && !out.failed)
-            {
-                await http_flush_pending(conn)
-            }
-            if (!is_used)
-            {
-                await conn.stream->close_gently(http_LINGER_MS)
-            }
+            await conn.stream->close_gently(http_LINGER_MS)
             break
         }
-        served = served + 1
-        if (served % 32 == 0)
+        if (turn == HttpTurn.GONE)
+        {
+            break
+        }
+        conn.served = conn.served + 1
+        if (conn.served % 32 == 0)
         {
             // A client that always has the next request here already would never let go
             await yield_now()

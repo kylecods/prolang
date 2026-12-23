@@ -562,7 +562,9 @@ func http_reason(status: int) : string
     if (status == 411) { return "Length Required" }
     if (status == 413) { return "Content Too Large" }
     if (status == 414) { return "URI Too Long" }
+    if (status == 412) { return "Precondition Failed" }
     if (status == 415) { return "Unsupported Media Type" }
+    if (status == 416) { return "Range Not Satisfiable" }
     if (status == 417) { return "Expectation Failed" }
     if (status == 422) { return "Unprocessable Content" }
     if (status == 429) { return "Too Many Requests" }
@@ -575,6 +577,15 @@ func http_reason(status: int) : string
     if (status == 505) { return "HTTP Version Not Supported" }
     if (status == 507) { return "Insufficient Storage" }
     return "Status"
+}
+
+// Where the line after the one that has `at` in it begins.
+func http_line_end(raw: [uint8], at: int) : int
+{
+    let i: int = at
+    while (i < raw.len && raw[i] != '\n') { i = i + 1 }
+    if (i < raw.len) { i = i + 1 }
+    return i
 }
 
 global http_date_text: string = ""
@@ -621,6 +632,7 @@ class HttpResponse
     body: ByteBuffer;       // what has not been sent of it
     length: int64;          // of a body that is sent in pieces, -1 when it is not known beforehand
     close: bool;            // close the connection after this response
+    unfinished: bool;       // see `HttpServer.raw_finish`
 
     output: HttpOutput;     // null when it is not for a connection
 }
@@ -631,18 +643,29 @@ imp HttpResponse
     {
         return HttpResponse {
             status: 200, content_type: "", fields: ByteBuffer->with_capacity(128),
-            body: ByteBuffer->with_capacity(256), length: 0 - 1, close: false, output: null
+            body: ByteBuffer->with_capacity(256), length: 0 - 1, close: false, unfinished: false, output: null
         }
     }
 
-    func with_buffers(fields: ByteBuffer, body: ByteBuffer) : HttpResponse
+    // One that starts out with memory an earlier one has been done with. The buffers themselves are new
+    // each time: whoever still holds those of an earlier response cannot write into this one.
+    func with_storage(fields: mut [uint8], body: mut [uint8]) : HttpResponse
     {
-        fields->clear()
-        body->clear()
         return HttpResponse {
-            status: 200, content_type: "", fields: fields,
-            body: body, length: 0 - 1, close: false, output: null
+            status: 200, content_type: "", fields: ByteBuffer { data: fields, size: 0 },
+            body: ByteBuffer { data: body, size: 0 }, length: 0 - 1, close: false, unfinished: false, output: null
         }
+    }
+
+    // Takes the memory away from the response, for the next one. What is written to it from now on goes
+    // into memory of its own, and nowhere.
+    func detach(self: HttpResponse)
+    {
+        let none: mut [uint8] = self.body.data[0..0]
+        self.fields.data = none
+        self.fields.size = 0
+        self.body.data = none
+        self.body.size = 0
     }
 
     func reset(self: HttpResponse)
@@ -685,6 +708,49 @@ imp HttpResponse
         }
         http_append_field(self.fields, name, value)
         return true
+    }
+
+    // Where the line of the field `name` starts in `fields`, or -1.
+    func find_field(self: HttpResponse, name: string) : int
+    {
+        let raw: [uint8] = self.fields->as_slice()
+        let n: int = name.length()
+        let at: int = 0
+        while (at < raw.len)
+        {
+            if (at + n < raw.len && raw[at + n] == ':' && http_same(raw, at, at + n, name)) { return at }
+            at = http_line_end(raw, at)
+        }
+        return 0 - 1
+    }
+
+    // The value that has been given to the field `name` with `header`, "" when none has.
+    func field(self: HttpResponse, name: string) : string
+    {
+        let at: int = self->find_field(name)
+        if (at < 0) { return "" }
+        let raw: [uint8] = self.fields->as_slice()
+        return http_text(raw, at + name.length() + 2, http_line_end(raw, at) - 2)
+    }
+
+    // Takes back every field called `name`.
+    func drop_field(self: HttpResponse, name: string)
+    {
+        if (self.output != null && self.output.ended) { return }
+        let at: int = self->find_field(name)
+        while (at >= 0)
+        {
+            let raw: mut [uint8] = self.fields->as_mut_slice()
+            let next: int = http_line_end(raw, at)
+            self.fields.size = raw.len - (next - at)
+            while (next < raw.len)
+            {
+                raw[at] = raw[next]
+                at = at + 1
+                next = next + 1
+            }
+            at = self->find_field(name)
+        }
     }
 
     // Appends to the body.

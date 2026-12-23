@@ -1,0 +1,183 @@
+/*
+ * gzip, the form in which compressed bytes are kept in files and sent over HTTP (`compress/gzip`, RFC 1952).
+ *
+ *     let small: ByteBuffer = gzip_bytes(data, deflate_FAST)
+ *     let read: GzipResult = gunzip_bytes(small->as_slice(), 1048576)
+ *     if (!read.ok) { print(read.error) }
+ *
+ * It is `compress/deflate` with a header before and a checksum behind.
+ */
+
+import "collections/bytebuf"
+import "compress/deflate"
+import "compress/inflate"
+
+// ── Checksum ──────────────────────────────────────────────────────────────────
+
+// By byte and, for 8 bytes at a time, by how many bytes follow it
+global crc32_table: mut [uint32] = crc32_make_table()
+
+func crc32_make_table() : mut [uint32]
+{
+    let t: mut [uint32] = slice_alloc<uint32>(2048)
+    let i: int = 0
+    while (i < 256)
+    {
+        let c: uint32 = i as uint32
+        let k: int = 0
+        while (k < 8)
+        {
+            let low: uint32 = c & 1
+            c = c >> 1
+            if (low != 0) { c = c ^ 0xEDB88320 }
+            k = k + 1
+        }
+        t[i] = c
+        i = i + 1
+    }
+    while (i < 2048)
+    {
+        let c: uint32 = t[i - 256]
+        t[i] = (c >> 8) ^ t[(c & 255) as int]
+        i = i + 1
+    }
+    return t
+}
+
+// The CRC-32 of `data`, or with `before`, which is that of the bytes in front of it, of both together.
+func crc32_of(before: uint32, data: [uint8]) : uint32
+{
+    if (data.len == 0) { return before }
+    let table: *uint32 = &crc32_table[0]
+    let at: uint64 = (&data[0]) as uint64
+    let to_end: uint64 = at + data.len as uint64
+    let c: uint32 = before ^ 0xFFFFFFFF
+    while (at + 8 <= to_end)
+    {
+        let words: *uint32 = at as *uint32
+        let a: uint32 = words[0] ^ c
+        let b: uint32 = words[1]
+        c = table[1792 + (a & 255) as int] ^ table[1536 + ((a >> 8) & 255) as int]
+        ^ table[1280 + ((a >> 16) & 255) as int] ^ table[1024 + (a >> 24) as int]
+        ^ table[768 + (b & 255) as int] ^ table[512 + ((b >> 8) & 255) as int]
+        ^ table[256 + ((b >> 16) & 255) as int] ^ table[(b >> 24) as int]
+        at = at + 8
+    }
+    while (at < to_end)
+    {
+        let byte: *uint8 = at as *uint8
+        c = (c >> 8) ^ table[((c ^ byte.*) & 255) as int]
+        at = at + 1
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+// ── Compressing ───────────────────────────────────────────────────────────────
+
+global gzip_deflater: Deflater = null
+
+// The most bytes `n` bytes can come to.
+func gzip_bound(n: int) : int
+{
+    return deflate_bound(n) + 18
+}
+
+// Compresses `src` with `deflater` into `out`, where `gzip_bound(src.len)` bytes have to be, and returns
+// how many it came to. Allocates nothing.
+func gzip_run(deflater: Deflater, src: [uint8], out: mut [uint8], effort: int) : int
+{
+    // No name, no time, no word on the system it was made on
+    out[0] = 31
+    out[1] = 139
+    out[2] = 8
+    let i: int = 3
+    while (i < 9)
+    {
+        out[i] = 0
+        i = i + 1
+    }
+    out[9] = 255
+    let at: int = deflater->run(src, out, 10, effort)
+    let sum: uint32 = crc32_of(0, src)
+    let size: uint32 = src.len as uint32
+    i = 0
+    while (i < 4)
+    {
+        out[at + i] = (sum & 255) as uint8
+        out[at + 4 + i] = (size & 255) as uint8
+        sum = sum >> 8
+        size = size >> 8
+        i = i + 1
+    }
+    return at + 8
+}
+
+// Compresses `src`. For `effort` see `deflate_FAST` and `deflate_SMALL`.
+func gzip_bytes(src: [uint8], effort: int) : ByteBuffer
+{
+    if (gzip_deflater == null) { gzip_deflater = Deflater->new() }
+    let out: ByteBuffer = ByteBuffer->with_capacity(gzip_bound(src.len))
+    out.size = gzip_run(gzip_deflater, src, out.data, effort)
+    return out
+}
+
+// ── Decompressing ─────────────────────────────────────────────────────────────
+
+class GzipResult
+{
+    ok: bool;
+    error: string;
+    bytes: [uint8];
+}
+
+func gzip_failed(error: string) : GzipResult
+{
+    let none: mut [uint8] = slice_alloc<uint8>(0)
+    return GzipResult { ok: false, error: error, bytes: none }
+}
+
+func gzip_word(data: [uint8], at: int) : uint32
+{
+    return data[at] as uint32 | (data[at + 1] as uint32 << 8) | (data[at + 2] as uint32 << 16) | (data[at + 3] as uint32 << 24)
+}
+
+// Undoes `gzip_bytes`, or any other gzip. A few bytes can stand for a thousand times as many: when it
+// comes to more than `most` bytes it is refused, and no more memory than that has been used.
+func gunzip_bytes(data: [uint8], most: int) : GzipResult
+{
+    let out: ByteBuffer = ByteBuffer->new()
+    let at: int = 0
+    // A file may be several of them, one after the other
+    while (at < data.len || at == 0)
+    {
+        if (data.len - at < 18 || data[at] != 31 || data[at + 1] != 139) { return gzip_failed("this is not gzip") }
+        if (data[at + 2] != 8 || (data[at + 3] & 224) != 0) { return gzip_failed("a kind of gzip nobody has defined") }
+        let flags: int = data[at + 3] as int
+        at = at + 10
+        if ((flags & 4) != 0)
+        {
+            if (at + 2 > data.len) { return gzip_failed("the header ends too early") }
+            at = at + 2 + (data[at] as int) + (data[at + 1] as int) * 256
+        }
+        // A name and a comment, each up to a zero byte
+        let texts: int = (flags >> 3 & 1) + (flags >> 4 & 1)
+        while (texts > 0)
+        {
+            while (at < data.len && data[at] != 0) { at = at + 1 }
+            at = at + 1
+            texts = texts - 1
+        }
+        if ((flags & 2) != 0) { at = at + 2 }
+        if (at > data.len) { return gzip_failed("the header ends too early") }
+
+        let from: int = out.size
+        let inflater: Inflater = Inflater->new(data, at)
+        if (!inflater->run(out, most)) { return gzip_failed(inflater.error) }
+        at = inflater->position()
+        if (at + 8 > data.len) { return gzip_failed("the end is missing") }
+        if (gzip_word(data, at) != crc32_of(0, out.data[from..out.size])) { return gzip_failed("the checksum is wrong") }
+        if (gzip_word(data, at + 4) != (out.size - from) as uint32) { return gzip_failed("the size is wrong") }
+        at = at + 8
+    }
+    return GzipResult { ok: true, error: "", bytes: out->as_slice() }
+}

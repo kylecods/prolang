@@ -10,10 +10,12 @@ How a native ProLang program waits for many things at once, and what `std/net`, 
 | [`async`](../../std/async.prl) | `sleep_async`, `AsyncEvent`, joining tasks |
 | [`net/winsock`](../../std/net/winsock.prl), [`net/addr`](../../std/net/addr.prl) | Winsock externs and constants; addresses, name lookup, error texts |
 | [`net/tcp`](../../std/net/tcp.prl) | `TcpStream`, `TcpListener`, `tcp_connect` |
+| [`net/workers`](../../std/net/workers.prl), [`net/share`](../../std/net/share.prl) | a server in several processes; how they share the connections |
 | [`os/file`](../../std/os/file.prl) | `FileStream`, files read and written in pieces; moving and removing files |
 | [`http/transfer`](../../std/http/transfer.prl) | bodies on a connection: reading one in pieces, the chunked coding, how far a reply has got |
 | [`http/message`](../../std/http/message.prl), [`http/parse`](../../std/http/parse.prl) | requests and responses; the parser, which has no I/O in it |
-| [`http/server`](../../std/http/server.prl) | `HttpServer` |
+| [`http/conditional`](../../std/http/conditional.prl) | entity tags, dates and ranges: what a client has already and which part it wants; no I/O either |
+| [`http/server`](../../std/http/server.prl), [`http/workers`](../../std/http/workers.prl) | `HttpServer`, in one process or several |
 | [`xml/reader`](../../std/xml/reader.prl), [`xml/writer`](../../std/xml/writer.prl) | `XmlReader` and `XmlWriter`, for the bodies of SOAP requests and replies; have no I/O in them and need none of the above |
 | [`soap/message`](../../std/soap/message.prl), [`soap/envelope`](../../std/soap/envelope.prl) | requests and replies in SOAP 1.1 and 1.2; reading and checking envelopes |
 | [`soap/wsdl`](../../std/soap/wsdl.prl) | `WsdlDescription`, made into a WSDL 1.1 document; checking one written by hand |
@@ -24,15 +26,16 @@ Runnable: [examples/34-tcp-sockets](../../examples/34-tcp-sockets/tcp_sockets.pr
 [examples/36-xml-reader](../../examples/36-xml-reader/xml_reader.prl),
 [examples/37-xml-writer](../../examples/37-xml-writer/xml_writer.prl),
 [examples/38-soap-server](../../examples/38-soap-server/soap_server.prl),
-[examples/39-http-streaming](../../examples/39-http-streaming/http_streaming.prl) and
-[examples/40-http-files](../../examples/40-http-files/http_files.prl).
+[examples/39-http-streaming](../../examples/39-http-streaming/http_streaming.prl),
+[examples/40-http-files](../../examples/40-http-files/http_files.prl) and
+[examples/43-web-workers](../../examples/43-web-workers/web_workers.prl).
 
 ## One thread, many tasks
 
 A program has one thread. Every connection is a task, written as plain sequential code, and an
 `await` that cannot continue gives the thread to another task. There are therefore no locks and no
 data races, and also no parallelism: a handler that computes for a second stops everyone for a
-second. A server that needs more than one core runs as several processes.
+second. A server that needs more than one core runs as [several processes](#several-processes).
 
 The scheduler is *wake-driven*. A task that cannot go on is parked, in no list at all, until the
 thing it waits for calls `__prl_async_wake`. A turn of the scheduler looks only at tasks that were
@@ -169,6 +172,50 @@ one.
 - An `XmlWriter` looks back at what it has written, so nothing may be flushed before its document is
   finished. The same goes for SOAP replies.
 
+### Not sending what the client has
+
+`http/conditional` reads the fields with which a client says what it knows already, without any I/O:
+
+| Call | What it does |
+| --- | --- |
+| `http_precondition` | compares `If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since` with an entity tag and a time, in the order RFC 9110 gives: 0 to go on, 304, or 412 |
+| `http_range` | which bytes a `Range` asks for, given that `If-Range` holds: 200 for all, 206, or 416. Several ranges at a time are answered with everything, which is allowed |
+| `http_date_of`, `http_date_read` | the dates in fields, all three forms of them |
+
+`web/static` does this for files, and `WebContext.check_version` for what a handler makes.
+
+### Memory of a request
+
+A handler that returns without having waited for anything leaves no garbage: the server puts an arena
+around the request (`runtime/arena`) and takes back all that was allocated for it, unless something was
+kept. Nothing has to be done or avoided for that. [memory.md](memory.md) says how it is known.
+
+## Several processes
+
+`HttpServer.run_workers(host, port, count)`, and `WebApp.run_workers` with it, runs the program several
+times over, with one thread each; `count` is 0 for as many as there are processors. The first process
+listens, starts the workers and serves nobody. Each worker is the same program with the same arguments, which
+gets to `run_workers` in its turn and serves there. `workers_index()` is 0 in the first and tells the
+others apart.
+
+- **Sharing.** Workers have only the port in common. A list in memory exists once in each of them, and a
+  client sees the one of the worker it is connected to. Data belongs in a file, a database or another service.
+- **Which worker gets a connection.** Windows gives a new connection to the process that asked for one last,
+  which is mostly the one that got the one before: of 40 connections made one after the other, a single worker
+  got all 40. So the workers tell each other through a page of shared memory how many connections they
+  have, and one with more than another that is waiting does not ask (`net/share`). A connection stays
+  where it is, so a few busy ones can still end up in one place.
+- **A crash** ends the connections of that worker. It is replaced after a tenth of a second, and with
+  growing pauses, up to 5 seconds, if it keeps crashing. The port is open all the time, so clients that connect meanwhile wait
+  and are not refused. When no worker ever gets as far as serving, `run_workers` returns false, and
+  `error` says how they ended.
+- **Stopping.** `stop`, in any of the processes, stops all of them. Each finishes the requests it is on,
+  for up to `WorkerGroup.stop_timeout_ms` (10 seconds). When the first process is killed the workers end with it.
+
+`net/workers` has the same for servers of other kinds: `WorkerGroup` for the first process, and
+`workers_listener`, `workers_ready` and `workers_stopped` for the others. A worker tells its listener
+when a connection is over (`one_is_over`); the HTTP server does that itself.
+
 ## XML
 
 `XmlReader` is a pull parser over the bytes of the body. It holds positions, not copies: the names of
@@ -290,7 +337,7 @@ rest of a document written by hand is sent byte for byte.
 
 ## Limits of what there is
 
-- One thread, as above. Name lookup (`net_resolve`, so `tcp_connect` by name) blocks it.
+- One thread in each process, as above. Name lookup (`net_resolve`, so `tcp_connect` by name) blocks it.
 - No TLS. Put a proxy that has it in front to face the internet. No UDP, no HTTP client.
 - SOAP requests and replies are held in memory whole. An operation starts when all of its request
   has been checked, and a fault can take the place of a reply that is half written; bodies in pieces

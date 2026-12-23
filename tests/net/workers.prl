@@ -1,0 +1,242 @@
+/*
+ * Tests for `net/workers` and `net/share`: a server in several processes.
+ *
+ * The workers are this program again, so `main` has to call `tnw_worker` before anything else when
+ * `workers_index` says that it is one. What they are to do is in the environment variable TNW_MODE.
+ */
+
+import "testing"
+import "collections/list"
+import "async"
+import "os/aio"
+import "net/tcp"
+import "net/workers"
+
+@[extern(lib = "kernel32.dll", symbol = "SetEnvironmentVariableA")]
+extern func tnw_os_set_env(name: string, value: string) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetEnvironmentVariableA")]
+extern func tnw_os_get_env(name: string, buf: *mut uint8, size: uint32) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "ExitProcess")]
+extern func tnw_os_exit(code: uint32)
+
+// ── A worker ──────────────────────────────────────────────────────────────────
+
+global tnw_open: int = 0        // connections
+
+async func tnw_close_when_told(listener: TcpListener)
+{
+    await workers_stopped()
+    listener->close()
+}
+
+// Each byte asks for one thing, and gets the number of the worker back.
+async func tnw_serve(conn: TcpStream, listener: TcpListener)
+{
+    tnw_open = tnw_open + 1
+    let buf: mut [uint8] = slice_alloc<uint8>(1)
+    while (await conn->read(buf) == 1)
+    {
+        let what: int = buf[0] as int
+        if (what == 'x') { tnw_os_exit(9) }
+        if (what == 'q') { listener->close() }
+        if (what == 's') { await sleep_async(300) }
+        if (what == 'h') { await sleep_async(60000) }
+        buf[0] = workers_index() as uint8
+        await conn->write(buf)
+        if (what == 's') { break }
+    }
+    conn->close()
+    listener->one_is_over()
+    tnw_open = tnw_open - 1
+}
+
+async func tnw_worker()
+{
+    let mode: mut [uint8] = slice_alloc<uint8>(10)
+    tnw_os_get_env("TNW_MODE", &mut mode[0], 10)
+    if (mode[0] == 'e' as uint8) { tnw_os_exit(7) }
+    let listener: TcpListener = workers_listener()
+    spawn(tnw_close_when_told(listener))
+    workers_ready()
+    while (true)
+    {
+        let conn: TcpStream = await listener->accept()
+        if (!conn.ok) { break }
+        spawn(tnw_serve(conn, listener))
+    }
+    while (tnw_open > 0) { await sleep_async(5) }
+}
+
+// ── The supervisor ────────────────────────────────────────────────────────────
+
+global tnw_ends: List<int> = List<int>->new()
+
+func tnw_note_end(index: int, code: int) { tnw_ends->push(code) }
+
+func tnw_group(count: int) : WorkerGroup
+{
+    tnw_ends = List<int>->new()
+    let group: WorkerGroup = WorkerGroup->new(count)
+    group.on_end = tnw_note_end
+    return group
+}
+
+// Sends `what` and returns which worker replied, or 0 when the connection ended without a reply.
+async func tnw_ask(conn: TcpStream, what: int) : Task<int>
+{
+    let buf: mut [uint8] = slice_alloc<uint8>(1)
+    buf[0] = what as uint8
+    if (!(await conn->write(buf))) { return 0 }
+    if (await conn->read(buf) != 1) { return 0 }
+    return buf[0] as int
+}
+
+async func tnw_connect(port: int) : Task<TcpStream>
+{
+    let conn: TcpStream = await tcp_connect("127.0.0.1", port, 5000)
+    conn.read_timeout_ms = 10000
+    return conn
+}
+
+async func tnw_all_ready(group: WorkerGroup) : Task<bool>
+{
+    let tries: int = 0
+    while (group->ready_count() < group.count && tries < 1000)
+    {
+        await sleep_async(10)
+        tries = tries + 1
+    }
+    return group->ready_count() == group.count
+}
+
+// How many of `conns` each of three workers has, the fewest first: "4 4 4".
+async func tnw_spread(conns: List<TcpStream>) : Task<string>
+{
+    let counts: [int; 4] = [0; 4]
+    let i: int = 0
+    while (i < conns->len())
+    {
+        let worker: int = await tnw_ask(conns->get(i), 'w')
+        if (worker < 0 || worker > 3) { worker = 0 }
+        counts[worker] = counts[worker] + 1
+        i = i + 1
+    }
+    let least: int = counts[1]
+    let most: int = counts[1]
+    i = 2
+    while (i <= 3)
+    {
+        if (counts[i] < least) { least = counts[i] }
+        if (counts[i] > most) { most = counts[i] }
+        i = i + 1
+    }
+    return string(least) + " " + string(counts[1] + counts[2] + counts[3] - least - most) + " " + string(most)
+}
+
+async func tnw_serving(listener: TcpListener)
+{
+    let port: int = listener.addr.port
+    let group: WorkerGroup = tnw_group(3)
+    let running: Task<bool> = spawn(group->run(listener))
+    t_true("three workers get ready", await tnw_all_ready(group))
+
+    // They share what comes evenly, also when some of it is over
+    let conns: List<TcpStream> = List<TcpStream>->new()
+    while (conns->len() < 12) { conns->push(await tnw_connect(port)) }
+    t_eq_str("twelve connections", await tnw_spread(conns), "4 4 4")
+    let i: int = 0
+    while (i < 12)
+    {
+        conns->get(i)->close()
+        i = i + 1
+    }
+    await sleep_async(50)
+    conns = List<TcpStream>->new()
+    while (conns->len() < 6) { conns->push(await tnw_connect(port)) }
+    t_eq_str("six more once those are over", await tnw_spread(conns), "2 2 2")
+
+    // One crashes, with the connections it has
+    let first: int = await tnw_ask(conns->get(0), 'x')
+    t_eq_int("a crash ends the connection", first, 0)
+    let conn: TcpStream = await tnw_connect(port)
+    t_true("the others go on", await tnw_ask(conn, 'w') > 0)
+    let tries: int = 0
+    while ((group.restarts == 0 || group->ready_count() < 3) && tries < 1000)
+    {
+        await sleep_async(10)
+        tries = tries + 1
+    }
+    t_eq_int("and it is replaced", group->ready_count() * 10 + group.restarts, 31)
+    t_true("we are told", tnw_ends->len() == 1 && tnw_ends->get(0) == 9)
+
+    // What is under way is finished before they stop. Those that wait for a client are let go by it
+    let slow: Task<int> = spawn(tnw_ask(conn, 's'))
+    await sleep_async(50)
+    group->stop()
+    i = 1
+    while (i < 6)
+    {
+        conns->get(i)->close()
+        i = i + 1
+    }
+    t_true("a request under way is finished", await slow > 0)
+    conn->close()
+    t_true("all of them stop", await running)
+    t_eq_str("without an error", group.error, "")
+    t_eq_int("and end well", tnw_ends->len() * 10 + tnw_ends->get(1) + tnw_ends->get(2) + tnw_ends->get(3), 40)
+    listener->close()
+}
+
+async func tnw_ending()
+{
+    // Stopped from within one of them
+    let listener: TcpListener = tcp_listen("127.0.0.1", 0)
+    let group: WorkerGroup = tnw_group(2)
+    let running: Task<bool> = spawn(group->run(listener))
+    t_true("two workers get ready", await tnw_all_ready(group))
+    let conn: TcpStream = await tnw_connect(listener.addr.port)
+    t_true("one is told to stop", await tnw_ask(conn, 'q') > 0)
+    conn->close()
+    t_true("both do", await running)
+    t_eq_int("neither is replaced", tnw_ends->len() * 10 + group.restarts, 20)
+    listener->close()
+
+    // One that does not stop in time
+    listener = tcp_listen("127.0.0.1", 0)
+    group = tnw_group(1)
+    group.stop_timeout_ms = 200
+    running = spawn(group->run(listener))
+    t_true("a worker gets ready", await tnw_all_ready(group))
+    conn = await tnw_connect(listener.addr.port)
+    let hanging: Task<int> = spawn(tnw_ask(conn, 'h'))
+    await sleep_async(50)
+    let t0: uint64 = aio_now_us()
+    group->stop()
+    t_true("one that takes too long", await running)
+    let ms: int = ((aio_now_us() - t0) / 1000) as int
+    t_true("is ended after " + string(ms) + " ms", ms >= 200 && ms < 3000)
+    t_eq_int("and its client told", await hanging, 0)
+    conn->close()
+    listener->close()
+
+    // A program that cannot start is not started for ever
+    tnw_os_set_env("TNW_MODE", "e")
+    listener = tcp_listen("127.0.0.1", 0)
+    group = tnw_group(2)
+    t_false("workers that end early", await group->run(listener))
+    t_true("why: " + group.error, group.error.indexOf("ended before it was ready, with exit code 7") > 0)
+    t_eq_int("tried once each", tnw_ends->len(), 2)
+    tnw_os_set_env("TNW_MODE", "")
+    listener->close()
+}
+
+func test_net_workers()
+{
+    t_eq_int("the tests themselves are no worker", workers_index(), 0)
+    t_true("processors", workers_processors() > 0 && WorkerGroup->new(0).count == workers_processors())
+    block_on(tnw_serving(tcp_listen("127.0.0.1", 0)))
+    block_on(tnw_ending())
+    t_eq_int("no operation is left behind", aio_pending_count, 0)
+}

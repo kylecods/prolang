@@ -1,0 +1,355 @@
+/*
+ * Undoing `compress/deflate` (`compress/inflate`, RFC 1951).
+ *
+ * Takes what anybody sends: whatever the bytes are, the result is the data or an error, and never more
+ * memory than allowed. `compress/gzip` has the calls for whole messages.
+ */
+
+import "collections/bytebuf"
+import "compress/deflate"
+
+global inflate_QUICK: int = 10      // bits that are looked up at once
+
+// A Huffman code to read with.
+class InflateCode
+{
+    quick: mut [uint16];    // by the next bits: the symbol, and from bit 12 on nothing or its length
+    bits: mut [uint8];      // by the next bits: how many of them the symbol takes, 0 for a longer one
+    counts: mut [int];      // by length: how many symbols have it
+    symbols: mut [int];     // by length and then by number
+}
+
+imp InflateCode
+{
+    func new(most: int) : InflateCode
+    {
+        return InflateCode {
+            quick: slice_alloc<uint16>(1 << inflate_QUICK), bits: slice_alloc<uint8>(1 << inflate_QUICK),
+            counts: slice_alloc<int>(16), symbols: slice_alloc<int>(most)
+        }
+    }
+
+    // Makes the code whose symbols have `lengths`. False when there is no such code: one that is not
+    // complete is only accepted with a single symbol of one bit, or with none.
+    func make(self: InflateCode, lengths: [uint8]) : bool
+    {
+        let n: int = lengths.len
+        let i: int = 0
+        while (i < 16) { self.counts[i] = 0; i = i + 1 }
+        i = 0
+        while (i < n)
+        {
+            self.counts[lengths[i] as int] = self.counts[lengths[i] as int] + 1
+            i = i + 1
+        }
+        let used: int = n - self.counts[0]
+        self.counts[0] = 0
+        let left: int = 1
+        let offsets: [int; 17] = [0; 17]
+        let codes: [int; 17] = [0; 17]
+        i = 1
+        while (i < 16)
+        {
+            left = left * 2 - self.counts[i]
+            if (left < 0) { return false }
+            offsets[i + 1] = offsets[i] + self.counts[i]
+            codes[i + 1] = (codes[i] + self.counts[i]) * 2
+            i = i + 1
+        }
+        if (left > 0 && !(used == 0 || (used == 1 && self.counts[1] == 1))) { return false }
+
+        i = 0
+        while (i < self.bits.len) { self.bits[i] = 0; i = i + 1 }
+        i = 0
+        while (i < n)
+        {
+            let length: int = lengths[i] as int
+            if (length > 0)
+            {
+                self.symbols[offsets[length]] = i
+                offsets[length] = offsets[length] + 1
+                let code: int = codes[length]
+                codes[length] = code + 1
+                if (length <= inflate_QUICK)
+                {
+                    let turned: int = 0
+                    let k: int = 0
+                    while (k < length)
+                    {
+                        turned = (turned << 1) | (code & 1)
+                        code = code >> 1
+                        k = k + 1
+                    }
+                    while (turned < self.bits.len)
+                    {
+                        self.quick[turned] = i as uint16
+                        self.bits[turned] = length as uint8
+                        turned = turned + (1 << length)
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+class Inflater
+{
+    data: [uint8];
+    at: int;                // the next byte to take
+    held: uint64;           // bits taken and not used yet
+    held_count: int;
+    short: bool;            // more bits were asked for than there are
+    error: string;
+    letters: InflateCode;
+    distances: InflateCode;
+    lengths: mut [uint8];
+}
+
+imp Inflater
+{
+    func new(data: [uint8], at: int) : Inflater
+    {
+        return Inflater {
+            data: data, at: at, held: 0, held_count: 0, short: false, error: "",
+            letters: InflateCode->new(288), distances: InflateCode->new(32), lengths: slice_alloc<uint8>(320)
+        }
+    }
+
+    // Where the first byte is that has not been used.
+    func position(self: Inflater) : int
+    {
+        return self.at - (self.held_count >> 3)
+    }
+
+    func fail(self: Inflater, error: string) : bool
+    {
+        if (self.error == "")
+        {
+            self.error = error
+            if (self.short) { self.error = "the compressed data ends too early" }
+        }
+        return false
+    }
+
+    // Has at least 48 bits at hand, or all there are.
+    func fill(self: Inflater)
+    {
+        while (self.held_count <= 48 && self.at < self.data.len)
+        {
+            self.held = self.held | (self.data[self.at] as uint64 << self.held_count)
+            self.held_count = self.held_count + 8
+            self.at = self.at + 1
+        }
+    }
+
+    // The next `count` bits, at most 16.
+    func take(self: Inflater, count: int) : int
+    {
+        if (self.held_count < count)
+        {
+            self->fill()
+            if (self.held_count < count)
+            {
+                self.short = true
+                self.held = 0
+                self.held_count = 0
+                return 0
+            }
+        }
+        let value: int = (self.held as int) & ((1 << count) - 1)
+        self.held = self.held >> count
+        self.held_count = self.held_count - count
+        return value
+    }
+
+    // The next symbol of `code`, or -1 when the bits stand for none.
+    func symbol(self: Inflater, code: InflateCode) : int
+    {
+        if (self.held_count < 15) { self->fill() }
+        let next: int = (self.held as int) & ((1 << inflate_QUICK) - 1)
+        let bits: int = code.bits[next] as int
+        if (bits > 0 && bits <= self.held_count)
+        {
+            self.held = self.held >> bits
+            self.held_count = self.held_count - bits
+            return code.quick[next] as int
+        }
+        // Bit by bit: the codes of one length are numbers in a row
+        let value: int = 0
+        let first: int = 0
+        let index: int = 0
+        let length: int = 1
+        while (length < 16 && !self.short)
+        {
+            value = value | self->take(1)
+            let count: int = code.counts[length]
+            if (value - first < count) { return code.symbols[index + value - first] }
+            index = index + count
+            first = (first + count) * 2
+            value = value * 2
+            length = length + 1
+        }
+        return 0 - 1
+    }
+
+    // Appends what the data from `at` on stands for to `out`, which may have `most` bytes in the end.
+    func run(self: Inflater, out: ByteBuffer, most: int) : bool
+    {
+        let start: int = out.size
+        let is_last: int = 0
+        while (is_last == 0)
+        {
+            is_last = self->take(1)
+            let kind: int = self->take(2)
+            if (self.short) { return self->fail("") }
+            if (kind == 0)
+            {
+                if (!self->stored(out, most)) { return false }
+                continue
+            }
+            if (kind == 1) { self->use_fixed() }
+            else if (kind == 2)
+            {
+                if (!self->read_codes()) { return self->fail("the code of a block makes no sense") }
+            }
+            else { return self->fail("a kind of block nobody has defined") }
+            if (!self->block(out, start, most)) { return false }
+        }
+        // Back to whole bytes
+        self->take(self.held_count & 7)
+        return true
+    }
+
+    func stored(self: Inflater, out: ByteBuffer, most: int) : bool
+    {
+        self->take(self.held_count & 7)
+        let size: int = self->take(16)
+        let check: int = self->take(16)
+        if (self.short || (size ^ 65535) != check) { return self->fail("the size of a stored block is wrong") }
+        let from: int = self->position()
+        self.held = 0
+        self.held_count = 0
+        self.at = from
+        if (from + size > self.data.len)
+        {
+            self.short = true
+            return self->fail("")
+        }
+        if (size > most - out.size) { return self->fail("it comes to more than " + string(most) + " bytes") }
+        if (size > 0)
+        {
+            out->reserve(out.size + size)
+            __prl_rt_copy((&out.data[out.size]) as uint64, (&self.data[from]) as uint64, size as uint64)
+            out.size = out.size + size
+            self.at = from + size
+        }
+        return true
+    }
+
+    func use_fixed(self: Inflater)
+    {
+        let i: int = 0
+        while (i < 288)
+        {
+            let bits: int = 8
+            if (i >= 144 && i < 256) { bits = 9 }
+            else if (i >= 256 && i < 280) { bits = 7 }
+            self.lengths[i] = bits as uint8
+            i = i + 1
+        }
+        self.letters->make(self.lengths[0..288])
+        i = 0
+        while (i < 32) { self.lengths[i] = 5; i = i + 1 }
+        self.distances->make(self.lengths[0..32])
+    }
+
+    func read_codes(self: Inflater) : bool
+    {
+        let letter_count: int = self->take(5) + 257
+        let distance_count: int = self->take(5) + 1
+        let order_count: int = self->take(4) + 4
+        if (letter_count > 286 || distance_count > 30) { return false }
+        let i: int = 0
+        while (i < 19) { self.lengths[i] = 0; i = i + 1 }
+        i = 0
+        while (i < order_count)
+        {
+            self.lengths[deflate_order[i]] = self->take(3) as uint8
+            i = i + 1
+        }
+        // The code for the lengths of the other two
+        if (self.short || !self.letters->make(self.lengths[0..19])) { return false }
+        let total: int = letter_count + distance_count
+        i = 0
+        while (i < total)
+        {
+            let symbol: int = self->symbol(self.letters)
+            if (symbol < 0) { return false }
+            if (symbol < 16)
+            {
+                self.lengths[i] = symbol as uint8
+                i = i + 1
+                continue
+            }
+            let bits: int = 0
+            let times: int = 0
+            if (symbol == 16)
+            {
+                if (i == 0) { return false }
+                bits = self.lengths[i - 1] as int
+                times = 3 + self->take(2)
+            }
+            else if (symbol == 17) { times = 3 + self->take(3) }
+            else { times = 11 + self->take(7) }
+            if (i + times > total) { return false }
+            while (times > 0)
+            {
+                self.lengths[i] = bits as uint8
+                i = i + 1
+                times = times - 1
+            }
+        }
+        // Without an end the block would never stop
+        if (self.short || self.lengths[256] == 0) { return false }
+        return self.letters->make(self.lengths[0..letter_count]) && self.distances->make(self.lengths[letter_count..total])
+    }
+
+    func block(self: Inflater, out: ByteBuffer, start: int, most: int) : bool
+    {
+        while (true)
+        {
+            let symbol: int = self->symbol(self.letters)
+            if (symbol < 256)
+            {
+                if (symbol < 0) { return self->fail("there is a code that stands for nothing") }
+                if (out.size >= most) { return self->fail("it comes to more than " + string(most) + " bytes") }
+                if (out.size == out.data.len) { out->reserve(out.size + 1) }
+                out.data[out.size] = symbol as uint8
+                out.size = out.size + 1
+                continue
+            }
+            if (symbol == 256) { return true }
+            if (symbol > 285) { return self->fail("there is a length nobody has defined") }
+            let k: int = symbol - 257
+            let length: int = deflate_length_base[k] + self->take(deflate_length_extra[k])
+            k = self->symbol(self.distances)
+            if (k < 0 || k > 29) { return self->fail("there is a distance nobody has defined") }
+            let distance: int = deflate_distance_base[k] + self->take(deflate_distance_extra[k])
+            if (self.short) { return self->fail("") }
+            if (distance > out.size - start) { return self->fail("something is repeated from before the start") }
+            if (length > most - out.size) { return self->fail("it comes to more than " + string(most) + " bytes") }
+            if (out.size + length > out.data.len) { out->reserve(out.size + length) }
+            // Byte by byte: a sequence may repeat itself while it is being written
+            let i: int = 0
+            while (i < length)
+            {
+                out.data[out.size + i] = out.data[out.size + i - distance]
+                i = i + 1
+            }
+            out.size = out.size + length
+        }
+        return false
+    }
+}

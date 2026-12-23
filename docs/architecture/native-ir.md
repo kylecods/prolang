@@ -61,6 +61,11 @@ import table. A function (`ScIrFunc`) is a flat list of instructions over **virt
 The second operand of arithmetic, `IR_BR` and `IR_SETCC` is either a virtual register or a
 32-bit immediate.
 
+`compiler/ir_arena.prl` is a pass over finished functions that marks an `IR_STORE` or `IR_COPY` as
+guarded (`aux2 = 1`). The x86-64 backend runs it only for programs that contain `__prl_arena_begin`, and
+then emits a check that ends the current arena when an address in it is stored outside; see
+[memory.md](memory.md). Every other program and target gets the code it would without it.
+
 `IR_INTRIN` is the one place a target shows through. Lowering emits it only when the operation
 maps to a single instruction on the target (MIPS/Allegrex `ext`, `ins`, `rotr`, `seb`, `clz`,
 ...; x86-64 `bsr` for count-leading-zeros) and carries literal operands — a bit-field position

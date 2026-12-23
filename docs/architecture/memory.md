@@ -102,6 +102,28 @@ The native x86-64 runtime ([std/runtime/gc.prl](../../std/runtime/gc.prl), [comp
    rewound slice in bulk. **Safety rule:** never let a reference allocated inside a region escape
    past its matching `region_end(m)`; use normal GC allocation for anything that outlives the scope.
    Calling `gc_collect()` triggers an explicit collection cycle on both native x86-64 and .NET.
+4. **Arenas around requests (`runtime/arena`).** What a server allocates for a reply is garbage once
+   that is sent, but the collector has to look at everything the program keeps to find that out. The
+   HTTP server puts an arena around each request that is answered without waiting: its objects lie in
+   one stretch of the open area, and afterwards the start of that is simply moved back.
+
+Unlike a region, an arena is safe for any code. A program that has arenas (one that serves HTTP; others
+are not changed at all) checks its stores: `compiler/ir_arena.prl` marks those that might put the address
+of a heap object somewhere it outlives the function, leaving out constants, numbers, the function's own
+frame and small objects it has just made, and the backend adds a compare for each. The first one that
+puts an address from the arena outside of it ends the arena. Nothing is moved or copied: the objects are
+ordinary ones, with headers, and the collector takes over. So a handler that adds to a global list costs
+what it did before, and all others leave no garbage.
+
+The memory is also kept when a request allocates more than the open area has room for, when a collection
+happens meanwhile, and when the handler waits for something: what it has allocated by then is referred
+to by its task. `runtime/arena_check` is the check on all this. With `arena_check_on()` every piece of
+memory is searched for references to an arena before it is taken back, which is far too slow for use but
+does not rely on the compiler; `tests/runtime`, `tests/http`, `tests/web` and `tests/soap` run with it.
+
+What it is good for is a program that keeps a lot. With one million objects kept, the longest reply to
+`GET /ping` took 20 ms with arenas and 178 to 216 ms without, since that is how long a collection takes.
+With little on the heap a collection is short, and throughput was the same either way.
 
 ### C and PSP (`--emit-c` / `--emit-psp`)
 

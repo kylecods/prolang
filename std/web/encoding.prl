@@ -1,0 +1,355 @@
+/*
+ * Compressed replies and entity tags for what handlers make (`web/encoding`).
+ *
+ * Native x86-64 only. `WebApp.use_compression` has replies compressed with gzip for clients that take it,
+ * `WebApp.use_etags` gives them an entity tag, so that a client that asks again for what has not changed
+ * gets a 304 instead of all of it. Both leave a reply alone that a handler sends in pieces.
+ *
+ * Compressing takes time that the program's one thread does not have for others meanwhile, so larger
+ * replies and files are compressed on another thread. Files are compressed once: what comes out is kept
+ * until the file changes (`WebPackedFiles`).
+ *
+ * A secret and something the client has a say in should not be in the same compressed reply: over TLS its
+ * size would tell a listener whether the two are alike. (That attack is known as BREACH.)
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "collections/bytebuf"
+import "os/aio"
+import "compress/gzip"
+import "http/message"
+import "http/conditional"
+
+class WebCompression
+{
+    min_bytes: int;         // smaller bodies are sent as they are: they take one packet either way
+    max_bytes: int;         // and so are larger ones, which would take too much memory
+    effort: int;            // for replies, `deflate_FAST` or `deflate_SMALL`
+    file_effort: int;       // for files, which are only compressed once
+    here_bytes: int;        // bodies up to this size are compressed on the spot, others on another thread
+    files: WebPackedFiles;
+}
+
+imp WebCompression
+{
+    func new() : WebCompression
+    {
+        return WebCompression {
+            min_bytes: 1024, max_bytes: 8388608, effort: deflate_FAST, file_effort: deflate_SMALL,
+            here_bytes: 65536, files: WebPackedFiles->new(67108864)
+        }
+    }
+}
+
+// ── What a client takes ───────────────────────────────────────────────────────
+
+// The weight of an item of a field such as Accept-Encoding, in thousandths: 1000 without one.
+func web_item_weight(item: string) : int
+{
+    let q: string = http_parameter(item, "q")
+    if (q == "") { return 1000 }
+    let weight: int = 0
+    let scale: int = 1000
+    let i: int = 0
+    while (i < q.length() && i < 5)
+    {
+        let c: int = q.charCode(i)
+        if (c >= '0' && c <= '9')
+        {
+            weight = weight + (c - '0') * scale
+            scale = scale / 10
+        }
+        else if (c != '.' || i != 1) { return 0 }
+        i = i + 1
+    }
+    if (weight > 1000) { return 1000 }
+    return weight
+}
+
+// Whether a client that sent `accept` as its Accept-Encoding takes gzip, and does not like it less than
+// no compression at all.
+func web_accepts_gzip(accept: string) : bool
+{
+    let gzip: int = 0 - 1
+    let plain: int = 0 - 1
+    let any: int = 0 - 1
+    let at: int = 0
+    while (at < accept.length())
+    {
+        let stop: int = at
+        while (stop < accept.length() && accept.charCode(stop) != ',') { stop = stop + 1 }
+        let item: string = http_trimmed(accept, at, stop)
+        let name: string = http_without_parameters(item)
+        let weight: int = web_item_weight(item)
+        if (http_same_text(name, "gzip") || http_same_text(name, "x-gzip")) { gzip = weight }
+        else if (http_same_text(name, "identity")) { plain = weight }
+        else if (name == "*") { any = weight }
+        at = stop + 1
+    }
+    if (gzip < 0) { gzip = any }
+    return gzip > 0 && gzip >= plain
+}
+
+func web_starts_with(text: string, start: string) : bool
+{
+    return text.length() >= start.length() && http_same_text(text.substring(0, start.length()), start)
+}
+
+func web_ends_with(text: string, end: string) : bool
+{
+    let n: int = text.length() - end.length()
+    return n >= 0 && http_same_text(text.substring(n, text.length()), end)
+}
+
+// Whether something of this Content-Type gets smaller. Pictures, films and archives are compressed already.
+func web_is_compressible(content_type: string) : bool
+{
+    let t: string = http_without_parameters(content_type)
+    if (web_starts_with(t, "text/"))
+    {
+        // Events have to get to the client one by one
+        return !http_same_text(t, "text/event-stream")
+    }
+    return http_same_text(t, "application/json") || http_same_text(t, "application/xml") || http_same_text(t, "application/javascript")
+        || http_same_text(t, "application/wasm") || http_same_text(t, "font/ttf") || web_ends_with(t, "+json") || web_ends_with(t, "+xml")
+}
+
+// ── On another thread ─────────────────────────────────────────────────────────
+
+class WebPackJob
+{
+    op: AioOp;
+    deflater: Deflater;
+    src: [uint8];
+    out: mut [uint8];
+    effort: int;
+    size: int;              // what it came to
+}
+
+// Those that are not in use. One takes some 230 KB.
+global web_spare_deflaters: List<Deflater> = List<Deflater>->new()
+
+// For `AioOp.run`: allocates nothing.
+func web_do_pack(at: uint64)
+{
+    let job: WebPackJob = at as WebPackJob
+    job.size = gzip_run(job.deflater, job.src, job.out, job.effort)
+}
+
+// `src` compressed. Nobody may change it until this returns.
+async func web_pack(src: [uint8], effort: int, here_bytes: int) : Task<[uint8]>
+{
+    if (src.len <= here_bytes)
+    {
+        return gzip_bytes(src, effort)->as_slice()
+    }
+    let deflater: Deflater = null
+    if (web_spare_deflaters->len() > 0) { deflater = web_spare_deflaters->pop() }
+    else { deflater = Deflater->new() }
+    let job: WebPackJob = WebPackJob {
+        op: AioOp->new(), deflater: deflater, src: src, out: slice_alloc<uint8>(gzip_bound(src.len)), effort: effort, size: 0
+    }
+    job.op->run(job as uint64, web_do_pack)
+    await job.op->wait(0)
+    if (web_spare_deflaters->len() < 4) { web_spare_deflaters->push(deflater) }
+    return job.out[0..job.size]
+}
+
+// ── Files that have been compressed ───────────────────────────────────────────
+
+class WebPackedFile
+{
+    tag: string;            // of the version this was made from
+    bytes: [uint8];         // empty when it did not get smaller
+    used_at: int64;         // see `clock`
+}
+
+class WebPackedFiles
+{
+    most_bytes: int64;      // of all together
+    bytes: int64;
+    clock: int64;           // counts the calls, to know which was used last
+    by_path: HashMap<string, WebPackedFile>;
+    in_work: HashMap<string, bool>;
+}
+
+imp WebPackedFiles
+{
+    func new(most_bytes: int64) : WebPackedFiles
+    {
+        return WebPackedFiles {
+            most_bytes: most_bytes, bytes: 0, clock: 0,
+            by_path: HashMap<string, WebPackedFile>->new(), in_work: HashMap<string, bool>->new()
+        }
+    }
+
+    // What is kept of the version `tag` of the file `path`, or null.
+    func find(self: WebPackedFiles, path: string, tag: string) : WebPackedFile
+    {
+        let file: WebPackedFile = self.by_path->get_or(path, null)
+        if (file == null || file.tag != tag) { return null }
+        self.clock = self.clock + 1
+        file.used_at = self.clock
+        return file
+    }
+
+    func keep(self: WebPackedFiles, path: string, tag: string, bytes: [uint8])
+    {
+        self->drop(path)
+        // Some room for each beyond its bytes
+        let size: int64 = bytes.len as int64 + 200
+        if (size > self.most_bytes) { return }
+        while (self.bytes + size > self.most_bytes) { self->drop_oldest() }
+        self.clock = self.clock + 1
+        self.by_path->set(path, WebPackedFile { tag: tag, bytes: bytes, used_at: self.clock })
+        self.bytes = self.bytes + size
+    }
+
+    func drop(self: WebPackedFiles, path: string)
+    {
+        let file: WebPackedFile = self.by_path->get_or(path, null)
+        if (file == null) { return }
+        self.bytes = self.bytes - file.bytes.len as int64 - 200
+        self.by_path->remove(path)
+    }
+
+    func drop_oldest(self: WebPackedFiles)
+    {
+        let paths: List<string> = self.by_path->keys()
+        let oldest: string = ""
+        let used_at: int64 = self.clock + 1
+        let i: int = 0
+        while (i < paths->len())
+        {
+            let file: WebPackedFile = self.by_path->get_or(paths->get(i), null)
+            if (file.used_at < used_at)
+            {
+                used_at = file.used_at
+                oldest = paths->get(i)
+            }
+            i = i + 1
+        }
+        self->drop(oldest)
+    }
+}
+
+// ── Replies of handlers ───────────────────────────────────────────────────────
+
+global web_hash_a: uint64 = (0x9E3779B9 as uint64 << 32) | 0x7F4A7C15
+global web_hash_b: uint64 = (0xA0761D64 as uint64 << 32) | 0x78BD642F
+
+// 64 bits that tell `data` from anything else, as far as chance goes.
+func web_hash_bytes(data: [uint8]) : uint64
+{
+    let h: uint64 = web_hash_a ^ data.len as uint64
+    if (data.len == 0) { return h }
+    let at: uint64 = (&data[0]) as uint64
+    let to_end: uint64 = at + data.len as uint64
+    while (at + 8 <= to_end)
+    {
+        let word: *uint64 = at as *uint64
+        let x: uint64 = word.* ^ web_hash_b
+        let y: uint64 = h ^ web_hash_a
+        h = (x * y) ^ mul_high(x, y) ^ (word.* << 1)
+        at = at + 8
+    }
+    let rest: uint64 = 1
+    while (at < to_end)
+    {
+        let byte: *uint8 = at as *uint8
+        rest = (rest << 8) | byte.* as uint64
+        at = at + 1
+    }
+    let x: uint64 = rest ^ web_hash_b
+    let y: uint64 = h ^ web_hash_a
+    h = (x * y) ^ mul_high(x, y)
+    return h ^ (h >> 29)
+}
+
+func web_hex(value: uint64) : string
+{
+    let digits: [uint8; 16] = [0; 16]
+    let v: uint64 = value
+    let at: int = 16
+    while (at == 16 || v != 0)
+    {
+        let d: int = (v & 15) as int
+        at = at - 1
+        if (d < 10) { digits[at] = ('0' + d) as uint8 }
+        else { digits[at] = ('a' + d - 10) as uint8 }
+        v = v >> 4
+    }
+    return http_text(digits[0..16], at, 16)
+}
+
+// Whether what a handler has filled in is a whole reply of its own that can still be changed.
+func web_is_plain_reply(res: HttpResponse) : bool
+{
+    return !res->has_begun() && res.body.size > 0 && (res.length < 0 || res.length == res.body.size as int64)
+}
+
+// Gives a reply to GET or HEAD that has no entity tag one, and makes it a 304 when the client has it.
+func web_tag_reply(req: HttpRequest, res: HttpResponse)
+{
+    if (res.status != 200 || (req.method != "GET" && req.method != "HEAD") || !web_is_plain_reply(res)) { return }
+    let tag: string = res->field("ETag")
+    if (tag == "")
+    {
+        // A weak one: it stands for the text, compressed or not
+        tag = "W/\"" + web_hex(web_hash_bytes(res.body->as_slice())) + "\""
+        res->header("ETag", tag)
+    }
+    if (http_precondition(req, tag, 0 - 1) == 304) { web_make_unmodified(res) }
+}
+
+// Turns a filled in reply into one that says that the client has it already. The fields stay.
+func web_make_unmodified(res: HttpResponse)
+{
+    res.status = 304
+    res.content_type = ""
+    res.length = 0 - 1
+    res.body->clear()
+}
+
+// Whether the reply is to be compressed. Notes in any case that it depends on what the client takes, if it does.
+func web_is_to_pack(options: WebCompression, req: HttpRequest, res: HttpResponse) : bool
+{
+    if (!web_is_plain_reply(res) || res.body.size < options.min_bytes || res.body.size > options.max_bytes) { return false }
+    if (res.status == 206 || http_has_no_body(res.status) || !web_is_compressible(res.content_type)) { return false }
+    if (res->field("Content-Encoding") != "" || res->field("Cache-Control").indexOf("no-transform") >= 0) { return false }
+    res->header("Vary", "Accept-Encoding")
+    return web_accepts_gzip(req->header("Accept-Encoding"))
+}
+
+// Puts `packed` in the place of the reply's body.
+func web_use_packed(res: HttpResponse, packed: [uint8])
+{
+    if (packed.len >= res.body.size) { return }
+    res.body->clear()
+    res.length = 0 - 1
+    http_append_bytes(res.body, packed)
+    res->header("Content-Encoding", "gzip")
+    let tag: string = res->field("ETag")
+    if (tag != "" && !http_tag_is_weak(tag))
+    {
+        // Other bytes than the ones it stood for
+        res->drop_field("ETag")
+        res->header("ETag", http_weak_tag(tag))
+    }
+}
+
+func web_pack_reply_here(options: WebCompression, res: HttpResponse)
+{
+    web_use_packed(res, gzip_bytes(res.body->as_slice(), options.effort)->as_slice())
+}
+
+async func web_pack_reply(options: WebCompression, res: HttpResponse)
+{
+    // What the handler may have left behind must not change the bytes while they are read
+    let body: ByteBuffer = res.body
+    res.body = ByteBuffer { data: body.data[0..0], size: 0 }
+    let packed: [uint8] = await web_pack(body->as_slice(), options.effort, options.here_bytes)
+    res.body = body
+    web_use_packed(res, packed)
+}

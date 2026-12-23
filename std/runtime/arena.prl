@@ -1,0 +1,148 @@
+/*
+ * Native runtime: memory of a piece of work, taken back at once (`runtime/arena`)
+ *
+ * What a server allocates to answer a request is garbage as soon as the reply has been sent, yet the
+ * collector has to look at everything the program keeps to find that out. Between
+ * `__prl_arena_begin` and `__prl_arena_end`, allocations are put in one stretch of memory, and that
+ * is used again for the next piece of work when nothing outside refers to it any more:
+ *
+ *   let here: int = 0
+ *   if (__prl_arena_begin((&here) as uint64))
+ *   {
+ *       answer(request)
+ *       __prl_arena_end()
+ *   }
+ *
+ * It is safe: work that keeps something (puts an object in a global list, say) simply has all its
+ * memory kept, as if there had been no arena, and the collector deals with it later. How that is
+ * known: in a program that imports this module, the compiler has every store of an address checked
+ * (`compiler/ir_arena.prl`), and one that puts an address in the arena in a place outside of it ends
+ * the arena. Allocations are ordinary ones, with headers and in the open area of `runtime/gc`, so
+ * there is nothing to undo then. The same goes for work that allocates more than there is room for,
+ * and when a collection takes place meanwhile.
+ *
+ * Rules for the function that calls the two:
+ *   - It must not use what the work has allocated after `__prl_arena_end` returned true. Everything
+ *     that called it, and everything on the heap, is seen to; its own variables are not.
+ *   - It is not an async function, and what it calls in between has finished, not been suspended,
+ *     by the time it ends the arena; else it calls `__prl_arena_keep` in place of `__prl_arena_end`.
+ *   - Addresses given to the operating system for later, and to nothing else, are not seen. They would
+ *     not be safe from the collector either.
+ *
+ * There is one arena at a time. Beginning another does nothing and returns false: what is allocated
+ * then belongs to the first, and it is not for the caller to end. The same goes for one within
+ * `region_begin` and `region_end`; a region within an arena is fine.
+ */
+
+import "runtime/gc"
+
+enum PrlArenaSize
+{
+    ROOM = 65536,       // how much there is at least when an arena begins
+    AREA = 262144       // how large an area is that is opened for arenas
+}
+
+global __prl_arena_is_open: bool = false
+
+// For tests: called before memory is taken back, with the bounds of it. A result of false means that
+// something refers to it after all, and it is kept.
+global __prl_arena_check: func(uint64, uint64) : bool = null
+
+global __prl_arena_taken_back: int64 = 0
+global __prl_arena_kept: int64 = 0
+
+// Opens an area in which arenas have room, in memory of dead objects or a new chunk.
+func __prl_arena_new_area()
+{
+    let limit: uint64 = __prl_rt_gc_threshold
+    if (limit == 0) { limit = 8388608 }
+    if (__prl_rt_chunks_head != 0 && __prl_rt_gc_bytes_alloc >= limit) { gc_collect() }
+    if (__prl_rt_fl_base != 0)
+    {
+        // The last class holds the blocks of more than 32 KB; a few are looked at
+        let z64: uint64 = 0
+        let area: uint64 = PrlArenaSize.AREA
+        let link: uint64 = __prl_rt_fl_base + 120
+        let steps: int = 0
+        while (steps < 16)
+        {
+            let cur: uint64 = __prl_rt_r64(link)
+            if (cur == 0) { break }
+            let size: uint64 = __prl_rt_r64(cur) & (z64 - 16)
+            if (size >= area)
+            {
+                __prl_rt_w64(link, __prl_rt_r64(cur + 8))
+                let chunk: uint64 = __prl_rt_r64(cur + 16)
+                if (size >= area + 32)
+                {
+                    let rest: uint64 = cur + area
+                    __prl_gc_set_bit(chunk, rest)
+                    __prl_gc_fl_push(rest, size - area, chunk)
+                    size = area
+                }
+                __prl_gc_zero(cur, cur + size)
+                __prl_gc_open_area(chunk, cur, size)
+                return
+            }
+            link = cur + 8
+            steps = steps + 1
+        }
+    }
+    __prl_alloc_new_chunk()
+}
+
+// True while `region_begin` has objects allocated elsewhere. What they refer to must stay.
+func __prl_arena_in_region() : bool
+{
+    return __prl_rt_region_slab != 0 && __prl_rt_r64(__prl_rt_region_slab) > 0
+}
+
+// Has what is allocated from here on belong to the arena. `frame` is the address of a local variable
+// of the function that calls this one. False when there is an arena already.
+func __prl_arena_begin(frame: uint64) : bool
+{
+    if (__prl_arena_is_open || __prl_arena_in_region()) { return false }
+    let room: uint64 = PrlArenaSize.ROOM
+    if (__prl_rt_bump_end - __prl_rt_bump_cur < room) { __prl_arena_new_area() }
+    __prl_rt_arena_top = frame
+    __prl_rt_arena_low = __prl_rt_bump_cur
+    __prl_rt_arena_len = __prl_rt_bump_end - __prl_rt_bump_cur
+    __prl_arena_is_open = true
+    return true
+}
+
+// Ends the arena, whose memory is from now on like any other.
+func __prl_arena_keep()
+{
+    __prl_rt_arena_len = 0
+    __prl_arena_is_open = false
+    __prl_arena_kept = __prl_arena_kept + 1
+}
+
+// Ends the arena and takes its memory back, unless something refers to it. Returns whether it did.
+func __prl_arena_end() : bool
+{
+    let low: uint64 = __prl_rt_arena_low
+    let end: uint64 = __prl_rt_bump_cur
+    if (__prl_rt_arena_len == 0 || __prl_arena_in_region())
+    {
+        __prl_arena_keep()
+        return false
+    }
+    if (__prl_arena_check != null)
+    {
+        let check: func(uint64, uint64) : bool = __prl_arena_check
+        if (!check(low, end))
+        {
+            __prl_arena_keep()
+            return false
+        }
+    }
+    __prl_rt_arena_len = 0
+    __prl_arena_is_open = false
+    __prl_gc_zero(low, end)
+    __prl_gc_clear_bits(__prl_rt_active_chunk, low, end)
+    __prl_rt_bump_cur = low
+    __prl_arena_taken_back = __prl_arena_taken_back + 1
+    return true
+}

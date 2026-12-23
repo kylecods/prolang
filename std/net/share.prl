@@ -1,0 +1,133 @@
+/*
+ * A listening socket several processes accept on (`net/share`)
+ *
+ * Native x86-64 only. Windows gives a new connection to the process that has asked for one last, which
+ * is mostly the one that got the one before, too. Left to that, a single process would end up with
+ * nearly all connections. So the processes keep a small piece of memory they share, in which each says
+ * how many connections it has and whether it is waiting for another, and one that has more than another
+ * that is waiting does not ask. It is told whenever that may have changed.
+ *
+ * The memory is made by the process that starts the others (`net/workers`). Word 0 is their number.
+ * Each has 8 words from byte 64 * index on, which only it writes to while it runs:
+ *
+ *   0  connections it has been given so far
+ *   1  how many of those are over
+ *   2  1 while it is waiting for one
+ *   3  the handle of an event, the same number in all of them, set when it is to look again
+ *   4  1 once it is ready
+ *
+ * That a connection has come is noted by a thread of the system's pool (`share_accepted`). A process
+ * whose own thread is busy for long would otherwise seem to be waiting for one all that time, and
+ * everybody else would keep back.
+ */
+
+import "os/aio"
+
+@[extern(lib = "kernel32.dll", symbol = "SetEvent")]
+extern func share_os_set_event(event: uint64) : int
+
+enum ShareWord
+{
+    GIVEN = 0,
+    OVER = 1,
+    WAITING = 2,
+    EVENT = 3,
+    READY = 4
+}
+
+class NetShare
+{
+    at: uint64;         // the shared memory
+    index: int;         // this process's place in it, from 1 on
+    signal: uint64;     // an event the system sets when a connection has come
+}
+
+func share_word(at: uint64, index: int, word: int) : *mut uint64
+{
+    return (at + (index * 64 + word * 8) as uint64) as *mut uint64
+}
+
+func share_connections(at: uint64, index: int) : int64
+{
+    return (share_word(at, index, ShareWord.GIVEN).* - share_word(at, index, ShareWord.OVER).*) as int64
+}
+
+// Has the others look whether they are to ask for connections now.
+func share_tell_others(at: uint64, index: int)
+{
+    let count: *uint64 = at as *uint64
+    let i: int = 1
+    while (i <= count.* as int)
+    {
+        if (i != index)
+        {
+            share_os_set_event(share_word(at, i, ShareWord.EVENT).*)
+        }
+        i = i + 1
+    }
+}
+
+// Runs on another thread when `signal` has been set, for the operation at address `raw_op`.
+func share_accepted(raw_op: uint64, timed_out: uint8)
+{
+    let op: AioOp = raw_op as AioOp
+    let share: NetShare = op.context as NetShare
+    let given: *mut uint64 = share_word(share.at, share.index, ShareWord.GIVEN)
+    given.* = given.* + 1
+    let waiting: *mut uint64 = share_word(share.at, share.index, ShareWord.WAITING)
+    waiting.* = 0
+    share_tell_others(share.at, share.index)
+    aio_watched(raw_op, timed_out)
+}
+
+imp NetShare
+{
+    // Whether another process with fewer connections is waiting for one.
+    func is_to_keep_back(self: NetShare) : bool
+    {
+        let mine: int64 = share_connections(self.at, self.index)
+        let count: *uint64 = self.at as *uint64
+        let i: int = 1
+        while (i <= count.* as int)
+        {
+            if (i != self.index)
+            {
+                let waiting: *uint64 = share_word(self.at, i, ShareWord.WAITING)
+                if (waiting.* != 0 && share_connections(self.at, i) < mine) { return true }
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    // Suspends the current task while it is to keep back, as long as `share_tell_others` has not been called
+    // for this process.
+    async func wait_to_look(self: NetShare)
+    {
+        let op: AioOp = AioOp->new()
+        if (op->watch(share_word(self.at, self.index, ShareWord.EVENT).*, aio_watched))
+        {
+            await op->wait(0)
+        }
+    }
+
+    func look_again(self: NetShare)
+    {
+        share_os_set_event(share_word(self.at, self.index, ShareWord.EVENT).*)
+    }
+
+    func set_waiting(self: NetShare, is_waiting: bool)
+    {
+        let waiting: *mut uint64 = share_word(self.at, self.index, ShareWord.WAITING)
+        waiting.* = 0
+        if (is_waiting) { waiting.* = 1 }
+    }
+
+    // One of the connections it was given is over, or never was one.
+    func one_is_over(self: NetShare)
+    {
+        let over: *mut uint64 = share_word(self.at, self.index, ShareWord.OVER)
+        over.* = over.* + 1
+        self->look_again()
+    }
+}
