@@ -122,8 +122,7 @@ For example, the compiler's own manifest (`compiler/prolang.json`):
   "entry": "cli.prl",
   "target": "x86_64",
   "dependencies": {
-    "std": { "path": "../std", "version": "^0.4.0" },
-    "kernel32": { "native": "kernel32.dll" }
+    "std": { "path": "../std", "version": "^0.4.0" }
   }
 }
 ```
@@ -160,7 +159,7 @@ artifacts\prolangc\prolangc-native.exe deps compiler
 
 | Import Syntax | Resolution Rule |
 | --- | --- |
-| Built-in module name (`"io"`, `"fs"`, `"test"`, `"math"`, `"time"`, `"console"`, `"memory"`, `"string"`) | Handled natively by compiler builtins; no `.prl` file is opened (`loader_is_builtin_mod`). For x86-64 `"time"` is `<std_dir>/time.prl` as well, the dates and timers of the standard library. |
+| Built-in module name (`"io"`, `"test"`, `"math"`, `"time"`, `"console"`, `"memory"`, `"string"`) | Handled natively by compiler builtins; no `.prl` file is opened (`loader_is_builtin_mod`). For x86-64 `"time"` is `<std_dir>/time.prl` as well, the dates and timers of the standard library. File operations live in `std/os/fs` (`import "os/fs"`) and `std/os/file` (`import "os/file"`), versioned per platform. |
 | Ends with `.prl` (case-insensitive) | Resolved relative to the importing file's directory. In a package build, escaping the owning package's source directory is an error. |
 | Extensionless `"pkg"` or `"pkg/sub"` (in a package build) | If `pkg` matches a **direct** dependency of the importing file's package, `"pkg"` resolves to that dependency's `entry` file and `"pkg/sub"` to `<dep source_dir>/sub.prl`. Transitive dependencies are not visible. Ambiguity with `std/` is an error. |
 | Extensionless `"mod"` (otherwise) | Resolved to `<std_dir>/<mod>.prl`. |
@@ -177,7 +176,7 @@ When there is neither, the error names both: `import file not found: std/gfx/win
 ### Standard Library Discovery (`loader_find_std_dir`)
 
 1. Explicit `--std <dir>` wins.
-2. Directory of the running compiler executable (`GetModuleFileNameA`), checking `std/collections/list.prl`, `../std/...`, and `../../std/...` (covers `artifacts/prolangc/`).
+2. Directory of the running compiler executable (`os::exe_path()`), checking `std/collections/list.prl`, `../std/...`, and `../../std/...` (covers `artifacts/prolangc/`).
 3. Current working directory (`std/`), then around the entry file (`./std`, `../std`, `../../std`).
 
 ### Deferred `runtime/` Loading & `runtime_globals_from`

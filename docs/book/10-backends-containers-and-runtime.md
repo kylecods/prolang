@@ -45,7 +45,7 @@ In PE executables, whenever `frame_size >= 4096` bytes, the prologue loads `RAX 
 
 ## 10.2 Zero-CRT Windows x64 Runtime (`x64_runtime.prl`, `x64_gc.prl`, `std/runtime/`)
 
-Every PE32+ executable emitted by `prolangc` is **100% self-contained** against `kernel32.dll` (17 baseline imports: `ExitProcess`, `GetStdHandle`, `WriteFile`, `VirtualAlloc`, `VirtualFree`, `CreateFileA`, `ReadFile`, `GetFileSizeEx`, `CloseHandle`, `GetFileAttributesA`, `GetCommandLineA`, `Sleep`, `SetConsoleCursorInfo`, `SetConsoleCursorPosition`, `SetConsoleTextAttribute`, `PeekConsoleInputA`, `ReadConsoleInputA`).
+Every PE32+ executable emitted by `prolangc` is **100% self-contained** against `kernel32.dll` (12 baseline imports: `ExitProcess`, `GetStdHandle`, `WriteFile`, `VirtualAlloc`, `VirtualFree`, `GetCommandLineA`, `Sleep`, `SetConsoleCursorInfo`, `SetConsoleCursorPosition`, `SetConsoleTextAttribute`, `PeekConsoleInputA`, `ReadConsoleInputA`; filesystem imports are added only when a program imports `os/fs` or `os/file`).
 
 ### Reserved `.data[0..255]` Runtime Control Block (`X64RtDataOff`)
 

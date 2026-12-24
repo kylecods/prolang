@@ -11,7 +11,7 @@ How a native ProLang program waits for many things at once, and what `std/net`, 
 | [`net/winsock`](../../std/net/winsock.prl), [`net/addr`](../../std/net/addr.prl) | Winsock externs and constants; addresses, name lookup, error texts |
 | [`net/tcp`](../../std/net/tcp.prl) | `net::TcpStream`, `net::TcpListener`, `net::tcp_connect` |
 | [`net/workers`](../../std/net/workers.prl), [`net/share`](../../std/net/share.prl) | a server in several processes; how they share the connections |
-| [`os/file`](../../std/os/file.prl) | `os::FileStream`, files read and written in pieces; moving and removing files |
+| [`os/file`](../../std/os/file.windows.prl) | `os::FileStream`, files read and written in pieces; moving and removing files (Windows implementation in [`os/win32/file`](../../std/os/win32/file.prl)) |
 | [`http/transfer`](../../std/http/transfer.prl) | bodies on a connection: reading one in pieces, the chunked coding, how far a reply has got |
 | [`http/message`](../../std/http/message.prl), [`http/parse`](../../std/http/parse.prl) | requests and responses; the parser, which has no I/O in it |
 | [`http/conditional`](../../std/http/conditional.prl) | entity tags, dates and ranges: what a client has already and which part it wants; no I/O either |

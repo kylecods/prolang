@@ -2,7 +2,7 @@
  * Multi-File Import Loader (`compiler/loader.prl`).
  *
  * Recursively resolves ProLang `import "..."` directives:
- *   - Built-in modules ("io", "fs", "test", "math", "time", "console", "memory", "string") -> handled natively;
+ *   - Built-in modules ("io", "test", "math", "time", "console", "memory", "string") -> handled natively;
  *     for x86-64 "time" is `<std_dir>/time.prl` as well
  *   - Extensioned ("token.prl", "ast.prl") -> relative to the importing file's directory
  *   - Extensionless ("collections/list", "mips", "x64") -> `<std_dir>/<mod>.prl`
@@ -30,7 +30,7 @@
  * follow the program's (see `Program.runtime_globals_from`).
  */
 
-import "fs"
+import "os/fs"
 import "string"
 import "collections/list"
 import "collections/hashmap"
@@ -46,7 +46,7 @@ func loader_is_builtin_mod(name: string) : bool
 {
     return switch (name)
     {
-        "io" | "fs" | "test" | "math" | "time" | "console" | "memory" | "string" => true
+        "io" | "test" | "math" | "time" | "console" | "memory" | "string" => true
         _ => false
     }
 }
@@ -59,27 +59,12 @@ func loader_has_prl(path: string) : bool
     return path::ascii_lower(path.substring(n - 4, n)) == ".prl"
 }
 
-@[extern(lib = "kernel32.dll", symbol = "GetModuleFileNameA")]
-extern func loader_os_module_file_name(module: uint64, buf: *mut uint8, size: uint32) : uint32
-
 // The directory holding the running compiler's executable, or "" when the system will not say.
 func loader_exe_dir() : string
 {
-    let cap: int = 2048
-    let buf: mut [uint8] = slice_alloc<uint8>(cap)
-    let got: uint32 = loader_os_module_file_name(0, &mut buf[0], 2048)
-    let n: int = got
-    // 0 is failure; a full buffer means the path was truncated and cannot be trusted
-    if (n <= 0 || n >= cap) { return "" }
-    let chars: mut [char] = slice_alloc<char>(n)
-    let zero: char = '\0'
-    let i: int = 0
-    while (i < n)
-    {
-        chars[i] = zero + buf[i]
-        i = i + 1
-    }
-    return path::dir_of(path::normalize(string_from_chars(chars[0..n])))
+    let exe: string = os::exe_path()
+    if (exe == "") { return "" }
+    return path::dir_of(exe)
 }
 
 // Where the standard library is. `--std` wins. Otherwise the library that ships with this
@@ -93,15 +78,15 @@ func loader_find_std_dir(entry_path: string, explicit_std: string) : string
     let exe_dir: string = loader_exe_dir()
     if (exe_dir != "")
     {
-        if (fileExists(path::join(exe_dir, "std/collections/list.prl"))) { return path::join(exe_dir, "std") }
-        if (fileExists(path::join(exe_dir, "../std/collections/list.prl"))) { return path::join(exe_dir, "../std") }
-        if (fileExists(path::join(exe_dir, "../../std/collections/list.prl"))) { return path::join(exe_dir, "../../std") }
+        if (os::exists(path::join(exe_dir, "std/collections/list.prl"))) { return path::join(exe_dir, "std") }
+        if (os::exists(path::join(exe_dir, "../std/collections/list.prl"))) { return path::join(exe_dir, "../std") }
+        if (os::exists(path::join(exe_dir, "../../std/collections/list.prl"))) { return path::join(exe_dir, "../../std") }
     }
-    if (fileExists("std/collections/list.prl")) { return "std" }
+    if (os::exists("std/collections/list.prl")) { return "std" }
     let d1: string = path::dir_of(entry_path)
-    if (fileExists(path::join(d1, "std/collections/list.prl"))) { return path::join(d1, "std") }
-    if (fileExists(path::join(d1, "../std/collections/list.prl"))) { return path::join(d1, "../std") }
-    if (fileExists(path::join(d1, "../../std/collections/list.prl"))) { return path::join(d1, "../../std") }
+    if (os::exists(path::join(d1, "std/collections/list.prl"))) { return path::join(d1, "std") }
+    if (os::exists(path::join(d1, "../std/collections/list.prl"))) { return path::join(d1, "../std") }
+    if (os::exists(path::join(d1, "../../std/collections/list.prl"))) { return path::join(d1, "../../std") }
     return "std"
 }
 
@@ -175,7 +160,7 @@ imp Loader
     func for_platform(self: Loader, path: string) : string
     {
         let own: string = loader_platform_file(path, self.platform)
-        if (fileExists(own)) { return own }
+        if (os::exists(own)) { return own }
         return path
     }
 
@@ -238,7 +223,7 @@ imp Loader
             }
             if (dep != self.std_pkg)
             {
-                if (fileExists(self->for_platform(path::join(self.std_dir, imp_name + ".prl"))))
+                if (os::exists(self->for_platform(path::join(self.std_dir, imp_name + ".prl"))))
                 {
                     self.prog.errors->push(cur_file + ": import '" + imp_name + "' is ambiguous: the dependency '" + head + "' and the standard library both provide it")
                     return false
@@ -259,7 +244,7 @@ imp Loader
         {
             // Not in the standard library either: if it names a package of this build, the
             // importer simply has not declared it.
-            if (!fileExists(self.found_path))
+            if (!os::exists(self.found_path))
             {
                 let other: int = self.graph->find(head)
                 if (other >= 0 && other != self.std_pkg)
@@ -287,14 +272,14 @@ imp Loader
         }
         self.visited->set(visit_key, 1)
 
-        if (!fileExists(norm))
+        if (!os::exists(norm))
         {
             let own: string = loader_platform_file(norm, self.platform)
             prog.errors->push("import file not found: " + norm + " (nor " + own.substring(path::name_start(own), own.length()) + ", for the platform '" + self.platform + "')")
             return
         }
 
-        let raw: [uint8] = readFileBytes(norm)
+        let raw: [uint8] = os::read_file_bytes(norm)
         let bi: int = 0
         while (bi < raw.len)
         {
@@ -306,7 +291,7 @@ imp Loader
             bi = bi + 1
         }
 
-        let source: string = readFile(norm)
+        let source: string = os::read_file(norm)
         let prev_imp_count: int = prog.imports->len()
         let prev_func_count: int = prog.funcs->len()
         let first_global: int = prog.globals->len()
@@ -387,7 +372,7 @@ imp Loader
         {
             let gc_path: string = path::join(self.std_dir, "runtime/gc.prl")
             let str_path: string = path::join(self.std_dir, "runtime/string.prl")
-            if (!fileExists(gc_path) || !fileExists(str_path))
+            if (!os::exists(gc_path) || !os::exists(str_path))
             {
                 prog.errors->push("standard library not found: the runtime modules 'runtime/gc' and 'runtime/string' are not in '" + self.std_dir + "' (pass --std <dir>)")
                 return
@@ -401,7 +386,7 @@ imp Loader
         if (with_async && program_uses_async(prog))
         {
             let async_path: string = path::join(self.std_dir, "runtime/async.prl")
-            if (!fileExists(async_path))
+            if (!os::exists(async_path))
             {
                 prog.errors->push("standard library not found: the runtime module 'runtime/async', which async functions need, is not in '" + self.std_dir + "' (pass --std <dir>)")
                 return

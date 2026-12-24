@@ -142,15 +142,14 @@ Any other string emits `unsupported inline asm instruction '<ins>'`.
 
 ---
 
-## 5.6 All 57 Compiler Builtins (`BuiltinKind`)
+## 5.6 All 53 Compiler Builtins (`BuiltinKind`)
 
-Defined in `compiler/ast.prl` and lowered in `compiler/ir_lower_call.prl`:
+Defined in `compiler/ast.prl` and lowered in `compiler/ir_lower_call.prl` (filesystem operations are no longer compiler builtins and live strictly in `std/os/fs` and `std/os/file` per platform):
 
 | Group | Builtins (`BuiltinKind` IDs) | Lowering |
 | --- | --- | --- |
 | **Core I/O & Strings** | `print` (1), `string` (2), `assert` (3), `string_from_chars` (36) | Calls `__prl_print_str`/`__prl_print_int`, `__prl_*_to_str`, `__prl_assert`, `__prl_str_from_bytes` |
 | **Memory & Hashing** | `slice_alloc<T>` (4), `prolang_hash` (5), `prolang_equals` (6), `gc_collect` (33), `region_begin` (34), `region_end` (35) | Calls `__prl_slice_alloc` / `__prl_slice_alloc_atomic`, `__prl_str_hash` / value hash, `__prl_str_eq` / value eq, `__prl_gc_collect`, `__prl_region_begin`/`__prl_region_end` |
-| **Filesystem** | `fileExists` (7), `readFile` (8), `readFileBytes` (9), `writeFileBytes` (10) | Calls `__prl_file_exists`, `__prl_read_file_bytes` + `__prl_str_from_bytes`, `__prl_write_file_bytes` |
 | **Console & Threading** | `console_write` (11), `console_hide_cursor` (12), `console_set_cursor` (13), `console_set_color` (14), `console_reset_color` (15), `console_key_available` (16), `console_read_key` (17), `thread_sleep` (18) | Calls `__prl_console_*` and `__prl_thread_sleep` (Win32 `kernel32.dll` wrappers) |
 | **Float Bitcasts** | `f32_bits` (37), `f32_from_bits` (38), `f64_bits` (39), `f64_from_bits` (40) | Zero-cost bit reinterpretation (`zx32` for `f32_bits`) — floats already live in word-sized vregs! |
 | **Allegrex Bit Ops** | `allegrex_ext` (19), `allegrex_ins` (20), `allegrex_rotr` (21), `allegrex_wsbw` (22), `allegrex_wsbh` (23), `allegrex_seb` (24), `allegrex_seh` (25), `allegrex_min` (26), `allegrex_max` (27), `allegrex_clz` (28), `allegrex_clo` (29), `allegrex_bitrev` (30), `allegrex_madd` (31), `allegrex_msub` (32) | On **MIPS**: single `IR_INTRIN` → hardware Allegrex opcode (`ext`, `ins`, `rotr`/`rotrv`, `wsbw`, `wsbh`, `seb`, `seh`, `min`, `max`, `clz`, `clo`, `bitrev`, `madd`, `msub`). On **x86-64**: most lower directly into portable shift/mask/select IR (`shr` + `and`), while `clz`/`clo`/`wsbw`/`bitrev` emit `IR_INTRIN` (`bsr`/`bswap`/bit-reverse loop in `x64_backend.prl`). |

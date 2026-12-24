@@ -15,7 +15,7 @@
  */
 
 import "io"
-import "fs"
+import "os/fs"
 import "test"
 import "collections/list"
 import "collections/bytebuf"
@@ -178,13 +178,13 @@ func package_manifest(input_path: string) : string
 {
     if (input_path == "")
     {
-        if (fileExists(pkg::manifest_file_name())) { return pkg::manifest_file_name() }
+        if (os::exists(pkg::manifest_file_name())) { return pkg::manifest_file_name() }
         return ""
     }
     if (path::has_extension(input_path, ".json")) { return pkg::manifest_locate(input_path) }
     if (path::has_extension(input_path, ".prl")) { return "" }
     let candidate: string = pkg::manifest_locate(input_path)
-    if (fileExists(candidate)) { return candidate }
+    if (os::exists(candidate)) { return candidate }
     return ""
 }
 
@@ -229,77 +229,6 @@ func default_extension(is_x64: bool, x64_format: string, mips_format: string) : 
     return ".o"
 }
 
-@[extern(lib = "kernel32.dll", symbol = "CreateDirectoryA")]
-extern func os_create_directory(path: *mut uint8, security: uint64) : uint32
-
-@[extern(lib = "kernel32.dll", symbol = "GetFileAttributesA")]
-extern func os_get_file_attributes(path: *mut uint8) : uint32
-
-@[extern(lib = "kernel32.dll", symbol = "FindFirstFileA")]
-extern func os_find_first_file(pattern: *mut uint8, find_data: *mut uint8) : uint64
-
-@[extern(lib = "kernel32.dll", symbol = "FindNextFileA")]
-extern func os_find_next_file(handle: uint64, find_data: *mut uint8) : uint32
-
-@[extern(lib = "kernel32.dll", symbol = "FindClose")]
-extern func os_find_close(handle: uint64) : uint32
-
-@[extern(lib = "kernel32.dll", symbol = "GetStdHandle")]
-extern func os_get_std_handle(std_handle: uint32) : uint64
-
-@[extern(lib = "kernel32.dll", symbol = "WriteFile")]
-extern func os_write_file(handle: uint64, buf: *mut uint8, len: uint32, written: *mut uint32, overlapped: uint64) : uint32
-
-func to_cstr(text: string) : mut [uint8]
-{
-    let n: int = text.length()
-    let buf: mut [uint8] = slice_alloc<uint8>(n + 1)
-    let i: int = 0
-    while (i < n)
-    {
-        buf[i] = text.charCode(i)
-        i = i + 1
-    }
-    buf[n] = 0
-    return buf
-}
-
-func is_dir(path: string) : bool
-{
-    if (path.length() == 0) { return false }
-    let cstr: mut [uint8] = to_cstr(path)
-    let attr: uint32 = os_get_file_attributes(&mut cstr[0])
-    if (attr == 0xFFFFFFFF) { return false }
-    return (attr & 0x10) != 0
-}
-
-func path_exists(path: string) : bool
-{
-    if (path.length() == 0) { return false }
-    let cstr: mut [uint8] = to_cstr(path)
-    return os_get_file_attributes(&mut cstr[0]) != 0xFFFFFFFF
-}
-
-func cmp_strings(a: string, b: string) : int
-{
-    let na: int = a.length()
-    let nb: int = b.length()
-    let n: int = na
-    if (nb < n) { n = nb }
-    let i: int = 0
-    while (i < n)
-    {
-        let ca: int = a.charCode(i)
-        let cb: int = b.charCode(i)
-        if (ca < cb) { return 0 - 1 }
-        if (ca > cb) { return 1 }
-        i = i + 1
-    }
-    if (na < nb) { return 0 - 1 }
-    if (na > nb) { return 1 }
-    return 0
-}
-
 func format_skip_dir(name: string) : bool
 {
     let lo: string = path::ascii_lower(name)
@@ -322,87 +251,21 @@ func format_add_unique(files: List<string>, seen: List<string>, file_path: strin
 
 func format_collect_dir(dir: string, files: List<string>, seen: List<string>)
 {
-    let pat: string = path::join(dir, "*")
-    let cpat: mut [uint8] = to_cstr(pat)
-    let fdata: mut [uint8] = slice_alloc<uint8>(320)
-    let h: uint64 = os_find_first_file(&mut cpat[0], &mut fdata[0])
-    let zero64: uint64 = 0
-    let invalid: uint64 = zero64 - 1
-    if (h == invalid)
-    {
-        return
-    }
-
-    let names: List<string> = List<string>->new()
-    let is_dirs: List<bool> = List<bool>->new()
-
-    while (true)
-    {
-        let b0: uint32 = fdata[0]
-        let b1: uint32 = fdata[1]
-        let b2: uint32 = fdata[2]
-        let b3: uint32 = fdata[3]
-        let attrs: uint32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-        let sb: StringBuilder = StringBuilder->with_capacity(64)
-        let k: int = 44
-        while (k < 304)
-        {
-            if (fdata[k] == 0) { break }
-            let b: int = fdata[k]
-            sb->append_char(utf8::as_char(b))
-            k = k + 1
-        }
-        let name: string = sb->to_string()
-        if (name != "." && name != "..")
-        {
-            names->push(name)
-            is_dirs->push((attrs & 0x10) != 0)
-        }
-        if (os_find_next_file(h, &mut fdata[0]) == 0)
-        {
-            break
-        }
-    }
-    os_find_close(h)
-
-    // Deterministic case-insensitive (then exact) insertion sort by name.
-    let i: int = 1
-    while (i < names->len())
-    {
-        let cur_name: string = names->get(i)
-        let cur_dir: bool = is_dirs->get(i)
-        let cur_lo: string = path::ascii_lower(cur_name)
-        let j: int = i - 1
-        while (j >= 0)
-        {
-            let prev_name: string = names->get(j)
-            let cmp: int = cmp_strings(path::ascii_lower(prev_name), cur_lo)
-            if (cmp == 0) { cmp = cmp_strings(prev_name, cur_name) }
-            if (cmp <= 0) { break }
-            names->set(j + 1, prev_name)
-            is_dirs->set(j + 1, is_dirs->get(j))
-            j = j - 1
-        }
-        names->set(j + 1, cur_name)
-        is_dirs->set(j + 1, cur_dir)
-        i = i + 1
-    }
-
+    let entries: List<os::DirEntry> = os::list_dir(dir)
     let idx: int = 0
-    while (idx < names->len())
+    while (idx < entries->len())
     {
-        let name: string = names->get(idx)
-        let full: string = path::join(dir, name)
-        if (is_dirs->get(idx))
+        let e: os::DirEntry = entries->get(idx)
+        if (e.is_dir)
         {
-            if (!format_skip_dir(name))
+            if (!format_skip_dir(e.name))
             {
-                format_collect_dir(full, files, seen)
+                format_collect_dir(e.path, files, seen)
             }
         }
-        elif (path::has_extension(name, ".prl"))
+        elif (path::has_extension(e.name, ".prl"))
         {
-            format_add_unique(files, seen, full)
+            format_add_unique(files, seen, e.path)
         }
         idx = idx + 1
     }
@@ -470,26 +333,6 @@ func raw_string_to_bytes(text: string, with_bom: bool) : mut [uint8]
         i = i + 1
     }
     return out
-}
-
-func write_stdout_bytes(data: mut [uint8])
-{
-    if (data.len == 0)
-    {
-        return
-    }
-    let handle: uint64 = os_get_std_handle(0xFFFFFFF5)
-    let written: mut [uint32] = slice_alloc<uint32>(1)
-    let total: int = 0
-    while (total < data.len)
-    {
-        written[0] = 0
-        let rem: uint32 = data.len - total
-        let ok: uint32 = os_write_file(handle, &mut data[total], rem, &mut written[0], 0)
-        if (ok == 0 || written[0] == 0) { break }
-        let w: int = written[0]
-        total = total + w
-    }
 }
 
 func print_format_help()
@@ -579,11 +422,11 @@ func cmd_format(args: [string])
     while (ti < targets->len())
     {
         let target: string = targets->get(ti)
-        if (!path_exists(target))
+        if (!os::exists(target))
         {
             assert(false, "prolangc format: path not found: " + target)
         }
-        if (is_dir(target))
+        if (os::is_dir(target))
         {
             format_collect_dir(target, files, seen)
         }
@@ -603,7 +446,7 @@ func cmd_format(args: [string])
             assert(false, "prolangc format: --stdout requires exactly one file (found " + string(files->len()) + ")")
         }
         let fp: string = files->get(0)
-        let raw: [uint8] = readFileBytes(fp)
+        let raw: [uint8] = os::read_file_bytes(fp)
         let has_bom: bool = has_utf8_bom(raw)
         let offset: int = 0
         if (has_bom) { offset = 3 }
@@ -618,7 +461,7 @@ func cmd_format(args: [string])
             }
             return
         }
-        write_stdout_bytes(raw_string_to_bytes(formatted, false))
+        os::write_stdout(raw_string_to_bytes(formatted, false))
         return
     }
 
@@ -627,7 +470,7 @@ func cmd_format(args: [string])
     while (fi < files->len())
     {
         let fp: string = files->get(fi)
-        let raw: [uint8] = readFileBytes(fp)
+        let raw: [uint8] = os::read_file_bytes(fp)
         let has_bom: bool = has_utf8_bom(raw)
         let offset: int = 0
         if (has_bom) { offset = 3 }
@@ -642,7 +485,7 @@ func cmd_format(args: [string])
             }
             else
             {
-                writeFileBytes(fp, raw_string_to_bytes(formatted, has_bom))
+                os::write_file_bytes(fp, raw_string_to_bytes(formatted, has_bom))
                 print("formatted " + fp)
             }
         }
@@ -652,43 +495,6 @@ func cmd_format(args: [string])
     if (check_only && unformatted > 0)
     {
         assert(false, "prolangc format: " + string(unformatted) + " file(s) need formatting")
-    }
-}
-
-// Creates the directory `dir`, and every directory above it that is missing. A directory that
-// is already there is left alone; one that cannot be created shows up when the file meant for it
-// fails to be written.
-func make_dirs(dir: string)
-{
-    let norm: string = path::normalize(dir)
-    let n: int = norm.length()
-    let buf: mut [uint8] = slice_alloc<uint8>(n + 1)
-    let i: int = path::root_length(norm)
-    let k: int = 0
-    while (k < i)
-    {
-        buf[k] = norm.charCode(k)
-        k = k + 1
-    }
-    while (i <= n)
-    {
-        let at_end: bool = i == n
-        let at_sep: bool = false
-        if (!at_end) { at_sep = norm.charCode(i) == '/' }
-        if (at_end || at_sep)
-        {
-            // the path so far, NUL-terminated: one more level each time round
-            buf[i] = 0
-            if (i > path::root_length(norm))
-            {
-                os_create_directory(&mut buf[0], 0)
-            }
-        }
-        if (!at_end)
-        {
-            buf[i] = norm.charCode(i)
-        }
-        i = i + 1
     }
 }
 
@@ -715,7 +521,7 @@ func ship_natives(graph: pkg::Graph, output_path: string)
                 if (path::ascii_lower(source) != dest_key && !shipped->contains(dest_key))
                 {
                     shipped->push(dest_key)
-                    writeFileBytes(dest, readFileBytes(source))
+                    os::write_file_bytes(dest, os::read_file_bytes(source))
                     print("copied " + dep.library + " -> " + dest)
                 }
             }
@@ -927,7 +733,7 @@ func cmd_build(args: [string])
         }
     }
 
-    if (!fileExists(input_path))
+    if (!os::exists(input_path))
     {
         assert(false, "prolangc build: input file not found: " + input_path)
     }
@@ -992,8 +798,8 @@ func cmd_build(args: [string])
             }
             if (output_path != "")
             {
-                if (is_package) { make_dirs(path::dir_of(path::normalize(output_path))) }
-                writeFileBytes(output_path, c_out.source->as_slice())
+                if (is_package) { os::create_dirs(path::dir_of(path::normalize(output_path))) }
+                os::write_file_bytes(output_path, c_out.source->as_slice())
                 print("wrote " + string(c_out.source->len()) + " bytes (portable C99) -> " + output_path)
             }
             print("compiled " + built_name + ": " + string(c_out.func_count) + " C99 functions, " + string(c_out.string_count) + " strings, " + string(c_out.extern_count) + " externs")
@@ -1090,25 +896,25 @@ func cmd_build(args: [string])
 
         if (output_path != "")
         {
-            if (is_package) { make_dirs(path::dir_of(path::normalize(output_path))) }
+            if (is_package) { os::create_dirs(path::dir_of(path::normalize(output_path))) }
             if (eff_fmt == "bin")
             {
-                writeFileBytes(output_path, x64_out.code->as_slice())
+                os::write_file_bytes(output_path, x64_out.code->as_slice())
                 print("wrote " + string(x64_out.code->len()) + " bytes (flat bin, x86_64) -> " + output_path)
             }
             else
             {
-                writeFileBytes(output_path, container->as_slice())
+                os::write_file_bytes(output_path, container->as_slice())
                 print("wrote " + string(container->len()) + " bytes (" + kind_label + ") -> " + output_path)
                 if (debug || listing)
                 {
                     let sidecar: ByteBuffer = dbg_render(prog, x64_out)
-                    writeFileBytes(output_path + ".prldbg", sidecar->as_slice())
+                    os::write_file_bytes(output_path + ".prldbg", sidecar->as_slice())
                     print("wrote " + string(sidecar->len()) + " bytes (debug info) -> " + output_path + ".prldbg")
                 }
                 if (listing)
                 {
-                    writeFileBytes(output_path + ".prlir", x64_out.ir_text->as_slice())
+                    os::write_file_bytes(output_path + ".prlir", x64_out.ir_text->as_slice())
                     print("wrote " + string(x64_out.ir_text->len()) + " bytes (IR) -> " + output_path + ".prlir")
                 }
             }
@@ -1178,16 +984,16 @@ func cmd_build(args: [string])
 
     if (output_path != "")
     {
-        if (is_package) { make_dirs(path::dir_of(path::normalize(output_path))) }
+        if (is_package) { os::create_dirs(path::dir_of(path::normalize(output_path))) }
         if (format_str == "bin")
         {
-            writeFileBytes(output_path, mips_out.code->as_slice())
+            os::write_file_bytes(output_path, mips_out.code->as_slice())
             print("wrote " + string(mips_out.code->len()) + " bytes (flat bin, " + target_name(target) + ") -> " + output_path)
         }
         else
         {
             let elf: ByteBuffer = emit_elf32_mips(mips_out)
-            writeFileBytes(output_path, elf->as_slice())
+            os::write_file_bytes(output_path, elf->as_slice())
             print("wrote " + string(elf->len()) + " bytes (ELF32-LE MIPS, " + target_name(target) + ") -> " + output_path)
         }
     }
@@ -1233,7 +1039,7 @@ func cmd_disasm(args: [string])
             i = i + 1
             arch_str = args[i]
         }
-        else if (file_path == "" && fileExists(arg))
+        else if (file_path == "" && os::exists(arg))
         {
             file_path = arg
         }
@@ -1248,7 +1054,7 @@ func cmd_disasm(args: [string])
 
     if (file_path != "")
     {
-        let raw: [uint8] = readFileBytes(file_path)
+        let raw: [uint8] = os::read_file_bytes(file_path)
         let pe: PeExtract = extract_pe64_text(raw)
         if (!pe.is_pe)
         {
@@ -1308,7 +1114,7 @@ func cmd_disasm(args: [string])
     let insts: List<mips::Inst> = List<mips::Inst>->new()
     if (file_path != "")
     {
-        let raw: [uint8] = readFileBytes(file_path)
+        let raw: [uint8] = os::read_file_bytes(file_path)
         let elf: ElfExtract = extract_elf32_text(raw)
         if (elf.is_elf)
         {
@@ -1381,14 +1187,14 @@ func cmd_run(args: [string])
     {
         assert(false, "prolangc run: missing input file (.prl, .o, or .bin)")
     }
-    if (!fileExists(input_path))
+    if (!os::exists(input_path))
     {
         assert(false, "prolangc run: file not found: " + input_path)
     }
 
     if (ends_with(input_path, ".prl"))
     {
-        let raw_src: [uint8] = readFileBytes(input_path)
+        let raw_src: [uint8] = os::read_file_bytes(input_path)
         let bi: int = 0
         while (bi < raw_src.len)
         {
@@ -1398,7 +1204,7 @@ func cmd_run(args: [string])
             }
             bi = bi + 1
         }
-        let source: string = readFile(input_path)
+        let source: string = os::read_file(input_path)
         let report: PipelineReport = run_pipeline(source, base_pc, true, false)
         assert(report.parse_errors == 0 && report.codegen_errors == 0 && report.validate_errors == 0 && report.vm_error == "",
         "prolangc run: compilation/execution failed (parse=" + string(report.parse_errors)
@@ -1408,7 +1214,7 @@ func cmd_run(args: [string])
         return
     }
 
-    let raw: [uint8] = readFileBytes(input_path)
+    let raw: [uint8] = os::read_file_bytes(input_path)
     let code_slice: [uint8] = raw
     let entry_off: int = 0
     let elf: ElfExtract = extract_elf32_text(raw)
