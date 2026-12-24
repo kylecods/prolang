@@ -1,0 +1,460 @@
+/*
+ * Windows x86-64 Kernel32 bindings and buffer helpers (`os/win32/kernel`)
+ *
+ * Native x86-64 only. Provides the `kernel32.dll` externs, filesystem/process/console/error
+ * constants, C-string and UTF-16 wide-string conversion helpers, and little-endian buffer
+ * accessors. Keeps zero dependency on `user32.dll` or `gdi32.dll`, so console, compiler,
+ * network and filesystem programs link only `kernel32.dll`.
+ */
+
+import "runtime/string"
+import "text/builder"
+import "text/utf8"
+
+namespace win32
+
+// kernel32.dll
+@[extern(lib = "kernel32.dll", symbol = "GetModuleHandleA")]
+extern func get_module_handle(module_name: *uint8) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "GetProcAddress")]
+extern func get_proc_address(module: uint64, proc_name: *uint8) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "Sleep")]
+extern func sleep(milliseconds: uint32) : void
+
+@[extern(lib = "kernel32.dll", symbol = "GetLastError")]
+extern func get_last_error() : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "SetLastError")]
+extern func set_last_error(code: uint32) : void
+
+@[extern(lib = "kernel32.dll", symbol = "ExitProcess")]
+extern func exit_process(exit_code: uint32) : void
+
+@[extern(lib = "kernel32.dll", symbol = "GetTickCount64")]
+extern func get_tick_count64() : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "GlobalAlloc")]
+extern func global_alloc(flags: uint32, bytes: uint64) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "GlobalLock")]
+extern func global_lock(mem: uint64) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "GlobalUnlock")]
+extern func global_unlock(mem: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GlobalFree")]
+extern func global_free(mem: uint64) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "GetFileAttributesW")]
+extern func get_file_attributes(file_name: *uint16) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "FindFirstFileW")]
+extern func find_first_file(file_name: *uint16, find_data: *mut uint8) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "FindNextFileW")]
+extern func find_next_file(find_handle: uint64, find_data: *mut uint8) : int
+
+@[extern(lib = "kernel32.dll", symbol = "FindClose")]
+extern func find_close(find_handle: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetCurrentDirectoryW")]
+extern func get_current_directory(buf_len: uint32, buf: *mut uint16) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "GetModuleFileNameW")]
+extern func get_module_file_name(module: uint64, buf: *mut uint16, size: uint32) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "GetFullPathNameW")]
+extern func get_full_path_name(file_name: *uint16, buf_len: uint32, buf: *mut uint16, file_part: uint64) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "CreateDirectoryW")]
+extern func create_directory(path_name: *uint16, sec_attr: *uint8) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CreateFileW")]
+extern func create_file(
+    file_name: *uint16,
+    desired_access: uint32,
+    share_mode: uint32,
+    sec_attr: *uint8,
+    creation_disposition: uint32,
+    flags_and_attributes: uint32,
+    template_file: uint64) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "SetFileAttributesW")]
+extern func set_file_attributes(file_name: *uint16, attributes: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "DeleteFileW")]
+extern func delete_file(file_name: *uint16) : int
+
+@[extern(lib = "kernel32.dll", symbol = "MoveFileExW")]
+extern func move_file(name: *uint16, new_name: *uint16, flags: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetFileType")]
+extern func get_file_type(file: uint64) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "GetFileSizeEx")]
+extern func get_file_size(file: uint64, size: *mut int64) : int
+
+// Each time is a FILETIME: units of 100 ns since the beginning of 1601, in UTC
+@[extern(lib = "kernel32.dll", symbol = "GetFileTime")]
+extern func get_file_time(file: uint64, created: *mut int64, accessed: *mut int64, written: *mut int64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetFileInformationByHandle")]
+extern func get_file_information_by_handle(file: uint64, information: *mut uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "SetFileInformationByHandle")]
+extern func set_file_information(file: uint64, kind: int, info: uint64, size: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "LockFileEx")]
+extern func lock_file_ex(file: uint64, flags: uint32, reserved: uint32, low: uint32, high: uint32, overlapped: *mut uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "UnlockFileEx")]
+extern func unlock_file_ex(file: uint64, reserved: uint32, low: uint32, high: uint32, overlapped: *mut uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetOverlappedResult")]
+extern func get_overlapped_result(file: uint64, overlapped: uint64, moved: *mut uint32, wait: int) : int
+
+@[extern(lib = "kernel32.dll", symbol = "RemoveDirectoryW")]
+extern func remove_directory(path_name: *uint16) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetStdHandle")]
+extern func get_std_handle(which: int) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "GetConsoleMode")]
+extern func get_console_mode(console: uint64, mode: *mut uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "SetConsoleMode")]
+extern func set_console_mode(console: uint64, mode: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetEnvironmentVariableW")]
+extern func get_environment_variable(name: *uint16, value: *mut uint16, size: uint32) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "CreatePipe")]
+extern func create_pipe(read_pipe: *mut uint64, write_pipe: *mut uint64, pipe_attr: *uint8, size: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "SetHandleInformation")]
+extern func set_handle_information(obj: uint64, mask: uint32, flags: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CreateProcessW")]
+extern func create_process(
+    app_name: *uint16,
+    cmd_line: *mut uint16,
+    proc_attr: *uint8,
+    thread_attr: *uint8,
+    inherit_handles: int,
+    creation_flags: uint32,
+    env: *uint8,
+    cur_dir: *uint16,
+    startup_info: *uint8,
+    proc_info: *mut uint8) : int
+
+@[extern(lib = "kernel32.dll", symbol = "WaitForSingleObject")]
+extern func wait_for_single_object(handle: uint64, milliseconds: uint32) : uint32
+
+@[extern(lib = "kernel32.dll", symbol = "PeekNamedPipe")]
+extern func peek_named_pipe(
+    pipe: uint64,
+    buf: *mut uint8,
+    buf_size: uint32,
+    bytes_read: *mut uint32,
+    total_avail: *mut uint32,
+    bytes_left: *mut uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "ReadFile")]
+extern func read_file(
+    file: uint64,
+    buf: *mut uint8,
+    bytes_to_read: uint32,
+    bytes_read: *mut uint32,
+    overlapped: *uint8) : int
+
+@[extern(lib = "kernel32.dll", symbol = "WriteFile")]
+extern func write_file(
+    file: uint64,
+    buf: *uint8,
+    bytes_to_write: uint32,
+    bytes_written: *mut uint32,
+    overlapped: *uint8) : int
+
+@[extern(lib = "kernel32.dll", symbol = "GetExitCodeProcess")]
+extern func get_exit_code_process(proc: uint64, exit_code: *mut uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CloseHandle")]
+extern func close_handle(obj: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "CreateJobObjectW")]
+extern func create_job_object(sec_attr: *uint8, name: *uint16) : uint64
+
+@[extern(lib = "kernel32.dll", symbol = "SetInformationJobObject")]
+extern func set_information_job_object(job: uint64, info_class: int, info: *uint8, info_len: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "AssignProcessToJobObject")]
+extern func assign_process_to_job_object(job: uint64, proc: uint64) : int
+
+@[extern(lib = "kernel32.dll", symbol = "TerminateJobObject")]
+extern func terminate_job_object(job: uint64, exit_code: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "TerminateProcess")]
+extern func terminate_process(proc: uint64, exit_code: uint32) : int
+
+@[extern(lib = "kernel32.dll", symbol = "ResumeThread")]
+extern func resume_thread(thread: uint64) : uint32
+
+// Global memory & wait constants
+global GMEM_MOVEABLE: uint32 = 0x0002
+global INFINITE: uint32 = 0xFFFFFFFF
+
+// Standard stream & console constants
+global STD_OUTPUT_HANDLE: int = 0 - 11
+global STD_ERROR_HANDLE: int = 0 - 12
+global ENABLE_VIRTUAL_TERMINAL_PROCESSING: uint32 = 0x0004
+global LOCKFILE_EXCLUSIVE_LOCK: uint32 = 0x0002
+
+// Filesystem & Process constants
+global INVALID_FILE_ATTRIBUTES: uint32 = 0xFFFFFFFF
+global FILE_ATTRIBUTE_DIRECTORY: uint32 = 0x00000010
+global FILE_ATTRIBUTE_READONLY: uint32 = 0x00000001
+global FILE_ATTRIBUTE_NORMAL: uint32 = 0x00000080
+global FILE_FLAG_OVERLAPPED: uint32 = 0x40000000
+global FILE_FLAG_OPEN_REPARSE_POINT: uint32 = 0x00200000
+global GENERIC_READ: uint32 = 0x80000000
+global GENERIC_WRITE: uint32 = 0x40000000
+global SYNCHRONIZE: uint32 = 0x00100000
+global DELETE: uint32 = 0x00010000
+global FILE_APPEND_DATA: uint32 = 0x00000004
+global FILE_SHARE_READ: uint32 = 1
+global FILE_SHARE_WRITE: uint32 = 2
+global FILE_SHARE_DELETE: uint32 = 4
+global CREATE_NEW: uint32 = 1
+global CREATE_ALWAYS: uint32 = 2
+global OPEN_EXISTING: uint32 = 3
+global OPEN_ALWAYS: uint32 = 4
+global FILE_TYPE_DISK: uint32 = 1
+global MOVEFILE_REPLACE_EXISTING: uint32 = 1
+global FileEndOfFileInfo: int = 6
+global FileRenameInfoEx: int = 22
+global ERROR_INVALID_FUNCTION: uint32 = 1
+global ERROR_FILE_NOT_FOUND: uint32 = 2
+global ERROR_PATH_NOT_FOUND: uint32 = 3
+global ERROR_ACCESS_DENIED: uint32 = 5
+global ERROR_NOT_SAME_DEVICE: uint32 = 17
+global ERROR_WRITE_PROTECT: uint32 = 19
+global ERROR_SHARING_VIOLATION: uint32 = 32
+global ERROR_HANDLE_EOF: uint32 = 38
+global ERROR_NOT_SUPPORTED: uint32 = 50
+global ERROR_FILE_EXISTS: uint32 = 80
+global ERROR_CLIPBOARD_NOT_OPEN: uint32 = 1418
+global ERROR_INVALID_PARAMETER: uint32 = 87
+global ERROR_DISK_FULL: uint32 = 112
+global ERROR_INVALID_NAME: uint32 = 123
+global ERROR_NEGATIVE_SEEK: uint32 = 131
+global ERROR_ALREADY_EXISTS: uint32 = 183
+global ERROR_FILENAME_EXCED_RANGE: uint32 = 206
+global ERROR_DIRECTORY: uint32 = 267
+global ERROR_OPERATION_ABORTED: uint32 = 995
+global ERROR_IO_PENDING: uint32 = 997
+global HANDLE_FLAG_INHERIT: uint32 = 0x00000001
+global CREATE_SUSPENDED: uint32 = 0x00000004
+global CREATE_NO_WINDOW: uint32 = 0x08000000
+global STARTF_USESTDHANDLES: uint32 = 0x00000100
+global WAIT_TIMEOUT: uint32 = 0x00000102
+global JOB_OBJECT_EXTENDED_LIMIT_INFO: int = 9
+global JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: uint32 = 0x00002000
+
+// INVALID_HANDLE_VALUE (-1 as uint64)
+func invalid_handle_value() : uint64
+{
+    let zero: uint64 = 0
+    return zero - 1
+}
+
+// Converts a ProLang string to a NUL-terminated ASCII/UTF-8 byte slice.
+func to_cstr(text: string) : mut [uint8]
+{
+    let n: int = text.length()
+    let buf: mut [uint8] = slice_alloc<uint8>(n + 1)
+    let i: int = 0
+    while (i < n)
+    {
+        buf[i] = text.charCode(i) as uint8
+        i = i + 1
+    }
+    buf[n] = 0
+    return buf
+}
+
+// Copies a NUL-terminated C string into a ProLang string. Returns "" for a null pointer.
+func from_cstr(ptr: *uint8) : string
+{
+    let addr: uint64 = ptr as uint64
+    if (addr == 0)
+    {
+        return ""
+    }
+    let len: uint64 = 0
+    while (ptr[len] != 0)
+    {
+        len = len + 1
+    }
+    let res: uint64 = __prl_rt_str_new(len)
+    __prl_rt_copy(res, addr, len)
+    return res as string
+}
+
+// Converts a UTF-8 ProLang string to a NUL-terminated UTF-16LE `mut [uint16]`.
+func to_wstr(text: string) : mut [uint16]
+{
+    let n: int = text.length()
+    let units: int = 0
+    let at: int = 0
+    while (at < n)
+    {
+        let cp: int = utf8::decode(text, at)
+        let step: int = utf8::step(text, at)
+        if (cp > 0xFFFF)
+        {
+            units = units + 2
+        }
+        else
+        {
+            units = units + 1
+        }
+        at = at + step
+    }
+
+    let buf: mut [uint16] = slice_alloc<uint16>(units + 1)
+    let out: int = 0
+    at = 0
+    while (at < n)
+    {
+        let cp: int = utf8::decode(text, at)
+        let step: int = utf8::step(text, at)
+        if (cp < 0)
+        {
+            buf[out] = 0xFFFD
+            out = out + 1
+        }
+        elif (cp <= 0xFFFF)
+        {
+            buf[out] = cp as uint16
+            out = out + 1
+        }
+        else
+        {
+            let v: int = cp - 0x10000
+            buf[out] = (0xD800 | (v >> 10)) as uint16
+            buf[out + 1] = (0xDC00 | (v & 0x3FF)) as uint16
+            out = out + 2
+        }
+        at = at + step
+    }
+    buf[out] = 0
+    return buf
+}
+
+// Copies a NUL-terminated UTF-16LE wide string into a UTF-8 ProLang string.
+// Unpaired surrogates are replaced with U+FFFD. Returns "" for a null pointer.
+func from_wstr(ptr: *uint16) : string
+{
+    let addr: uint64 = ptr as uint64
+    if (addr == 0)
+    {
+        return ""
+    }
+
+    let sb: StringBuilder = StringBuilder->new()
+    let i: uint64 = 0
+    while (ptr[i] != 0)
+    {
+        let u: int = ptr[i] as int
+        if (u >= 0xD800 && u <= 0xDBFF)
+        {
+            let next: int = ptr[i + 1] as int
+            if (next >= 0xDC00 && next <= 0xDFFF)
+            {
+                let cp: int = 0x10000 + ((u - 0xD800) << 10) + (next - 0xDC00)
+                utf8::append(sb, cp)
+                i = i + 2
+            }
+            else
+            {
+                utf8::append(sb, utf8::replacement())
+                i = i + 1
+            }
+        }
+        elif (u >= 0xDC00 && u <= 0xDFFF)
+        {
+            utf8::append(sb, utf8::replacement())
+            i = i + 1
+        }
+        else
+        {
+            utf8::append(sb, u)
+            i = i + 1
+        }
+    }
+    return sb->to_string()
+}
+
+// Little-endian writers for filling Win32 structures in a `mut [uint8]`.
+func write_u16(buf: mut [uint8], offset: int, val: uint16)
+{
+    let v: uint32 = val as uint32
+    buf[offset] = (v & 0xFF) as uint8
+    buf[offset + 1] = ((v >> 8) & 0xFF) as uint8
+}
+
+func write_u32(buf: mut [uint8], offset: int, val: uint32)
+{
+    buf[offset] = (val & 0xFF) as uint8
+    buf[offset + 1] = ((val >> 8) & 0xFF) as uint8
+    buf[offset + 2] = ((val >> 16) & 0xFF) as uint8
+    buf[offset + 3] = ((val >> 24) & 0xFF) as uint8
+}
+
+func write_i32(buf: mut [uint8], offset: int, val: int)
+{
+    write_u32(buf, offset, val as uint32)
+}
+
+func write_u64(buf: mut [uint8], offset: int, val: uint64)
+{
+    let i: int = 0
+    let cur: uint64 = val
+    while (i < 8)
+    {
+        buf[offset + i] = (cur & 0xFF) as uint8
+        cur = cur >> 8
+        i = i + 1
+    }
+}
+
+// Little-endian readers for reading Win32 structures from a `mut [uint8]`.
+func read_u16(buf: mut [uint8], offset: int) : uint16
+{
+    let b0: uint32 = buf[offset] as uint32
+    let b1: uint32 = buf[offset + 1] as uint32
+    return (b0 | (b1 << 8)) as uint16
+}
+
+func read_u32(buf: mut [uint8], offset: int) : uint32
+{
+    let b0: uint32 = buf[offset] as uint32
+    let b1: uint32 = buf[offset + 1] as uint32
+    let b2: uint32 = buf[offset + 2] as uint32
+    let b3: uint32 = buf[offset + 3] as uint32
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+func read_i32(buf: mut [uint8], offset: int) : int
+{
+    return read_u32(buf, offset) as int
+}
+
+func read_u64(buf: mut [uint8], offset: int) : uint64
+{
+    let lo: uint64 = read_u32(buf, offset) as uint64
+    let hi: uint64 = read_u32(buf, offset + 4) as uint64
+    return lo | (hi << 32)
+}

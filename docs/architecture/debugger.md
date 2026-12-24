@@ -123,6 +123,7 @@ The records, in the order they appear:
 | `array` | bytes, stored in place | element type | elements |
 | `pointer` | 8 | type pointed to | 0 |
 | `func` | 8, the address of the code | -1 | 0 |
+| `task` | 8, pointer to the heap `Task<T>` frame | result type, or -1 for `Task<void>` | 0 |
 
 `member <value> <name>`
 : Follows an `enum`, once per member.
@@ -140,7 +141,7 @@ The records, in the order they appear:
 : In address order. `end` is the first address after the function and `body` the first after its prologue, where the parameters are in their slots. `frame` is `rbp`, `leaf` or `entry`. `line` is where the function is declared; file and line are 0 for functions of the runtime. `__prl_init_globals`, which runs the initialisers of the globals of every file, is also file 0 but does have line records. A generic function has one record per instance.
 
 `var <role> <offset> <from> <to> <type> <name>`
-: Follows a `func`, once per variable, in order of declaration. `role` is `param` or `local`. The variable is at `rbp + offset` and in scope from address `from` up to but not including `to`; a local's scope starts after its initialiser. An inner variable that hides an outer one of the same name comes after it.
+: Follows a `func`, once per variable, in order of declaration. `role` is `param` or `local` for stack variables at `rbp + offset`. For an `async func`'s poll function, `aframe` gives the `rbp + offset` slot holding the heap `Task` frame pointer, and `aparam` / `alocal` give positive byte offsets inside that heap frame. A variable is in scope from address `from` up to but not including `to`; a local's scope starts after its initialiser. An inner variable that hides an outer one of the same name comes after it.
 
 `lines <count>`, then `line <address> <role> <file> <line>`
 : In address order. A record covers the code up to the next one or the end of the function. `stmt` is the start of a statement, or of the condition of an `if`, `elif` or loop. `cont` is a place where execution returns to a line already begun, namely the increment of a `for`: stepping stops there, breakpoints do not.
@@ -238,6 +239,12 @@ The breakpoint after a call only counts when the stack pointer has the value it 
 
 A step ends at the first `line` record with another line number, or on return to the caller. It then stops in the middle of the caller's line, with the value of the call not yet used. Stepping again finishes that line. `step_out` runs to the return address with the caller's stack pointer. A breakpoint on the way ends any step. When a step leaves the last function with source lines, by returning from `main` or from a callback, the program runs on.
 
+For `async func` code, the debugger tracks the active heap `Task` frame pointer (`aframe`):
+
+* `step_into` on `await` or `block_on` enters the awaited task's poll function when it is unfinished and has source lines.
+* `step_over` across a suspending `await` parks at the poll function's `body` conditioned on the same task frame, so concurrent tasks running the same function do not steal the step.
+* `step_out` (and completion returns) wait until the task's state is finished (`< 0`) and return to its inline awaiter, parked waiter task, or synchronous `block_on` caller.
+
 ### Stepping by instruction
 
 `step_inst_into`, `step_inst_over` and `step_inst_out` step by machine instruction. *Into* enters every function of the executable, those of the runtime included. A call into a library is run as a whole, as every call is for *over*. *Out* runs until the function the program is really in has returned, whether or not it has source lines.
@@ -283,6 +290,7 @@ Frames are found through the `rbp` chain, from the innermost to `main` or `__prl
 | slice, fixed array | `[length]` |
 | pointer | the address |
 | function value | the function's name |
+| `Task<T>` | `pending`, `ready` (with a `result` child when `T` is not `void`), or `null` |
 | null reference | `null` |
 | memory that cannot be read | `<unreadable 0x1000>` |
 

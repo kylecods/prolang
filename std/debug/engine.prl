@@ -170,8 +170,14 @@ class Session
     step_func: int;             // where a step by IR instruction started
     step_ir: int;
     step_ret: bool;             // the instruction being run is the function's return
+    step_async_frame: uint64;   // heap Task frame being stepped in, or 0
     temp_addr: uint64;          // where the step is running to, or 0
     temp_sp: uint64;            // the stack pointer it must have there, or 0 for any
+    temp_async_frame: uint64;   // heap Task frame the temp breakpoint belongs to, or 0 for any
+    temp_async_func: int;       // function whose aframe is checked against temp_async_frame, or -1
+    temp_done_task: uint64;     // task that must have state < 0 before the temp bp completes, or 0
+    temp_continue: bool;        // true: temp bp resumes advance_step() instead of halting directly
+    temp_reset_line: bool;      // true: clear step_file/step_line on arrival (entering another task)
 }
 
 // Prepares to debug `exe`, reading the metadata beside it. When that is missing or unusable
@@ -196,7 +202,8 @@ func session_new(exe: string) : Session
         event: slice_alloc<uint8>(event_size()), clock: slice_alloc<uint64>(1),
         has_event: false, event_pid: 0, event_tid: 0, thread_id: 0,
         seen_loader_break: false, pausing: false, break_threads: 0, exiting: false, rearm_addr: 0, rearm_tid: 0,
-        step_kind: StepKind.NO_STEP, step_unit: StepUnit.LINE, step_file: 0, step_line: 0, step_func: 0, step_ir: 0, step_ret: false, temp_addr: 0, temp_sp: 0
+        step_kind: StepKind.NO_STEP, step_unit: StepUnit.LINE, step_file: 0, step_line: 0, step_func: 0, step_ir: 0, step_ret: false,
+        step_async_frame: 0, temp_addr: 0, temp_sp: 0, temp_async_frame: 0, temp_async_func: 0 - 1, temp_done_task: 0, temp_continue: false, temp_reset_line: false
     }
 }
 
@@ -502,9 +509,10 @@ imp Session
             return true
         }
 
-        // A recursive call may get here first: only the right depth ends the run
+        // A recursive call or another concurrent task may get here first
         let arrived: bool = patch.temp && self.temp_addr == addr && self.event_tid == self.thread_id
             && (self.temp_sp == 0 || self.ctx->reg(x64::Reg.RSP) == self.temp_sp)
+            && (self.temp_async_frame == 0 || self->current_async_frame(self.temp_async_func) == self.temp_async_frame)
         if (patch.users > 0)
         {
             self->halt(State.STOPPED, Reason.BREAKPOINT, self.event_tid)
@@ -515,10 +523,42 @@ imp Session
             self->run(self.event_tid, false)
             return true
         }
-        let done: bool = self.step_kind == StepKind.STEP_OUT || self.temp_sp == 0
+        if (self.temp_done_task != 0 && self->read_task_state(self.temp_done_task) >= 0)
+        {
+            // Stepping out of an async task that only suspended: keep running until it finishes.
+            // If it became scheduled on its own, its inline awaiter will resume at its poll body
+            // and skip `call __prl_async_await`, so move the temp breakpoint to the poll body.
+            if (!self.temp_continue && self.temp_async_frame != 0 && self.temp_async_func >= 0
+                && self->read_task_sched(self.temp_done_task) != 0)
+            {
+                let done_task: uint64 = self.temp_done_task
+                let awaiter_frame: uint64 = self.temp_async_frame
+                let awaiter_func: int = self.temp_async_func
+                let body: uint64 = t->address(self.info.funcs->get(awaiter_func).body)
+                self->clear_temp()
+                self->run_to_async(body, awaiter_func, awaiter_frame, done_task, true, true)
+                return true
+            }
+            self->run(self.event_tid, false)
+            return true
+        }
+        let cont: bool = self.temp_continue
+        let reset_line: bool = self.temp_reset_line
+        let entered_task: uint64 = self.temp_async_frame
+        let done: bool = !cont && (self.step_kind == StepKind.STEP_OUT || self.temp_sp == 0)
         self->clear_temp()
+        if (entered_task != 0) { self.step_async_frame = entered_task }
+        if (reset_line)
+        {
+            self.step_file = 0
+            self.step_line = 0
+        }
         if (done) { self->halt(State.STOPPED, Reason.STEP, self.event_tid) }
-        else { self->advance_step() }
+        else
+        {
+            if (cont && self.step_kind == StepKind.STEP_OUT) { self.step_kind = StepKind.STEP_OVER }
+            self->advance_step()
+        }
         return true
     }
 
@@ -613,6 +653,7 @@ imp Session
         self->rearm()
         self->clear_temp()
         self.step_kind = StepKind.NO_STEP
+        self.step_async_frame = 0
         self.pausing = false
         self.state = state
         self.reason = reason
@@ -739,6 +780,7 @@ imp Session
         self.step_kind = kind
         self.step_unit = StepUnit.LINE
         self.step_ret = false
+        self.step_async_frame = self->frame_async_task(frame)
         self.step_file = 0
         self.step_line = 0
         let li: int = self.info->line_at(frame.func_idx, frame.lookup_rva)
@@ -751,11 +793,21 @@ imp Session
         self.reason = Reason.NONE
         if (kind == StepKind.STEP_OUT)
         {
-            if (k + 1 < frames->len() && self->has_lines(frames->get(k + 1).func_idx))
+            if (self.step_async_frame != 0)
+            {
+                self->step_out_of_async(frames, k, self.step_async_frame, true)
+            }
+            else if (k + 1 < frames->len() && self->has_lines(frames->get(k + 1).func_idx))
             {
                 self->run_to(frames->get(k + 1).pc, frames->get(k + 1).sp)
             }
-            else { self->run_free() }
+            else
+            {
+                let m: int = k + 1
+                while (m < frames->len() && !self->has_lines(frames->get(m).func_idx)) { m = m + 1 }
+                if (m < frames->len()) { self->run_to(frames->get(m).pc, frames->get(m).sp) }
+                else { self->run_free() }
+            }
         }
         else if (k > 0) { self->run_to(frame.pc, frame.sp) }
         else { self->step_from_here() }
@@ -776,6 +828,12 @@ imp Session
             self.target->disarm(self.temp_addr, true)
             self.temp_addr = 0
         }
+        self.temp_sp = 0
+        self.temp_async_frame = 0
+        self.temp_async_func = 0 - 1
+        self.temp_done_task = 0
+        self.temp_continue = false
+        self.temp_reset_line = false
     }
 
     // Runs until the stepping thread reaches `addr` with stack pointer `sp` (0 for any).
@@ -783,14 +841,170 @@ imp Session
     {
         self.temp_addr = addr
         self.temp_sp = sp
+        self.temp_async_frame = 0
+        self.temp_async_func = 0 - 1
+        self.temp_done_task = 0
+        self.temp_continue = false
+        self.temp_reset_line = false
         self.target->arm(addr, true)
         self->run(self.thread_id, false)
+    }
+
+    // Runs until the stepping thread reaches `addr` while polling `async_frame` in `func_idx`.
+    func run_to_async(self: Session, addr: uint64, func_idx: int, async_frame: uint64, done_task: uint64, cont: bool, reset_line: bool)
+    {
+        self.temp_addr = addr
+        self.temp_sp = 0
+        self.temp_async_frame = async_frame
+        self.temp_async_func = func_idx
+        self.temp_done_task = done_task
+        self.temp_continue = cont
+        self.temp_reset_line = reset_line
+        self.target->arm(addr, true)
+        self->run(self.thread_id, false)
+    }
+
+    func read_task_state(self: Session, task: uint64) : int
+    {
+        let buf: mut [uint8] = slice_alloc<uint8>(4)
+        if (task == 0 || !self.target->read(task + 8, buf, 4)) { return 0 - 1 }
+        return win32::read_i32(buf, 0)
+    }
+
+    func read_task_sched(self: Session, task: uint64) : int
+    {
+        let buf: mut [uint8] = slice_alloc<uint8>(4)
+        if (task == 0 || !self.target->read(task + 12, buf, 4)) { return 0 }
+        return win32::read_i32(buf, 0)
+    }
+
+    func frame_async_task(self: Session, frame: Frame) : uint64
+    {
+        if (frame.func_idx < 0 || frame.base == 0) { return 0 }
+        let disp: int = self.info->async_frame_disp(frame.func_idx)
+        if (disp == 0) { return 0 }
+        if (!self.target->read_word(offset(frame.base, disp))) { return 0 }
+        return self.target->word()
+    }
+
+    func current_async_frame(self: Session, func_idx: int) : uint64
+    {
+        if (func_idx < 0) { return 0 }
+        let disp: int = self.info->async_frame_disp(func_idx)
+        if (disp == 0) { return 0 }
+        let rbp: uint64 = self.ctx->reg(x64::Reg.RBP)
+        if (rbp == 0 || !self.target->read_word(offset(rbp, disp))) { return 0 }
+        return self.target->word()
+    }
+
+    // First scheduled waiter task parked on `task` whose poll function has source lines, or 0.
+    func task_waiter(self: Session, task: uint64) : uint64
+    {
+        if (task == 0 || self->read_task_sched(task) == 0) { return 0 }
+        if (!self.target->read_word(task + 16)) { return 0 }
+        let node: uint64 = self.target->word()
+        let guard: int = 0
+        while (node != 0 && guard < 64)
+        {
+            if (!self.target->read_word(node)) { return 0 }
+            let waiter: uint64 = self.target->word()
+            if (waiter != 0 && self.target->read_word(waiter))
+            {
+                let poll_addr: uint64 = self.target->word()
+                if (self.target->is_code(poll_addr) && self->has_lines(self.info->func_at(self.target->rva(poll_addr))))
+                {
+                    return waiter
+                }
+            }
+            if (!self.target->read_word(node + 8)) { return 0 }
+            node = self.target->word()
+            guard = guard + 1
+        }
+        return 0
+    }
+
+    // Steps out of an async task frame to its inline awaiter, parked waiter task, or `block_on` caller.
+    func step_out_of_async(self: Session, frames: List<Frame>, from_k: int, task: uint64, wait_done: bool)
+    {
+        let done_task: uint64 = 0
+        if (wait_done) { done_task = task }
+        let m: int = from_k + 1
+        let past_run: int = frames->len()
+        while (m < frames->len())
+        {
+            let f: Frame = frames->get(m)
+            if (f.name == "__prl_async_run")
+            {
+                past_run = m + 1
+                break
+            }
+            if (self->has_lines(f.func_idx))
+            {
+                let caller_task: uint64 = self->frame_async_task(f)
+                if (caller_task != 0)
+                {
+                    if (!wait_done) { self.step_ret = true }
+                    self->run_to_async(f.pc, f.func_idx, caller_task, done_task, !wait_done, false)
+                }
+                else
+                {
+                    if (!wait_done) { self.step_ret = true }
+                    self->run_to(f.pc, f.sp)
+                }
+                return
+            }
+            m = m + 1
+        }
+        let waiter: uint64 = self->task_waiter(task)
+        if (waiter != 0 && self.target->read_word(waiter))
+        {
+            let poll_addr: uint64 = self.target->word()
+            let w_idx: int = self.info->func_at(self.target->rva(poll_addr))
+            self.step_ret = false
+            self->run_to_async(self.target->address(self.info.funcs->get(w_idx).body), w_idx, waiter, done_task, true, true)
+            return
+        }
+        m = past_run
+        while (m < frames->len())
+        {
+            let f: Frame = frames->get(m)
+            if (self->has_lines(f.func_idx))
+            {
+                if (!wait_done) { self.step_ret = true }
+                self->run_to(f.pc, f.sp)
+                return
+            }
+            m = m + 1
+        }
+        self->run_free()
+    }
+
+    // When `inst` calls `__prl_async_await(task)` or `__prl_async_block_on(task)` on an
+    // unfinished task whose poll function has source lines, steps into that task's poll body.
+    func try_step_into_async(self: Session, inst: x64::Inst) : bool
+    {
+        if (inst.kind != x64::OpKind.CALL_REL32 || !self.target->is_code(inst.target)) { return false }
+        let idx: int = self.info->func_at(self.target->rva(inst.target))
+        if (idx < 0) { return false }
+        let name: string = self.info.funcs->get(idx).name
+        if (name != "__prl_async_await" && name != "__prl_async_block_on") { return false }
+        let task: uint64 = self.ctx->reg(x64::Reg.RCX)
+        if (task == 0 || self->read_task_state(task) < 0) { return false }
+        if (!self.target->read_word(task)) { return false }
+        let poll_addr: uint64 = self.target->word()
+        if (!self.target->is_code(poll_addr)) { return false }
+        let poll_idx: int = self.info->func_at(self.target->rva(poll_addr))
+        if (!self->has_lines(poll_idx)) { return false }
+        let body: uint64 = self.target->address(self.info.funcs->get(poll_idx).body)
+        self->run_to_async(body, poll_idx, task, 0, true, true)
+        return true
     }
 
     // Gives up stepping: there is no source to stop in where the program is going.
     func run_free(self: Session)
     {
         self.step_kind = StepKind.NO_STEP
+        self.step_async_frame = 0
         self->run(self.thread_id, false)
     }
 
@@ -868,6 +1082,10 @@ imp Session
         {
             if (self.step_kind == StepKind.STEP_INTO)
             {
+                if (self.step_unit == StepUnit.LINE && self->try_step_into_async(inst))
+                {
+                    return
+                }
                 let body: uint64 = self->callee_body(inst)
                 if (body != 0 && self.step_unit == StepUnit.INSTRUCTION)
                 {
@@ -882,6 +1100,23 @@ imp Session
             }
             self->run_to(rip + (inst.len as uint64), self.ctx->reg(x64::Reg.RSP))
             return
+        }
+        if (inst.kind == x64::OpKind.RET && self.step_unit == StepUnit.LINE && self.step_async_frame != 0)
+        {
+            let cur_idx: int = self.info->func_at(t->rva(rip))
+            if (self.info->async_frame_disp(cur_idx) != 0)
+            {
+                if (self.ctx->reg(x64::Reg.RAX) == 0)
+                {
+                    // Task suspended: wait until the scheduler resumes this exact task frame.
+                    let fn: Func = self.info.funcs->get(cur_idx)
+                    self->run_to_async(t->address(fn.body), cur_idx, self.step_async_frame, 0, true, false)
+                    return
+                }
+                let frames: List<Frame> = walk_stack(t, self.ctx, max_frames())
+                self->step_out_of_async(frames, 0, self.step_async_frame, false)
+                return
+            }
         }
         self.step_ret = inst.kind == x64::OpKind.RET
         self->run(self.thread_id, true)

@@ -1,0 +1,169 @@
+/*
+ * What only a program without a screen can test: that the pictures are exact, since the drawing device
+ * and the typeface are written here.
+ */
+
+import "testing"
+import "collections/list"
+import "text/utf8"
+import "gfx/canvas"
+import "gfx/event"
+import "gfx/font"
+import "gfx/image"
+import "gfx/platform"
+import "gfx/window"
+
+namespace native_tests
+
+// The rows of a picture drawn in white on black: '#' for white, '.' for black, '+' for the rest.
+func shown(canvas: gfx::Canvas, x: int, y: int, w: int, h: int) : string
+{
+    let text: string = ""
+    for (let row = y to y + h - 1)
+    {
+        if (row > y) { text = text + "|" }
+        for (let column = x to x + w - 1)
+        {
+            text = text + switch (canvas->read_pixel(column, row) & 0xFFFFFF)
+            {
+                0 => "."
+                0xFFFFFF => "#"
+                _ => "+"
+            }
+        }
+    }
+    return text
+}
+
+func test_window()
+{
+    let win: gfx::Window = gfx::Window->create("Window", 320, 200, false)
+    let events: List<gfx::Event> = List<gfx::Event>->new()
+    win->post(gfx::Event { kind: gfx::EventKind.KEY_DOWN, x: 0, y: 0, key: gfx::Key.F1, mods: gfx::MOD_CTRL, delta: 0 })
+    win->resize(480, 260)
+    win->poll(events)
+    t_eq_int("both events", events->len(), 2)
+    t_eq_int("first the key", events->get(0).key, gfx::Key.F1)
+    t_eq_int("then the size", events->get(1).kind, gfx::EventKind.RESIZE)
+    t_eq_int("new width", events->get(1).x, 480)
+    t_eq_int("width of the window", win->client_width(), 480)
+    t_eq_int("height of the window", win->client_height(), 260)
+    events->clear()
+    win->poll(events)
+    t_eq_int("no event twice", events->len(), 0)
+    win->close()
+    win->post(gfx::Event { kind: gfx::EventKind.CLOSE, x: 0, y: 0, key: 0, mods: 0, delta: 0 })
+    win->poll(events)
+    t_eq_int("a closed window has none", events->len(), 0)
+}
+
+func test_clock()
+{
+    let start: uint64 = gfx::now_ms()
+    t_true("time does not pass by itself", gfx::now_ms() == start)
+    gfx::wait_events(250)
+    t_eq_int("waiting takes its time", (gfx::now_ms() - start) as int, 250)
+    gfx::wait_events(0 - 1)
+    t_eq_int("waiting for events alone takes none", (gfx::now_ms() - start) as int, 250)
+    gfx::set_clipboard_text("copied")
+    t_eq_str("clipboard", gfx::clipboard_text(), "copied")
+}
+
+func test_device()
+{
+    let canvas: gfx::Canvas = gfx::Canvas->new()
+    canvas->begin(16, 8)
+    canvas->clear(0xFF000000)
+    canvas->fill_rect(0 - 3, 2, 5, 3, 0xFFFFFFFF)
+    canvas->fill_rect(14, 6, 10, 10, 0xFFFFFFFF)
+    t_eq_str("cut off at the edges", shown(canvas, 0, 0, 16, 8), "................|................|##..............|##..............|##..............|................|..............##|..............##")
+
+    // A mask of 3 x 2 as it is, mirrored, and stretched
+    let mask: mut [uint8] = slice_alloc<uint8>(6)
+    mask[0] = 255
+    mask[1] = 128
+    mask[5] = 255
+    canvas->clear(0xFF000000)
+    let e: gfx::GlyphEntry = canvas->mask_put(gfx::mask_key(20, 1, 0, 0), 3, 2, mask)
+    canvas->draw_mask(e, 0, 0, 0xFFFFFFFF)
+    canvas->draw_mask_flipped(e, 4, 0, true, false, 0xFFFFFFFF)
+    canvas->draw_mask_flipped(e, 8, 0, false, true, 0xFFFFFFFF)
+    canvas->draw_mask_flipped(e, 12, 0, true, true, 0xFFFFFFFF)
+    t_eq_str("mirrored", shown(canvas, 0, 0, 15, 2), "#+...+#...#.#..|..#.#...#+...+#")
+    canvas->draw_mask_region(e, 0, 3, 9, 4, 0, 0, 3, 2, 0xFFFFFFFF)
+    t_eq_str("stretched", shown(canvas, 0, 3, 9, 4), "###+++...|###+++...|......###|......###")
+    canvas->draw_mask_region(e, 10, 3, 6, 2, 3, 2, 0, 0, 0xFFFFFFFF)
+    t_eq_str("stretched and mirrored", shown(canvas, 10, 3, 6, 2), "##....|..++##")
+
+    // The coverage counts as much as the alpha, and every channel is rounded to the nearest
+    let half: uint32 = canvas->read_pixel(1, 0)
+    t_eq_int("half covered", (half & 0xFF) as int, 128)
+    canvas->clear(0xFF1428C8)
+    canvas->fill_rect(0, 0, 1, 1, 0x80DC6428)
+    t_true("blends like blend_over", canvas->read_pixel(0, 0) == gfx::blend_over(0x80DC6428, 0xFF1428C8))
+    canvas->fill_rect(1, 0, 1, 1, 0x00FFFFFF)
+    t_true("transparent leaves no trace", canvas->read_pixel(1, 0) == 0xFF1428C8)
+    canvas->push_clip(5, 5, 0, 3)
+    canvas->fill_rect(0, 0, 16, 8, 0xFFFFFFFF)
+    canvas->pop_clip()
+    t_true("an empty clip lets nothing through", canvas->read_pixel(5, 6) == 0xFF1428C8)
+    canvas->end()
+}
+
+// The pixels of the character that `font` draws for `text`, each read at one point: a size of 20 makes
+// them two by two, and the character starts one to the right of the pen and four below the line's top.
+func shape_of(canvas: gfx::Canvas, font: gfx::Font, text: string, rows: int) : string
+{
+    canvas->clear(0xFF000000)
+    canvas->draw_text(font, 0, 0, text, 0xFFFFFFFF)
+    let shape: string = ""
+    for (let row = 0 to rows - 1)
+    {
+        if (row > 0) { shape = shape + "|" }
+        for (let column = 0 to 4)
+        {
+            shape = shape + shown(canvas, 1 + column * 2, 4 + row * 2, 1, 1)
+        }
+    }
+    return shape
+}
+
+func test_typeface()
+{
+    let canvas: gfx::Canvas = gfx::Canvas->new()
+    canvas->begin(80, 40)
+
+    let font: gfx::Font = gfx::Font->create("any", 20, false, false)
+    t_eq_int("ascent", font->ascent(), 18)
+    t_eq_int("line height", font->line_height(), 24)
+    t_eq_int("advance", font->measure("Ag"), 24)
+    t_eq_str("A", shape_of(canvas, font, "A", 7), ".###.|#...#|#...#|#####|#...#|#...#|#...#")
+    t_eq_str("g goes below the baseline", shape_of(canvas, font, "g", 9), ".....|.....|.####|#...#|#...#|#...#|.####|....#|.###.")
+    t_eq_str("a box for what it does not have", shape_of(canvas, font, utf8::encode(0x00E9), 7), "#####|#...#|#...#|#...#|#...#|#...#|#####")
+    t_eq_str("the pixels of a character are square", shown(canvas, 0, 4, 12, 4), ".##########.|.##########.|.##......##.|.##......##.")
+
+    let bold: gfx::Font = gfx::Font->create("any", 20, true, false)
+    t_eq_int("bold is as wide", bold->measure("Ag"), 24)
+    shape_of(canvas, bold, "l", 7)
+    t_eq_str("bold strokes are thicker", shown(canvas, 0, 8, 12, 1), ".....###....")
+    let italic: gfx::Font = gfx::Font->create("any", 20, false, true)
+    shape_of(canvas, italic, "|", 7)
+    t_eq_str("italic at the bottom", shown(canvas, 0, 17, 12, 1), ".....+#+....")
+    t_eq_str("italic leans to the right", shown(canvas, 0, 5, 12, 1), "........+#+.")
+    font->destroy()
+    t_eq_int("a destroyed font draws nothing", canvas->draw_text(font, 5, 0, "A", 0xFFFFFFFF), 5)
+    canvas->end()
+}
+
+func run()
+{
+    t_begin_module()
+    test_window()
+    test_clock()
+    t_end_module("gfx/window without a screen")
+
+    t_begin_module()
+    test_device()
+    test_typeface()
+    t_end_module("gfx/device without a screen")
+}

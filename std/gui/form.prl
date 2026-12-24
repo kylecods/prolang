@@ -1,15 +1,25 @@
 /*
- * GUI form, widget registry, idle-blocking loop, and custom-paint iterator (`gui/form`)
+ * GUI form, widget registry, event loop, and custom-paint iterator (`gui/form`)
  *
- * Native x86-64 only. `Form` owns the `gfx::Window`, `gfx::Canvas`, `Theme`, root
- * `Widget`, and an O(1) id -> widget map. Input routing lives in `std/gui/input.prl`.
+ * `Form` owns the `gfx::Window`, `gfx::Canvas`, `Theme`, root `Widget`, and an O(1) id -> widget
+ * map. Input routing lives in `std/gui/input.prl`.
+ *
+ * Nothing in `std/gui` knows the system it runs on: windows, fonts, drawing, the clock and the
+ * clipboard are those of `std/gfx`, which has a version of them for every platform (see
+ * `docs/architecture/gui.md`).
+ *
+ * A program either has a loop of its own around `update`, which sleeps until there is something
+ * to do, or gives the form a function to call (`run`). The second also works where the system owns
+ * the loop and a program must not sleep, as in a browser.
  */
 
 import "collections/hashmap"
 import "collections/list"
-import "os/win32"
-import "gfx/window"
 import "gfx/canvas"
+import "gfx/event"
+import "gfx/image"
+import "gfx/platform"
+import "gfx/window"
 import "edit/editor"
 import "edit/syntax"
 import "gui/theme"
@@ -71,14 +81,6 @@ class Form
     ident_buf: mut [int];
     code_toks_buf: List<edit::Tok>;
 
-    cur_arrow: uint64;
-    cur_ibeam: uint64;
-    cur_size_we: uint64;
-    cur_size_ns: uint64;
-    cur_hand: uint64;
-    hicon: uint64;
-    hicon_big: uint64;
-
     // Pointer, clock, menu bar
     mouse_x: int;
     mouse_y: int;
@@ -107,6 +109,10 @@ class Form
     tree_edit: TreeEdit;
     // The TREE the right mouse button went down on, or 0
     context_id: int;
+
+    // What `run` calls every turn
+    turn_fn: func(Form, uint64);
+    turn_state: uint64;
 }
 
 imp Form
@@ -159,13 +165,6 @@ imp Form
             code_metrics_buf: slice_alloc<int>(10),
             ident_buf: slice_alloc<int>(3),
             code_toks_buf: List<edit::Tok>->new(),
-            cur_arrow: win32::load_cursor(0, win32::IDC_ARROW),
-            cur_ibeam: win32::load_cursor(0, win32::IDC_IBEAM),
-            cur_size_we: win32::load_cursor(0, win32::IDC_SIZEWE),
-            cur_size_ns: win32::load_cursor(0, win32::IDC_SIZENS),
-            cur_hand: win32::load_cursor(0, win32::IDC_HAND),
-            hicon: 0,
-            hicon_big: 0,
             mouse_x: 0 - 1,
             mouse_y: 0 - 1,
             mouse_in: false,
@@ -184,7 +183,9 @@ imp Form
             menu_ate_key: false,
             focus_visible: true,
             tree_edit: null,
-            context_id: 0
+            context_id: 0,
+            turn_fn: null,
+            turn_state: 0
         }
         form->run_layout()
         return form
@@ -280,21 +281,21 @@ imp Form
         {
             delay = ms as uint64
         }
-        let target: uint64 = win32::get_tick_count64() + delay
+        let target: uint64 = gfx::now_ms() + delay
         if (self.wake_deadline_ms == 0 || target < self.wake_deadline_ms)
         {
             self.wake_deadline_ms = target
         }
     }
 
-    // Milliseconds from the form's clock: the test clock when set, else `GetTickCount64`.
+    // Milliseconds from the form's clock: the test clock when set, else the system's.
     func now_ms(self: Form) : uint64
     {
         if (self.test_clock_ms != 0)
         {
             return self.test_clock_ms
         }
-        return win32::get_tick_count64()
+        return gfx::now_ms()
     }
 
     // Replaces the clock with a fixed value (tests); 0 restores the system clock.
@@ -370,7 +371,7 @@ imp Form
         self.pressed_id = 0
         self.drag_mode = DragMode.NONE
         self.drag_target_id = 0
-        win32::release_capture()
+        self.win->release_mouse()
         self.dirty = true
     }
 
@@ -800,7 +801,7 @@ imp Form
         if (foc != null && (foc.kind == Kind.CODE || foc.kind == Kind.TEXTBOX))
         {
             foc.caret_visible = true
-            foc.caret_blink_ms = win32::get_tick_count64()
+            foc.caret_blink_ms = gfx::now_ms()
             self->wake_in(530)
         }
         self.dirty = true
@@ -886,6 +887,14 @@ imp Form
         }
         let max_s: int = tree_max_scroll(tree, self.theme_obj)
         tree.scroll_y = clamp_int(tree.scroll_y, 0, max_s)
+    }
+
+    func tabs_ensure_visible(self: Form, tabs: Widget, idx: int)
+    {
+        if (tabs_ensure_visible(tabs, self.theme_obj, idx))
+        {
+            self.dirty = true
+        }
     }
 
     func push_event(self: Form, kind: int, widget_id: int, x: int, y: int, key: int, mods: int, value: int)
@@ -1068,27 +1077,27 @@ imp Form
                 {
                     if (w.horizontal)
                     {
-                        win32::set_cursor(self.cur_size_ns)
+                        self.win->set_cursor(gfx::Cursor.SIZE_NS)
                     }
                     else
                     {
-                        win32::set_cursor(self.cur_size_we)
+                        self.win->set_cursor(gfx::Cursor.SIZE_WE)
                     }
                     return
                 }
                 Kind.CODE if (code_mark_line_at(w, self.theme_obj, self.mouse_x, self.mouse_y, self.code_metrics_buf) >= 0) =>
                 {
-                    win32::set_cursor(self.cur_arrow)
+                    self.win->set_cursor(gfx::Cursor.ARROW)
                     return
                 }
                 Kind.CODE | Kind.TEXTBOX =>
                 {
-                    win32::set_cursor(self.cur_ibeam)
+                    self.win->set_cursor(gfx::Cursor.TEXT)
                     return
                 }
             }
         }
-        win32::set_cursor(self.cur_arrow)
+        self.win->set_cursor(gfx::Cursor.ARROW)
     }
 
     func inject(self: Form, ev: gfx::Event)
@@ -1112,58 +1121,91 @@ imp Form
         }
     }
 
-    func update(self: Form)
+    // How long the form has nothing to do, in milliseconds: 0 when it has something to do now, and a
+    // negative number when only an event will change that.
+    func idle_ms(self: Form) : int
     {
-        if (!self.dirty && !self.layout_dirty && !self->has_event() && self.win->is_open())
+        if (self.dirty || self.layout_dirty || self->has_event() || !self.win->is_open())
         {
-            let timeout: uint32 = win32::INFINITE
-            if (self.wake_deadline_ms != 0)
-            {
-                let now: uint64 = win32::get_tick_count64()
-                if (now >= self.wake_deadline_ms)
-                {
-                    timeout = 0
-                }
-                else
-                {
-                    let rem: uint64 = self.wake_deadline_ms - now
-                    if (rem > 0xFFFFFFFE)
-                    {
-                        timeout = 0xFFFFFFFE
-                    }
-                    else
-                    {
-                        timeout = rem as uint32
-                    }
-                }
-            }
-            win32::msg_wait_for_multiple_objects(0, 0 as *uint64, 0, timeout, win32::QS_ALLINPUT)
-            if (self.wake_deadline_ms != 0 && win32::get_tick_count64() >= self.wake_deadline_ms)
-            {
-                self.wake_deadline_ms = 0
-                let foc: Widget = self->find_widget(self.focused_id)
-                if (foc != null && (foc.kind == Kind.CODE || foc.kind == Kind.TEXTBOX))
-                {
-                    // Other wake-ups (`wake_in` from the application) must not speed up the
-                    // caret: toggle only once a full blink period has passed.
-                    let now_ms: uint64 = win32::get_tick_count64()
-                    let since: uint64 = now_ms - foc.caret_blink_ms
-                    if (since + 20 >= 530)
-                    {
-                        foc.caret_visible = !foc.caret_visible
-                        foc.caret_blink_ms = now_ms
-                        self->wake_in(530)
-                        self.dirty = true
-                    }
-                    else
-                    {
-                        self->wake_in((530 - since) as int)
-                    }
-                }
-            }
+            return 0
         }
+        if (self.wake_deadline_ms == 0)
+        {
+            return 0 - 1
+        }
+        let now: uint64 = gfx::now_ms()
+        if (now >= self.wake_deadline_ms)
+        {
+            return 0
+        }
+        let left: uint64 = self.wake_deadline_ms - now
+        if (left > 0x7FFFFFFF)
+        {
+            return 0x7FFFFFFF
+        }
+        return left as int
+    }
+
+    // Does what `wake_in` asked for when its time has come: blinks the caret of the focused editor.
+    func wake(self: Form)
+    {
+        if (self.wake_deadline_ms == 0 || gfx::now_ms() < self.wake_deadline_ms)
+        {
+            return
+        }
+        self.wake_deadline_ms = 0
+        let foc: Widget = self->find_widget(self.focused_id)
+        if (foc == null || (foc.kind != Kind.CODE && foc.kind != Kind.TEXTBOX))
+        {
+            return
+        }
+        // Other wake-ups (`wake_in` from the application) must not speed up the
+        // caret: toggle only once a full blink period has passed.
+        let now: uint64 = gfx::now_ms()
+        let since: uint64 = now - foc.caret_blink_ms
+        if (since + 20 >= 530)
+        {
+            foc.caret_visible = !foc.caret_visible
+            foc.caret_blink_ms = now
+            self->wake_in(530)
+            self.dirty = true
+        }
+        else
+        {
+            self->wake_in((530 - since) as int)
+        }
+    }
+
+    // Handles everything that has happened since the last time, and never waits.
+    func step(self: Form)
+    {
+        self->wake()
         self->update_no_wait()
         self->tick()
+    }
+
+    // Sleeps until the form has something to do (see `idle_ms`), then does it.
+    func update(self: Form)
+    {
+        let idle: int = self->idle_ms()
+        if (idle != 0)
+        {
+            gfx::wait_events(idle)
+        }
+        self->step()
+    }
+
+    // Runs the form until it is closed. `turn(form, state)` is called after every `step`: it takes the
+    // events (`next_event`), and paints when `begin_paint` says so. `state` is for the program's own use,
+    // such as an object of it `as uint64`; the form keeps it alive.
+    //
+    // Where the system owns the loop, as in a browser, this returns at once and the turns come later,
+    // so it has to be the last thing the program does.
+    func run(self: Form, turn: func(Form, uint64), state: uint64)
+    {
+        self.turn_fn = turn
+        self.turn_state = state
+        gfx::run_loop(form_turn, self as uint64)
     }
 
     func build_paint_plan(self: Form, w: Widget)
@@ -1313,46 +1355,31 @@ imp Form
         self.painting = false
     }
 
-    // Sets `hicon` as the window's small and large icon. The form owns it from now on and
-    // destroys it on `close()` or when another icon replaces it.
-    func set_icon(self: Form, hicon: uint64)
+    // Sets the window's small (title bar, taskbar small) and big (Alt+Tab) icons, ideally of the
+    // sizes `window()->icon_size(false)` and `window()->icon_size(true)`.
+    func set_icons(self: Form, small: gfx::Image, big: gfx::Image)
     {
-        self->set_icons(hicon, hicon)
+        self.win->set_icons(small, big)
     }
 
-    // Sets the window's small (title bar, taskbar small) and big (Alt+Tab) icons. The form owns
-    // both from now on and destroys them on `close()` or when other icons replace them.
-    func set_icons(self: Form, small_icon: uint64, big_icon: uint64)
-    {
-        let old_small: uint64 = self.hicon
-        let old_big: uint64 = self.hicon_big
-        self.hicon = small_icon
-        self.hicon_big = big_icon
-        set_window_icons(self.win->hwnd(), small_icon, big_icon)
-        if (old_small != 0 && old_small != small_icon && old_small != big_icon)
-        {
-            win32::destroy_icon(old_small)
-        }
-        if (old_big != 0 && old_big != old_small && old_big != small_icon && old_big != big_icon)
-        {
-            win32::destroy_icon(old_big)
-        }
-    }
-
+    // Closes the window and gives back the fonts.
     func close(self: Form)
     {
         self.theme_obj->destroy()
         self.win->close()
-        // The window referenced the icon until it was destroyed.
-        if (self.hicon != 0)
-        {
-            win32::destroy_icon(self.hicon)
-        }
-        if (self.hicon_big != 0 && self.hicon_big != self.hicon)
-        {
-            win32::destroy_icon(self.hicon_big)
-        }
-        self.hicon = 0
-        self.hicon_big = 0
     }
+}
+
+// One turn of the form at `form`, for `gfx::run_loop` (see `Form.run`).
+func form_turn(form: uint64) : int
+{
+    let self_form: Form = form as Form
+    self_form->step()
+    let turn: func(Form, uint64) = self_form.turn_fn
+    turn(self_form, self_form.turn_state)
+    if (!self_form.win->is_open())
+    {
+        return gfx::loop_end()
+    }
+    return self_form->idle_ms()
 }

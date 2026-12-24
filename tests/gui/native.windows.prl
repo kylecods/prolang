@@ -1,0 +1,489 @@
+/*
+ * What only Windows can test: the size and the icons of a real window, the system's clipboard, files
+ * and processes.
+ */
+
+import "testing"
+import "collections/list"
+import "path"
+import "text/utf8"
+import "os/clipboard"
+import "os/fs"
+import "os/process"
+import "os/win32"
+import "gfx/platform"
+import "gfx/typeface"
+import "gfx/window"
+import "gui/form"
+import "gui/icons"
+import "gui/theme"
+
+namespace native_tests
+
+// Gives the window of `form` a client area of `width * height` pixels, as its user would.
+func resize(form: gui::Form, width: int, height: int)
+{
+    let rect: mut [uint8] = slice_alloc<uint8>(16)
+    win32::write_i32(rect, 8, width)
+    win32::write_i32(rect, 12, height)
+    win32::adjust_window_rect_ex_for_dpi(&mut rect[0], win32::WS_OVERLAPPEDWINDOW, 0, 0, form->window()->dpi() as uint32)
+    let nw: int = win32::read_i32(rect, 8) - win32::read_i32(rect, 0)
+    let nh: int = win32::read_i32(rect, 12) - win32::read_i32(rect, 4)
+    win32::set_window_pos(form->window()->hwnd(), 0, 0, 0, nw, nh, win32::SWP_NOMOVE | win32::SWP_NOZORDER | win32::SWP_NOACTIVATE)
+}
+
+func test_icons()
+{
+    let form: gui::Form = gui::Form->create_hidden("Icon Test", 200, 100)
+    let win: gfx::Window = form->window()
+    form->set_icons(gui::logo_image(16), gui::logo_image(32))
+    let small: uint64 = win.icon_small
+    let big: uint64 = win.icon_big
+    t_true("small icon made", small != 0)
+    t_true("big icon made", big != 0 && big != small)
+    t_true("the window has the small icon", (win32::send_message(win->hwnd(), win32::WM_GETICON, win32::ICON_SMALL, 0) as uint64) == small)
+    t_true("the window has the big icon", (win32::send_message(win->hwnd(), win32::WM_GETICON, win32::ICON_BIG, 0) as uint64) == big)
+    form->set_icons(null, gui::logo_image(48))
+    t_true("null keeps the small icon", win.icon_small == small)
+    t_true("another big icon", win.icon_big != 0 && (win32::send_message(win->hwnd(), win32::WM_GETICON, win32::ICON_BIG, 0) as uint64) == win.icon_big)
+    form->close()
+    t_true("icons released on close", win.icon_small == 0 && win.icon_big == 0)
+    t_true("a released icon is gone", win32::destroy_icon(small) == 0)
+
+    t_eq_int("small window icon at 96 dpi", gfx::system_icon_size(false, 96), 16)
+    t_eq_int("big window icon at 96 dpi", gfx::system_icon_size(true, 96), 32)
+    t_eq_int("small window icon at 144 dpi", gfx::system_icon_size(false, 144), 24)
+    t_eq_int("big window icon at 144 dpi", gfx::system_icon_size(true, 144), 48)
+}
+
+func test_clipboard()
+{
+    let saved: string = os::clipboard_get_text()
+
+    t_true("clip set ascii", os::clipboard_set_text("hello prolang"))
+    t_eq_str("clip get ascii", os::clipboard_get_text(), "hello prolang")
+
+    let uni: string = "caf" + utf8::encode(0x00E9) + " " + utf8::encode(0x2588) + " " + utf8::encode(0x1F600)
+    t_true("clip set unicode", os::clipboard_set_text(uni))
+    t_eq_str("clip get unicode", os::clipboard_get_text(), uni)
+
+    os::clipboard_set_text("from the system")
+    t_eq_str("gfx reads the system's clipboard", gfx::clipboard_text(), "from the system")
+    gfx::set_clipboard_text(uni)
+    t_eq_str("gfx writes the system's clipboard", os::clipboard_get_text(), uni)
+
+    os::clipboard_set_text(saved)
+}
+
+func test_os_fs()
+{
+    let cwd: string = os::current_dir()
+    t_true("os::current_dir non-empty", cwd.length() > 0)
+    t_true("os::current_dir exists", os::exists(cwd))
+    t_true("os::current_dir is_dir", os::is_dir(cwd))
+
+    let exe: string = os::exe_path()
+    t_true("os::exe_path non-empty", exe.length() > 0)
+    t_true("os::exe_path exists", os::exists(exe))
+    t_false("os::exe_path not dir", os::is_dir(exe))
+    t_false("os::exists missing path", os::exists(path::join(cwd, "__prolang_no_such_file_xyz__")))
+
+    // List parent directory of exe and verify dirs-first + case-insensitive order
+    let exe_dir: string = path::dir_of(exe)
+    let entries: List<os::DirEntry> = os::list_dir(exe_dir)
+    t_true("os::list_dir found entries", entries->len() > 0)
+    let found_self: bool = false
+    let self_name: string = path::ascii_lower(path::file_name(exe))
+    let sorted_ok: bool = true
+    let i: int = 0
+    while (i < entries->len())
+    {
+        let e: os::DirEntry = entries->get(i)
+        if (path::ascii_lower(e.name) == self_name)
+        {
+            found_self = true
+        }
+        if (i > 0)
+        {
+            let prev: os::DirEntry = entries->get(i - 1)
+            if (!prev.is_dir && e.is_dir)
+            {
+                sorted_ok = false
+            }
+        }
+        i = i + 1
+    }
+    t_true("os::list_dir contains self exe", found_self)
+    t_true("os::list_dir dirs-first order", sorted_ok)
+
+    let missing_list: List<os::DirEntry> = os::list_dir(path::join(cwd, "__prolang_no_such_dir_xyz__"))
+    t_eq_int("os::list_dir missing returns empty", missing_list->len(), 0)
+
+    // Create + remove dir and file
+    let tmp_dir: string = path::join(exe_dir, "_gui_test_fs_tmp")
+    let tmp_file: string = path::join(tmp_dir, "hello.txt")
+    t_true("os::create_dir tmp", os::create_dir(tmp_dir))
+    t_true("tmp_dir is_dir", os::is_dir(tmp_dir))
+    let b: mut [uint8] = slice_alloc<uint8>(2)
+    b[0] = 79
+    b[1] = 75
+    os::write_file_bytes(tmp_file, b)
+    t_true("tmp_file exists", os::exists(tmp_file))
+    t_true("os::remove_file tmp", os::remove_file(tmp_file))
+    t_false("tmp_file removed", os::exists(tmp_file))
+    t_true("os::remove_dir tmp", os::remove_dir(tmp_dir))
+    t_false("tmp_dir removed", os::exists(tmp_dir))
+
+    test_os_fs_write_file(exe_dir)
+    test_os_fs_create_new(exe_dir)
+}
+
+func bytes_equal(actual: [uint8], expected: [uint8]) : bool
+{
+    if (actual.len != expected.len)
+    {
+        return false
+    }
+    let i: int = 0
+    while (i < actual.len)
+    {
+        if (actual[i] != expected[i])
+        {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+func test_os_fs_write_file(dir: string)
+{
+    let wf: string = path::join(dir, "_gui_test_write.bin")
+    if (os::exists(wf))
+    {
+        os::set_read_only(wf, false)
+        os::remove_file(wf)
+    }
+
+    // Round trip: every byte value, including NUL, CR and LF.
+    let all: mut [uint8] = slice_alloc<uint8>(256)
+    let i: int = 0
+    while (i < 256)
+    {
+        all[i] = i as uint8
+        i = i + 1
+    }
+    t_true("write_file 256 bytes", os::write_file(wf, all))
+    let back: mut [uint8] = os::read_file_bytes(wf)
+    t_eq_int("write_file read back length", back.len, 256)
+    t_true("write_file read back bytes", bytes_equal(back, all))
+
+    // Overwrite with shorter content truncates.
+    let abc: mut [uint8] = slice_alloc<uint8>(3)
+    abc[0] = 65
+    abc[1] = 66
+    abc[2] = 67
+    t_true("write_file overwrite shorter", os::write_file(wf, abc))
+    let back2: mut [uint8] = os::read_file_bytes(wf)
+    t_eq_int("write_file shorter length", back2.len, 3)
+    t_true("write_file shorter bytes", bytes_equal(back2, abc))
+
+    // Empty content gives an empty file.
+    let empty: mut [uint8] = slice_alloc<uint8>(0)
+    t_true("write_file empty", os::write_file(wf, empty))
+    t_true("write_file empty exists", os::exists(wf))
+    t_eq_int("write_file empty length", os::read_file_bytes(wf).len, 0)
+
+    // Read-only target: false, original content intact, process keeps running.
+    let ro: mut [uint8] = slice_alloc<uint8>(2)
+    ro[0] = 82
+    ro[1] = 79
+    t_true("write_file before read-only", os::write_file(wf, ro))
+    t_true("set read-only", os::set_read_only(wf, true))
+    t_false("write_file read-only fails", os::write_file(wf, abc))
+    t_true("write_file read-only content intact", bytes_equal(os::read_file_bytes(wf), ro))
+    t_true("clear read-only", os::set_read_only(wf, false))
+    t_true("write_file after clearing read-only", os::write_file(wf, abc))
+    t_true("write_file after clearing read-only bytes", bytes_equal(os::read_file_bytes(wf), abc))
+
+    // Missing directory and empty path fail cleanly.
+    t_false("write_file missing dir", os::write_file(path::join(dir, "_gui_no_such_dir_/x.bin"), abc))
+    t_false("write_file empty path", os::write_file("", abc))
+
+    t_true("write_file cleanup", os::remove_file(wf))
+    t_false("write_file cleanup gone", os::exists(wf))
+}
+
+func test_os_process()
+{
+    // Exact Windows CommandLineToArgvW quoting edge cases
+    t_eq_str("quote empty", os::quote_arg(""), "\"\"")
+    t_eq_str("quote plain", os::quote_arg("hello"), "hello")
+    t_eq_str("quote spaces", os::quote_arg("a b"), "\"a b\"")
+    t_eq_str("quote tab", os::quote_arg("a\tb"), "\"a\tb\"")
+    t_eq_str("quote embedded quote", os::quote_arg("a\"b"), "\"a\\\"b\"")
+    t_eq_str("quote trailing backslash with space", os::quote_arg("a b\\"), "\"a b\\\\\"")
+    t_eq_str("quote backslash before quote", os::quote_arg("a\\\"b"), "\"a\\\\\\\"b\"")
+
+    let qargs: List<string> = List<string>->new()
+    qargs->push("-o")
+    qargs->push("my dir/out.exe")
+    t_eq_str("build cmdline", os::build_cmdline("C:/Program Files/tool.exe", qargs), "\"C:/Program Files/tool.exe\" -o \"my dir/out.exe\"")
+
+    // Real process: >8 KB on BOTH stdout and stderr concurrently (deadlock test)
+    let args1: List<string> = List<string>->new()
+    args1->push("/c")
+    args1->push("for /L %i in (1,1,200) do @(echo OUT_%i_0123456789012345678901234567890123456789 & echo ERR_%i_0123456789012345678901234567890123456789 1>&2)")
+    let r1: os::ProcessResult = os::run("cmd.exe", args1, "")
+    t_true("proc >8KB ok", r1.ok)
+    t_eq_int("proc >8KB exit 0", r1.exit_code, 0)
+    t_true("proc stdout > 8192 bytes", r1.stdout.length() > 8192)
+    t_true("proc stderr > 8192 bytes", r1.stderr.length() > 8192)
+
+    // Non-zero exit code
+    let args2: List<string> = List<string>->new()
+    args2->push("/c")
+    args2->push("exit 7")
+    let r2: os::ProcessResult = os::run("cmd.exe", args2, "")
+    t_true("proc nonzero ok", r2.ok)
+    t_eq_int("proc nonzero exit 7", r2.exit_code, 7)
+
+    // Missing executable returns ok=false, exit_code=-1, error message
+    let args3: List<string> = List<string>->new()
+    let r3: os::ProcessResult = os::run("__prolang_no_such_exe_xyz__.exe", args3, "")
+    t_false("proc missing not ok", r3.ok)
+    t_eq_int("proc missing exit -1", r3.exit_code, 0 - 1)
+    t_true("proc missing has error", r3.error.length() > 0)
+}
+
+func list_contains(lines: List<string>, text: string) : bool
+{
+    let i: int = 0
+    while (i < lines->len())
+    {
+        if (lines->get(i) == text)
+        {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func test_os_child_process()
+{
+    // Long-lived child: stream "PROC_READY" while running, then kill the whole tree.
+    let args1: List<string> = List<string>->new()
+    args1->push("/c")
+    args1->push("echo PROC_READY& ping -n 20 127.0.0.1 > NUL")
+    let t0: uint64 = win32::get_tick_count64()
+    let p1: os::ChildProcess = os::start("cmd.exe", args1, "")
+    t_true("child start ok", p1.ok)
+    t_true("child running after start", p1->is_running())
+    let out1: List<string> = List<string>->new()
+    let err1: List<string> = List<string>->new()
+    let seen_ready: bool = false
+    let still_running: bool = true
+    while (!seen_ready && still_running && win32::get_tick_count64() - t0 < 4000)
+    {
+        still_running = p1->poll(out1, err1)
+        seen_ready = list_contains(out1, "PROC_READY")
+        if (!seen_ready)
+        {
+            win32::sleep(10)
+        }
+    }
+    t_true("child PROC_READY received", seen_ready)
+    t_true("child running while ping waits", p1->is_running())
+    t_true("child kill returns true", p1->kill())
+    t_false("child not running after kill", p1->is_running())
+    t_true("child killed flag", p1.killed)
+    t_eq_int("child killed exit code", p1.exit_code, 1)
+    t_false("child second kill returns false", p1->kill())
+    t_false("child poll after kill returns false", p1->poll(out1, err1))
+    t_true("child start+poll+kill under 5 s", win32::get_tick_count64() - t0 < 5000)
+
+    // A child that writes without pause must not stall poll(): each call reads a bounded budget.
+    // `type` writes a 12 KB file in large blocks, so the pipe refills as fast as it is read.
+    let flood_dir: string = path::dir_of(os::exe_path())
+    let flood_file: string = path::join(flood_dir, "_gui_test_flood.txt")
+    let flood_line: string = "FLOOD\r\n"
+    let flood_bytes: mut [uint8] = slice_alloc<uint8>(2048 * 7)
+    let fb: int = 0
+    while (fb < 2048 * 7)
+    {
+        flood_bytes[fb] = flood_line.charCode(fb % 7) as uint8
+        fb = fb + 1
+    }
+    os::write_file_bytes(flood_file, flood_bytes)
+    let args2: List<string> = List<string>->new()
+    args2->push("/c")
+    args2->push("for /L %i in (0,0,1) do @type _gui_test_flood.txt")
+    let p2: os::ChildProcess = os::start("cmd.exe", args2, flood_dir)
+    t_true("flood start ok", p2.ok)
+    let out2: List<string> = List<string>->new()
+    let err2: List<string> = List<string>->new()
+    let t1: uint64 = win32::get_tick_count64()
+    let all_true: bool = true
+    let k: int = 0
+    while (k < 20)
+    {
+        if (!p2->poll(out2, err2))
+        {
+            all_true = false
+        }
+        win32::sleep(10)
+        k = k + 1
+    }
+    let flood_ms: uint64 = win32::get_tick_count64() - t1
+    t_true("flood 20 polls all returned true", all_true)
+    t_true("flood 20 polls under 5 s", flood_ms < 5000)
+    t_true("flood FLOOD line arrived", list_contains(out2, "FLOOD"))
+    t_true("flood kill returns true", p2->kill())
+    t_false("flood not running after kill", p2->is_running())
+    t_true("flood killed flag", p2.killed)
+    t_true("flood temp file removed", os::remove_file(flood_file))
+
+    // Budget: with ~196 KB already waiting in the stdout pipe, each poll() of a running child
+    // consumes exactly os::poll_budget() bytes and keeps the cut line as the partial line.
+    let budget_rd: mut [uint64] = slice_alloc<uint64>(1)
+    let budget_wr: mut [uint64] = slice_alloc<uint64>(1)
+    t_true("budget pipe created", win32::create_pipe(&mut budget_rd[0], &mut budget_wr[0], 0 as *uint8, 262144) != 0)
+    let budget_total: int = 28000 * 7
+    let budget_bytes: mut [uint8] = slice_alloc<uint8>(budget_total)
+    let bb: int = 0
+    while (bb < budget_total)
+    {
+        budget_bytes[bb] = flood_line.charCode(bb % 7) as uint8
+        bb = bb + 1
+    }
+    let written: mut [uint32] = slice_alloc<uint32>(1)
+    t_true("budget pipe write ok", win32::write_file(budget_wr[0], &budget_bytes[0], budget_total as uint32, &mut written[0], 0 as *uint8) != 0)
+    t_eq_int("budget pipe bytes written", written[0] as int, budget_total)
+    win32::close_handle(budget_wr[0])
+
+    let args5: List<string> = List<string>->new()
+    args5->push("/c")
+    args5->push("ping -n 20 127.0.0.1 > NUL")
+    let p5: os::ChildProcess = os::start("cmd.exe", args5, "")
+    t_true("budget child start ok", p5.ok)
+    win32::close_handle(p5.out_rd)
+    p5.out_rd = budget_rd[0]
+    let out5: List<string> = List<string>->new()
+    let err5: List<string> = List<string>->new()
+    t_true("budget poll 1 running", p5->poll(out5, err5))
+    t_eq_int("budget poll 1 lines", out5->len(), 65536 / 7)
+    t_eq_str("budget poll 1 partial", p5.out_partial, "FL")
+    t_true("budget poll 2 running", p5->poll(out5, err5))
+    t_eq_int("budget poll 2 lines", out5->len(), 131072 / 7)
+    t_eq_str("budget poll 2 partial", p5.out_partial, "FLOO")
+    let all_flood: bool = true
+    let li: int = 0
+    while (li < out5->len())
+    {
+        if (out5->get(li) != "FLOOD")
+        {
+            all_flood = false
+        }
+        li = li + 1
+    }
+    t_true("budget lines all FLOOD", all_flood)
+    t_true("budget child kill", p5->kill())
+    t_false("budget child stopped", p5->is_running())
+
+    // Normal exit: exact stdout/stderr lines and exit code once poll() reports the end.
+    let args3: List<string> = List<string>->new()
+    args3->push("/c")
+    args3->push("echo LINE_ONE& echo LINE_TWO& (echo ERR_ONE)1>&2& exit 3")
+    let p3: os::ChildProcess = os::start("cmd.exe", args3, "")
+    t_true("exit child start ok", p3.ok)
+    let out3: List<string> = List<string>->new()
+    let err3: List<string> = List<string>->new()
+    let t2: uint64 = win32::get_tick_count64()
+    while (p3->poll(out3, err3) && win32::get_tick_count64() - t2 < 5000)
+    {
+        win32::sleep(5)
+    }
+    t_false("exit child not running", p3->is_running())
+    t_false("exit child not killed", p3.killed)
+    t_eq_int("exit child exit code 3", p3.exit_code, 3)
+    t_eq_int("exit child stdout line count", out3->len(), 2)
+    if (out3->len() == 2)
+    {
+        t_eq_str("exit child stdout 0", out3->get(0), "LINE_ONE")
+        t_eq_str("exit child stdout 1", out3->get(1), "LINE_TWO")
+    }
+    t_eq_int("exit child stderr line count", err3->len(), 1)
+    if (err3->len() == 1)
+    {
+        t_eq_str("exit child stderr 0", err3->get(0), "ERR_ONE")
+    }
+    t_false("exit child kill after exit returns false", p3->kill())
+
+    // Missing executable.
+    let p4: os::ChildProcess = os::start("__prolang_no_such_exe_xyz__.exe", List<string>->new(), "")
+    t_false("missing child not ok", p4.ok)
+    t_false("missing child not running", p4->is_running())
+    t_eq_int("missing child exit -1", p4.exit_code, 0 - 1)
+    t_true("missing child has error", p4.error.length() > 0)
+    t_false("missing child poll false", p4->poll(out3, err3))
+    t_false("missing child kill false", p4->kill())
+}
+
+func test_os_fs_create_new(exe_dir: string)
+{
+    let dir: string = path::join(exe_dir, "_gui_test_new_tmp")
+    let file: string = path::join(dir, "a.txt")
+    os::remove_file(file)
+    os::remove_dir(dir)
+    t_eq_int("new file without its folder", os::create_new_file(file), win32::ERROR_PATH_NOT_FOUND as int)
+    t_eq_int("new folder", os::create_new_dir(dir), 0)
+    t_true("folder exists", os::is_dir(dir))
+    t_eq_int("new folder again", os::create_new_dir(dir), win32::ERROR_ALREADY_EXISTS as int)
+    t_eq_int("new file", os::create_new_file(file), 0)
+    t_eq_int("file is empty", os::read_file_bytes(file).len, 0)
+    let one: mut [uint8] = slice_alloc<uint8>(1)
+    one[0] = 65
+    t_true("file filled", os::write_file(file, one))
+    t_eq_int("new file again", os::create_new_file(file), win32::ERROR_FILE_EXISTS as int)
+    t_eq_int("the existing file is untouched", os::read_file_bytes(file).len, 1)
+    t_eq_int("new folder over a file", os::create_new_dir(file), win32::ERROR_ALREADY_EXISTS as int)
+    t_eq_int("empty path", os::create_new_file(""), win32::ERROR_INVALID_NAME as int)
+    t_eq_str("denied text", os::error_text(win32::ERROR_ACCESS_DENIED as int), "access is denied")
+    t_eq_str("exists text", os::error_text(win32::ERROR_FILE_EXISTS as int), "it already exists")
+    t_eq_str("too long text", os::error_text(win32::ERROR_FILENAME_EXCED_RANGE as int), "the path is too long")
+    t_eq_str("other text", os::error_text(1234), "Windows error 1234")
+    os::remove_file(file)
+    os::remove_dir(dir)
+    t_false("cleaned up", os::exists(dir))
+}
+
+func test_faces()
+{
+    let code_face: string = gui::theme_code_face()
+    t_true("code face from fallback chain", code_face == "Cascadia Code" || code_face == "Cascadia Mono" || code_face == "Consolas")
+    let ui_face: string = gui::theme_ui_face()
+    t_true("ui face from fallback chain", ui_face == "Segoe UI Variable Text" || ui_face == "Segoe UI")
+    t_false("a face that is not installed", gfx::font_face_installed("No Such Face"))
+}
+
+func run()
+{
+    t_begin_module()
+    test_icons()
+    test_faces()
+    t_end_module("gui on Windows")
+
+    t_begin_module()
+    test_clipboard()
+    t_end_module("os/clipboard")
+
+    t_begin_module()
+    test_os_fs()
+    t_end_module("os/fs")
+
+    t_begin_module()
+    test_os_process()
+    test_os_child_process()
+    t_end_module("os/process")
+}

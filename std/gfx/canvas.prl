@@ -1,12 +1,14 @@
 /*
- * Batched 2D GPU canvas on OpenGL 1.1 (`gfx/canvas`)
+ * Batched 2D canvas (`gfx/canvas`)
  *
- * Native x86-64 only. Coordinates are integer pixels with top-left origin and y down;
+ * Coordinates are integer pixels with top-left origin and y down;
  * colours are `0xAARRGGBB` (alpha < 0xFF blends over what is already drawn). Solid
  * rectangles, textured glyphs and cached coverage masks (icons, rounded-rectangle corners,
- * shadow edges) share one `GL_ALPHA` atlas texture (`GL_MODULATE`) and one
- * vertex/colour/texcoord batch submitted with `glDrawArrays`, preserving exact submission order
- * without flushing between them.
+ * shadow edges) share one atlas of coverage and one vertex/colour/texcoord batch, which keeps the
+ * exact order they were drawn in without flushing between them.
+ *
+ * The canvas itself knows no graphics system: it hands the atlas and finished batches to the
+ * platform's `gfx/device`.
  *
  * Atlas lifetime: glyphs and masks are packed on shelves. When the atlas cannot grow any
  * further it is reset, which clears the glyph and the mask cache together, so no cache entry
@@ -16,9 +18,9 @@
 
 import "collections/hashmap"
 import "collections/list"
-import "gfx/f32"
+import "gfx/device"
 import "gfx/font"
-import "gfx/gl11"
+import "gfx/image"
 import "gfx/vector"
 import "text/utf8"
 
@@ -67,6 +69,7 @@ func blend_over(src: uint32, dst: uint32) : uint32
 
 class Canvas
 {
+    device: Device;
     width: int;
     height: int;
     vert_count: int;
@@ -74,17 +77,15 @@ class Canvas
     verts: mut [int];
     colors: mut [uint8];
     texcoords: mut [int];
-    tex_mat: mut [f32];
-    pixel_buf: mut [uint8];
     place_buf: mut [int];
     clip_x0: List<int>;
     clip_y0: List<int>;
     clip_x1: List<int>;
     clip_y1: List<int>;
-    atlas_tex: uint32;
+    atlas_ready: bool;              // the device has the atlas
     atlas_w: int;
     atlas_h: int;
-    atlas_gl_max: int;
+    atlas_device_max: int;          // the largest atlas the device can have
     atlas_max_dim: int;
     atlas_pixels: mut [uint8];
     shelf_x: int;
@@ -103,6 +104,7 @@ imp Canvas
         let aw: int = 1024
         let ah: int = 256
         return Canvas {
+            device: Device->new(),
             width: 0,
             height: 0,
             vert_count: 0,
@@ -110,17 +112,15 @@ imp Canvas
             verts: slice_alloc<int>(initial_verts * 2),
             colors: slice_alloc<uint8>(initial_verts * 4),
             texcoords: slice_alloc<int>(initial_verts * 2),
-            tex_mat: slice_alloc<f32>(16),
-            pixel_buf: slice_alloc<uint8>(4),
             place_buf: slice_alloc<int>(2),
             clip_x0: List<int>->new(),
             clip_y0: List<int>->new(),
             clip_x1: List<int>->new(),
             clip_y1: List<int>->new(),
-            atlas_tex: 0,
+            atlas_ready: false,
             atlas_w: aw,
             atlas_h: ah,
-            atlas_gl_max: 2048,
+            atlas_device_max: 2048,
             atlas_max_dim: 2048,
             atlas_pixels: slice_alloc<uint8>(aw * ah),
             shelf_x: 5,
@@ -149,50 +149,23 @@ imp Canvas
         }
     }
 
-    func upload_full_atlas(self: Canvas)
-    {
-        gl::bind_texture(gl::TEXTURE_2D, self.atlas_tex)
-        gl::pixel_storei(gl::UNPACK_ALIGNMENT, 1)
-        gl::tex_image_2d(
-            gl::TEXTURE_2D,
-            0,
-            gl::ALPHA as int,
-            self.atlas_w,
-            self.atlas_h,
-            0,
-            gl::ALPHA,
-            gl::UNSIGNED_BYTE,
-            &mut self.atlas_pixels[0])
-    }
-
     func ensure_atlas(self: Canvas)
     {
-        if (self.atlas_tex != 0)
+        if (self.atlas_ready)
         {
             return
         }
+        self.atlas_ready = true
 
-        let max_buf: mut [int] = slice_alloc<int>(1)
-        gl::get_integerv(gl::MAX_TEXTURE_SIZE, &mut max_buf[0])
-        if (max_buf[0] >= 512)
+        let max_dim: int = self.device->max_atlas()
+        if (max_dim >= 512)
         {
-            self.atlas_gl_max = max_buf[0]
-            self.atlas_max_dim = max_buf[0]
+            self.atlas_device_max = max_dim
+            self.atlas_max_dim = max_dim
         }
 
-        let tex_buf: mut [uint32] = slice_alloc<uint32>(1)
-        gl::gen_textures(1, &mut tex_buf[0])
-        self.atlas_tex = tex_buf[0]
-
-        gl::bind_texture(gl::TEXTURE_2D, self.atlas_tex)
-        gl::tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST)
-        gl::tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST)
-        gl::tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP)
-        gl::tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP)
-        gl::tex_envi(gl::TEXTURE_ENV, gl::TEXTURE_ENV_MODE, gl::MODULATE)
-
         self->stamp_white_block()
-        self->upload_full_atlas()
+        self.device->set_atlas(self.atlas_w, self.atlas_h, self.atlas_pixels)
     }
 
     func grow_or_reset_atlas(self: Canvas, need_y: int)
@@ -218,11 +191,11 @@ imp Canvas
             }
             self.atlas_pixels = next_px
             self.atlas_h = next_h
-            self->upload_full_atlas()
+            self.device->set_atlas(self.atlas_w, self.atlas_h, self.atlas_pixels)
             return
         }
 
-        // Cannot grow past GL_MAX_TEXTURE_SIZE: reset the atlas with the glyph and mask caches.
+        // Cannot grow any further: reset the atlas with the glyph and mask caches.
         self->reset_atlas()
     }
 
@@ -451,18 +424,7 @@ imp Canvas
             row = row + 1
         }
 
-        gl::bind_texture(gl::TEXTURE_2D, self.atlas_tex)
-        gl::pixel_storei(gl::UNPACK_ALIGNMENT, 1)
-        gl::tex_sub_image_2d(
-            gl::TEXTURE_2D,
-            0,
-            gx,
-            gy,
-            gw,
-            gh,
-            gl::ALPHA,
-            gl::UNSIGNED_BYTE,
-            &mut src[0])
+        self.device->update_atlas(gx, gy, gw, gh, src)
     }
 
     // Clears the atlas, the glyph cache and the mask cache together. Queued geometry is
@@ -479,7 +441,7 @@ imp Canvas
         self.glyphs->clear()
         self.masks->clear()
         self.atlas_resets = self.atlas_resets + 1
-        self->upload_full_atlas()
+        self.device->set_atlas(self.atlas_w, self.atlas_h, self.atlas_pixels)
     }
 
     // The cached mask for `key`, or an entry with `u == -1` when it is not cached.
@@ -723,31 +685,18 @@ imp Canvas
         self->fill_rect(x, y + r, w, h - r * 2, color)
         self->fill_rect(x + r, y + h - r, w - r * 2, r, color)
     }
+
     func apply_clip(self: Canvas)
     {
         let depth: int = self.clip_x0->len()
         if (depth == 0)
         {
-            gl::disable(gl::SCISSOR_TEST)
+            self.device->no_clip()
             return
         }
 
         let top: int = depth - 1
-        let x0: int = self.clip_x0->get(top)
-        let y0: int = self.clip_y0->get(top)
-        let x1: int = self.clip_x1->get(top)
-        let y1: int = self.clip_y1->get(top)
-        let sw: int = x1 - x0
-        let sh: int = y1 - y0
-        gl::enable(gl::SCISSOR_TEST)
-        if (sw <= 0 || sh <= 0)
-        {
-            gl::scissor(0, 0, 0, 0)
-        }
-        else
-        {
-            gl::scissor(x0, self.height - y1, sw, sh)
-        }
+        self.device->set_clip(self.clip_x0->get(top), self.clip_y0->get(top), self.clip_x1->get(top), self.clip_y1->get(top))
     }
 
     // Begins a frame for a viewport of `width x height` pixels.
@@ -768,25 +717,10 @@ imp Canvas
 
         self->ensure_atlas()
 
-        gl::viewport(0, 0, width, height)
-        gl::disable(gl::DEPTH_TEST)
-        gl::disable(gl::CULL_FACE)
-        gl::disable(gl::SCISSOR_TEST)
-        gl::enable(gl::TEXTURE_2D)
-        gl::bind_texture(gl::TEXTURE_2D, self.atlas_tex)
-        gl::tex_envi(gl::TEXTURE_ENV, gl::TEXTURE_ENV_MODE, gl::MODULATE)
-        gl::enable(gl::BLEND)
-        gl::blend_func(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA)
-
-        // Orthographic projection: [0, width] -> [-1, 1], [0, height] -> [1, -1].
-        gl::matrix_mode(gl::PROJECTION)
-        gl::load_identity()
-        gl::ortho(0.0, width as f64, height as f64, 0.0, -1.0, 1.0)
-        gl::matrix_mode(gl::MODELVIEW)
-        gl::load_identity()
+        self.device->begin(width, height)
     }
 
-    // Clears the entire viewport to `color` (0xAARRGGBB) using `glClearColor` + `glClear`.
+    // Gives the entire viewport the colour `color` (0xAARRGGBB), whatever the clip.
     func clear(self: Canvas, color: uint32)
     {
         if (self.width <= 0 || self.height <= 0)
@@ -794,13 +728,7 @@ imp Canvas
             return
         }
         self->flush()
-        gl::disable(gl::SCISSOR_TEST)
-        let a: f32 = (((color >> 24) & 0xFF) as f32) / 255.0f
-        let r: f32 = (((color >> 16) & 0xFF) as f32) / 255.0f
-        let g: f32 = (((color >> 8) & 0xFF) as f32) / 255.0f
-        let b: f32 = ((color & 0xFF) as f32) / 255.0f
-        gl::clear_color(r, g, b, a)
-        gl::clear(gl::COLOR_BUFFER_BIT)
+        self.device->clear(color)
         self->apply_clip()
     }
 
@@ -889,7 +817,7 @@ imp Canvas
         return self.atlas_h
     }
 
-    // Caps the maximum atlas height (clamped to `[atlas_height(), GL_MAX_TEXTURE_SIZE]`).
+    // Caps the maximum atlas height (at least `atlas_height()`, at most what the device can have).
     func set_atlas_limit(self: Canvas, max_height: int)
     {
         self->ensure_atlas()
@@ -898,9 +826,9 @@ imp Canvas
         {
             limit = self.atlas_h
         }
-        if (limit > self.atlas_gl_max)
+        if (limit > self.atlas_device_max)
         {
-            limit = self.atlas_gl_max
+            limit = self.atlas_device_max
         }
         self.atlas_max_dim = limit
     }
@@ -960,7 +888,7 @@ imp Canvas
         self->apply_clip()
     }
 
-    // Submits all queued vertices (rectangles and text together) in one `glDrawArrays` call.
+    // Submits all queued vertices (rectangles and text together) at once.
     func flush(self: Canvas)
     {
         if (self.vert_count == 0)
@@ -970,38 +898,7 @@ imp Canvas
 
         self->ensure_atlas()
 
-        gl::enable(gl::TEXTURE_2D)
-        gl::bind_texture(gl::TEXTURE_2D, self.atlas_tex)
-        gl::tex_envi(gl::TEXTURE_ENV, gl::TEXTURE_ENV_MODE, gl::MODULATE)
-
-        let tm: mut [f32] = self.tex_mat
-        let i: int = 0
-        while (i < 16)
-        {
-            tm[i] = 0.0f
-            i = i + 1
-        }
-        tm[0] = 1.0f / (self.atlas_w as f32)
-        tm[5] = 1.0f / (self.atlas_h as f32)
-        tm[10] = 1.0f
-        tm[15] = 1.0f
-        gl::matrix_mode(gl::TEXTURE)
-        gl::load_matrixf_f32(&mut tm[0])
-        gl::matrix_mode(gl::MODELVIEW)
-
-        gl::enable_client_state(gl::VERTEX_ARRAY)
-        gl::enable_client_state(gl::COLOR_ARRAY)
-        gl::enable_client_state(gl::TEXTURE_COORD_ARRAY)
-        let vp: *mut int = &mut self.verts[0]
-        let cp: *mut uint8 = &mut self.colors[0]
-        let tp: *mut int = &mut self.texcoords[0]
-        gl::vertex_pointer(2, gl::INT, 0, vp as *uint8)
-        gl::color_pointer(4, gl::UNSIGNED_BYTE, 0, cp as *uint8)
-        gl::tex_coord_pointer(2, gl::INT, 0, tp as *uint8)
-        gl::draw_arrays(gl::TRIANGLES, 0, self.vert_count)
-        gl::disable_client_state(gl::TEXTURE_COORD_ARRAY)
-        gl::disable_client_state(gl::COLOR_ARRAY)
-        gl::disable_client_state(gl::VERTEX_ARRAY)
+        self.device->draw(self.vert_count, self.verts, self.texcoords, self.colors)
         self.vert_count = 0
     }
 
@@ -1013,11 +910,11 @@ imp Canvas
         self.clip_y0->clear()
         self.clip_x1->clear()
         self.clip_y1->clear()
-        gl::disable(gl::SCISSOR_TEST)
+        self.device->no_clip()
     }
 
-    // Reads one pixel from the back buffer at top-left coordinates `(x, y)` as `0xAARRGGBB`.
-    // Returns 0 without calling GL when `(x, y)` is outside the current viewport.
+    // The pixel at top-left coordinates `(x, y)` as `0xAARRGGBB`, before the frame is presented.
+    // Returns 0 when `(x, y)` is outside the current viewport.
     func read_pixel(self: Canvas, x: int, y: int) : uint32
     {
         if (x < 0 || y < 0 || x >= self.width || y >= self.height)
@@ -1025,15 +922,6 @@ imp Canvas
             return 0
         }
         self->flush()
-        gl::read_buffer(gl::BACK)
-        gl::pixel_storei(gl::PACK_ALIGNMENT, 1)
-        let gl_y: int = self.height - 1 - y
-        let buf: mut [uint8] = self.pixel_buf
-        gl::read_pixels(x, gl_y, 1, 1, gl::RGBA, gl::UNSIGNED_BYTE, &mut buf[0])
-        let r: uint32 = buf[0] as uint32
-        let g: uint32 = buf[1] as uint32
-        let b: uint32 = buf[2] as uint32
-        let a: uint32 = buf[3] as uint32
-        return (a << 24) | (r << 16) | (g << 8) | b
+        return self.device->read_pixel(x, y)
     }
 }

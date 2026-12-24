@@ -7,7 +7,7 @@
  * resolution, and live structural diagnostics.
  */
 
-import "fs"
+import "os/fs"
 import "path"
 import "collections/list"
 import "collections/hashmap"
@@ -616,6 +616,25 @@ func index_func_decl(
     return i
 }
 
+// The platform the file `file_path` is for: "web" for "window.web.prl", and for a file that does not
+// say, "windows", which is what programs are built for unless told otherwise.
+func platform_of(file_path: string) : string
+{
+    let name: string = file_path.substring(path::name_start(file_path), file_path.length())
+    let last: int = 0 - 1
+    let before: int = 0 - 1
+    for (let i = 0 to name.length() - 1)
+    {
+        if (name.charCode(i) == '.')
+        {
+            before = last
+            last = i
+        }
+    }
+    if (before <= 0 || !path::has_extension(name, ".prl")) { return "windows" }
+    return name.substring(before + 1, last)
+}
+
 imp Workspace
 {
     func create(root_dir: string, std_dir: string, manifest_path: string) : Workspace
@@ -626,7 +645,7 @@ imp Workspace
         if (std_dir.length() > 0) { norm_std = path::normalize(std_dir) }
 
         let graph: pkg::Graph = null
-        if (manifest_path.length() > 0 && fileExists(manifest_path))
+        if (manifest_path.length() > 0 && os::exists(manifest_path))
         {
             graph = pkg::graph_resolve(manifest_path, norm_std)
         }
@@ -649,27 +668,43 @@ imp Workspace
         {
             return true
         }
-        return fileExists(file_path)
+        return os::exists(file_path)
     }
 
+    // The file of the module at `file_path` for `platform`: its version for that platform, such as
+    // "window.web.prl" for "window.prl", or else `file_path` itself. When there is neither, the version
+    // for Windows is better than nothing to go to; "" when that is missing too.
+    func module_file(self: Workspace, file_path: string, platform: string) : string
+    {
+        let has_versions: bool = path::has_extension(file_path, ".prl")
+        let stem: string = file_path
+        if (has_versions)
+        {
+            stem = file_path.substring(0, file_path.length() - 4)
+            let own: string = stem + "." + platform + ".prl"
+            if (self->file_available(own)) { return path::normalize(own) }
+        }
+        if (self->file_available(file_path)) { return path::normalize(file_path) }
+        if (has_versions && self->file_available(stem + ".windows.prl")) { return path::normalize(stem + ".windows.prl") }
+        return ""
+    }
+
+    // The file `import_name` means in `from_file`, or "". Of a module with versions for several
+    // platforms it is the one for `platform_of(from_file)`.
     func resolve_import(self: Workspace, from_file: string, import_name: string) : string
     {
         if (import_name.length() == 0)
         {
             return ""
         }
+        let platform: string = platform_of(from_file)
 
         // 1. Relative file import with extension (e.g. "project.prl")
         if (path::extension(import_name).length() > 0)
         {
             let base_dir: string = path::dir_of(from_file)
             if (base_dir.length() == 0) { base_dir = self.root_dir }
-            let cand: string = path::join(base_dir, import_name)
-            if (self->file_available(cand))
-            {
-                return path::normalize(cand)
-            }
-            return ""
+            return self->module_file(path::join(base_dir, import_name), platform)
         }
 
         // Built-in compiler modules have no .prl file, other than "time"
@@ -706,15 +741,15 @@ imp Workspace
                 let pkg: pkg::Manifest = self.graph.packages->get(pi)
                 if (slash < 0 && pkg.name == import_name && pkg.entry.length() > 0)
                 {
-                    let ef: string = pkg->entry_file()
-                    if (self->file_available(ef)) { return path::normalize(ef) }
+                    let ef: string = self->module_file(pkg->entry_file(), platform)
+                    if (ef.length() > 0) { return ef }
                 }
                 if (slash > 0 && pkg.name == seg0)
                 {
-                    let c1: string = path::join(pkg->source_dir(), rest + ".prl")
-                    if (self->file_available(c1)) { return path::normalize(c1) }
-                    let c2: string = path::join(pkg->source_dir(), rest + "/mod.prl")
-                    if (self->file_available(c2)) { return path::normalize(c2) }
+                    let c1: string = self->module_file(path::join(pkg->source_dir(), rest + ".prl"), platform)
+                    if (c1.length() > 0) { return c1 }
+                    let c2: string = self->module_file(path::join(pkg->source_dir(), rest + "/mod.prl"), platform)
+                    if (c2.length() > 0) { return c2 }
                 }
                 pi = pi + 1
             }
@@ -723,17 +758,17 @@ imp Workspace
         // 3. Standard library directory
         if (self.std_dir.length() > 0)
         {
-            let s1: string = path::join(self.std_dir, import_name + ".prl")
-            if (self->file_available(s1)) { return path::normalize(s1) }
-            let s2: string = path::join(self.std_dir, import_name + "/mod.prl")
-            if (self->file_available(s2)) { return path::normalize(s2) }
+            let s1: string = self->module_file(path::join(self.std_dir, import_name + ".prl"), platform)
+            if (s1.length() > 0) { return s1 }
+            let s2: string = self->module_file(path::join(self.std_dir, import_name + "/mod.prl"), platform)
+            if (s2.length() > 0) { return s2 }
         }
 
         // 4. Workspace root fallback
         if (self.root_dir.length() > 0)
         {
-            let r1: string = path::join(self.root_dir, import_name + ".prl")
-            if (self->file_available(r1)) { return path::normalize(r1) }
+            let r1: string = self->module_file(path::join(self.root_dir, import_name + ".prl"), platform)
+            if (r1.length() > 0) { return r1 }
         }
 
         return ""
@@ -1307,9 +1342,9 @@ imp Workspace
         {
             return self->index_source(norm, self.open_files->get_or(key, ""), 1)
         }
-        if (fileExists(norm))
+        if (os::exists(norm))
         {
-            return self->index_source(norm, readFile(norm), 1)
+            return self->index_source(norm, os::read_file(norm), 1)
         }
         return null
     }
@@ -1344,9 +1379,9 @@ imp Workspace
         let norm: string = path::normalize(file_path)
         let key: string = path_key(norm)
         self.open_files->remove(key)
-        if (fileExists(norm))
+        if (os::exists(norm))
         {
-            self->index_source(norm, readFile(norm), 1)
+            self->index_source(norm, os::read_file(norm), 1)
         }
         else
         {

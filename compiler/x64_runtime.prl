@@ -2,17 +2,17 @@
  * Native Windows x86-64 Runtime & Shared Output Types (`compiler/x64_runtime.prl`).
  *
  * Emits a self-contained, zero-CRT, zero-.NET Windows x64 runtime directly against
- * `kernel32.dll` (VirtualAlloc, VirtualFree, CreateFileA, ReadFile, WriteFile,
- * GetFileSizeEx, CloseHandle, GetFileAttributesA, GetCommandLineA, GetStdHandle, ExitProcess):
+ * `kernel32.dll` (VirtualAlloc, VirtualFree, WriteFile, GetCommandLineA, GetStdHandle,
+ * ExitProcess, Sleep, and console APIs):
  *   - _start (records stack/globals root bounds, parses Win32 command line, calls `main`)
- *   - Allocator, conservative GC & scoped regions live in ProLang inside `compiler/x64_gc.prl`
+ *   - Allocator, conservative GC & scoped regions live in ProLang inside `std/runtime/gc.prl`
  *     (leaving only the tiny register-spill trampoline `__prl_gc_collect` in assembly)
  *   - String equality, concatenation, substring, hashing, indexing and the `string(x)`
  *     conversions live in ProLang in the standard library, `std/runtime/string.prl`
  *   - __prl_slice_alloc, __prl_slice_alloc_atomic, __prl_chkstk, __prl_fail*, __prl_str_alloc, __prl_memcpy
  *   - __prl_strlen (O(1) header load), __prl_cstr_len, __prl_str_from_cstr, __prl_str_from_bytes
  *   - __prl_write_stdout, __prl_write_stderr, __prl_print_str, __prl_print_int, __prl_assert
- *   - __prl_file_exists, __prl_read_file_bytes, __prl_write_file_bytes, __prl_parse_argv
+ *   - __prl_parse_argv (file operations live strictly in `std/os/fs` per platform)
  */
 
 import "collections/list"
@@ -201,11 +201,6 @@ struct X64RtIds
     imp_write_file: int;
     imp_virtual_alloc: int;
     imp_virtual_free: int;
-    imp_create_file_a: int;
-    imp_read_file: int;
-    imp_get_file_size_ex: int;
-    imp_close_handle: int;
-    imp_get_file_attrs_a: int;
     imp_get_cmd_line_a: int;
     imp_sleep: int;
     imp_set_cursor_info: int;
@@ -223,8 +218,6 @@ struct X64RtIds
     rdata_div_zero_off: int;
     rdata_div_ovf_off: int;
     rdata_no_arm_off: int;
-    rdata_io_read_off: int;
-    rdata_io_write_off: int;
 }
 
 func rt_new_lbl(labels: List<int>) : int
@@ -818,223 +811,7 @@ func x64_emit_win64_runtime(out: X64Output, labels: List<int>, rt: X64RtIds, emi
     x64::ret(code)
     rt_end_fn(out, "__prl_assert", f_as, false)
 
-    // 18. __prl_file_exists(rcx = path) : rax = 1 if exists else 0
-    //
-    // Pseudocode:
-    //   func __prl_file_exists(path: string) : bool { return GetFileAttributesA(path) != 0xFFFFFFFF }
-    let f_fe: int = rt_begin_fn(out, "__prl_file_exists")
-    x64::push(code, x64::Reg.RBP)
-    x64::mov_rr(code, x64::Reg.RBP, x64::Reg.RSP)
-    x64::sub_ri32(code, x64::Reg.RSP, 32)
-    rt_call_iat(out, rt.imp_get_file_attrs_a)
-    let inv_attr: uint64 = u32_to_u64(0xFFFFFFFF)
-    x64::mov_ri64(code, x64::Reg.RCX, inv_attr)
-    x64::and_rr(code, x64::Reg.RAX, x64::Reg.RCX)
-    x64::cmp_rr(code, x64::Reg.RAX, x64::Reg.RCX)
-    x64::mov_ri32(code, x64::Reg.RAX, 0)
-    x64::setcc(code, x64::Cc.NE, x64::Reg.RAX)
-    x64::mov_rr(code, x64::Reg.RSP, x64::Reg.RBP)
-    x64::pop(code, x64::Reg.RBP)
-    x64::ret(code)
-    rt_end_fn(out, "__prl_file_exists", f_fe, false)
-
-    // 19. __prl_read_file_bytes(rcx = path) : (rax = ptr, rdx = len)
-    // Buffer is allocated with size + 1 zeroed bytes so it is ALSO a valid NUL-terminated string!
-    // Fails to stderr + ExitProcess(1) on open/size/read failure; loops on short reads.
-    //
-    // Pseudocode:
-    //   func __prl_read_file_bytes(path: string) : (ptr: *uint8, len: int64)
-    //   {
-    //       let h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, null, OPEN_EXISTING, NORMAL, null)
-    //       if (h == -1 || !GetFileSizeEx(h, &fsize) || fsize < 0 || fsize > 0x7FFFFFFE) { __prl_fail2("failed to read file: ", path) }
-    //       let buf = __prl_str_alloc(fsize); let total = 0
-    //       while (total < fsize) { ReadFile(h, buf + total, fsize - total, &n, null); if (n == 0) { break }; total += n }
-    //       CloseHandle(h); *(int64*)(buf - 8) = total; buf[total] = 0
-    //       return (buf, total)
-    //   }
-    let f_rf: int = rt_begin_fn(out, "__prl_read_file_bytes")
-    x64::push(code, x64::Reg.RBP)
-    x64::mov_rr(code, x64::Reg.RBP, x64::Reg.RSP)
-    x64::sub_ri32(code, x64::Reg.RSP, 112) // locals [-8..-48] + 7 args [rsp+0..55]
-    x64::mov_mr64(code, x64::Reg.RBP, -48, x64::Reg.RCX) // save path for error reporting
-    let gen_read: uint64 = u32_to_u64(0x80000000)
-    x64::mov_ri64(code, x64::Reg.RDX, gen_read)   // GENERIC_READ
-    x64::mov_ri32(code, x64::Reg.R8, 1)           // FILE_SHARE_READ
-    x64::xor_rr(code, x64::Reg.R9, x64::Reg.R9)   // lpSecurityAttributes = NULL
-    x64::mov_ri32(code, x64::Reg.RAX, 3)          // OPEN_EXISTING
-    x64::mov_mr64(code, x64::Reg.RSP, 32, x64::Reg.RAX)
-    x64::mov_ri32(code, x64::Reg.RAX, 0x80)       // FILE_ATTRIBUTE_NORMAL
-    x64::mov_mr64(code, x64::Reg.RSP, 40, x64::Reg.RAX)
-    x64::xor_rr(code, x64::Reg.RAX, x64::Reg.RAX) // hTemplateFile = NULL
-    x64::mov_mr64(code, x64::Reg.RSP, 48, x64::Reg.RAX)
-    rt_call_iat(out, rt.imp_create_file_a)
-    let lbl_rf_fail: int = rt_new_lbl(labels)
-    let lbl_rf_close_fail: int = rt_new_lbl(labels)
-    x64::cmp_ri32(code, x64::Reg.RAX, -1)
-    rt_jcc(out, x64::Cc.E, lbl_rf_fail)
-    x64::mov_mr64(code, x64::Reg.RBP, -8, x64::Reg.RAX) // hFile
-
-    // GetFileSizeEx(hFile, &[rbp-16])
-    x64::mov_rr(code, x64::Reg.RCX, x64::Reg.RAX)
-    x64::lea_disp(code, x64::Reg.RDX, x64::Reg.RBP, -16)
-    rt_call_iat(out, rt.imp_get_file_size_ex)
-    x64::test_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    rt_jcc(out, x64::Cc.E, lbl_rf_close_fail)
-    x64::mov_rm64(code, x64::Reg.RAX, x64::Reg.RBP, -16)
-    x64::cmp_ri32(code, x64::Reg.RAX, 0)
-    rt_jcc(out, x64::Cc.L, lbl_rf_close_fail)
-    x64::cmp_ri32(code, x64::Reg.RAX, 0x7FFFFFFE)
-    rt_jcc(out, x64::Cc.G, lbl_rf_close_fail)
-
-    // buf = __prl_str_alloc(size) — allocates header + size + 1 NUL so it works as both [uint8] and managed string!
-    x64::mov_rr(code, x64::Reg.RCX, x64::Reg.RAX)
-    rt_call(out, "__prl_str_alloc")
-    x64::mov_mr64(code, x64::Reg.RBP, -24, x64::Reg.RAX) // buf
-
-    // Loop ReadFile until total_read == file_size (handles short reads)
-    x64::xor_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    x64::mov_mr64(code, x64::Reg.RBP, -40, x64::Reg.RAX) // total_read = 0
-    let lbl_rf_loop: int = rt_new_lbl(labels)
-    let lbl_rf_done: int = rt_new_lbl(labels)
-    rt_bind_lbl(out, labels, lbl_rf_loop)
-    x64::mov_rm64(code, x64::Reg.RAX, x64::Reg.RBP, -40) // total_read
-    x64::mov_rm64(code, x64::Reg.R8, x64::Reg.RBP, -16)  // file_size
-    x64::cmp_rr(code, x64::Reg.RAX, x64::Reg.R8)
-    rt_jcc(out, x64::Cc.GE, lbl_rf_done)
-    x64::sub_rr(code, x64::Reg.R8, x64::Reg.RAX)         // remaining = file_size - total_read
-    x64::mov_rm64(code, x64::Reg.RDX, x64::Reg.RBP, -24) // buf
-    x64::add_rr(code, x64::Reg.RDX, x64::Reg.RAX)        // buf + total_read
-    x64::mov_rm64(code, x64::Reg.RCX, x64::Reg.RBP, -8)  // hFile
-    x64::lea_disp(code, x64::Reg.R9, x64::Reg.RBP, -32)  // &chunk_read
-    x64::xor_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    x64::mov_mr64(code, x64::Reg.RBP, -32, x64::Reg.RAX)
-    x64::mov_mr64(code, x64::Reg.RSP, 32, x64::Reg.RAX)
-    rt_call_iat(out, rt.imp_read_file)
-    x64::test_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    rt_jcc(out, x64::Cc.E, lbl_rf_close_fail)
-    x64::mov_rm32(code, x64::Reg.RAX, x64::Reg.RBP, -32) // chunk_read
-    x64::test_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    rt_jcc(out, x64::Cc.E, lbl_rf_done)                  // EOF reached
-    x64::mov_rm64(code, x64::Reg.RCX, x64::Reg.RBP, -40)
-    x64::add_rr(code, x64::Reg.RCX, x64::Reg.RAX)
-    x64::mov_mr64(code, x64::Reg.RBP, -40, x64::Reg.RCX)
-    rt_jmp(out, lbl_rf_loop)
-
-    rt_bind_lbl(out, labels, lbl_rf_done)
-    x64::mov_rm64(code, x64::Reg.RCX, x64::Reg.RBP, -8)
-    rt_call_iat(out, rt.imp_close_handle)
-
-    // Store actual total_read in the string header and NUL-terminate at buf[total_read]
-    x64::mov_rm64(code, x64::Reg.RAX, x64::Reg.RBP, -24) // buf
-    x64::mov_rm64(code, x64::Reg.RDX, x64::Reg.RBP, -40) // total_read
-    emit_str_store_len(code, x64::Reg.RAX, x64::Reg.RDX)
-    x64::mov_rr(code, x64::Reg.RCX, x64::Reg.RAX)
-    x64::add_rr(code, x64::Reg.RCX, x64::Reg.RDX)
-    x64::xor_rr(code, x64::Reg.R8, x64::Reg.R8)
-    x64::mov_mr8(code, x64::Reg.RCX, 0, x64::Reg.R8)
-
-    // Return (rax = buf, rdx = total_read)
-    x64::mov_rr(code, x64::Reg.RSP, x64::Reg.RBP)
-    x64::pop(code, x64::Reg.RBP)
-    x64::ret(code)
-
-    rt_bind_lbl(out, labels, lbl_rf_close_fail)
-    x64::mov_rm64(code, x64::Reg.RCX, x64::Reg.RBP, -8)
-    rt_call_iat(out, rt.imp_close_handle)
-    rt_bind_lbl(out, labels, lbl_rf_fail)
-    rt_lea_rdata(out, x64::Reg.RCX, rt.rdata_io_read_off)
-    x64::mov_rm64(code, x64::Reg.RDX, x64::Reg.RBP, -48)
-    rt_call(out, "__prl_fail2")
-    x64::int3(code)
-    rt_end_fn(out, "__prl_read_file_bytes", f_rf, false)
-
-    // 20. __prl_write_file_bytes(rcx = path, rdx = data_ptr, r8 = data_len)
-    // Fails to stderr + ExitProcess(1) on open/write/close failure; loops on short writes.
-    //
-    // Pseudocode:
-    //   func __prl_write_file_bytes(path: string, data: *uint8, len: int64)
-    //   {
-    //       if (len < 0) { __prl_fail2("failed to write file: ", path) }
-    //       let h = CreateFileA(path, GENERIC_WRITE, 0, null, CREATE_ALWAYS, NORMAL, null)
-    //       if (h == -1) { __prl_fail2("failed to write file: ", path) }
-    //       let total = 0
-    //       while (total < len) { if (!WriteFile(h, data + total, len - total, &n, null) || n == 0) { CloseHandle(h); __prl_fail2(...) }; total += n }
-    //       if (!CloseHandle(h)) { __prl_fail2("failed to write file: ", path) }
-    //   }
-    let f_wf: int = rt_begin_fn(out, "__prl_write_file_bytes")
-    x64::push(code, x64::Reg.RBP)
-    x64::mov_rr(code, x64::Reg.RBP, x64::Reg.RSP)
-    x64::sub_ri32(code, x64::Reg.RSP, 112)
-    x64::mov_mr64(code, x64::Reg.RBP, -48, x64::Reg.RCX) // save path for error reporting
-    let lbl_wf_fail: int = rt_new_lbl(labels)
-    let lbl_wf_close_fail: int = rt_new_lbl(labels)
-    x64::cmp_ri32(code, x64::Reg.R8, 0)
-    rt_jcc(out, x64::Cc.L, lbl_wf_fail)
-    x64::mov_mr64(code, x64::Reg.RBP, -8, x64::Reg.RDX)  // data_ptr
-    x64::mov_mr64(code, x64::Reg.RBP, -16, x64::Reg.R8)  // data_len
-    let gen_write: uint64 = 0x40000000
-    x64::mov_ri64(code, x64::Reg.RDX, gen_write)         // GENERIC_WRITE
-    x64::xor_rr(code, x64::Reg.R8, x64::Reg.R8)          // dwShareMode = 0
-    x64::xor_rr(code, x64::Reg.R9, x64::Reg.R9)          // lpSecurityAttributes = NULL
-    x64::mov_ri32(code, x64::Reg.RAX, 2)                 // CREATE_ALWAYS
-    x64::mov_mr64(code, x64::Reg.RSP, 32, x64::Reg.RAX)
-    x64::mov_ri32(code, x64::Reg.RAX, 0x80)              // FILE_ATTRIBUTE_NORMAL
-    x64::mov_mr64(code, x64::Reg.RSP, 40, x64::Reg.RAX)
-    x64::xor_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    x64::mov_mr64(code, x64::Reg.RSP, 48, x64::Reg.RAX)
-    rt_call_iat(out, rt.imp_create_file_a)
-    x64::cmp_ri32(code, x64::Reg.RAX, -1)
-    rt_jcc(out, x64::Cc.E, lbl_wf_fail)
-    x64::mov_mr64(code, x64::Reg.RBP, -24, x64::Reg.RAX) // hFile
-
-    x64::xor_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    x64::mov_mr64(code, x64::Reg.RBP, -40, x64::Reg.RAX) // total_written = 0
-    let lbl_wf_loop: int = rt_new_lbl(labels)
-    let lbl_wf_done: int = rt_new_lbl(labels)
-    rt_bind_lbl(out, labels, lbl_wf_loop)
-    x64::mov_rm64(code, x64::Reg.RAX, x64::Reg.RBP, -40) // total_written
-    x64::mov_rm64(code, x64::Reg.R8, x64::Reg.RBP, -16)  // data_len
-    x64::cmp_rr(code, x64::Reg.RAX, x64::Reg.R8)
-    rt_jcc(out, x64::Cc.GE, lbl_wf_done)
-    x64::sub_rr(code, x64::Reg.R8, x64::Reg.RAX)         // remaining = data_len - total_written
-    x64::mov_rm64(code, x64::Reg.RDX, x64::Reg.RBP, -8)  // data_ptr
-    x64::add_rr(code, x64::Reg.RDX, x64::Reg.RAX)        // data_ptr + total_written
-    x64::mov_rm64(code, x64::Reg.RCX, x64::Reg.RBP, -24) // hFile
-    x64::lea_disp(code, x64::Reg.R9, x64::Reg.RBP, -32)  // &chunk_written
-    x64::xor_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    x64::mov_mr64(code, x64::Reg.RBP, -32, x64::Reg.RAX)
-    x64::mov_mr64(code, x64::Reg.RSP, 32, x64::Reg.RAX)
-    rt_call_iat(out, rt.imp_write_file)
-    x64::test_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    rt_jcc(out, x64::Cc.E, lbl_wf_close_fail)
-    x64::mov_rm32(code, x64::Reg.RAX, x64::Reg.RBP, -32) // chunk_written
-    x64::test_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    rt_jcc(out, x64::Cc.E, lbl_wf_close_fail)
-    x64::mov_rm64(code, x64::Reg.RCX, x64::Reg.RBP, -40)
-    x64::add_rr(code, x64::Reg.RCX, x64::Reg.RAX)
-    x64::mov_mr64(code, x64::Reg.RBP, -40, x64::Reg.RCX)
-    rt_jmp(out, lbl_wf_loop)
-
-    rt_bind_lbl(out, labels, lbl_wf_done)
-    x64::mov_rm64(code, x64::Reg.RCX, x64::Reg.RBP, -24)
-    rt_call_iat(out, rt.imp_close_handle)
-    x64::test_rr(code, x64::Reg.RAX, x64::Reg.RAX)
-    rt_jcc(out, x64::Cc.E, lbl_wf_fail)
-    x64::mov_rr(code, x64::Reg.RSP, x64::Reg.RBP)
-    x64::pop(code, x64::Reg.RBP)
-    x64::ret(code)
-
-    rt_bind_lbl(out, labels, lbl_wf_close_fail)
-    x64::mov_rm64(code, x64::Reg.RCX, x64::Reg.RBP, -24)
-    rt_call_iat(out, rt.imp_close_handle)
-    rt_bind_lbl(out, labels, lbl_wf_fail)
-    rt_lea_rdata(out, x64::Reg.RCX, rt.rdata_io_write_off)
-    x64::mov_rm64(code, x64::Reg.RDX, x64::Reg.RBP, -48)
-    rt_call(out, "__prl_fail2")
-    x64::int3(code)
-    rt_end_fn(out, "__prl_write_file_bytes", f_wf, false)
-
-    // 21. __prl_parse_argv() : (rax = string* array, rdx = count excluding argv[0])
+    // 18. __prl_parse_argv() : (rax = string* array, rdx = count excluding argv[0])
     // Implements documented Windows CommandLineToArgvW / .NET backslash + quote + "" rules,
     // using a two-pass scan to dynamically allocate the exact pointer array and string buffer.
     //

@@ -1,0 +1,703 @@
+/*
+ * Windows x86-64 blocking filesystem implementation (`os/win32/fs`)
+ *
+ * Native x86-64 Windows implementation behind `os/fs` (`std/os/fs.windows.prl`).
+ * Uses wide-string (`*W`) `kernel32.dll` calls only, with zero dependency on `user32`/`gdi32`.
+ */
+
+import "runtime/string"
+import "collections/list"
+import "path"
+import "os/win32/kernel"
+
+namespace win32
+
+struct FsDirEntry
+{
+    name: string;
+    path: string;
+    is_dir: bool;
+}
+
+func fs_exists(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = to_wstr(path)
+    let attr: uint32 = get_file_attributes(&w[0])
+    return attr != INVALID_FILE_ATTRIBUTES
+}
+
+func fs_is_dir(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = to_wstr(path)
+    let attr: uint32 = get_file_attributes(&w[0])
+    if (attr == INVALID_FILE_ATTRIBUTES)
+    {
+        return false
+    }
+    return (attr & FILE_ATTRIBUTE_DIRECTORY) != 0
+}
+
+func fs_is_file(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = to_wstr(path)
+    let attr: uint32 = get_file_attributes(&w[0])
+    if (attr == INVALID_FILE_ATTRIBUTES)
+    {
+        return false
+    }
+    return (attr & FILE_ATTRIBUTE_DIRECTORY) == 0
+}
+
+func fs_cmp_strings(a: string, b: string) : int
+{
+    let na: int = a.length()
+    let nb: int = b.length()
+    let n: int = na
+    if (nb < n) { n = nb }
+    let i: int = 0
+    while (i < n)
+    {
+        let ca: int = a.charCode(i)
+        let cb: int = b.charCode(i)
+        if (ca < cb) { return 0 - 1 }
+        if (ca > cb) { return 1 }
+        i = i + 1
+    }
+    if (na < nb) { return 0 - 1 }
+    if (na > nb) { return 1 }
+    return 0
+}
+
+func fs_cmp_entries(a: FsDirEntry, b: FsDirEntry) : int
+{
+    if (a.is_dir != b.is_dir)
+    {
+        if (a.is_dir) { return 0 - 1 }
+        return 1
+    }
+    let c: int = fs_cmp_strings(path::ascii_lower(a.name), path::ascii_lower(b.name))
+    if (c != 0)
+    {
+        return c
+    }
+    return fs_cmp_strings(a.name, b.name)
+}
+
+func fs_list_dir(dir: string) : List<FsDirEntry>
+{
+    let out: List<FsDirEntry> = List<FsDirEntry>->new()
+    if (dir.length() == 0)
+    {
+        return out
+    }
+
+    let pat: string = path::join(dir, "*")
+    let wpat: mut [uint16] = to_wstr(pat)
+    let fdata: mut [uint8] = slice_alloc<uint8>(592)
+    let h: uint64 = find_first_file(&wpat[0], &mut fdata[0])
+    if (h == invalid_handle_value())
+    {
+        return out
+    }
+
+    while (true)
+    {
+        let attrs: uint32 = read_u32(fdata, 0)
+        let name_ptr: *uint16 = ((&fdata[44]) as uint64) as *uint16
+        let name: string = from_wstr(name_ptr)
+        if (name != "." && name != "..")
+        {
+            out->push(FsDirEntry {
+                name: name,
+                path: path::join(dir, name),
+                is_dir: (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+            })
+        }
+        if (find_next_file(h, &mut fdata[0]) == 0)
+        {
+            break
+        }
+    }
+    find_close(h)
+
+    // Insertion sort: directories first, then case-insensitive ASCII/ordinal name order.
+    let i: int = 1
+    while (i < out->len())
+    {
+        let key: FsDirEntry = out->get(i)
+        let j: int = i - 1
+        while (j >= 0 && fs_cmp_entries(out->get(j), key) > 0)
+        {
+            out->set(j + 1, out->get(j))
+            j = j - 1
+        }
+        out->set(j + 1, key)
+        i = i + 1
+    }
+    return out
+}
+
+func fs_current_dir() : string
+{
+    let need: uint32 = get_current_directory(0, 0 as *mut uint16)
+    if (need == 0)
+    {
+        return ""
+    }
+    let buf: mut [uint16] = slice_alloc<uint16>((need as int) + 1)
+    let got: uint32 = get_current_directory(need, &mut buf[0])
+    if (got == 0 || got >= need)
+    {
+        return ""
+    }
+    buf[got as int] = 0
+    return path::normalize(from_wstr(&buf[0]))
+}
+
+func fs_exe_path() : string
+{
+    let cap: int = 1024
+    while (cap <= 32768)
+    {
+        let buf: mut [uint16] = slice_alloc<uint16>(cap)
+        let got: uint32 = get_module_file_name(0, &mut buf[0], cap as uint32)
+        if (got == 0)
+        {
+            return ""
+        }
+        if ((got as int) < cap - 1)
+        {
+            buf[got as int] = 0
+            return path::normalize(from_wstr(&buf[0]))
+        }
+        cap = cap * 2
+    }
+    return ""
+}
+
+func fs_full_path(path: string) : string
+{
+    if (path.length() == 0)
+    {
+        return ""
+    }
+    if (path::is_absolute(path))
+    {
+        return path::normalize(path)
+    }
+    let w: mut [uint16] = to_wstr(path)
+    let need: uint32 = get_full_path_name(&w[0], 0, 0 as *mut uint16, 0)
+    if (need == 0)
+    {
+        return path::normalize(path)
+    }
+    let buf: mut [uint16] = slice_alloc<uint16>((need as int) + 1)
+    let got: uint32 = get_full_path_name(&w[0], need, &mut buf[0], 0)
+    if (got == 0 || got >= need)
+    {
+        return path::normalize(path)
+    }
+    buf[got as int] = 0
+    return path::normalize(from_wstr(&buf[0]))
+}
+
+func fs_create_dir(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    if (fs_is_dir(path))
+    {
+        return true
+    }
+    let w: mut [uint16] = to_wstr(path)
+    if (create_directory(&w[0], 0 as *uint8) != 0)
+    {
+        return true
+    }
+    return fs_is_dir(path)
+}
+
+func fs_create_dirs(path: string) : bool
+{
+    if (path.length() == 0 || path == ".")
+    {
+        return true
+    }
+    let norm: string = path::normalize(path)
+    if (norm.length() == 0 || norm == "." || fs_is_dir(norm))
+    {
+        return true
+    }
+    let parent: string = path::dir_of(norm)
+    if (parent != norm && parent != "" && parent != ".")
+    {
+        fs_create_dirs(parent)
+    }
+    return fs_create_dir(norm)
+}
+
+func fs_create_new_file(path: string) : int
+{
+    if (path.length() == 0)
+    {
+        return ERROR_INVALID_NAME as int
+    }
+    let w: mut [uint16] = to_wstr(path)
+    let h: uint64 = create_file(
+        &w[0],
+        GENERIC_WRITE,
+        0,
+        0 as *uint8,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (h == invalid_handle_value() || h == 0)
+    {
+        return get_last_error() as int
+    }
+    close_handle(h)
+    return 0
+}
+
+func fs_create_new_dir(path: string) : int
+{
+    if (path.length() == 0)
+    {
+        return ERROR_INVALID_NAME as int
+    }
+    let w: mut [uint16] = to_wstr(path)
+    if (create_directory(&w[0], 0 as *uint8) != 0)
+    {
+        return 0
+    }
+    return get_last_error() as int
+}
+
+func fs_error_text(code: int) : string
+{
+    let c: uint32 = code as uint32
+    if (c == ERROR_FILE_NOT_FOUND)
+    {
+        return "the file does not exist"
+    }
+    if (c == ERROR_PATH_NOT_FOUND)
+    {
+        return "the folder does not exist"
+    }
+    if (c == ERROR_ACCESS_DENIED)
+    {
+        return "access is denied"
+    }
+    if (c == ERROR_WRITE_PROTECT)
+    {
+        return "the disk is write-protected"
+    }
+    if (c == ERROR_SHARING_VIOLATION)
+    {
+        return "it is in use by another program"
+    }
+    if (c == ERROR_FILE_EXISTS || c == ERROR_ALREADY_EXISTS)
+    {
+        return "it already exists"
+    }
+    if (c == ERROR_DISK_FULL)
+    {
+        return "the disk is full"
+    }
+    if (c == ERROR_INVALID_NAME || c == ERROR_DIRECTORY)
+    {
+        return "the name is not valid"
+    }
+    if (c == ERROR_FILENAME_EXCED_RANGE)
+    {
+        return "the path is too long"
+    }
+    if (c == ERROR_NOT_SAME_DEVICE)
+    {
+        return "it is on another drive"
+    }
+    if (c == ERROR_OPERATION_ABORTED)
+    {
+        return "it has been closed"
+    }
+    return "Windows error " + string(code)
+}
+
+func fs_is_path_not_found(code: int) : bool
+{
+    return (code as uint32) == ERROR_PATH_NOT_FOUND
+}
+
+func fs_last_error() : int
+{
+    return get_last_error() as int
+}
+
+func fs_read_file_bytes(path: string) : mut [uint8]
+{
+    if (path.length() == 0)
+    {
+        assert(false, "failed to read file: " + path)
+    }
+    let w: mut [uint16] = to_wstr(path)
+    let h: uint64 = create_file(
+        &w[0],
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0 as *uint8,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (h == invalid_handle_value() || h == 0)
+    {
+        assert(false, "failed to read file: " + path)
+    }
+    let fsize: int64 = 0
+    if (get_file_size(h, &mut fsize) == 0 || fsize < 0 || fsize > 0x7FFFFFFE)
+    {
+        close_handle(h)
+        assert(false, "failed to read file: " + path)
+    }
+    let buf: mut [uint8] = slice_alloc<uint8>(fsize as int)
+    let total: int64 = 0
+    let got: uint32 = 0
+    while (total < fsize)
+    {
+        let rem: int64 = fsize - total
+        if (rem > 16777216) { rem = 16777216 }
+        got = 0
+        if (read_file(h, &mut buf[total as int], rem as uint32, &mut got, 0 as *uint8) == 0)
+        {
+            close_handle(h)
+            assert(false, "failed to read file: " + path)
+        }
+        if (got == 0) { break }
+        total = total + (got as int64)
+    }
+    close_handle(h)
+    if (total < fsize)
+    {
+        return buf[0..(total as int)]
+    }
+    return buf
+}
+
+func fs_read_file(path: string) : string
+{
+    if (path.length() == 0)
+    {
+        assert(false, "failed to read file: " + path)
+    }
+    let w: mut [uint16] = to_wstr(path)
+    let h: uint64 = create_file(
+        &w[0],
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0 as *uint8,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (h == invalid_handle_value() || h == 0)
+    {
+        assert(false, "failed to read file: " + path)
+    }
+    let fsize: int64 = 0
+    if (get_file_size(h, &mut fsize) == 0 || fsize < 0 || fsize > 0x7FFFFFFE)
+    {
+        close_handle(h)
+        assert(false, "failed to read file: " + path)
+    }
+    let res: uint64 = __prl_rt_str_new(fsize as uint64)
+    let total: int64 = 0
+    let got: uint32 = 0
+    while (total < fsize)
+    {
+        let rem: int64 = fsize - total
+        if (rem > 16777216) { rem = 16777216 }
+        got = 0
+        let dst: *mut uint8 = (res + (total as uint64)) as *mut uint8
+        if (read_file(h, dst, rem as uint32, &mut got, 0 as *uint8) == 0)
+        {
+            close_handle(h)
+            assert(false, "failed to read file: " + path)
+        }
+        if (got == 0) { break }
+        total = total + (got as int64)
+    }
+    close_handle(h)
+    if (total < fsize)
+    {
+        let hdr: *mut uint64 = (res - 8) as *mut uint64
+        hdr.* = total as uint64
+        let tail: *mut uint8 = (res + (total as uint64)) as *mut uint8
+        tail.* = 0
+    }
+    return res as string
+}
+
+func fs_write_handle(handle: uint64, bytes: [uint8]) : bool
+{
+    if (handle == 0 || handle == invalid_handle_value())
+    {
+        return false
+    }
+    let total: int = bytes.len
+    let off: int = 0
+    let written: uint32 = 0
+    while (off < total)
+    {
+        let want: int = total - off
+        if (want > 1048576) { want = 1048576 }
+        written = 0
+        if (write_file(handle, &bytes[off], want as uint32, &mut written, 0 as *uint8) == 0 || written == 0)
+        {
+            return false
+        }
+        off = off + (written as int)
+    }
+    return true
+}
+
+func fs_write_file(path: string, bytes: [uint8]) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = to_wstr(path)
+    let h: uint64 = create_file(
+        &w[0],
+        GENERIC_WRITE,
+        0,
+        0 as *uint8,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (h == invalid_handle_value() || h == 0)
+    {
+        return false
+    }
+    let ok: bool = fs_write_handle(h, bytes)
+    if (close_handle(h) == 0)
+    {
+        ok = false
+    }
+    return ok
+}
+
+func fs_write_file_bytes(path: string, bytes: [uint8])
+{
+    if (!fs_write_file(path, bytes))
+    {
+        assert(false, "failed to write file: " + path)
+    }
+}
+
+func fs_set_read_only(path: string, read_only: bool) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = to_wstr(path)
+    let attrs: uint32 = FILE_ATTRIBUTE_NORMAL
+    if (read_only)
+    {
+        attrs = FILE_ATTRIBUTE_READONLY
+    }
+    return set_file_attributes(&w[0], attrs) != 0
+}
+
+func fs_remove_file(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = to_wstr(path)
+    return delete_file(&w[0]) != 0
+}
+
+func fs_remove_dir(path: string) : bool
+{
+    if (path.length() == 0)
+    {
+        return false
+    }
+    let w: mut [uint16] = to_wstr(path)
+    return remove_directory(&w[0]) != 0
+}
+
+func fs_rename_file(from: string, to_path: string) : bool
+{
+    if (from.length() == 0 || to_path.length() == 0)
+    {
+        return false
+    }
+    let old: mut [uint16] = to_wstr(from)
+    let dst: mut [uint16] = to_wstr(to_path)
+    return move_file(&old[0], &dst[0], 0) != 0
+}
+
+// ── Synchronous file handles & standard streams ───────────────────────────────
+
+func fs_std_handle(which: int) : uint64
+{
+    let h: uint64 = get_std_handle(which)
+    if (h == invalid_handle_value()) { return 0 }
+    return h
+}
+
+func fs_stdout_handle() : uint64
+{
+    return fs_std_handle(STD_OUTPUT_HANDLE)
+}
+
+func fs_stderr_handle() : uint64
+{
+    return fs_std_handle(STD_ERROR_HANDLE)
+}
+
+func fs_write_stdout(bytes: [uint8]) : bool
+{
+    return fs_write_handle(fs_stdout_handle(), bytes)
+}
+
+func fs_write_stderr(bytes: [uint8]) : bool
+{
+    return fs_write_handle(fs_stderr_handle(), bytes)
+}
+
+func fs_console_supports_color(handle: uint64) : bool
+{
+    if (handle == 0 || handle == invalid_handle_value()) { return false }
+    let mode: uint32 = 0
+    if (get_console_mode(handle, &mut mode) == 0) { return false }
+    // Whoever does not want colours says so by this variable (no-color.org)
+    let name: mut [uint16] = to_wstr("NO_COLOR")
+    let value: [uint16; 4] = [0; 4]
+    if (get_environment_variable(&name[0], &mut value[0], 4) > 0) { return false }
+    return (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+        || set_console_mode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+}
+
+// Opens or creates `path` for shared atomic append (readable/writable/renameable by others).
+func fs_open_append(path: string, err_out: *mut int) : uint64
+{
+    if (path.length() == 0)
+    {
+        err_out.* = ERROR_INVALID_NAME as int
+        return 0
+    }
+    let name: mut [uint16] = to_wstr(path)
+    // GENERIC_READ is needed for LockFileEx
+    let handle: uint64 = create_file(
+        &name[0],
+        GENERIC_READ | FILE_APPEND_DATA | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0 as *uint8,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (handle == invalid_handle_value() || handle == 0)
+    {
+        err_out.* = get_last_error() as int
+        return 0
+    }
+    err_out.* = 0
+    return handle
+}
+
+// Opens an existing file for reading, sharing read and write but disallowing rename/delete while open.
+func fs_open_read(path: string, err_out: *mut int) : uint64
+{
+    if (path.length() == 0)
+    {
+        err_out.* = ERROR_INVALID_NAME as int
+        return 0
+    }
+    let name: mut [uint16] = to_wstr(path)
+    let handle: uint64 = create_file(
+        &name[0],
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        0 as *uint8,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (handle == invalid_handle_value() || handle == 0)
+    {
+        err_out.* = get_last_error() as int
+        return 0
+    }
+    err_out.* = 0
+    return handle
+}
+
+func fs_handle_size(handle: uint64) : int64
+{
+    if (handle == 0 || handle == invalid_handle_value()) { return 0 - 1 }
+    let size: int64 = 0
+    if (get_file_size(handle, &mut size) == 0) { return 0 - 1 }
+    return size
+}
+
+// Whether `path` on disk still refers to the same underlying file as `handle`.
+func fs_handle_same_file(handle: uint64, path: string) : bool
+{
+    if (handle == 0 || handle == invalid_handle_value() || path.length() == 0) { return false }
+    let name: mut [uint16] = to_wstr(path)
+    let there: uint64 = create_file(
+        &name[0],
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0 as *uint8,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (there == invalid_handle_value() || there == 0) { return false }
+    // BY_HANDLE_FILE_INFORMATION: word 7 is the volume, 11 and 12 are the file index on it
+    let a: [uint32; 13] = [0; 13]
+    let b: [uint32; 13] = [0; 13]
+    let same: bool = get_file_information_by_handle(handle, &mut a[0]) != 0
+        && get_file_information_by_handle(there, &mut b[0]) != 0
+        && a[7] == b[7] && a[11] == b[11] && a[12] == b[12]
+    close_handle(there)
+    return same
+}
+
+func fs_handle_lock_exclusive(handle: uint64, offset: uint64, len: uint32) : bool
+{
+    if (handle == 0 || handle == invalid_handle_value()) { return false }
+    let place: [uint64; 4] = [0; 4]
+    place[2] = offset
+    return lock_file_ex(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, len, 0, &mut place[0]) != 0
+}
+
+func fs_handle_unlock(handle: uint64, offset: uint64, len: uint32)
+{
+    if (handle == 0 || handle == invalid_handle_value()) { return }
+    let place: [uint64; 4] = [0; 4]
+    place[2] = offset
+    unlock_file_ex(handle, 0, len, 0, &mut place[0])
+}
+
+func fs_handle_close(handle: uint64)
+{
+    if (handle == 0 || handle == invalid_handle_value()) { return }
+    close_handle(handle)
+}

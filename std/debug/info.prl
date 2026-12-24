@@ -10,7 +10,7 @@
  * Addresses are RVAs: offsets from the address the executable is loaded at.
  */
 
-import "fs"
+import "os/fs"
 import "path"
 import "collections/list"
 
@@ -53,12 +53,22 @@ class Global
     line: int;
 }
 
+enum VarKind
+{
+    LOCAL = 0,
+    PARAM = 1,
+    AFRAME = 2,
+    APARAM = 3,
+    ALOCAL = 4
+}
+
 class Var
 {
     name: string;
     type_id: int;
     is_param: bool;
-    disp: int;          // offset from the frame base
+    kind: int;          // a VarKind
+    disp: int;          // offset from the frame base, or from the async task frame for APARAM/ALOCAL
     from_rva: int;
     to_rva: int;
 }
@@ -343,6 +353,17 @@ func read_types(r: Reader, info: Info)
     }
 }
 
+func parse_var_kind(r: Reader, role: string) : int
+{
+    if (role == "local") { return VarKind.LOCAL }
+    if (role == "param") { return VarKind.PARAM }
+    if (role == "aframe") { return VarKind.AFRAME }
+    if (role == "aparam") { return VarKind.APARAM }
+    if (role == "alocal") { return VarKind.ALOCAL }
+    r->malformed("unknown variable kind '" + role + "'")
+    return VarKind.LOCAL
+}
+
 func read_funcs(r: Reader, info: Info)
 {
     let n: int = r->table("funcs")
@@ -366,12 +387,13 @@ func read_funcs(r: Reader, info: Info)
         let vi: int = 0
         while (vi < var_count && r->expect("var"))
         {
-            let is_param: bool = r->word() == "param"
+            let kind: int = parse_var_kind(r, r->word())
+            let is_param: bool = kind == VarKind.PARAM || kind == VarKind.APARAM
             let disp: int = r->dec()
             let from_rva: int = r->hex()
             let to_rva: int = r->hex()
             let type_id: int = r->index(0, info.types->len(), "type")
-            fn.vars->push(Var { name: r->rest(), type_id: type_id, is_param: is_param, disp: disp, from_rva: from_rva, to_rva: to_rva })
+            fn.vars->push(Var { name: r->rest(), type_id: type_id, is_param: is_param, kind: kind, disp: disp, from_rva: from_rva, to_rva: to_rva })
             vi = vi + 1
         }
         info.funcs->push(fn)
@@ -546,11 +568,11 @@ func info_parse(src: [uint8]) : Info
 func info_load(exe: string) : Info
 {
     let file: string = info_path(exe)
-    if (!fileExists(file))
+    if (!os::exists(file))
     {
         return info_empty("no debug info: " + file + " does not exist (build with prolangc build --debug)")
     }
-    return info_parse(readFileBytes(file))
+    return info_parse(os::read_file_bytes(file))
 }
 
 // ── Queries ──────────────────────────────────────────────────────────────────
@@ -670,6 +692,22 @@ imp Info
     {
         if (func_idx < 0) { return null }
         return self.funcs->get(func_idx).ir
+    }
+
+    // The rbp-relative offset of the async task frame pointer in `func_idx`, or 0 when it is not
+    // an async poll function.
+    func async_frame_disp(self: Info, func_idx: int) : int
+    {
+        if (func_idx < 0 || func_idx >= self.funcs->len()) { return 0 }
+        let vars: List<Var> = self.funcs->get(func_idx).vars
+        let i: int = 0
+        while (i < vars->len())
+        {
+            let v: Var = vars->get(i)
+            if (v.kind == VarKind.AFRAME) { return v.disp }
+            i = i + 1
+        }
+        return 0
     }
 
     // Finds the code to stop at for line `line` of file `file`: the line's own, or else the next

@@ -2,36 +2,64 @@
  * Windows Unicode clipboard helpers (`os/clipboard`)
  *
  * Native x86-64 only. Reads and writes UTF-8 ProLang strings via Win32 `CF_UNICODETEXT`.
+ *
+ * Only one program can have the clipboard open at a time, and others, such as the clipboard history
+ * of Windows, open it whenever it changes. Two things can go wrong then: opening it fails, or it
+ * succeeds and the other program closes it for both, which the next call reports as
+ * `ERROR_CLIPBOARD_NOT_OPEN`. Either way the functions here start again, for up to half a second.
  */
 
 import "os/win32"
 
 namespace os
 
-func clipboard_get_text() : string
+// Waits a little before another attempt; false when the first one, at `start`, was too long ago.
+func clipboard_try_again(start: uint64) : bool
 {
-    if (win32::open_clipboard(0) == 0)
+    if (win32::get_tick_count64() - start >= 500)
     {
-        return ""
+        return false
     }
-    let h: uint64 = win32::get_clipboard_data(win32::CF_UNICODETEXT)
-    if (h == 0)
-    {
-        win32::close_clipboard()
-        return ""
-    }
-    let ptr: uint64 = win32::global_lock(h)
-    if (ptr == 0)
-    {
-        win32::close_clipboard()
-        return ""
-    }
-    let res: string = win32::from_wstr(ptr as *uint16)
-    win32::global_unlock(h)
-    win32::close_clipboard()
-    return res
+    win32::sleep(5)
+    return true
 }
 
+// The text on the clipboard, or "" when there is none or other programs never let go of it.
+func clipboard_get_text() : string
+{
+    let start: uint64 = win32::get_tick_count64()
+    while (true)
+    {
+        if (win32::open_clipboard(0) != 0)
+        {
+            win32::set_last_error(0)
+            let h: uint64 = win32::get_clipboard_data(win32::CF_UNICODETEXT)
+            let error: uint32 = win32::get_last_error()
+            let text: string = ""
+            if (h != 0)
+            {
+                let ptr: uint64 = win32::global_lock(h)
+                if (ptr != 0)
+                {
+                    text = win32::from_wstr(ptr as *uint16)
+                    win32::global_unlock(h)
+                }
+            }
+            win32::close_clipboard()
+            if (h != 0 || error != win32::ERROR_CLIPBOARD_NOT_OPEN)
+            {
+                return text
+            }
+        }
+        if (!clipboard_try_again(start))
+        {
+            return ""
+        }
+    }
+    return ""
+}
+
+// Replaces what is on the clipboard with `text`; false when that is not possible.
 func clipboard_set_text(text: string) : bool
 {
     let w: mut [uint16] = win32::to_wstr(text)
@@ -56,18 +84,30 @@ func clipboard_set_text(text: string) : bool
     }
     win32::global_unlock(h)
 
-    if (win32::open_clipboard(0) == 0)
+    let start: uint64 = win32::get_tick_count64()
+    while (true)
     {
-        win32::global_free(h)
-        return false
+        if (win32::open_clipboard(0) != 0)
+        {
+            win32::set_last_error(0)
+            let done: bool = win32::empty_clipboard() != 0 && win32::set_clipboard_data(win32::CF_UNICODETEXT, h) != 0
+            let error: uint32 = win32::get_last_error()
+            win32::close_clipboard()
+            if (done)
+            {
+                // The memory belongs to the clipboard now
+                return true
+            }
+            if (error != win32::ERROR_CLIPBOARD_NOT_OPEN)
+            {
+                break
+            }
+        }
+        if (!clipboard_try_again(start))
+        {
+            break
+        }
     }
-    win32::empty_clipboard()
-    let set_res: uint64 = win32::set_clipboard_data(win32::CF_UNICODETEXT, h)
-    win32::close_clipboard()
-    if (set_res == 0)
-    {
-        win32::global_free(h)
-        return false
-    }
-    return true
+    win32::global_free(h)
+    return false
 }

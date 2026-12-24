@@ -670,8 +670,92 @@ async func run_tasks()
     t_eq_int("nothing is left over", os::aio_pending_count, 0)
 }
 
+// ── Blocking filesystem (`os/fs`) ─────────────────────────────────────────────
+
+func run_fs()
+{
+    let sample: string = path("fs_sample_café.txt")
+    let payload: string = "hello café\nline 2"
+    os::write_file_bytes(sample, bytes(payload))
+    t_true("fs exists", os::exists(sample))
+    t_true("fs is_file", os::is_file(sample))
+    t_false("fs not is_dir", os::is_dir(sample))
+    t_true("dir is_dir", os::is_dir(dir))
+    t_false("dir not is_file", os::is_file(dir))
+    t_eq_str("fs read_file utf8", os::read_file(sample), payload)
+
+    let raw: mut [uint8] = slice_alloc<uint8>(256)
+    for (let i = 0 to 255) { raw[i] = i as uint8 }
+    let bin: string = path("fs_all_bytes.bin")
+    t_true("fs write_file bin", os::write_file(bin, raw))
+    let back: mut [uint8] = os::read_file_bytes(bin)
+    t_eq_int("fs read_file_bytes len", back.len, 256)
+    let same_bin: bool = true
+    for (let i = 0 to 255)
+    {
+        if (back[i] != raw[i]) { same_bin = false }
+    }
+    t_true("fs read_file_bytes exact", same_bin)
+
+    let empty: string = path("fs_empty.bin")
+    os::write_file_bytes(empty, slice_alloc<uint8>(0))
+    t_eq_str("fs read_file empty", os::read_file(empty), "")
+    t_eq_int("fs read_file_bytes empty", os::read_file_bytes(empty).len, 0)
+
+    let renamed: string = path("fs_renamed.txt")
+    t_true("fs rename_file", os::rename_file(sample, renamed))
+    t_false("fs old name gone", os::exists(sample))
+    t_true("fs new name there", os::exists(renamed))
+    t_false("fs rename does not overwrite", os::rename_file(bin, renamed))
+
+    let nested: string = path("deep/a/b")
+    t_true("fs create_dirs nested", os::create_dirs(nested))
+    t_true("fs nested exists", os::is_dir(nested))
+    t_true("fs create_dirs idempotent", os::create_dirs(nested))
+    let full: string = os::full_path("compiler/prolang.json")
+    t_true("fs full_path absolute", path::is_absolute(full))
+    t_true("fs full_path ends with manifest", full.indexOf("/compiler/prolang.json") > 0)
+    t_eq_str("fs full_path keeps absolute", os::full_path(full), full)
+
+    // Synchronous os::File handle: missing dir, append, size, same_path, lock, open_read
+    let missing_file: os::File = os::File->open_append(path("no_such_sub/x.log"))
+    t_false("File missing dir not ok", missing_file.ok)
+    t_true("File missing dir flag", missing_file->is_missing_dir())
+
+    let app_path: string = path("deep/a/b/sync.log")
+    let f: os::File = os::File->open_append(app_path)
+    t_true("File open_append ok", f.ok && f->is_open())
+    t_true("File write 1", f->write(bytes("one\n")))
+    t_true("File write 2", f->write(bytes("two\n")))
+    eq_long("File size", f->size(), 8)
+    t_true("File same_path before rename", f->same_path(app_path))
+    let lock_pos: uint64 = 1 as uint64 << 62
+    t_true("File lock_exclusive", f->lock_exclusive(lock_pos, 1))
+    f->unlock(lock_pos, 1)
+    let moved_log: string = path("deep/a/b/sync.old.log")
+    t_true("File rename while open", os::rename_file(app_path, moved_log))
+    t_false("File same_path after rename", f->same_path(app_path))
+    f->close()
+    t_false("File closed", f->is_open())
+    t_eq_str("File contents", os::read_file(moved_log), "one\ntwo\n")
+
+    let held: os::File = os::File->open_read(moved_log)
+    t_true("File open_read ok", held.ok)
+    t_false("File open_read blocks rename", os::rename_file(moved_log, app_path))
+    held->close()
+    t_true("File remove after close", os::remove_file(moved_log))
+
+    t_true("fs remove nested b", os::remove_dir(nested))
+    t_true("fs remove nested a", os::remove_dir(path("deep/a")))
+    t_true("fs remove nested deep", os::remove_dir(path("deep")))
+    t_true("fs remove renamed", os::remove_file(renamed))
+    t_true("fs remove bin", os::remove_file(bin))
+    t_true("fs remove empty", os::remove_file(empty))
+}
+
 async func run()
 {
+    run_fs()
     await run_sizes()
     await run_positions()
     await run_large()

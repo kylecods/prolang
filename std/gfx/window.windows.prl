@@ -1,45 +1,26 @@
 /*
- * Native Win32 + OpenGL 1.1 window and event stream (`gfx/window`)
+ * Window and event stream on Windows: Win32 with an OpenGL 1.1 context (`gfx/window`)
  *
- * Native x86-64 only. Uses the wide Win32 APIs (`RegisterClassExW`, `CreateWindowExW`,
+ * Uses the wide Win32 APIs (`RegisterClassExW`, `CreateWindowExW`,
  * native ProLang `gfx::wndproc` callback, `PeekMessageW`, `DispatchMessageW`, `SetWindowTextW`)
  * with `CS_OWNDC` and per-monitor-v2 DPI awareness. Intercepts `WM_CLOSE` without destroying
  * the window so callers receive `EventKind.CLOSE` while the window is still open, tracks
  * `WM_SIZE` and `WM_DPICHANGED`, combines UTF-16 surrogate pairs in `WM_CHAR` into Unicode
  * scalar values, converts `WM_MOUSEWHEEL` screen coordinates to client coordinates, and
  * tracks `MOUSE_LEAVE`.
+ *
+ * What a window can do on every platform is described in `docs/architecture/gui.md`. Only `hwnd` is
+ * this version's own.
  */
 
 import "collections/hashmap"
 import "collections/list"
 import "os/win32"
+import "gfx/event"
 import "gfx/gl11"
+import "gfx/image"
 
 namespace gfx
-
-enum EventKind
-{
-    KEY_DOWN = 1,
-    KEY_UP = 2,
-    CHAR = 3,
-    MOUSE_MOVE = 4,
-    MOUSE_DOWN = 5,
-    MOUSE_UP = 6,
-    WHEEL = 7,
-    RESIZE = 8,
-    CLOSE = 9,
-    MOUSE_LEAVE = 10,
-    FOCUS_LOST = 11,
-    FOCUS_GAINED = 12
-}
-
-global MOD_SHIFT: int = 1
-global MOD_CTRL: int = 2
-global MOD_ALT: int = 4
-
-global MOUSE_LEFT: int = 1
-global MOUSE_RIGHT: int = 2
-global MOUSE_MIDDLE: int = 3
 
 global dpi_initialized: bool = false
 global class_registered: bool = false
@@ -143,29 +124,57 @@ func clear_window_state(hwnd: uint64)
     wnd_dpis->set(hwnd, 0)
 }
 
-struct Event
+// The width and height of a window's small or big icon at `dpi`: 16 and 32 at 96 DPI.
+func system_icon_size(big: bool, dpi: int) : int
 {
-    kind: int;
-    x: int;
-    y: int;
-    key: int;
-    mods: int;
-    delta: int;
+    let idx: int = win32::SM_CXSMICON
+    let fallback: int = 16
+    if (big)
+    {
+        idx = win32::SM_CXICON
+        fallback = 32
+    }
+    let size: int = win32::get_system_metrics_for_dpi(idx, dpi as uint32)
+    if (size <= 0)
+    {
+        return fallback
+    }
+    return size
 }
 
-// Scales a 96-DPI logical pixel count to physical pixels at `dpi`, rounded to nearest.
-func scale(value: int, dpi: int) : int
+// Builds an `HICON` of `image`, or 0 when Windows will not have it.
+func icon_from_image(image: Image) : uint64
 {
-    let d: int = dpi
-    if (d <= 0)
+    let w: int = image.width
+    let h: int = image.height
+    let mask_row: int = ((w + 31) / 32) * 4
+    let xor_len: int = w * h * 4
+    let total: int = 40 + xor_len + mask_row * h
+    let buf: mut [uint8] = slice_alloc<uint8>(total)
+    win32::write_u32(buf, 0, 40)
+    win32::write_i32(buf, 4, w)
+    win32::write_i32(buf, 8, h * 2)
+    win32::write_u16(buf, 12, 1)
+    win32::write_u16(buf, 14, 32)
+    win32::write_u32(buf, 16, 0)
+    win32::write_u32(buf, 20, (xor_len + mask_row * h) as uint32)
+
+    // Resource bitmaps are bottom-up; the AND mask stays 0 (the alpha channel decides).
+    let src: mut [uint8] = image.pixels
+    let y: int = 0
+    while (y < h)
     {
-        d = 96
+        let dst_row: int = 40 + (h - 1 - y) * w * 4
+        let src_row: int = y * w * 4
+        let i: int = 0
+        while (i < w * 4)
+        {
+            buf[dst_row + i] = src[src_row + i]
+            i = i + 1
+        }
+        y = y + 1
     }
-    if (value >= 0)
-    {
-        return (value * d + 48) / 96
-    }
-    return 0 - (((0 - value) * d + 48) / 96)
+    return win32::create_icon_from_resource_ex(&buf[0], total as uint32, 1, 0x00030000, w, h, 0)
 }
 
 func sign_extend_i16(v: uint64) : int
@@ -258,7 +267,10 @@ func failed_window(step: string, err_code: uint32) : Window
         msg_buf: slice_alloc<uint8>(48),
         rect_buf: slice_alloc<uint8>(16),
         pt_buf: slice_alloc<uint8>(8),
-        tme_buf: slice_alloc<uint8>(24)
+        tme_buf: slice_alloc<uint8>(24),
+        cursors: slice_alloc<uint64>(5),
+        icon_small: 0,
+        icon_big: 0
     }
 }
 
@@ -279,6 +291,9 @@ class Window
     rect_buf: mut [uint8];
     pt_buf: mut [uint8];
     tme_buf: mut [uint8];
+    cursors: mut [uint64];          // the system's cursors by `Cursor`, or 0 before the first use
+    icon_small: uint64;             // the icons `set_icons` made, which live as long as the window
+    icon_big: uint64;
 }
 
 imp Window
@@ -458,7 +473,10 @@ imp Window
             msg_buf: slice_alloc<uint8>(48),
             rect_buf: rect_buf,
             pt_buf: slice_alloc<uint8>(8),
-            tme_buf: slice_alloc<uint8>(24)
+            tme_buf: slice_alloc<uint8>(24),
+            cursors: slice_alloc<uint64>(5),
+            icon_small: 0,
+            icon_big: 0
         }
     }
 
@@ -543,6 +561,83 @@ imp Window
             let buf: mut [uint16] = win32::to_wstr(title)
             win32::set_window_text(self.hwnd_val, &mut buf[0])
         }
+    }
+
+    // Gives the mouse pointer the shape `cursor` (`Cursor`), until it is given another or leaves.
+    func set_cursor(self: Window, cursor: int)
+    {
+        let handles: mut [uint64] = self.cursors
+        if (cursor < 0 || cursor >= handles.len)
+        {
+            return
+        }
+        if (handles[cursor] == 0)
+        {
+            let id: uint64 = switch (cursor)
+            {
+                Cursor.TEXT => win32::IDC_IBEAM
+                Cursor.HAND => win32::IDC_HAND
+                Cursor.SIZE_WE => win32::IDC_SIZEWE
+                Cursor.SIZE_NS => win32::IDC_SIZENS
+                _ => win32::IDC_ARROW
+            }
+            handles[cursor] = win32::load_cursor(0, id)
+        }
+        win32::set_cursor(handles[cursor])
+    }
+
+    // From now on the window gets every mouse event, wherever the pointer is, until `release_mouse`.
+    func capture_mouse(self: Window)
+    {
+        if (self.hwnd_val != 0)
+        {
+            win32::set_capture(self.hwnd_val)
+        }
+    }
+
+    func release_mouse(self: Window)
+    {
+        win32::release_capture()
+    }
+
+    // The width and height of the small icon (title bar) or the big one (taskbar, Alt+Tab) at the
+    // window's DPI.
+    func icon_size(self: Window, big: bool) : int
+    {
+        return system_icon_size(big, self->dpi())
+    }
+
+    // Sets the window's small and big icons (see `icon_size`); null leaves one as it is.
+    func set_icons(self: Window, small: Image, big: Image)
+    {
+        if (self.hwnd_val == 0)
+        {
+            return
+        }
+        if (small != null)
+        {
+            self.icon_small = self->replace_icon(self.icon_small, small, win32::ICON_SMALL)
+        }
+        if (big != null)
+        {
+            self.icon_big = self->replace_icon(self.icon_big, big, win32::ICON_BIG)
+        }
+    }
+
+    // Shows `image` as the icon `which` in place of the icon `old`. Returns what is there now.
+    func replace_icon(self: Window, old: uint64, image: Image, which: uint64) : uint64
+    {
+        let icon: uint64 = icon_from_image(image)
+        if (icon == 0)
+        {
+            return old
+        }
+        win32::send_message(self.hwnd_val, win32::WM_SETICON, which, icon)
+        if (old != 0)
+        {
+            win32::destroy_icon(old)
+        }
+        return icon
     }
 
     // Drains all pending messages for this window and appends translated events.
@@ -883,6 +978,17 @@ imp Window
                 win32::destroy_window(self.hwnd_val)
             }
             self.hwnd_val = 0
+        }
+        // The window used its icons until it was destroyed
+        if (self.icon_small != 0)
+        {
+            win32::destroy_icon(self.icon_small)
+            self.icon_small = 0
+        }
+        if (self.icon_big != 0)
+        {
+            win32::destroy_icon(self.icon_big)
+            self.icon_big = 0
         }
         self.open = false
     }

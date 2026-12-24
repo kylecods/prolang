@@ -9,10 +9,11 @@
       3. Native pure-ProLang test packages (`tests/edit`, `tests/lsp`, `tests/ide`,
          `tests/debug`, `tests/gfx`, `tests/gui`, `tests/async`, `tests/net`, `tests/http`,
          `tests/xml`, `tests/soap`, `tests/os`, `tests/types`, `tests/json`, `tests/runtime`, `tests/web`,
-         `tests/compress`)
+         `tests/compress`, `tests/switch`, `tests/names`, `tests/time`, `tests/log`, `tests/platforms`,
+         `tests/std`), and `tests/gfx` and `tests/gui` again without a screen (`--platform headless`)
       4. All native examples in `examples/` (compile + execute, with interactive-only
          examples reported separately as build-only)
-      5. Compiler CLI checks (`--debug --listing`, `disasm --validate`, `format`, MIPS VM)
+      5. Compiler CLI checks (`--debug --listing`, `disasm --validate`, `format`, `--platform`, MIPS VM)
 
     Reports executed passes, build-only passes, and failures separately and exits non-zero
     on any failure.
@@ -149,13 +150,20 @@ try {
             "tests\names",
             "tests\time",
             "tests\log",
+            "tests\platforms",
             "tests\std"
         )
-        foreach ($pkg in $testPkgs) {
-            $pkgPath = Join-Path $repoRoot $pkg
-            $binName = ($pkg -replace "[\\/]", "_") + ".exe"
+        # The drawing and widget tests also run without a screen: nothing of them may depend on Windows
+        $testRuns = @($testPkgs | ForEach-Object { @{ Package = $_; Platform = "windows" } })
+        $testRuns += @{ Package = "tests\gfx"; Platform = "headless" }
+        $testRuns += @{ Package = "tests\gui"; Platform = "headless" }
+        foreach ($run in $testRuns) {
+            $pkgPath = Join-Path $repoRoot $run.Package
+            $pkg = $run.Package
+            if ($run.Platform -ne "windows") { $pkg = "$pkg --platform $($run.Platform)" }
+            $binName = ($pkg -replace "[^A-Za-z0-9]+", "_") + ".exe"
             $outExe = Join-Path $workDir $binName
-            $buildOut = & $prolangc build $pkgPath -o $outExe 2>&1
+            $buildOut = & $prolangc build $pkgPath --platform $run.Platform -o $outExe 2>&1
             if ($LASTEXITCODE -ne 0) {
                 Record-Fail "$pkg (build)" (($buildOut | Select-Object -First 4) -join " | ")
                 continue
@@ -164,7 +172,7 @@ try {
             if ($pkg -eq "tests\debug") {
                 $dbgTargetsDir = Join-Path $workDir "debug_targets"
                 New-Item -ItemType Directory -Path $dbgTargetsDir -Force | Out-Null
-                $dbgTargetNames = @("flow", "values", "split", "crash", "exit_code", "spin", "failures", "arms")
+                $dbgTargetNames = @("flow", "values", "split", "crash", "exit_code", "spin", "failures", "arms", "async_flow", "async_main")
                 $targetFail = $false
                 foreach ($tn in $dbgTargetNames) {
                     $tsrc = Join-Path $repoRoot "tests\debug\targets\$tn.prl"
@@ -194,7 +202,10 @@ try {
                 Write-Host "  [PASS] $pkg => $summaryLine" -ForegroundColor Green
                 $executedPassed++
             } else {
-                Record-Fail "$pkg (run)" "exit=$($runRes.ExitCode) $(($runRes.Output -split "`n" | Select-Object -Last 3) -join ' | ')"
+                # The checks that failed, or how it ended when it did not get that far
+                $lines = @($runRes.Output -split "`r?`n" | Where-Object { $_.Trim() -ne "" })
+                $shown = @($lines | Where-Object { $_ -match "^\s*FAIL " } | Select-Object -First 12) + @($lines | Select-Object -Last 3)
+                Record-Fail "$pkg (run)" "exit=$($runRes.ExitCode)`n      $($shown -join "`n      ")"
             }
         }
     }
@@ -280,11 +291,13 @@ try {
 
         $pkgExamples = @(
             @{ Path = "examples\32-packages\app"; Name = "ex_32_pkg.exe"; Args = @() },
-            @{ Path = "examples\33-native-gui"; Name = "ex_33_gui.exe"; Args = @("--self-test") }
+            @{ Path = "examples\33-native-gui"; Name = "ex_33_gui.exe"; Args = @("--self-test") },
+            @{ Path = "examples\33-native-gui"; Name = "ex_33_gui_headless.exe"; Args = @("--self-test"); Platform = "headless" }
         )
         foreach ($pe in $pkgExamples) {
             $outExe = Join-Path $workDir $pe.Name
-            $buildOut = & $prolangc build (Join-Path $repoRoot $pe.Path) -o $outExe 2>&1
+            $platform = if ($pe.Platform) { $pe.Platform } else { "windows" }
+            $buildOut = & $prolangc build (Join-Path $repoRoot $pe.Path) --platform $platform -o $outExe 2>&1
             if ($LASTEXITCODE -ne 0) {
                 Record-Fail "$($pe.Path) (build)" (($buildOut | Select-Object -First 4) -join " | ")
                 continue
@@ -323,6 +336,18 @@ try {
         $executedPassed++
     } else {
         Record-Fail "prolangc format --stdout" ($fmtOut -join " | ")
+    }
+
+    # Without --platform the target decides: an ELF object is for linux, which the module door is not made for
+    $platformApp = Join-Path $repoRoot "tests\platforms\modules\app.prl"
+    $webOut = & $prolangc build $platformApp --target x86_64 --platform web -o (Join-Path $workDir "platform_web.obj") 2>&1
+    $webOk = $LASTEXITCODE -eq 0
+    $linuxOut = & $prolangc build $platformApp --target x86_64-linux -o (Join-Path $workDir "platform_linux.o") 2>&1
+    if ($webOk -and $LASTEXITCODE -ne 0 -and (($linuxOut -join "`n") -match "nor door\.linux\.prl, for the platform 'linux'")) {
+        Write-Host "  [PASS] --platform, and the platform of a target" -ForegroundColor Green
+        $executedPassed++
+    } else {
+        Record-Fail "--platform" "web: $($webOut -join ' | ') linux: $($linuxOut -join ' | ')"
     }
 
     $mipsSrc = Join-Path $workDir "mips_smoke.prl"

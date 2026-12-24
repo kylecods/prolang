@@ -1,0 +1,197 @@
+/*
+ * Drawing device in memory (`gfx/device`)
+ *
+ * Draws what `gfx/canvas` hands over into an array of pixels, with whole numbers only, so the picture
+ * is the same everywhere. See `gfx/device` of Windows for what each function has to do, and
+ * `gfx/platform` for what this platform is for.
+ */
+
+namespace gfx
+
+class Device
+{
+    width: int;
+    height: int;
+    picture: mut [uint32];          // `width * height` opaque pixels, 0xFFRRGGBB, from the top left
+    clip_x0: int;                   // pixels are drawn in [clip_x0, clip_x1) x [clip_y0, clip_y1)
+    clip_y0: int;
+    clip_x1: int;
+    clip_y1: int;
+    atlas_w: int;
+    atlas_h: int;
+    atlas: mut [uint8];
+    texel_x: mut [int];             // of the rectangle being drawn, the atlas column of each pixel column
+}
+
+// The texel that the centre of pixel `at` falls on, when `size` pixels show the texels from `t0` to
+// `t1`, which is the smaller one in a mirrored picture. The result is within `[0, limit)`.
+func texel_of(at: int, size: int, t0: int, t1: int, limit: int) : int
+{
+    // t0 + (at + 1/2) * (t1 - t0) / size, rounded down
+    let over: int = (at * 2 + 1) * (t1 - t0)
+    let den: int = size * 2
+    let whole: int = over / den
+    if (whole * den > over) { whole = whole - 1 }
+    let texel: int = t0 + whole
+    if (texel < 0) { return 0 }
+    if (texel >= limit) { return limit - 1 }
+    return texel
+}
+
+// The opaque pixel `dst` with `src` over it, where `share` of 255 * 255 parts are `src`.
+func blend_share(src: uint32, dst: uint32, share: uint32) : uint32
+{
+    let rest: uint32 = 65025 - share
+    let r: uint32 = (((src >> 16) & 0xFF) * share + ((dst >> 16) & 0xFF) * rest + 32512) / 65025
+    let g: uint32 = (((src >> 8) & 0xFF) * share + ((dst >> 8) & 0xFF) * rest + 32512) / 65025
+    let b: uint32 = ((src & 0xFF) * share + (dst & 0xFF) * rest + 32512) / 65025
+    return 0xFF000000 | (r << 16) | (g << 8) | b
+}
+
+func larger(a: int, b: int) : int
+{
+    if (a > b) { return a }
+    return b
+}
+
+func smaller(a: int, b: int) : int
+{
+    if (a < b) { return a }
+    return b
+}
+
+imp Device
+{
+    func new() : Device
+    {
+        return Device {
+            width: 0, height: 0, picture: slice_alloc<uint32>(1), clip_x0: 0, clip_y0: 0, clip_x1: 0, clip_y1: 0,
+            atlas_w: 0, atlas_h: 0, atlas: slice_alloc<uint8>(1), texel_x: slice_alloc<int>(1)
+        }
+    }
+
+    func max_atlas(self: Device) : int
+    {
+        return 4096
+    }
+
+    func set_atlas(self: Device, w: int, h: int, pixels: mut [uint8])
+    {
+        self.atlas_w = w
+        self.atlas_h = h
+        self.atlas = slice_alloc<uint8>(w * h)
+        self->update_atlas(0, 0, w, h, pixels)
+    }
+
+    func update_atlas(self: Device, x: int, y: int, w: int, h: int, pixels: mut [uint8])
+    {
+        let atlas: mut [uint8] = self.atlas
+        for (let row = 0 to h - 1)
+        {
+            let to_at: int = (y + row) * self.atlas_w + x
+            let from_at: int = row * w
+            for (let i = 0 to w - 1)
+            {
+                atlas[to_at + i] = pixels[from_at + i]
+            }
+        }
+    }
+
+    // The picture keeps what was drawn before unless its size changes.
+    func begin(self: Device, width: int, height: int)
+    {
+        if (width != self.width || height != self.height)
+        {
+            self.width = width
+            self.height = height
+            self.picture = slice_alloc<uint32>(width * height)
+            self.texel_x = slice_alloc<int>(width)
+            self->clear(0)
+        }
+        self->no_clip()
+    }
+
+    func clear(self: Device, color: uint32)
+    {
+        let opaque: uint32 = 0xFF000000 | color
+        let picture: mut [uint32] = self.picture
+        for (let i = 0 to self.width * self.height - 1)
+        {
+            picture[i] = opaque
+        }
+        self->no_clip()
+    }
+
+    func set_clip(self: Device, x0: int, y0: int, x1: int, y1: int)
+    {
+        self.clip_x0 = larger(x0, 0)
+        self.clip_y0 = larger(y0, 0)
+        self.clip_x1 = smaller(x1, self.width)
+        self.clip_y1 = smaller(y1, self.height)
+    }
+
+    func no_clip(self: Device)
+    {
+        self->set_clip(0, 0, self.width, self.height)
+    }
+
+    func draw(self: Device, count: int, verts: mut [int], texcoords: mut [int], colors: mut [uint8])
+    {
+        let at: int = 0
+        while (at < count)
+        {
+            // Of the six vertices, the first is the top-left corner and the third the bottom-right one
+            let v: int = at * 2
+            let c: int = at * 4
+            let color: uint32 = ((colors[c + 3] as uint32) << 24) | ((colors[c] as uint32) << 16) | ((colors[c + 1] as uint32) << 8) | (colors[c + 2] as uint32)
+            self->draw_rect(verts[v], verts[v + 1], verts[v + 4], verts[v + 5], texcoords[v], texcoords[v + 1], texcoords[v + 4], texcoords[v + 5], color)
+            at = at + 6
+        }
+    }
+
+    // Draws the texels from `(u0, v0)` to `(u1, v1)` over `[x0, x1) x [y0, y1)`.
+    func draw_rect(self: Device, x0: int, y0: int, x1: int, y1: int, u0: int, v0: int, u1: int, v1: int, color: uint32)
+    {
+        let left: int = larger(x0, self.clip_x0)
+        let top: int = larger(y0, self.clip_y0)
+        let right: int = smaller(x1, self.clip_x1)
+        let bottom: int = smaller(y1, self.clip_y1)
+        let alpha: uint32 = color >> 24
+        if (left >= right || top >= bottom || alpha == 0)
+        {
+            return
+        }
+
+        let texel_x: mut [int] = self.texel_x
+        for (let x = left to right - 1)
+        {
+            texel_x[x] = texel_of(x - x0, x1 - x0, u0, u1, self.atlas_w)
+        }
+
+        let picture: mut [uint32] = self.picture
+        let atlas: mut [uint8] = self.atlas
+        let opaque: uint32 = 0xFF000000 | color
+        for (let y = top to bottom - 1)
+        {
+            let row: int = y * self.width
+            let texels: int = texel_of(y - y0, y1 - y0, v0, v1, self.atlas_h) * self.atlas_w
+            for (let x = left to right - 1)
+            {
+                let share: uint32 = (atlas[texels + texel_x[x]] as uint32) * alpha
+                if (share == 65025)
+                {
+                    picture[row + x] = opaque
+                }
+                elif (share != 0)
+                {
+                    picture[row + x] = blend_share(color, picture[row + x], share)
+                }
+            }
+        }
+    }
+
+    func read_pixel(self: Device, x: int, y: int) : uint32
+    {
+        return self.picture[y * self.width + x]
+    }
+}

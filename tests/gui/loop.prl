@@ -1,0 +1,116 @@
+/*
+ * Tests for the event loop of `gui::Form`: how long it may sleep, single steps, and `run`, where the
+ * form calls the program.
+ */
+
+import "testing"
+import "gfx/event"
+import "gfx/platform"
+import "gui/form"
+import "gui/widget"
+
+namespace loop_tests
+
+// Paints `form`, so that it has nothing to do any more.
+func settle(form: gui::Form)
+{
+    form->update_no_wait()
+    while (form->has_event())
+    {
+        form->take_event()
+    }
+    if (form->begin_paint())
+    {
+        form->end_paint()
+    }
+}
+
+func test_idle()
+{
+    let form: gui::Form = gui::Form->create_hidden("Idle Test", 200, 100)
+    let button: gui::Widget = form->add_button(form->root(), "Go", gui::Dock.TOP)
+    t_eq_int("a new form has to be painted", form->idle_ms(), 0)
+    settle(form)
+    t_eq_int("a painted one waits for events", form->idle_ms(), 0 - 1)
+    form->invalidate()
+    t_eq_int("a changed one is busy again", form->idle_ms(), 0)
+    settle(form)
+    form->push_event(gui::EventKind.CLICK, button.id, 0, 0, 0, 0, 0)
+    t_eq_int("an event is waiting", form->idle_ms(), 0)
+    settle(form)
+
+    form->wake_in(60000)
+    let idle: int = form->idle_ms()
+    t_true("sleeps no longer than until the wake-up", idle > 0 && idle <= 60000)
+    form->wake_in(20)
+    idle = form->idle_ms()
+    t_true("the earlier wake-up counts", idle >= 0 && idle <= 20)
+    let until: uint64 = gfx::now_ms() + 20
+    while (gfx::now_ms() < until)
+    {
+        gfx::wait_events(5)
+    }
+    t_eq_int("time to wake up", form->idle_ms(), 0)
+    form->step()
+    settle(form)
+    t_eq_int("a wake-up counts once", form->idle_ms(), 0 - 1)
+
+    form->close()
+    t_eq_int("a closed form is not waited for", form->idle_ms(), 0)
+}
+
+// What the function given to `run` keeps between its turns
+class Turns
+{
+    count: int;
+    paints: int;
+    clicks: int;
+    button: gui::Widget;
+}
+
+func count_turn(form: gui::Form, state: uint64)
+{
+    let turns: Turns = state as Turns
+    turns.count = turns.count + 1
+    while (form->has_event())
+    {
+        let ev: gui::Event = form->take_event()
+        if (ev.kind == gui::EventKind.CLICK && ev.widget == turns.button.id)
+        {
+            turns.clicks = turns.clicks + 1
+            form->set_text(turns.button, "Clicked")
+        }
+    }
+    if (form->begin_paint())
+    {
+        turns.paints = turns.paints + 1
+        form->end_paint()
+    }
+    switch (turns.count)
+    {
+        2 => form->push_event(gui::EventKind.CLICK, turns.button.id, 0, 0, 0, 0, 0)
+        5 =>
+        {
+            form->close()
+            return
+        }
+    }
+    form->wake_in(1)
+}
+
+func test_run()
+{
+    let form: gui::Form = gui::Form->create_hidden("Run Test", 200, 100)
+    let turns: Turns = Turns { count: 0, paints: 0, clicks: 0, button: form->add_button(form->root(), "Go", gui::Dock.TOP) }
+    form->run(count_turn, turns as uint64)
+    t_eq_int("turns until the form was closed", turns.count, 5)
+    t_eq_int("painted at first and after the click", turns.paints, 2)
+    t_eq_int("event delivered", turns.clicks, 1)
+    t_false("form closed", form->is_open())
+}
+
+func run()
+{
+    test_idle()
+    test_run()
+}

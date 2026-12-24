@@ -1,0 +1,457 @@
+/*
+ * Typefaces on Windows: GDI (`gfx/typeface`)
+ *
+ * A `Typeface` is one face at one size. It gives the metrics of its lines and characters in whole
+ * pixels and the coverage of one glyph at a time; `gfx/font` builds texts of it on every platform.
+ *
+ * Glyphs are rasterised on demand (`CreateFontW` with `ANTIALIASED_QUALITY` into a 32-bit top-down
+ * DIB section). The typeface owns its GDI objects (`HFONT`, memory `HDC`, DIB section).
+ * `ascent`, `descent` and `line_height` come directly from `TEXTMETRICW` (`tmAscent`, `tmDescent`,
+ * `tmHeight`), where GDI guarantees `tmAscent + tmDescent == tmHeight`.
+ *
+ * Every platform has a version of this module with the same functions; see
+ * `docs/architecture/gui.md`.
+ */
+
+import "path"
+import "gfx/image"
+import "os/win32"
+
+namespace gfx
+
+func encode_cp_utf16(cp: int, buf: mut [uint16]) : int
+{
+    if (cp <= 0xFFFF)
+    {
+        buf[0] = cp as uint16
+        buf[1] = 0
+        return 1
+    }
+    let v: int = cp - 0x10000
+    buf[0] = (0xD800 | (v >> 10)) as uint16
+    buf[1] = (0xDC00 | (v & 0x3FF)) as uint16
+    buf[2] = 0
+    return 2
+}
+
+// True when GDI maps `face` to a font of that exact family name (ASCII case-insensitive), i.e.
+// the font is installed rather than substituted.
+func font_face_installed(face: string) : bool
+{
+    if (face.length() == 0)
+    {
+        return false
+    }
+    let dc: uint64 = win32::create_compatible_dc(0)
+    if (dc == 0)
+    {
+        return false
+    }
+    let face_w: mut [uint16] = win32::to_wstr(face)
+    let hfont: uint64 = win32::create_font(0 - 16, 0, 0, 0, win32::FW_NORMAL, 0, 0, 0, win32::DEFAULT_CHARSET, win32::OUT_DEFAULT_PRECIS, win32::CLIP_DEFAULT_PRECIS, win32::ANTIALIASED_QUALITY, win32::DEFAULT_PITCH, &mut face_w[0])
+    if (hfont == 0)
+    {
+        win32::delete_dc(dc)
+        return false
+    }
+    let old: uint64 = win32::select_object(dc, hfont)
+    let buf: mut [uint16] = slice_alloc<uint16>(64)
+    let n: int = win32::get_text_face(dc, 64, &mut buf[0])
+    win32::select_object(dc, old)
+    win32::delete_object(hfont)
+    win32::delete_dc(dc)
+    if (n <= 0)
+    {
+        return false
+    }
+    let got: string = win32::from_wstr(&buf[0])
+    return path::ascii_lower(got) == path::ascii_lower(face)
+}
+
+// The face for the texts of a user interface: `Segoe UI Variable Text` when installed, otherwise
+// `Segoe UI`.
+func ui_face() : string
+{
+    if (font_face_installed("Segoe UI Variable Text"))
+    {
+        return "Segoe UI Variable Text"
+    }
+    return "Segoe UI"
+}
+
+// The face for code, whose characters are all equally wide: the first installed of `Cascadia Code`,
+// `Cascadia Mono` and `Consolas`.
+func code_face() : string
+{
+    if (font_face_installed("Cascadia Code"))
+    {
+        return "Cascadia Code"
+    }
+    if (font_face_installed("Cascadia Mono"))
+    {
+        return "Cascadia Mono"
+    }
+    return "Consolas"
+}
+
+class Typeface
+{
+    ok: bool;                       // false when the system has no such face, or after `destroy`
+    ascent: int;                    // from the top of a line to the baseline
+    descent: int;                   // from the baseline to the bottom of the line
+    line_height: int;
+    fixed_pitch: bool;              // every character has the same advance
+    hfont: uint64;
+    mem_dc: uint64;
+    dib_bmp: uint64;
+    old_bmp: uint64;
+    old_font: uint64;
+    dib_bits: uint64;
+    dib_w: int;
+    dib_h: int;
+    pad_x: int;                     // room on both sides of a glyph for ink outside its advance
+    u16_buf: mut [uint16];
+    size_buf: mut [uint8];
+    rect_buf: mut [uint8];
+    scratch_alpha: mut [uint8];
+}
+
+imp Typeface
+{
+    func none() : Typeface
+    {
+        return Typeface {
+            ok: false,
+            ascent: 0,
+            descent: 0,
+            line_height: 0,
+            fixed_pitch: false,
+            hfont: 0,
+            mem_dc: 0,
+            dib_bmp: 0,
+            old_bmp: 0,
+            old_font: 0,
+            dib_bits: 0,
+            dib_w: 0,
+            dib_h: 0,
+            pad_x: 0,
+            u16_buf: slice_alloc<uint16>(4),
+            size_buf: slice_alloc<uint8>(8),
+            rect_buf: slice_alloc<uint8>(16),
+            scratch_alpha: slice_alloc<uint8>(1)
+        }
+    }
+
+    // The face `face`, or what the system has in its place, `pixel_height` pixels tall.
+    func create(face: string, pixel_height: int, bold: bool, italic: bool) : Typeface
+    {
+        let dc: uint64 = win32::create_compatible_dc(0)
+        if (dc == 0)
+        {
+            return Typeface->none()
+        }
+
+        let weight: int = win32::FW_NORMAL
+        if (bold)
+        {
+            weight = win32::FW_BOLD
+        }
+        let ital: uint32 = 0
+        if (italic)
+        {
+            ital = 1
+        }
+
+        let face_w: mut [uint16] = win32::to_wstr(face)
+        let hfont: uint64 = win32::create_font(
+            0 - pixel_height,
+            0,
+            0,
+            0,
+            weight,
+            ital,
+            0,
+            0,
+            win32::DEFAULT_CHARSET,
+            win32::OUT_DEFAULT_PRECIS,
+            win32::CLIP_DEFAULT_PRECIS,
+            win32::ANTIALIASED_QUALITY,
+            win32::DEFAULT_PITCH,
+            &mut face_w[0])
+
+        if (hfont == 0)
+        {
+            win32::delete_dc(dc)
+            return Typeface->none()
+        }
+
+        let old_font: uint64 = win32::select_object(dc, hfont)
+
+        let tm: mut [uint8] = slice_alloc<uint8>(60)
+        if (win32::get_text_metrics(dc, &mut tm[0]) == 0)
+        {
+            win32::select_object(dc, old_font)
+            win32::delete_object(hfont)
+            win32::delete_dc(dc)
+            return Typeface->none()
+        }
+
+        let lh: int = win32::read_i32(tm, 0)
+        let asc: int = win32::read_i32(tm, 4)
+        let desc: int = win32::read_i32(tm, 8)
+        let max_w: int = win32::read_i32(tm, 24)
+        let overhang: int = win32::read_i32(tm, 32)
+        let pitch_family: uint8 = tm[55]
+        // In Win32 TEXTMETRICW, bit 0 (TMPF_FIXED_PITCH) is 0 for fixed-pitch and 1 for variable-pitch.
+        let is_fixed: bool = (pitch_family & 1) == 0
+
+        let pad_x: int = max_w + overhang
+        if (pad_x < lh)
+        {
+            pad_x = lh
+        }
+        if (pad_x < 8)
+        {
+            pad_x = 8
+        }
+
+        let init_w: int = pad_x * 2 + max_w + 16
+        if (init_w < 64)
+        {
+            init_w = 64
+        }
+        let init_h: int = lh + 4
+        if (init_h < 16)
+        {
+            init_h = 16
+        }
+
+        let made: Typeface = Typeface {
+            ok: true,
+            ascent: asc,
+            descent: desc,
+            line_height: lh,
+            fixed_pitch: is_fixed,
+            hfont: hfont,
+            mem_dc: dc,
+            dib_bmp: 0,
+            old_bmp: 0,
+            old_font: old_font,
+            dib_bits: 0,
+            dib_w: 0,
+            dib_h: 0,
+            pad_x: pad_x,
+            u16_buf: slice_alloc<uint16>(4),
+            size_buf: slice_alloc<uint8>(8),
+            rect_buf: slice_alloc<uint8>(16),
+            scratch_alpha: slice_alloc<uint8>(init_w * init_h)
+        }
+
+        if (!made->ensure_dib(init_w, init_h))
+        {
+            made->destroy()
+            return Typeface->none()
+        }
+
+        win32::set_bk_mode(dc, win32::OPAQUE)
+        win32::set_bk_color(dc, 0x00000000)
+        win32::set_text_color(dc, 0x00FFFFFF)
+
+        return made
+    }
+
+    func ensure_dib(self: Typeface, need_w: int, need_h: int) : bool
+    {
+        if (self.dib_bmp != 0 && self.dib_w >= need_w && self.dib_h >= need_h)
+        {
+            return true
+        }
+
+        let w: int = need_w
+        if (w < self.dib_w) { w = self.dib_w }
+        let h: int = need_h
+        if (h < self.dib_h) { h = self.dib_h }
+
+        let bmi: mut [uint8] = slice_alloc<uint8>(40)
+        win32::write_u32(bmi, 0, 40)
+        win32::write_i32(bmi, 4, w)
+        win32::write_i32(bmi, 8, 0 - h)
+        win32::write_u16(bmi, 12, 1)
+        win32::write_u16(bmi, 14, 32)
+        win32::write_u32(bmi, 16, win32::BI_RGB)
+
+        let bits_slot: mut [uint64] = slice_alloc<uint64>(1)
+        let bmp: uint64 = win32::create_dib_section(
+            self.mem_dc,
+            &mut bmi[0],
+            win32::DIB_RGB_COLORS,
+            &mut bits_slot[0],
+            0,
+            0)
+        if (bmp == 0 || bits_slot[0] == 0)
+        {
+            if (bmp != 0)
+            {
+                win32::delete_object(bmp)
+            }
+            return false
+        }
+
+        let prev: uint64 = win32::select_object(self.mem_dc, bmp)
+        if (self.dib_bmp != 0)
+        {
+            win32::delete_object(self.dib_bmp)
+        }
+        else
+        {
+            self.old_bmp = prev
+        }
+
+        self.dib_bmp = bmp
+        self.dib_bits = bits_slot[0]
+        self.dib_w = w
+        self.dib_h = h
+        if (self.scratch_alpha.len < w * h)
+        {
+            self.scratch_alpha = slice_alloc<uint8>(w * h)
+        }
+        return true
+    }
+
+    // How far the character `codepoint` moves the pen.
+    func advance(self: Typeface, codepoint: int) : int
+    {
+        let u16_len: int = encode_cp_utf16(codepoint, self.u16_buf)
+        let sz: mut [uint8] = self.size_buf
+        win32::write_i32(sz, 0, 0)
+        win32::write_i32(sz, 4, 0)
+        win32::get_text_extent_point32(self.mem_dc, &mut self.u16_buf[0], u16_len, &mut sz[0])
+        return win32::read_i32(sz, 0)
+    }
+
+    // Draws `codepoint`, whose advance is `adv`, with room on both sides, finds the box its ink
+    // fills and copies only that into `scratch_alpha`. Without ink the bitmap has no size.
+    func rasterize(self: Typeface, codepoint: int, adv: int) : GlyphBitmap
+    {
+        let none: GlyphBitmap = GlyphBitmap { x_off: 0, y_off: 0, w: 0, h: 0, advance: adv, pixels: self.scratch_alpha }
+        let cell_w: int = self.pad_x + adv + self.pad_x
+        let cell_h: int = self.line_height
+        if (cell_h <= 0 || !self->ensure_dib(cell_w, cell_h))
+        {
+            return none
+        }
+
+        let u16_len: int = encode_cp_utf16(codepoint, self.u16_buf)
+        let r: mut [uint8] = self.rect_buf
+        win32::write_i32(r, 0, 0)
+        win32::write_i32(r, 4, 0)
+        win32::write_i32(r, 8, cell_w)
+        win32::write_i32(r, 12, cell_h)
+
+        win32::ext_text_out(
+            self.mem_dc,
+            self.pad_x,
+            0,
+            win32::ETO_OPAQUE,
+            &mut r[0],
+            &mut self.u16_buf[0],
+            u16_len as uint32,
+            0 as *int)
+        win32::gdi_flush()
+
+        let src: *uint8 = self.dib_bits as *uint8
+        let stride: int = self.dib_w * 4
+
+        let min_x: int = cell_w
+        let min_y: int = cell_h
+        let max_x: int = 0 - 1
+        let max_y: int = 0 - 1
+
+        let y: int = 0
+        while (y < cell_h)
+        {
+            let src_row: int = y * stride
+            let x: int = 0
+            while (x < cell_w)
+            {
+                if (src[src_row + x * 4] != 0)
+                {
+                    if (x < min_x) { min_x = x }
+                    if (x > max_x) { max_x = x }
+                    if (y < min_y) { min_y = y }
+                    if (y > max_y) { max_y = y }
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+
+        if (min_x > max_x)
+        {
+            return none
+        }
+
+        let gw: int = max_x - min_x + 1
+        let gh: int = max_y - min_y + 1
+        let dst: mut [uint8] = self.scratch_alpha
+        let dy: int = 0
+        while (dy < gh)
+        {
+            let src_row: int = (min_y + dy) * stride
+            let dst_row: int = dy * gw
+            let dx: int = 0
+            while (dx < gw)
+            {
+                dst[dst_row + dx] = src[src_row + (min_x + dx) * 4]
+                dx = dx + 1
+            }
+            dy = dy + 1
+        }
+
+        return GlyphBitmap {
+            x_off: min_x - self.pad_x,
+            y_off: min_y,
+            w: gw,
+            h: gh,
+            advance: adv,
+            pixels: dst
+        }
+    }
+
+    // Releases all GDI resources of the typeface.
+    func destroy(self: Typeface)
+    {
+        if (self.mem_dc != 0)
+        {
+            if (self.old_font != 0)
+            {
+                win32::select_object(self.mem_dc, self.old_font)
+                self.old_font = 0
+            }
+            if (self.old_bmp != 0)
+            {
+                win32::select_object(self.mem_dc, self.old_bmp)
+                self.old_bmp = 0
+            }
+        }
+        if (self.dib_bmp != 0)
+        {
+            win32::delete_object(self.dib_bmp)
+            self.dib_bmp = 0
+        }
+        if (self.hfont != 0)
+        {
+            win32::delete_object(self.hfont)
+            self.hfont = 0
+        }
+        if (self.mem_dc != 0)
+        {
+            win32::delete_dc(self.mem_dc)
+            self.mem_dc = 0
+        }
+        self.dib_bits = 0
+        self.dib_w = 0
+        self.dib_h = 0
+        self.ok = false
+    }
+}
