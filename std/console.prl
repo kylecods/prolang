@@ -1,0 +1,1153 @@
+/*
+ * Console styling, terminal control, prompts, and CLI widgets (`console`)
+ *
+ * Native x86-64 only. Built on top of `os/console` (zero dependency on `user32`/`gdi32`).
+ *
+ * Styling & colors (auto-detects terminal support, `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE`):
+ *     console::writeln(console::bold(console::cyan("ProLang Server")))
+ *     let badge: console::Style = console::style()->fg_rgb(30, 30, 46)->bg_rgb(137, 180, 250)->bold()
+ *     console::writeln(badge->paint(" READY "))
+ *     console::success("Compiled in 42ms")
+ *     console::warn("Port 8080 busy, falling back to 8081")
+ *     console::error("Missing prolang.json")
+ *
+ * CLI widgets & layout:
+ *     console::rule("Build Summary")
+ *     console::panel("Endpoints", "GET /        SSR Overview\nGET /app     WebGL WASM Client")
+ *     let tbl: console::Table = console::Table->new(headers)
+ *     tbl->align_right(1)->add_row(row)->print()
+ *     let bar: console::ProgressBar = console::ProgressBar->new(100, "Bundling")
+ *     bar->set(50); bar->render(); bar->finish("Done")
+ *
+ * Interactive prompts:
+ *     let name: string = console::prompt_default("Project name", "my-app")
+ *     let ok: bool = console::confirm("Overwrite dist/?", true)
+ *     let secret: string = console::password("API token: ")
+ *     let idx: int = console::choose("Pick a template", options)
+ */
+
+import "collections/list"
+import "collections/bytebuf"
+import "text/builder"
+import "text/utf8"
+import "path"
+import "os/console"
+
+namespace console
+
+enum Color
+{
+    DEFAULT = 0,
+    BLACK = 1,
+    RED = 2,
+    GREEN = 3,
+    YELLOW = 4,
+    BLUE = 5,
+    MAGENTA = 6,
+    CYAN = 7,
+    WHITE = 8,
+    BRIGHT_BLACK = 9,
+    BRIGHT_RED = 10,
+    BRIGHT_GREEN = 11,
+    BRIGHT_YELLOW = 12,
+    BRIGHT_BLUE = 13,
+    BRIGHT_MAGENTA = 14,
+    BRIGHT_CYAN = 15,
+    BRIGHT_WHITE = 16
+}
+
+enum BorderStyle
+{
+    ROUNDED = 0,
+    SINGLE = 1,
+    ASCII = 2,
+    NONE = 3
+}
+
+// Color auto-detection override: -1 = auto, 0 = disabled, 1 = forced on.
+global color_override: int = 0 - 1
+global initialized: bool = false
+
+func esc() : string
+{
+    let c: [char; 1] = [27 as uint8 as char]
+    return string_from_chars(c[0..1])
+}
+
+func csi(body: string) : string
+{
+    let c: [char; 2] = [27 as uint8 as char, '[']
+    return string_from_chars(c[0..2]) + body
+}
+
+// Enables UTF-8 and VT/ANSI processing on stdout and stderr. Safe to call repeatedly.
+func init() : bool
+{
+    initialized = true
+    return os::console_init()
+}
+
+func ensure_init()
+{
+    if (!initialized)
+    {
+        initialized = true
+        os::console_init()
+    }
+}
+
+func is_stdin_tty() : bool { return os::is_stdin_tty() }
+func is_tty() : bool { return os::is_stdout_tty() }
+func is_stderr_tty() : bool { return os::is_stderr_tty() }
+
+func color_level() : int
+{
+    if (color_override == 0) { return os::ColorLevel.NONE }
+    if (color_override == 1) { return os::ColorLevel.TRUECOLOR }
+    return os::stdout_color_level()
+}
+
+func supports_color() : bool
+{
+    return color_level() != os::ColorLevel.NONE
+}
+
+func set_color_enabled(enabled: bool)
+{
+    if (enabled)
+    {
+        color_override = 1
+        ensure_init()
+    }
+    else
+    {
+        color_override = 0
+    }
+}
+
+func reset_color_auto()
+{
+    color_override = 0 - 1
+}
+
+func reset() : string
+{
+    if (!supports_color()) { return "" }
+    return csi("0m")
+}
+
+// ── ANSI SGR Style builder ────────────────────────────────────────────────────
+
+func fg_sgr(color: int) : string
+{
+    return switch (color)
+    {
+        Color.BLACK => "30"
+        Color.RED => "31"
+        Color.GREEN => "32"
+        Color.YELLOW => "33"
+        Color.BLUE => "34"
+        Color.MAGENTA => "35"
+        Color.CYAN => "36"
+        Color.WHITE => "37"
+        Color.BRIGHT_BLACK => "90"
+        Color.BRIGHT_RED => "91"
+        Color.BRIGHT_GREEN => "92"
+        Color.BRIGHT_YELLOW => "93"
+        Color.BRIGHT_BLUE => "94"
+        Color.BRIGHT_MAGENTA => "95"
+        Color.BRIGHT_CYAN => "96"
+        Color.BRIGHT_WHITE => "97"
+        _ => ""
+    }
+}
+
+func bg_sgr(color: int) : string
+{
+    return switch (color)
+    {
+        Color.BLACK => "40"
+        Color.RED => "41"
+        Color.GREEN => "42"
+        Color.YELLOW => "43"
+        Color.BLUE => "44"
+        Color.MAGENTA => "45"
+        Color.CYAN => "46"
+        Color.WHITE => "47"
+        Color.BRIGHT_BLACK => "100"
+        Color.BRIGHT_RED => "101"
+        Color.BRIGHT_GREEN => "102"
+        Color.BRIGHT_YELLOW => "103"
+        Color.BRIGHT_BLUE => "104"
+        Color.BRIGHT_MAGENTA => "105"
+        Color.BRIGHT_CYAN => "106"
+        Color.BRIGHT_WHITE => "107"
+        _ => ""
+    }
+}
+
+func clamp_byte(v: int) : int
+{
+    if (v < 0) { return 0 }
+    if (v > 255) { return 255 }
+    return v
+}
+
+class Style
+{
+    fg_mode: int;       // 0=none, 1=ansi16, 2=ansi256, 3=rgb
+    fg_code: int;
+    fg_r: int;
+    fg_g: int;
+    fg_b: int;
+
+    bg_mode: int;       // 0=none, 1=ansi16, 2=ansi256, 3=rgb
+    bg_code: int;
+    bg_r: int;
+    bg_g: int;
+    bg_b: int;
+
+    is_bold: bool;
+    is_dim: bool;
+    is_italic: bool;
+    is_underline: bool;
+    is_inverse: bool;
+    is_strike: bool;
+}
+
+func style() : Style
+{
+    return Style->new()
+}
+
+imp Style
+{
+    func new() : Style
+    {
+        return Style {
+            fg_mode: 0, fg_code: Color.DEFAULT, fg_r: 0, fg_g: 0, fg_b: 0,
+            bg_mode: 0, bg_code: Color.DEFAULT, bg_r: 0, bg_g: 0, bg_b: 0,
+            is_bold: false, is_dim: false, is_italic: false,
+            is_underline: false, is_inverse: false, is_strike: false
+        }
+    }
+
+    func clone(self: Style) : Style
+    {
+        return Style {
+            fg_mode: self.fg_mode, fg_code: self.fg_code, fg_r: self.fg_r, fg_g: self.fg_g, fg_b: self.fg_b,
+            bg_mode: self.bg_mode, bg_code: self.bg_code, bg_r: self.bg_r, bg_g: self.bg_g, bg_b: self.bg_b,
+            is_bold: self.is_bold, is_dim: self.is_dim, is_italic: self.is_italic,
+            is_underline: self.is_underline, is_inverse: self.is_inverse, is_strike: self.is_strike
+        }
+    }
+
+    func fg(self: Style, color: int) : Style
+    {
+        if (color == Color.DEFAULT) { self.fg_mode = 0 }
+        else { self.fg_mode = 1 }
+        self.fg_code = color
+        return self
+    }
+
+    func bg(self: Style, color: int) : Style
+    {
+        if (color == Color.DEFAULT) { self.bg_mode = 0 }
+        else { self.bg_mode = 1 }
+        self.bg_code = color
+        return self
+    }
+
+    func fg_256(self: Style, code: int) : Style
+    {
+        self.fg_mode = 2
+        self.fg_code = clamp_byte(code)
+        return self
+    }
+
+    func bg_256(self: Style, code: int) : Style
+    {
+        self.bg_mode = 2
+        self.bg_code = clamp_byte(code)
+        return self
+    }
+
+    func fg_rgb(self: Style, r: int, g: int, b: int) : Style
+    {
+        self.fg_mode = 3
+        self.fg_r = clamp_byte(r)
+        self.fg_g = clamp_byte(g)
+        self.fg_b = clamp_byte(b)
+        return self
+    }
+
+    func bg_rgb(self: Style, r: int, g: int, b: int) : Style
+    {
+        self.bg_mode = 3
+        self.bg_r = clamp_byte(r)
+        self.bg_g = clamp_byte(g)
+        self.bg_b = clamp_byte(b)
+        return self
+    }
+
+    func bold(self: Style) : Style { self.is_bold = true; return self }
+    func dim(self: Style) : Style { self.is_dim = true; return self }
+    func italic(self: Style) : Style { self.is_italic = true; return self }
+    func underline(self: Style) : Style { self.is_underline = true; return self }
+    func inverse(self: Style) : Style { self.is_inverse = true; return self }
+    func strike(self: Style) : Style { self.is_strike = true; return self }
+
+    func sgr_codes(self: Style) : string
+    {
+        let sb: StringBuilder = StringBuilder->new()
+        let first: bool = true
+        if (self.is_bold) { sb->append("1"); first = false }
+        if (self.is_dim) { if (!first) { sb->append(";") } sb->append("2"); first = false }
+        if (self.is_italic) { if (!first) { sb->append(";") } sb->append("3"); first = false }
+        if (self.is_underline) { if (!first) { sb->append(";") } sb->append("4"); first = false }
+        if (self.is_inverse) { if (!first) { sb->append(";") } sb->append("7"); first = false }
+        if (self.is_strike) { if (!first) { sb->append(";") } sb->append("9"); first = false }
+
+        if (self.fg_mode == 1)
+        {
+            let c: string = fg_sgr(self.fg_code)
+            if (c.length() > 0)
+            {
+                if (!first) { sb->append(";") }
+                sb->append(c)
+                first = false
+            }
+        }
+        elif (self.fg_mode == 2)
+        {
+            if (!first) { sb->append(";") }
+            sb->append($"38;5;{self.fg_code}")
+            first = false
+        }
+        elif (self.fg_mode == 3)
+        {
+            if (!first) { sb->append(";") }
+            sb->append($"38;2;{self.fg_r};{self.fg_g};{self.fg_b}")
+            first = false
+        }
+
+        if (self.bg_mode == 1)
+        {
+            let c: string = bg_sgr(self.bg_code)
+            if (c.length() > 0)
+            {
+                if (!first) { sb->append(";") }
+                sb->append(c)
+                first = false
+            }
+        }
+        elif (self.bg_mode == 2)
+        {
+            if (!first) { sb->append(";") }
+            sb->append($"48;5;{self.bg_code}")
+            first = false
+        }
+        elif (self.bg_mode == 3)
+        {
+            if (!first) { sb->append(";") }
+            sb->append($"48;2;{self.bg_r};{self.bg_g};{self.bg_b}")
+        }
+        return sb->to_string()
+    }
+
+    func paint_always(self: Style, text: string) : string
+    {
+        if (text.length() == 0) { return "" }
+        let codes: string = self->sgr_codes()
+        if (codes.length() == 0) { return text }
+        return csi($"{codes}m") + text + csi("0m")
+    }
+
+    func paint(self: Style, text: string) : string
+    {
+        if (!supports_color()) { return text }
+        return self->paint_always(text)
+    }
+
+    func append(self: Style, out: ByteBuffer, text: string, with_color: bool)
+    {
+        if (text.length() == 0) { return }
+        if (!with_color)
+        {
+            out->push_ascii(text)
+            return
+        }
+        let codes: string = self->sgr_codes()
+        if (codes.length() == 0)
+        {
+            out->push_ascii(text)
+            return
+        }
+        out->push_u8(27)
+        out->push_u8('[')
+        out->push_ascii(codes)
+        out->push_u8('m')
+        out->push_ascii(text)
+        out->push_u8(27)
+        out->push_ascii("[0m")
+    }
+}
+
+// ── Quick one-line color & attribute helpers ──────────────────────────────────
+
+func wrap_sgr(codes: string, text: string) : string
+{
+    if (text.length() == 0 || !supports_color()) { return text }
+    return csi($"{codes}m") + text + csi("0m")
+}
+
+func red(text: string) : string { return wrap_sgr("31", text) }
+func green(text: string) : string { return wrap_sgr("32", text) }
+func yellow(text: string) : string { return wrap_sgr("33", text) }
+func blue(text: string) : string { return wrap_sgr("34", text) }
+func magenta(text: string) : string { return wrap_sgr("35", text) }
+func cyan(text: string) : string { return wrap_sgr("36", text) }
+func white(text: string) : string { return wrap_sgr("37", text) }
+func gray(text: string) : string { return wrap_sgr("90", text) }
+
+func bright_red(text: string) : string { return wrap_sgr("91", text) }
+func bright_green(text: string) : string { return wrap_sgr("92", text) }
+func bright_yellow(text: string) : string { return wrap_sgr("93", text) }
+func bright_blue(text: string) : string { return wrap_sgr("94", text) }
+func bright_magenta(text: string) : string { return wrap_sgr("95", text) }
+func bright_cyan(text: string) : string { return wrap_sgr("96", text) }
+func bright_white(text: string) : string { return wrap_sgr("97", text) }
+
+func bold(text: string) : string { return wrap_sgr("1", text) }
+func dim(text: string) : string { return wrap_sgr("2", text) }
+func italic(text: string) : string { return wrap_sgr("3", text) }
+func underline(text: string) : string { return wrap_sgr("4", text) }
+func inverse(text: string) : string { return wrap_sgr("7", text) }
+func strike(text: string) : string { return wrap_sgr("9", text) }
+
+func color256(code: int, text: string) : string
+{
+    return wrap_sgr($"38;5;{clamp_byte(code)}", text)
+}
+
+func rgb(r: int, g: int, b: int, text: string) : string
+{
+    return wrap_sgr($"38;2;{clamp_byte(r)};{clamp_byte(g)};{clamp_byte(b)}", text)
+}
+
+func bg_rgb(r: int, g: int, b: int, text: string) : string
+{
+    return wrap_sgr($"48;2;{clamp_byte(r)};{clamp_byte(g)};{clamp_byte(b)}", text)
+}
+
+// ── ANSI stripping & display width measurement ────────────────────────────────
+
+// Removes ANSI CSI (`ESC [ ... <final>`) and OSC (`ESC ] ... (BEL | ESC \)`) escape sequences.
+func strip_ansi(text: string) : string
+{
+    let n: int = text.length()
+    let sb: StringBuilder = StringBuilder->with_capacity(n)
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = text.charCode(i)
+        if (c == 27 && i + 1 < n)
+        {
+            let next: int = text.charCode(i + 1)
+            if (next == '[')
+            {
+                i = i + 2
+                while (i < n)
+                {
+                    let b: int = text.charCode(i)
+                    i = i + 1
+                    if (b >= 0x40 && b <= 0x7E) { break }
+                }
+                continue
+            }
+            if (next == ']')
+            {
+                i = i + 2
+                while (i < n)
+                {
+                    let b: int = text.charCode(i)
+                    if (b == 7) { i = i + 1; break }
+                    if (b == 27 && i + 1 < n && text.charCode(i + 1) == '\\') { i = i + 2; break }
+                    i = i + 1
+                }
+                continue
+            }
+        }
+        let step: int = utf8::step(text, i)
+        if (step <= 0) { step = 1 }
+        sb->append(text.substring(i, i + step))
+        i = i + step
+    }
+    return sb->to_string()
+}
+
+// Returns the number of visible UTF-8 code points in `text`, ignoring ANSI escape sequences.
+func visible_len(text: string) : int
+{
+    return utf8::count(strip_ansi(text))
+}
+
+// ── Writing & semantic status lines ───────────────────────────────────────────
+
+func write(text: string)
+{
+    ensure_init()
+    os::print_raw(text)
+}
+
+func writeln(text: string)
+{
+    ensure_init()
+    os::print_raw($"{text}\n")
+}
+
+func ewrite(text: string)
+{
+    ensure_init()
+    os::eprint(text)
+}
+
+func ewriteln(text: string)
+{
+    ensure_init()
+    os::eprintln(text)
+}
+
+func write_styled(st: Style, text: string)
+{
+    write(st->paint(text))
+}
+
+func writeln_styled(st: Style, text: string)
+{
+    writeln(st->paint(text))
+}
+
+func success(message: string)
+{
+    writeln($"{style()->fg(Color.GREEN)->bold()->paint("✓")} {message}")
+}
+
+func info(message: string)
+{
+    writeln($"{style()->fg(Color.CYAN)->bold()->paint("ℹ")} {message}")
+}
+
+func warn(message: string)
+{
+    writeln($"{style()->fg(Color.YELLOW)->bold()->paint("⚠")} {message}")
+}
+
+func error(message: string)
+{
+    let badge: string = "✗"
+    if (color_override == 1 || (color_override != 0 && os::stderr_color_level() != os::ColorLevel.NONE))
+    {
+        badge = style()->fg(Color.RED)->bold()->paint_always("✗")
+    }
+    ewriteln($"{badge} {message}")
+}
+
+// ── Terminal size, cursor, screen & title ─────────────────────────────────────
+
+func size() : os::ConsoleSize { return os::console_size() }
+func width() : int { return os::console_size().cols }
+func height() : int { return os::console_size().rows }
+
+func set_title(title: string) : bool { return os::console_set_title(title) }
+func title() : string { return os::console_title() }
+
+func clear() { ensure_init(); os::console_clear() }
+func clear_line() { ensure_init(); os::console_clear_line() }
+func move_to(col: int, row: int) { ensure_init(); os::console_move_to(col, row) }
+func show_cursor() { ensure_init(); os::console_show_cursor(true) }
+func hide_cursor() { ensure_init(); os::console_show_cursor(false) }
+func set_raw_mode(enabled: bool) : bool { return os::console_set_raw_mode(enabled) }
+
+func move_up(n: int) { if (n > 0) { write(csi($"{n}A")) } }
+func move_down(n: int) { if (n > 0) { write(csi($"{n}B")) } }
+func move_right(n: int) { if (n > 0) { write(csi($"{n}C")) } }
+func move_left(n: int) { if (n > 0) { write(csi($"{n}D")) } }
+
+func enter_alt_screen() { write(csi("?1049h") + csi("H")) }
+func leave_alt_screen() { write(csi("?1049l")) }
+
+// ── Interactive input & prompts ───────────────────────────────────────────────
+
+func read_line() : string { return os::read_line() }
+func read_key() : os::KeyEvent { return os::read_key() }
+func key_available() : bool { return os::key_available() }
+
+func trim_ascii(s: string) : string
+{
+    let lo: int = 0
+    let hi: int = s.length()
+    while (lo < hi)
+    {
+        let c: int = s.charCode(lo)
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { lo = lo + 1 }
+        else { break }
+    }
+    while (hi > lo)
+    {
+        let c: int = s.charCode(hi - 1)
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { hi = hi - 1 }
+        else { break }
+    }
+    return s.substring(lo, hi)
+}
+
+func prompt(label: string) : string
+{
+    write($"{style()->fg(Color.CYAN)->bold()->paint("?")} {label}: ")
+    return read_line()
+}
+
+func prompt_default(label: string, fallback: string) : string
+{
+    write($"{style()->fg(Color.CYAN)->bold()->paint("?")} {label} {gray($"[{fallback}]")}: ")
+    let ans: string = trim_ascii(read_line())
+    if (ans.length() == 0) { return fallback }
+    return ans
+}
+
+func confirm(label: string, default_yes: bool) : bool
+{
+    let hint: string = "[y/N]"
+    if (default_yes) { hint = "[Y/n]" }
+    write($"{style()->fg(Color.CYAN)->bold()->paint("?")} {label} {gray(hint)}: ")
+    let ans: string = path::ascii_lower(trim_ascii(read_line()))
+    if (ans.length() == 0) { return default_yes }
+    return ans == "y" || ans == "yes" || ans == "1" || ans == "true"
+}
+
+func password(label: string) : string
+{
+    ensure_init()
+    return os::read_password($"{style()->fg(Color.CYAN)->bold()->paint("?")} {label}: ")
+}
+
+// Presents a selectable list of options and returns the 0-based index (or -1 if cancelled/empty).
+// Uses arrow keys on interactive TTYs and numbered input when stdin is redirected.
+func choose(title: string, options: List<string>) : int
+{
+    let n: int = options->len()
+    if (n <= 0) { return 0 - 1 }
+    if (!is_stdin_tty() || !is_tty())
+    {
+        writeln(bold(title))
+        let i: int = 0
+        while (i < n)
+        {
+            writeln($"  {i + 1}. {options->get(i)}")
+            i = i + 1
+        }
+        write($"Select (1-{n}): ")
+        let raw: string = trim_ascii(read_line())
+        let v: int = 0
+        let k: int = 0
+        if (raw.length() == 0) { return 0 }
+        while (k < raw.length())
+        {
+            let ch: int = raw.charCode(k)
+            if (ch < '0' || ch > '9') { return 0 - 1 }
+            v = v * 10 + (ch - '0')
+            k = k + 1
+        }
+        if (v < 1 || v > n) { return 0 - 1 }
+        return v - 1
+    }
+
+    ensure_init()
+    let selected: int = 0
+    writeln($"{style()->fg(Color.CYAN)->bold()->paint("?")} {bold(title)} {gray("(↑/↓, Enter)")}")
+    hide_cursor()
+    let drawn: bool = false
+    while (true)
+    {
+        if (drawn) { move_up(n) }
+        let i: int = 0
+        while (i < n)
+        {
+            clear_line()
+            if (i == selected)
+            {
+                writeln($"  {style()->fg(Color.CYAN)->bold()->paint("❯")} {style()->fg(Color.CYAN)->bold()->paint(options->get(i))}")
+            }
+            else
+            {
+                writeln($"    {options->get(i)}")
+            }
+            i = i + 1
+        }
+        drawn = true
+        let ev: os::KeyEvent = read_key()
+        if (!ev.ok || ev.code == os::KeyCode.ESCAPE || (ev.ctrl && (ev.ch == 'c' || ev.ch == 'C')))
+        {
+            show_cursor()
+            return 0 - 1
+        }
+        if (ev.code == os::KeyCode.UP || ev.ch == 'k')
+        {
+            selected = selected - 1
+            if (selected < 0) { selected = n - 1 }
+        }
+        elif (ev.code == os::KeyCode.DOWN || ev.ch == 'j')
+        {
+            selected = (selected + 1) % n
+        }
+        elif (ev.code == os::KeyCode.ENTER)
+        {
+            show_cursor()
+            return selected
+        }
+    }
+    show_cursor()
+    return 0 - 1
+}
+
+// ── Layout widgets: Rule, Panel, Table, ProgressBar, Spinner ──────────────────
+
+func repeat_str(s: string, count: int) : string
+{
+    if (count <= 0) { return "" }
+    let sb: StringBuilder = StringBuilder->with_capacity(s.length() * count)
+    let i: int = 0
+    while (i < count)
+    {
+        sb->append(s)
+        i = i + 1
+    }
+    return sb->to_string()
+}
+
+func format_rule(title: string, total_width: int) : string
+{
+    let w: int = total_width
+    if (w < 8) { w = 8 }
+    if (title.length() == 0)
+    {
+        return gray(repeat_str("─", w))
+    }
+    let tlen: int = visible_len(title)
+    let left: int = 2
+    let right: int = w - left - tlen - 2
+    if (right < 2) { right = 2 }
+    return $"{gray(repeat_str("─", left))} {bold(title)} {gray(repeat_str("─", right))}"
+}
+
+func rule(title: string)
+{
+    writeln(format_rule(title, width()))
+}
+
+func split_lines(text: string) : List<string>
+{
+    let out: List<string> = List<string>->new()
+    let n: int = text.length()
+    let start: int = 0
+    let i: int = 0
+    while (i < n)
+    {
+        if (text.charCode(i) == '\n')
+        {
+            let stop: int = i
+            if (stop > start && text.charCode(stop - 1) == '\r') { stop = stop - 1 }
+            out->push(text.substring(start, stop))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out->push(text.substring(start, n))
+    return out
+}
+
+func format_panel(title: string, body: string, border_style: int) : string
+{
+    let tl: string = "╭"
+    let tr: string = "╮"
+    let bl: string = "╰"
+    let br: string = "╯"
+    let h: string = "─"
+    let v: string = "│"
+    if (border_style == BorderStyle.SINGLE) { tl = "┌"; tr = "┐"; bl = "└"; br = "┘" }
+    elif (border_style == BorderStyle.ASCII) { tl = "+"; tr = "+"; bl = "+"; br = "+"; h = "-"; v = "|" }
+
+    let lines: List<string> = split_lines(body)
+    let inner: int = visible_len(title) + 2
+    if (title.length() == 0) { inner = 0 }
+    let i: int = 0
+    while (i < lines->len())
+    {
+        let lw: int = visible_len(lines->get(i))
+        if (lw > inner) { inner = lw }
+        i = i + 1
+    }
+    if (inner < 4) { inner = 4 }
+
+    let sb: StringBuilder = StringBuilder->new()
+    if (title.length() > 0)
+    {
+        let right: int = inner - visible_len(title) - 1
+        if (right < 1) { right = 1 }
+        sb->append($"{gray(tl + h)} {bold(title)} {gray(repeat_str(h, right) + tr)}\n")
+    }
+    else
+    {
+        sb->append($"{gray(tl + repeat_str(h, inner + 2) + tr)}\n")
+    }
+
+    i = 0
+    while (i < lines->len())
+    {
+        let ln: string = lines->get(i)
+        let pad: int = inner - visible_len(ln)
+        sb->append($"{gray(v)} {ln}{repeat_str(" ", pad)} {gray(v)}\n")
+        i = i + 1
+    }
+    sb->append(gray(bl + repeat_str(h, inner + 2) + br))
+    return sb->to_string()
+}
+
+func panel(title: string, body: string)
+{
+    writeln(format_panel(title, body, BorderStyle.ROUNDED))
+}
+
+// ── ANSI-aware formatted Table ────────────────────────────────────────────────
+
+class Table
+{
+    headers: List<string>;
+    rows: List<List<string>>;
+    right_aligned: List<bool>;
+    border: int;
+}
+
+imp Table
+{
+    func new(headers: List<string>) : Table
+    {
+        let aligns: List<bool> = List<bool>->new()
+        let i: int = 0
+        while (i < headers->len())
+        {
+            aligns->push(false)
+            i = i + 1
+        }
+        return Table {
+            headers: headers,
+            rows: List<List<string>>->new(),
+            right_aligned: aligns,
+            border: BorderStyle.ROUNDED
+        }
+    }
+
+    func set_border(self: Table, style: int) : Table
+    {
+        self.border = style
+        return self
+    }
+
+    func align_right(self: Table, col: int) : Table
+    {
+        while (self.right_aligned->len() <= col) { self.right_aligned->push(false) }
+        if (col >= 0) { self.right_aligned->set(col, true) }
+        return self
+    }
+
+    func add_row(self: Table, cells: List<string>) : Table
+    {
+        self.rows->push(cells)
+        return self
+    }
+
+    func render(self: Table) : string
+    {
+        let cols: int = self.headers->len()
+        let r: int = 0
+        while (r < self.rows->len())
+        {
+            if (self.rows->get(r)->len() > cols) { cols = self.rows->get(r)->len() }
+            r = r + 1
+        }
+        if (cols <= 0) { return "" }
+
+        let widths: mut [int] = [0; cols]
+        let c: int = 0
+        while (c < self.headers->len())
+        {
+            widths[c] = visible_len(self.headers->get(c))
+            c = c + 1
+        }
+        r = 0
+        while (r < self.rows->len())
+        {
+            let row: List<string> = self.rows->get(r)
+            c = 0
+            while (c < row->len())
+            {
+                let w: int = visible_len(row->get(c))
+                if (w > widths[c]) { widths[c] = w }
+                c = c + 1
+            }
+            r = r + 1
+        }
+
+        let tl: string = "╭"
+        let tm: string = "┬"
+        let tr: string = "╮"
+        let ml: string = "├"
+        let mm: string = "┼"
+        let mr: string = "┤"
+        let bl: string = "╰"
+        let bm: string = "┴"
+        let br: string = "╯"
+        let h: string = "─"
+        let v: string = "│"
+        if (self.border == BorderStyle.SINGLE)
+        {
+            tl = "┌"; tr = "┐"; bl = "└"; br = "┘"
+        }
+        elif (self.border == BorderStyle.ASCII)
+        {
+            tl = "+"; tm = "+"; tr = "+"; ml = "+"; mm = "+"; mr = "+"; bl = "+"; bm = "+"; br = "+"
+            h = "-"; v = "|"
+        }
+
+        let sb: StringBuilder = StringBuilder->new()
+        let show_box: bool = self.border != BorderStyle.NONE
+
+        if (show_box)
+        {
+            sb->append(gray(table_border_line(tl, tm, tr, h, widths)) + "\n")
+        }
+
+        // Header row
+        if (self.headers->len() > 0)
+        {
+            sb->append(table_format_row(self.headers, widths, self.right_aligned, v, show_box, true) + "\n")
+            if (show_box)
+            {
+                sb->append(gray(table_border_line(ml, mm, mr, h, widths)) + "\n")
+            }
+            else
+            {
+                sb->append(gray(table_plain_sep(widths)) + "\n")
+            }
+        }
+
+        r = 0
+        while (r < self.rows->len())
+        {
+            sb->append(table_format_row(self.rows->get(r), widths, self.right_aligned, v, show_box, false))
+            if (r + 1 < self.rows->len() || show_box) { sb->append("\n") }
+            r = r + 1
+        }
+
+        if (show_box)
+        {
+            sb->append(gray(table_border_line(bl, bm, br, h, widths)))
+        }
+        return sb->to_string()
+    }
+
+    func print(self: Table)
+    {
+        writeln(self->render())
+    }
+}
+
+func table_border_line(left: string, mid: string, right: string, h: string, widths: [int]) : string
+{
+    let sb: StringBuilder = StringBuilder->new()
+    sb->append(left)
+    let c: int = 0
+    while (c < widths.len)
+    {
+        if (c > 0) { sb->append(mid) }
+        sb->append(repeat_str(h, widths[c] + 2))
+        c = c + 1
+    }
+    sb->append(right)
+    return sb->to_string()
+}
+
+func table_plain_sep(widths: [int]) : string
+{
+    let sb: StringBuilder = StringBuilder->new()
+    let c: int = 0
+    while (c < widths.len)
+    {
+        if (c > 0) { sb->append("  ") }
+        sb->append(repeat_str("─", widths[c]))
+        c = c + 1
+    }
+    return sb->to_string()
+}
+
+func table_format_row(cells: List<string>, widths: [int], right_aligned: List<bool>, v: string, show_box: bool, is_header: bool) : string
+{
+    let sb: StringBuilder = StringBuilder->new()
+    if (show_box) { sb->append(gray(v)) }
+    let c: int = 0
+    while (c < widths.len)
+    {
+        let raw: string = ""
+        if (c < cells->len()) { raw = cells->get(c) }
+        let shown: string = raw
+        if (is_header) { shown = bold(raw) }
+        let pad: int = widths[c] - visible_len(raw)
+        if (pad < 0) { pad = 0 }
+        let is_right: bool = c < right_aligned->len() && right_aligned->get(c)
+        if (show_box) { sb->append(" ") }
+        elif (c > 0) { sb->append("  ") }
+        if (is_right)
+        {
+            sb->append(repeat_str(" ", pad))
+            sb->append(shown)
+        }
+        else
+        {
+            sb->append(shown)
+            sb->append(repeat_str(" ", pad))
+        }
+        if (show_box) { sb->append(" " + gray(v)) }
+        c = c + 1
+    }
+    return sb->to_string()
+}
+
+// ── ProgressBar & Spinner ─────────────────────────────────────────────────────
+
+class ProgressBar
+{
+    total: int;
+    current: int;
+    bar_width: int;
+    label: string;
+}
+
+imp ProgressBar
+{
+    func new(total: int, label: string) : ProgressBar
+    {
+        let t: int = total
+        if (t <= 0) { t = 1 }
+        return ProgressBar { total: t, current: 0, bar_width: 28, label: label }
+    }
+
+    func set_width(self: ProgressBar, bar_width: int) : ProgressBar
+    {
+        if (bar_width >= 4) { self.bar_width = bar_width }
+        return self
+    }
+
+    func set_label(self: ProgressBar, label: string) : ProgressBar
+    {
+        self.label = label
+        return self
+    }
+
+    func set(self: ProgressBar, current: int)
+    {
+        let v: int = current
+        if (v < 0) { v = 0 }
+        if (v > self.total) { v = self.total }
+        self.current = v
+    }
+
+    func inc(self: ProgressBar, delta: int)
+    {
+        self->set(self.current + delta)
+    }
+
+    func format(self: ProgressBar) : string
+    {
+        let pct: int = (self.current * 100) / self.total
+        let filled: int = (self.current * self.bar_width) / self.total
+        let empty: int = self.bar_width - filled
+        let bar_done: string = green(repeat_str("█", filled))
+        let bar_left: string = gray(repeat_str("░", empty))
+        let pct_str: string = $"{pct}%"
+        if (pct < 10) { pct_str = $"  {pct}%" }
+        elif (pct < 100) { pct_str = $" {pct}%" }
+        let suffix: string = ""
+        if (self.label.length() > 0) { suffix = $"  {self.label}" }
+        return $"{gray("[")}{bar_done}{bar_left}{gray("]")} {bold(pct_str)} {gray($"({self.current}/{self.total})")}{suffix}"
+    }
+
+    func render(self: ProgressBar)
+    {
+        if (is_tty())
+        {
+            clear_line()
+            write(self->format())
+        }
+    }
+
+    func finish(self: ProgressBar, done_label: string)
+    {
+        self.current = self.total
+        if (done_label.length() > 0) { self.label = done_label }
+        if (is_tty()) { clear_line() }
+        writeln(self->format())
+    }
+}
+
+class Spinner
+{
+    label: string;
+    step: int;
+}
+
+imp Spinner
+{
+    func new(label: string) : Spinner
+    {
+        return Spinner { label: label, step: 0 }
+    }
+
+    func set_label(self: Spinner, label: string)
+    {
+        self.label = label
+    }
+
+    func frame(self: Spinner) : string
+    {
+        let glyphs: [string; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        let g: string = glyphs[self.step % 10]
+        return $"{cyan(g)} {self.label}"
+    }
+
+    func tick(self: Spinner)
+    {
+        if (is_tty())
+        {
+            clear_line()
+            write(self->frame())
+        }
+        self.step = self.step + 1
+    }
+
+    func succeed(self: Spinner, message: string)
+    {
+        if (is_tty()) { clear_line() }
+        let msg: string = message
+        if (msg.length() == 0) { msg = self.label }
+        success(msg)
+    }
+
+    func fail(self: Spinner, message: string)
+    {
+        if (is_tty()) { clear_line() }
+        let msg: string = message
+        if (msg.length() == 0) { msg = self.label }
+        error(msg)
+    }
+}

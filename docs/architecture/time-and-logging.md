@@ -63,7 +63,7 @@ Timers belong to the tasks of an async program, which take turns on one thread. 
 
 ## Logging
 
-Without any setup, records from the level `INFO` on go to the console, in colours when it is one. The levels are `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR` and `CRITICAL`; `OFF` is for none.
+Without any setup, records from the level `INFO` on go to the console, in colours when it is an interactive terminal (Windows Console, Windows Terminal, ConPTY, or Mintty/Git Bash) or when `FORCE_COLOR` / `CLICOLOR_FORCE` is set, and plain when redirected or when `NO_COLOR` is set. Use `log::set_color(bool)` or `log::Output->console()->colored()` / `->no_color()` to override. The levels are `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR` and `CRITICAL`; `OFF` is for none.
 
 ```prolang
 log::set_level(log::level_of(args[0]))                          // "debug", as an option of the program

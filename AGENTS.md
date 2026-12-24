@@ -19,6 +19,7 @@ Key references:
 ## 1. Non-Negotiable Repository Rules
 
 - **Do NOT commit changes.** Never run `git commit`, `git push`, or amend commits. Leave all changes uncommitted in the working tree.
+- **Version Bumping:** Always bump semantic versions on any minor or significant change — `std/prolang.json`, `compiler/prolang.json` + `compiler/cli.prl` (`version()`), and `ide/prolang.json` + `ide/actions.prl` — and keep all active dependent `prolang.json` manifests (excluding frozen `examples/legacy-stage0/` and `src/`), docs, and C99 bootstrap in sync.
 - **Native-First Compiler Workflow (No Stage-0):**
   - Always edit `compiler/*.prl`, `std/**/*.prl`, `ide/**/*.prl`, `tests/**/*.prl`, and `examples/**/*.prl` for the native `prolangc` compiler.
   - Always rebuild `artifacts/prolangc/prolangc-native.exe` strictly with `pwsh -NoProfile -File compiler/build.ps1` (native seed compiles Stage-A; Stage-A compiles Stage-B; `SHA256(Stage-A) === SHA256(Stage-B)`). On a fresh clone with no native binary on disk (or via `-FromBootstrapC`), `compiler/build.ps1` bootstraps automatically from the checked-in portable C99 artifact `compiler/bootstrap/prolangc_bootstrap.c` using any C99 compiler (`zig cc`, `clang`, `gcc`, `cc`, or MSVC `cl`). Refresh the checked-in C bootstrap after compiler changes with `pwsh -NoProfile -File compiler/build.ps1 -UpdateBootstrapC`. Never invoke `-FromStage0`.

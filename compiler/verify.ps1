@@ -141,6 +141,7 @@ try {
             "tests\xml",
             "tests\soap",
             "tests\os",
+            "tests\console",
             "tests\types",
             "tests\json",
             "tests\runtime",
@@ -384,12 +385,20 @@ try {
 
     # Full-stack "type": "web" app (Example 47) + `prolangc new` scaffolding + `--target wasm` bypass
     $ex47Dir = Join-Path $repoRoot "examples\47-fullstack-web-app"
-    $ex47Out = & $prolangc run $ex47Dir --self-test 2>&1
-    if ($LASTEXITCODE -eq 0 -and (($ex47Out -join "`n") -match "fullstack-taskboard self-test OK")) {
-        Write-Host "  [PASS] examples\47-fullstack-web-app (prolangc run --self-test)" -ForegroundColor Green
-        $executedPassed++
+    $ex47Dist = Join-Path $workDir "ex47_dist"
+    $ex47Build = & $prolangc build $ex47Dir -o $ex47Dist 2>&1
+    $ex47Exe = Join-Path $ex47Dist "fullstack-taskboard.exe"
+    $ex47Ok = ($LASTEXITCODE -eq 0 -and (Test-Path $ex47Exe))
+    if ($ex47Ok) {
+        $ex47Res = Invoke-NativeExe $ex47Exe @("--self-test")
+        $ex47Ok = ($ex47Res.Ok -and $ex47Res.Output -match "fullstack-taskboard self-test OK")
+        if (-not $ex47Ok) { Record-Fail "examples\47-fullstack-web-app" "exit=$($ex47Res.ExitCode) $($ex47Res.Output)" }
     } else {
-        Record-Fail "examples\47-fullstack-web-app" (($ex47Out | Select-Object -Last 6) -join " | ")
+        Record-Fail "examples\47-fullstack-web-app" (($ex47Build | Select-Object -Last 6) -join " | ")
+    }
+    if ($ex47Ok) {
+        Write-Host "  [PASS] examples\47-fullstack-web-app (web bundle build + --self-test)" -ForegroundColor Green
+        $executedPassed++
     }
 
     $scaffDir = Join-Path $workDir "scaffold_wasm"

@@ -1,0 +1,671 @@
+/*
+ * Windows x86-64 console, VT/ANSI color, and environment implementation (`os/win32/console`)
+ *
+ * Native x86-64 Windows implementation behind `os/console` (`std/os/console.windows.prl`).
+ * Uses `kernel32.dll` only, with zero dependency on `user32`/`gdi32`.
+ *
+ * Handles:
+ *   - Environment variable lookup, presence checks, mutation, and removal (`*W` Unicode APIs).
+ *   - Accurate TTY & ANSI/VT color detection across Windows Console (conhost), Windows Terminal,
+ *     ConPTY (VS Code, Orca, JetBrains), and Mintty / Git Bash / MSYS2 / Cygwin PTY pipes.
+ *   - Proper `ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING` and `CP_UTF8` setup.
+ *   - Standard `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `COLORTERM`, `TERM` rules.
+ *   - Console size, title, cursor visibility/movement, screen clearing, raw mode, line/password
+ *     input, and single-key input via `ReadConsoleInputW`.
+ */
+
+import "runtime/string"
+import "collections/bytebuf"
+import "text/builder"
+import "path"
+import "os/win32/kernel"
+
+namespace win32
+
+enum ConsoleColorLevel
+{
+    NONE = 0,
+    ANSI16 = 1,
+    ANSI256 = 2,
+    TRUECOLOR = 3
+}
+
+enum ConsoleKeyCode
+{
+    NONE = 0,
+    CHAR = 1,
+    ENTER = 2,
+    ESCAPE = 3,
+    BACKSPACE = 4,
+    TAB = 5,
+    UP = 6,
+    DOWN = 7,
+    LEFT = 8,
+    RIGHT = 9,
+    HOME = 10,
+    END = 11,
+    PAGE_UP = 12,
+    PAGE_DOWN = 13,
+    INSERT = 14,
+    DELETE = 15,
+    F1 = 16,
+    F2 = 17,
+    F3 = 18,
+    F4 = 19,
+    F5 = 20,
+    F6 = 21,
+    F7 = 22,
+    F8 = 23,
+    F9 = 24,
+    F10 = 25,
+    F11 = 26,
+    F12 = 27
+}
+
+struct ConsoleKeyEvent
+{
+    ok: bool;
+    code: int;
+    ch: char;
+    ctrl: bool;
+    alt: bool;
+    shift: bool;
+}
+
+global console_utf8_ready: bool = false
+global console_raw_saved: bool = false
+global console_raw_prev_mode: uint32 = 0
+
+func console_csi(body: string) : string
+{
+    let esc: [char; 2] = [27 as uint8 as char, '[']
+    return string_from_chars(esc[0..2]) + body
+}
+
+func console_read_i16(buf: mut [uint8], offset: int) : int
+{
+    let u: int = read_u16(buf, offset) as int
+    if (u >= 32768) { return u - 65536 }
+    return u
+}
+
+func console_pack_coord(x: int, y: int) : uint32
+{
+    let ux: uint32 = (x & 0xFFFF) as uint32
+    let uy: uint32 = (y & 0xFFFF) as uint32
+    return ux | (uy << 16)
+}
+
+func console_std_handle(which: int) : uint64
+{
+    let h: uint64 = get_std_handle(which)
+    if (h == invalid_handle_value()) { return 0 }
+    return h
+}
+
+// ── Environment variables ─────────────────────────────────────────────────────
+
+func env_has(name: string) : bool
+{
+    if (name.length() == 0) { return false }
+    let wname: mut [uint16] = to_wstr(name)
+    let probe: [uint16; 2] = [0; 2]
+    set_last_error(0)
+    let n: uint32 = get_environment_variable(&wname[0], &mut probe[0], 2)
+    if (n > 0) { return true }
+    return get_last_error() != ERROR_ENVVAR_NOT_FOUND
+}
+
+func env_get(name: string) : string
+{
+    if (name.length() == 0) { return "" }
+    let wname: mut [uint16] = to_wstr(name)
+    let need: uint32 = get_environment_variable(&wname[0], 0 as *mut uint16, 0)
+    if (need == 0) { return "" }
+    let buf: mut [uint16] = [0; (need as int) + 1]
+    let got: uint32 = get_environment_variable(&wname[0], &mut buf[0], need)
+    if (got == 0 || got >= need) { return "" }
+    buf[got as int] = 0
+    return from_wstr(&buf[0])
+}
+
+func env_set(name: string, value: string) : bool
+{
+    if (name.length() == 0) { return false }
+    let wname: mut [uint16] = to_wstr(name)
+    let wval: mut [uint16] = to_wstr(value)
+    return set_environment_variable(&wname[0], &wval[0]) != 0
+}
+
+func env_remove(name: string) : bool
+{
+    if (name.length() == 0) { return false }
+    let wname: mut [uint16] = to_wstr(name)
+    return set_environment_variable(&wname[0], 0 as *uint16) != 0
+}
+
+// ── UTF-8, TTY & ANSI/VT color detection ──────────────────────────────────────
+
+func console_enable_utf8()
+{
+    if (console_utf8_ready) { return }
+    set_console_output_cp(CP_UTF8)
+    set_console_cp(CP_UTF8)
+    console_utf8_ready = true
+}
+
+// Detects MSYS2 / Git Bash / Mintty / Cygwin PTY named pipes on Windows (`\msys-*-pty*` or `\cygwin-*-pty*`).
+// Ordinary redirected pipes (such as `os::start` or `cmd | other`) do not match.
+func console_is_pty_pipe(handle: uint64) : bool
+{
+    if (handle == 0 || handle == invalid_handle_value()) { return false }
+    if (get_file_type(handle) != FILE_TYPE_PIPE) { return false }
+    let buf: mut [uint8] = [0; 520]
+    if (get_file_information_by_handle_ex(handle, FileNameInfo, &mut buf[0], 520) == 0)
+    {
+        return false
+    }
+    let byte_len: int = read_u32(buf, 0) as int
+    if (byte_len <= 0) { return false }
+    let max_bytes: int = 512
+    if (byte_len > max_bytes) { byte_len = max_bytes }
+    let units: int = byte_len / 2
+    if (units <= 0) { return false }
+    let wide: mut [uint16] = [0; units + 1]
+    let i: int = 0
+    while (i < units)
+    {
+        wide[i] = read_u16(buf, 4 + i * 2)
+        i = i + 1
+    }
+    wide[units] = 0
+    let low: string = path::ascii_lower(from_wstr(&wide[0]))
+    return (low.indexOf("msys-") >= 0 || low.indexOf("cygwin-") >= 0) && low.indexOf("-pty") >= 0
+}
+
+func console_is_win32_console(handle: uint64) : bool
+{
+    if (handle == 0 || handle == invalid_handle_value()) { return false }
+    let mode: uint32 = 0
+    return get_console_mode(handle, &mut mode) != 0
+}
+
+func console_is_tty(handle: uint64) : bool
+{
+    return console_is_win32_console(handle) || console_is_pty_pipe(handle)
+}
+
+// Enables ANSI/VT escape processing and UTF-8 output on `handle` when it is a terminal.
+// Always pairs `ENABLE_VIRTUAL_TERMINAL_PROCESSING` with `ENABLE_PROCESSED_OUTPUT` as required by Win32.
+func console_enable_vt(handle: uint64) : bool
+{
+    if (handle == 0 || handle == invalid_handle_value()) { return false }
+    let mode: uint32 = 0
+    if (get_console_mode(handle, &mut mode) != 0)
+    {
+        console_enable_utf8()
+        let need: uint32 = ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        if ((mode & need) == need) { return true }
+        return set_console_mode(handle, mode | need) != 0
+    }
+    if (console_is_pty_pipe(handle))
+    {
+        return true
+    }
+    return false
+}
+
+func console_init() : bool
+{
+    console_enable_utf8()
+    let ok_out: bool = console_enable_vt(console_std_handle(STD_OUTPUT_HANDLE))
+    let ok_err: bool = console_enable_vt(console_std_handle(STD_ERROR_HANDLE))
+    return ok_out || ok_err
+}
+
+func console_color_level(handle: uint64) : int
+{
+    // Respect `NO_COLOR` (https://no-color.org): non-empty value disables color unconditionally.
+    if (env_get("NO_COLOR").length() > 0)
+    {
+        return ConsoleColorLevel.NONE
+    }
+
+    // Respect `FORCE_COLOR` (0/false disables; 1=16-color, 2=256-color, 3/true/other=truecolor).
+    let force: string = env_get("FORCE_COLOR")
+    if (force.length() > 0)
+    {
+        let low_f: string = path::ascii_lower(force)
+        if (low_f == "0" || low_f == "false") { return ConsoleColorLevel.NONE }
+        console_enable_vt(handle)
+        if (low_f == "1") { return ConsoleColorLevel.ANSI16 }
+        if (low_f == "2") { return ConsoleColorLevel.ANSI256 }
+        return ConsoleColorLevel.TRUECOLOR
+    }
+
+    let cli_force: string = env_get("CLICOLOR_FORCE")
+    if (cli_force.length() > 0 && cli_force != "0")
+    {
+        console_enable_vt(handle)
+        return ConsoleColorLevel.TRUECOLOR
+    }
+
+    if (env_get("CLICOLOR") == "0") { return ConsoleColorLevel.NONE }
+    let term: string = path::ascii_lower(env_get("TERM"))
+    if (term == "dumb") { return ConsoleColorLevel.NONE }
+
+    if (!console_is_tty(handle)) { return ConsoleColorLevel.NONE }
+    if (!console_enable_vt(handle)) { return ConsoleColorLevel.NONE }
+
+    let colorterm: string = path::ascii_lower(env_get("COLORTERM"))
+    if (colorterm.indexOf("truecolor") >= 0 || colorterm.indexOf("24bit") >= 0)
+    {
+        return ConsoleColorLevel.TRUECOLOR
+    }
+    if (env_get("WT_SESSION").length() > 0)
+    {
+        return ConsoleColorLevel.TRUECOLOR
+    }
+    let term_prog: string = path::ascii_lower(env_get("TERM_PROGRAM"))
+    if (term_prog == "vscode" || term_prog == "wezterm" || term_prog == "alacritty"
+        || term_prog == "hyper" || term_prog == "mintty" || term_prog == "iterm.app")
+    {
+        return ConsoleColorLevel.TRUECOLOR
+    }
+    if (term.indexOf("256color") >= 0)
+    {
+        return ConsoleColorLevel.ANSI256
+    }
+    // Windows 10/11 conhost and ConPTY with ENABLE_VIRTUAL_TERMINAL_PROCESSING support 24-bit RGB SGR.
+    return ConsoleColorLevel.TRUECOLOR
+}
+
+func console_supports_color(handle: uint64) : bool
+{
+    return console_color_level(handle) != ConsoleColorLevel.NONE
+}
+
+// ── Writing to stdout / stderr ────────────────────────────────────────────────
+
+func console_write_text(handle: uint64, text: string) : bool
+{
+    if (handle == 0 || handle == invalid_handle_value()) { return false }
+    let total: int = text.length()
+    if (total <= 0) { return true }
+    let base: uint64 = (text as *uint8) as uint64
+    let off: int = 0
+    let written: uint32 = 0
+    while (off < total)
+    {
+        let want: int = total - off
+        if (want > 1048576) { want = 1048576 }
+        written = 0
+        if (write_file(handle, (base + (off as uint64)) as *uint8, want as uint32, &mut written, 0 as *uint8) == 0 || written == 0)
+        {
+            return false
+        }
+        off = off + (written as int)
+    }
+    return true
+}
+
+func console_write_stdout(text: string) : bool
+{
+    return console_write_text(console_std_handle(STD_OUTPUT_HANDLE), text)
+}
+
+func console_write_stderr(text: string) : bool
+{
+    return console_write_text(console_std_handle(STD_ERROR_HANDLE), text)
+}
+
+// ── Size, title, cursor & screen control ──────────────────────────────────────
+
+func console_size(out_cols: *mut int, out_rows: *mut int) : bool
+{
+    let h: uint64 = console_std_handle(STD_OUTPUT_HANDLE)
+    if (h != 0)
+    {
+        let info: mut [uint8] = [0; 24]
+        if (get_console_screen_buffer_info(h, &mut info[0]) != 0)
+        {
+            let left: int = console_read_i16(info, 10)
+            let top: int = console_read_i16(info, 12)
+            let right: int = console_read_i16(info, 14)
+            let bottom: int = console_read_i16(info, 16)
+            let cols: int = right - left + 1
+            let rows: int = bottom - top + 1
+            if (cols > 0 && rows > 0)
+            {
+                out_cols.* = cols
+                out_rows.* = rows
+                return true
+            }
+        }
+    }
+    out_cols.* = 80
+    out_rows.* = 24
+    return false
+}
+
+func console_set_title(title: string) : bool
+{
+    let w: mut [uint16] = to_wstr(title)
+    return set_console_title(&w[0]) != 0
+}
+
+func console_title() : string
+{
+    let buf: mut [uint16] = [0; 512]
+    let got: uint32 = get_console_title(&mut buf[0], 511)
+    if (got == 0) { return "" }
+    buf[got as int] = 0
+    return from_wstr(&buf[0])
+}
+
+func console_clear()
+{
+    let h: uint64 = console_std_handle(STD_OUTPUT_HANDLE)
+    if (h == 0) { return }
+    if (console_enable_vt(h))
+    {
+        console_write_text(h, console_csi("2J") + console_csi("H"))
+        return
+    }
+    let info: mut [uint8] = [0; 24]
+    if (get_console_screen_buffer_info(h, &mut info[0]) == 0) { return }
+    let w: int = console_read_i16(info, 0)
+    let height: int = console_read_i16(info, 2)
+    let attr: uint16 = read_u16(info, 8)
+    let cells: uint32 = (w * height) as uint32
+    let written: uint32 = 0
+    fill_console_output_character(h, 32, cells, 0, &mut written)
+    fill_console_output_attribute(h, attr, cells, 0, &mut written)
+    set_console_cursor_position(h, 0)
+}
+
+func console_clear_line()
+{
+    let h: uint64 = console_std_handle(STD_OUTPUT_HANDLE)
+    if (h == 0) { return }
+    if (console_enable_vt(h))
+    {
+        console_write_text(h, "\r" + console_csi("2K"))
+        return
+    }
+    let info: mut [uint8] = [0; 24]
+    if (get_console_screen_buffer_info(h, &mut info[0]) == 0) { return }
+    let w: int = console_read_i16(info, 0)
+    let y: int = console_read_i16(info, 6)
+    let attr: uint16 = read_u16(info, 8)
+    let pos: uint32 = console_pack_coord(0, y)
+    let written: uint32 = 0
+    fill_console_output_character(h, 32, w as uint32, pos, &mut written)
+    fill_console_output_attribute(h, attr, w as uint32, pos, &mut written)
+    set_console_cursor_position(h, pos)
+}
+
+// Moves cursor to 1-based `(col, row)`.
+func console_move_to(col: int, row: int)
+{
+    let c: int = col
+    let r: int = row
+    if (c < 1) { c = 1 }
+    if (r < 1) { r = 1 }
+    let h: uint64 = console_std_handle(STD_OUTPUT_HANDLE)
+    if (h == 0) { return }
+    if (console_enable_vt(h))
+    {
+        console_write_text(h, console_csi($"{r};{c}H"))
+        return
+    }
+    set_console_cursor_position(h, console_pack_coord(c - 1, r - 1))
+}
+
+func console_show_cursor(show: bool)
+{
+    let h: uint64 = console_std_handle(STD_OUTPUT_HANDLE)
+    if (h == 0) { return }
+    if (console_is_win32_console(h))
+    {
+        let info: mut [uint8] = [0; 8]
+        if (get_console_cursor_info(h, &mut info[0]) == 0)
+        {
+            write_u32(info, 0, 25)
+        }
+        if (show) { write_u32(info, 4, 1) }
+        else { write_u32(info, 4, 0) }
+        set_console_cursor_info(h, &info[0])
+    }
+    if (console_enable_vt(h))
+    {
+        if (show) { console_write_text(h, console_csi("?25h")) }
+        else { console_write_text(h, console_csi("?25l")) }
+    }
+}
+
+// ── Raw mode & input ──────────────────────────────────────────────────────────
+
+func console_set_raw_mode(enabled: bool) : bool
+{
+    let h: uint64 = console_std_handle(STD_INPUT_HANDLE)
+    if (h == 0) { return false }
+    let mode: uint32 = 0
+    if (get_console_mode(h, &mut mode) == 0) { return false }
+    if (enabled)
+    {
+        if (!console_raw_saved)
+        {
+            console_raw_prev_mode = mode
+            console_raw_saved = true
+        }
+        let mask: uint32 = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT
+        let raw_mode: uint32 = mode & (0xFFFFFFFF ^ mask)
+        return set_console_mode(h, raw_mode) != 0
+    }
+    if (console_raw_saved)
+    {
+        console_raw_saved = false
+        return set_console_mode(h, console_raw_prev_mode) != 0
+    }
+    return set_console_mode(h, mode | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT) != 0
+}
+
+func console_read_line() : string
+{
+    let h: uint64 = console_std_handle(STD_INPUT_HANDLE)
+    if (h == 0) { return "" }
+    let mode: uint32 = 0
+    if (get_console_mode(h, &mut mode) != 0)
+    {
+        // Real Windows console: use ReadConsoleW for full Unicode support.
+        let sb: StringBuilder = StringBuilder->new()
+        let chunk: mut [uint16] = [0; 257]
+        let got: uint32 = 0
+        while (true)
+        {
+            got = 0
+            if (read_console(h, &mut chunk[0], 256, &mut got, 0) == 0 || got == 0) { break }
+            let n: int = got as int
+            let done: bool = false
+            if (n > 0 && chunk[n - 1] == 10)
+            {
+                n = n - 1
+                done = true
+            }
+            if (n > 0 && chunk[n - 1] == 13)
+            {
+                n = n - 1
+            }
+            chunk[n] = 0
+            sb->append(from_wstr(&chunk[0]))
+            if (done) { break }
+        }
+        return sb->to_string()
+    }
+
+    // Redirected/piped stdin: read byte-by-byte so buffered lines are never over-consumed.
+    let buf: ByteBuffer = ByteBuffer->with_capacity(64)
+    let b: [uint8; 1] = [0; 1]
+    let got: uint32 = 0
+    while (true)
+    {
+        got = 0
+        if (read_file(h, &mut b[0], 1, &mut got, 0 as *uint8) == 0 || got == 0) { break }
+        if (b[0] == 10) { break }
+        buf->push_u8(b[0])
+    }
+    if (buf->len() > 0 && buf.data[buf->len() - 1] == 13)
+    {
+        buf.size = buf.size - 1
+    }
+    let n: int = buf->len()
+    if (n <= 0) { return "" }
+    let res: uint64 = __prl_rt_str_new(n as uint64)
+    __prl_rt_copy(res, (&buf.data[0]) as uint64, n as uint64)
+    return res as string
+}
+
+func console_read_password(prompt: string) : string
+{
+    if (prompt.length() > 0)
+    {
+        console_write_stdout(prompt)
+    }
+    let h: uint64 = console_std_handle(STD_INPUT_HANDLE)
+    let mode: uint32 = 0
+    let is_con: bool = h != 0 && get_console_mode(h, &mut mode) != 0
+    if (is_con)
+    {
+        set_console_mode(h, mode & (0xFFFFFFFF ^ ENABLE_ECHO_INPUT))
+    }
+    let line: string = console_read_line()
+    if (is_con)
+    {
+        set_console_mode(h, mode)
+        console_write_stdout("\n")
+    }
+    return line
+}
+
+func console_map_vk(vk: int, ch_u16: int) : int
+{
+    return switch (vk)
+    {
+        13 => ConsoleKeyCode.ENTER
+        27 => ConsoleKeyCode.ESCAPE
+        8 => ConsoleKeyCode.BACKSPACE
+        9 => ConsoleKeyCode.TAB
+        38 => ConsoleKeyCode.UP
+        40 => ConsoleKeyCode.DOWN
+        37 => ConsoleKeyCode.LEFT
+        39 => ConsoleKeyCode.RIGHT
+        36 => ConsoleKeyCode.HOME
+        35 => ConsoleKeyCode.END
+        33 => ConsoleKeyCode.PAGE_UP
+        34 => ConsoleKeyCode.PAGE_DOWN
+        45 => ConsoleKeyCode.INSERT
+        46 => ConsoleKeyCode.DELETE
+        112 => ConsoleKeyCode.F1
+        113 => ConsoleKeyCode.F2
+        114 => ConsoleKeyCode.F3
+        115 => ConsoleKeyCode.F4
+        116 => ConsoleKeyCode.F5
+        117 => ConsoleKeyCode.F6
+        118 => ConsoleKeyCode.F7
+        119 => ConsoleKeyCode.F8
+        120 => ConsoleKeyCode.F9
+        121 => ConsoleKeyCode.F10
+        122 => ConsoleKeyCode.F11
+        123 => ConsoleKeyCode.F12
+        _ if (ch_u16 > 0) => ConsoleKeyCode.CHAR
+        _ => ConsoleKeyCode.NONE
+    }
+}
+
+func console_key_available() : bool
+{
+    let h: uint64 = console_std_handle(STD_INPUT_HANDLE)
+    if (h == 0) { return false }
+    let count: uint32 = 0
+    if (get_number_of_console_input_events(h, &mut count) == 0 || count == 0)
+    {
+        return false
+    }
+    let want: int = count as int
+    if (want > 32) { want = 32 }
+    let recs: mut [uint8] = [0; want * 20]
+    let got: uint32 = 0
+    if (peek_console_input(h, &mut recs[0], want as uint32, &mut got) == 0)
+    {
+        return false
+    }
+    let i: int = 0
+    while (i < (got as int))
+    {
+        let off: int = i * 20
+        if (read_u16(recs, off) == KEY_EVENT && read_u32(recs, off + 4) != 0)
+        {
+            let vk: int = read_u16(recs, off + 10) as int
+            let ch_u16: int = read_u16(recs, off + 14) as int
+            if (console_map_vk(vk, ch_u16) != ConsoleKeyCode.NONE)
+            {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func console_read_key() : ConsoleKeyEvent
+{
+    let empty: ConsoleKeyEvent = ConsoleKeyEvent {
+        ok: false, code: ConsoleKeyCode.NONE, ch: '\0', ctrl: false, alt: false, shift: false
+    }
+    let h: uint64 = console_std_handle(STD_INPUT_HANDLE)
+    if (h == 0) { return empty }
+    if (!console_is_win32_console(h))
+    {
+        let b: [uint8; 1] = [0; 1]
+        let got: uint32 = 0
+        if (read_file(h, &mut b[0], 1, &mut got, 0 as *uint8) == 0 || got == 0) { return empty }
+        let v: int = b[0] as int
+        let code: int = switch (v)
+        {
+            10 | 13 => ConsoleKeyCode.ENTER
+            27 => ConsoleKeyCode.ESCAPE
+            8 | 127 => ConsoleKeyCode.BACKSPACE
+            9 => ConsoleKeyCode.TAB
+            _ => ConsoleKeyCode.CHAR
+        }
+        return ConsoleKeyEvent {
+            ok: true, code: code, ch: b[0] as char, ctrl: false, alt: false, shift: false
+        }
+    }
+
+    let rec: mut [uint8] = [0; 20]
+    let got: uint32 = 0
+    while (true)
+    {
+        got = 0
+        if (read_console_input(h, &mut rec[0], 1, &mut got) == 0 || got == 0) { return empty }
+        if (read_u16(rec, 0) != KEY_EVENT || read_u32(rec, 4) == 0) { continue }
+        let vk: int = read_u16(rec, 10) as int
+        let ch_u16: int = read_u16(rec, 14) as int
+        let code: int = console_map_vk(vk, ch_u16)
+        if (code == ConsoleKeyCode.NONE) { continue }
+        let state: uint32 = read_u32(rec, 16)
+        let ch: char = '\0'
+        if (ch_u16 > 0 && ch_u16 < 128) { ch = (ch_u16 as uint8) as char }
+        return ConsoleKeyEvent {
+            ok: true,
+            code: code,
+            ch: ch,
+            ctrl: (state & 0x000C) != 0,
+            alt: (state & 0x0003) != 0,
+            shift: (state & 0x0010) != 0
+        }
+    }
+    return empty
+}
