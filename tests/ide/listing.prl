@@ -194,17 +194,49 @@ func test_listing_model(repo: string, compiler: string)
     t_eq_int("assembly of the runtime", ide::list_frame(a, frames, 0), 1)
     t_eq_int("IR of its caller", ide::list_frame(r, frames, 0), 2)
     t_eq_int("a selected caller", ide::list_frame(a, frames, 2), 2)
+    // Binary listing of both PE32+ and WebAssembly builds
+    let bin_pe: debug::Listing = list(exe, debug::ListingKind.BINARY, false)
+    t_true("binary pe has lines", bin_pe.lines->len() > 20)
+    t_true("binary pe finds twice", ide::list_find(bin_pe, ide::list_place_source(src, 6, true)) >= 0)
+    t_true("binary pe finds rva", ide::list_find(bin_pe, ide::list_place_rva(twice)) >= 0)
+    let bin_src: ide::ListPlace = ide::list_source_of(bin_pe, ide::list_find(bin_pe, ide::list_place_rva(twice)))
+    t_eq_str("binary pe source back", debug::path_key(bin_src.file), debug::path_key(src))
+    t_true("binary pe ready text", ide::list_ready_text(bin_pe, "app", 10, 5).indexOf("Binary of app:") == 0)
+
+    let wasm_out: string = path::join(base, "main.wasm")
+    let wargs: List<string> = List<string>->new()
+    wargs->push("build")
+    wargs->push(src)
+    wargs->push("--target")
+    wargs->push("wasm")
+    wargs->push("--std")
+    wargs->push(path::join(repo, "std"))
+    wargs->push("-o")
+    wargs->push(wasm_out)
+    wargs->push("--debug")
+    wargs->push("--listing")
+    let wbuilt: os::ProcessResult = os::run(compiler, wargs, base)
+    t_eq_int("wasm build", wbuilt.exit_code, 0)
+    let wa: debug::Listing = list(wasm_out, debug::ListingKind.ASSEMBLY, false)
+    let wb: debug::Listing = list(wasm_out, debug::ListingKind.BINARY, false)
+    t_true("wasm asm is_wasm", wa.is_wasm)
+    t_true("wasm asm finds twice", ide::list_find(wa, ide::list_place_source(src, 6, true)) >= 0)
+    t_true("wasm binary is_wasm", wb.is_wasm)
+    t_true("wasm binary finds twice", ide::list_find(wb, ide::list_place_source(src, 6, true)) >= 0)
+
     t_true("cleanup", test_remove_tree(base))
 }
 
 func test_listing_texts()
 {
     t_eq_str("title", ide::list_title("app", debug::ListingKind.IR, false, false), "app [IR]")
+    t_eq_str("title binary", ide::list_title("app", debug::ListingKind.BINARY, false, false), "app [Binary]")
     t_eq_str("title out of date", ide::list_title("app", debug::ListingKind.ASSEMBLY, false, true), "app [Assembly, out of date]")
     t_eq_str("title while debugging", ide::list_title("app", debug::ListingKind.ASSEMBLY, true, true), "app [Assembly, debug build, out of date]")
     t_eq_str("output beside the program", ide::list_output_path("C:/p/out/app.exe"), "C:/p/out/listing/app.exe")
     t_eq_int("a step in a file", ide::list_step_unit(0 - 1), debug::StepUnit.LINE)
     t_eq_int("a step in the assembly", ide::list_step_unit(debug::ListingKind.ASSEMBLY), debug::StepUnit.INSTRUCTION)
+    t_eq_int("a step in the binary", ide::list_step_unit(debug::ListingKind.BINARY), debug::StepUnit.INSTRUCTION)
     t_eq_int("a step in the IR", ide::list_step_unit(debug::ListingKind.IR), debug::StepUnit.IR)
     t_eq_str("status in a file", ide::dbg_unit_text(debug::StepUnit.LINE), "")
     t_eq_str("status in the assembly", ide::dbg_paused_in_text(debug::Reason.STEP, "main", "C:/p/main.prl", 4) + ide::dbg_unit_text(debug::StepUnit.INSTRUCTION), "Paused in main at main.prl:4 (step)  -  stepping by machine instruction")
@@ -272,6 +304,26 @@ func test_registers()
     now.flags = 0x302
     t_false("trap flag", ide::reg_rows(now, was, "")->get(17).changed)
     t_eq_str("no flags", ide::reg_rows(now, was, "")->get(17).text, "flags = none")
+
+    // WebAssembly VM registers
+    let wwas: debug::Registers = registers()
+    let wnow: debug::Registers = registers()
+    let wg: mut [uint64] = wnow.general
+    wg[0] = 65520
+    wg[5] = 16
+    wg[6] = 1048576
+    wg[7] = 420
+    wg[8] = 99
+    wnow.rip = 0x1a34
+    wnow.flags = 1
+    let wrows: List<ide::RegRow> = ide::wasm_reg_rows(wnow, wwas, "main+8")
+    t_eq_int("wasm reg rows", wrows->len(), 11)
+    t_eq_str("wasm pc", wrows->get(0).text, "pc = 0x1a34 (main+8)")
+    t_true("wasm pc changed", wrows->get(0).changed)
+    t_eq_str("wasm stack_depth", wrows->get(1).text, "stack_depth = 1")
+    t_eq_str("wasm sp global", wrows->get(2).text, "global[0] ($sp) = 0xfff0 (65520)")
+    t_eq_str("wasm mem_pages", wrows->get(7).text, "mem_pages = 0x10 (16)")
+    t_eq_str("wasm stack top", wrows->get(10).text, "stack[0] (top) = 0x63 (99)")
 }
 
 func test_ir_values()
@@ -317,18 +369,23 @@ func test_listing_commands()
     ide::build_menus(bar, table)
     let editor: gui::Menu = bar.menus->get(ide::build_editor_menu(bar, table, false))
     let listing: gui::Menu = bar.menus->get(ide::build_editor_menu(bar, table, true))
-    let both: string = "Toggle Breakpoint[F9]|-|Show in IR|Show in Assembly"
+    let both: string = "Toggle Breakpoint[F9]|-|Show in IR|Show in Assembly|Show in Binary"
     t_eq_str("context menu of a file", menu_text(bar, editor), "Go to Definition[F12]|Find References[Shift+F12]|-|" + both)
     t_eq_str("tooltip IR", ide::cmd_tooltip(table, ide::Cmd.VIEW_IR, false), "IR (Ctrl+Shift+I)")
     t_eq_str("tooltip Assembly", ide::cmd_tooltip(table, ide::Cmd.VIEW_ASM, false), "Assembly (Ctrl+Shift+A)")
+    t_eq_str("tooltip Binary", ide::cmd_tooltip(table, ide::Cmd.VIEW_BINARY, false), "Binary (Ctrl+Shift+B)")
+    t_eq_str("tooltip Switch Target", ide::cmd_tooltip(table, ide::Cmd.TOGGLE_TARGET, false), "Switch Target")
 
     // In a file on the disk
     let st: ide::CmdState = state()
     st.on_disk = true
     t_true("IR", ide::cmd_enabled(ide::Cmd.VIEW_IR, st))
     t_true("Assembly", ide::cmd_enabled(ide::Cmd.VIEW_ASM, st))
+    t_true("Binary", ide::cmd_enabled(ide::Cmd.VIEW_BINARY, st))
     t_true("Show in IR", ide::cmd_enabled(ide::Cmd.SHOW_IR, st))
     t_true("Show in Assembly", ide::cmd_enabled(ide::Cmd.SHOW_ASM, st))
+    t_true("Show in Binary", ide::cmd_enabled(ide::Cmd.SHOW_BINARY, st))
+    t_true("Switch Target enabled when idle", ide::cmd_enabled(ide::Cmd.TOGGLE_TARGET, st))
     t_false("nothing to include anything in", ide::cmd_enabled(ide::Cmd.LIST_ALL, st))
     t_false("nor bytes to show", ide::cmd_enabled(ide::Cmd.LIST_BYTES, st))
     ide::menus_apply_state(bar, table, st)
@@ -343,12 +400,19 @@ func test_listing_commands()
     t_false("Find References", ide::cmd_enabled(ide::Cmd.FIND_REFS, st))
     t_true("from assembly to IR", ide::cmd_enabled(ide::Cmd.SHOW_IR, st))
     t_false("it is the assembly", ide::cmd_enabled(ide::Cmd.SHOW_ASM, st))
+    t_true("from assembly to binary", ide::cmd_enabled(ide::Cmd.SHOW_BINARY, st))
     t_true("scope", ide::cmd_enabled(ide::Cmd.LIST_ALL, st))
     t_true("bytes", ide::cmd_enabled(ide::Cmd.LIST_BYTES, st))
     t_false("no breakpoints without a session", ide::cmd_enabled(ide::Cmd.TOGGLE_BREAKPOINT, st))
     t_false("nothing to format", ide::cmd_enabled(ide::Cmd.FORMAT, st))
     ide::menus_apply_state(bar, table, st)
     t_eq_str("context menu of a listing", menu_text(bar, listing), "Go to Source[F12]|-|" + both + "|-|Include Library and Runtime Code|Show Instruction Bytes")
+
+    // In the Binary tab
+    st.listing = debug::ListingKind.BINARY
+    t_true("from binary to IR", ide::cmd_enabled(ide::Cmd.SHOW_IR, st))
+    t_true("from binary to assembly", ide::cmd_enabled(ide::Cmd.SHOW_ASM, st))
+    t_false("it is the binary", ide::cmd_enabled(ide::Cmd.SHOW_BINARY, st))
 
     // In the IR tab, of the program that is debugged
     st.listing = debug::ListingKind.IR
@@ -358,9 +422,12 @@ func test_listing_commands()
     st.debug_can_step = true
     t_false("it is the IR", ide::cmd_enabled(ide::Cmd.SHOW_IR, st))
     t_true("from IR to assembly", ide::cmd_enabled(ide::Cmd.SHOW_ASM, st))
+    t_true("from IR to binary", ide::cmd_enabled(ide::Cmd.SHOW_BINARY, st))
+    t_false("Switch Target disabled while debugging", ide::cmd_enabled(ide::Cmd.TOGGLE_TARGET, st))
     t_true("breakpoints", ide::cmd_enabled(ide::Cmd.TOGGLE_BREAKPOINT, st))
     t_true("steps", ide::cmd_enabled(ide::Cmd.STEP_INTO, st))
     t_true("views while debugging", ide::cmd_enabled(ide::Cmd.VIEW_ASM, st))
+    t_true("binary view while debugging", ide::cmd_enabled(ide::Cmd.VIEW_BINARY, st))
 
     // A library is not linked into a program that could be listed
     let lib: ide::CmdState = state()
@@ -368,6 +435,9 @@ func test_listing_commands()
     lib.on_disk = true
     t_false("IR of a library", ide::cmd_enabled(ide::Cmd.VIEW_IR, lib))
     t_false("Assembly of a library", ide::cmd_enabled(ide::Cmd.VIEW_ASM, lib))
+    t_false("Binary of a library", ide::cmd_enabled(ide::Cmd.VIEW_BINARY, lib))
     t_false("Show in IR in a library", ide::cmd_enabled(ide::Cmd.SHOW_IR, lib))
     t_false("Show in Assembly in a library", ide::cmd_enabled(ide::Cmd.SHOW_ASM, lib))
+    t_false("Show in Binary in a library", ide::cmd_enabled(ide::Cmd.SHOW_BINARY, lib))
+    t_false("Switch Target of a library", ide::cmd_enabled(ide::Cmd.TOGGLE_TARGET, lib))
 }

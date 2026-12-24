@@ -27,6 +27,8 @@ import "os/process"
 import "text/builder"
 import "x64/inst"
 import "x64/disasm"
+import "wasm/module"
+import "wasm/vm"
 import "debug/win32"
 import "debug/info"
 import "debug/target"
@@ -178,6 +180,10 @@ class Session
     temp_done_task: uint64;     // task that must have state < 0 before the temp bp completes, or 0
     temp_continue: bool;        // true: temp bp resumes advance_step() instead of halting directly
     temp_reset_line: bool;      // true: clear step_file/step_line on arrival (entering another task)
+    is_wasm: bool;              // true when debugging a WebAssembly `.wasm` module via `wasm::Vm`
+    wasm_headless: bool;        // true when running WebGL preview host headless (for automated tests)
+    wasm_vm: wasm::Vm;
+    wasm_step_depth: int;
 }
 
 // Prepares to debug `exe`, reading the metadata beside it. When that is missing or unusable
@@ -187,9 +193,10 @@ func session_new(exe: string) : Session
     let info: Info = info_load(exe)
     if (info.error == "" && !info.is_debug)
     {
-        info = info_empty("not a debug build: " + info_path(exe) + " only describes a listing (build with prolangc build --debug)")
+        info = info_empty($"not a debug build: {info_path(exe)} only describes a listing (build with prolangc build --debug)")
     }
     let target: Target = target_new(info)
+    let is_wasm: bool = info.funcs->len() > 0 && info.funcs->get(0).frame == "wasm"
     // CreateProcess does not find a relative path written with forward slashes
     let full: string = exe
     if (!path::is_absolute(exe)) { full = path::join(os::current_dir(), exe) }
@@ -199,11 +206,12 @@ func session_new(exe: string) : Session
         out_lines: List<string>->new(), err_lines: List<string>->new(), debug_lines: List<string>->new(),
         breakpoints: List<Breakpoint>->new(), addr_breakpoints: List<AddrBreakpoint>->new(), poll_events: 0,
         child: os::failed_child(""), target: target, inspector: inspector_new(target), ctx: context_new(),
-        event: slice_alloc<uint8>(event_size()), clock: slice_alloc<uint64>(1),
+        event: [0; event_size()], clock: [0; 1],
         has_event: false, event_pid: 0, event_tid: 0, thread_id: 0,
         seen_loader_break: false, pausing: false, break_threads: 0, exiting: false, rearm_addr: 0, rearm_tid: 0,
         step_kind: StepKind.NO_STEP, step_unit: StepUnit.LINE, step_file: 0, step_line: 0, step_func: 0, step_ir: 0, step_ret: false,
-        step_async_frame: 0, temp_addr: 0, temp_sp: 0, temp_async_frame: 0, temp_async_func: 0 - 1, temp_done_task: 0, temp_continue: false, temp_reset_line: false
+        step_async_frame: 0, temp_addr: 0, temp_sp: 0, temp_async_frame: 0, temp_async_func: 0 - 1, temp_done_task: 0, temp_continue: false, temp_reset_line: false,
+        is_wasm: is_wasm, wasm_headless: false, wasm_vm: null, wasm_step_depth: 0
     }
 }
 
@@ -246,6 +254,34 @@ imp Session
             self.addr_breakpoints->get(i).hits = 0
             i = i + 1
         }
+        if (self.is_wasm)
+        {
+            if (!os::exists(self.exe))
+            {
+                self.error = $"{self.exe} does not exist"
+                return false
+            }
+            let bytes: mut [uint8] = os::read_file_bytes(self.exe)
+            let mod: wasm::Module = wasm::decode_module(bytes)
+            if (mod.error != "")
+            {
+                self.error = $"wasm decode failed: {mod.error}"
+                return false
+            }
+            let vm: wasm::Vm = wasm::vm_new(mod, self.wasm_headless)
+            if (!vm->start_entry())
+            {
+                self.error = vm.stop_msg
+                return false
+            }
+            self.wasm_vm = vm
+            self.target.base = 0
+            self.target->set_wasm_mem(vm.mem, vm.mem_len)
+            self->wasm_sync_breakpoints()
+            self.error = ""
+            self.state = State.RUNNING
+            return true
+        }
         self.child = os::start_with(self.exe, args, cwd, DEBUG_ONLY_THIS_PROCESS)
         if (!self.child.ok)
         {
@@ -275,6 +311,20 @@ imp Session
     {
         if (!self->is_active())
         {
+            return
+        }
+        if (self.is_wasm)
+        {
+            if (self.wasm_vm != null)
+            {
+                self.wasm_vm->flush_output_partial()
+                self->wasm_drain_output()
+                self.wasm_vm->close()
+                self.wasm_vm = null
+            }
+            self.state = State.EXITED
+            self.reason = Reason.NONE
+            self.exit_code = 1
             return
         }
         win32::terminate_job_object(self.child.h_job, 1)
@@ -369,6 +419,7 @@ imp Session
     {
         self.poll_events = 0
         if (!self->is_active()) { return false }
+        if (self.is_wasm) { return self->wasm_poll() }
         let begun: uint64 = self->micros()
         while (self.state == State.RUNNING && !self.exiting && self.poll_events < poll_max_events())
         {
@@ -425,7 +476,7 @@ imp Session
         if (is_wide) { size = size * 2 }
         if (size > 4096) { size = 4096 }
         // Two bytes more than are read, so the text always ends in a terminator
-        let text: mut [uint8] = slice_alloc<uint8>(size + 2)
+        let text: mut [uint8] = [0; size + 2]
         if (size == 0 || !self.target->read(win32::read_u64(self.event, 16), text, size))
         {
             return
@@ -625,7 +676,7 @@ imp Session
             {
                 self.failure_text = failure_name(Failure.ASSERTION)
                 // An `assert` without a message passes this very text
-                if (text != "" && text != self.failure_text) { self.failure_text = self.failure_text + ": " + text }
+                if (text != "" && text != self.failure_text) { self.failure_text = $"{self.failure_text}: {text}" }
             }
         }
         self->halt(State.FAILED, Reason.FAILURE, self.event_tid)
@@ -635,7 +686,7 @@ imp Session
     func read_message(self: Session, addr: uint64) : string
     {
         let sb: StringBuilder = StringBuilder->new()
-        let one: mut [uint8] = slice_alloc<uint8>(1)
+        let one: mut [uint8] = [0; 1]
         let i: int = 0
         while (addr != 0 && i < max_failure_text())
         {
@@ -717,6 +768,17 @@ imp Session
     // runtime failure it lets the runtime do so.
     func resume(self: Session) : bool
     {
+        if (self.is_wasm)
+        {
+            if (self.state != State.STOPPED || self.wasm_vm == null) { return false }
+            self.step_kind = StepKind.NO_STEP
+            self.pausing = false
+            self.wasm_vm.skip_bp_off = self.wasm_vm->current_file_off()
+            self.wasm_vm.stop_kind = wasm::VmStop.NONE
+            self.state = State.RUNNING
+            self.reason = Reason.NONE
+            return true
+        }
         if (self.state == State.FAILED)
         {
             // A failure may go through a second watched routine on its way out
@@ -741,6 +803,11 @@ imp Session
     {
         if (self.state != State.RUNNING || self.exiting) { return false }
         if (self.pausing) { return true }
+        if (self.is_wasm)
+        {
+            self.pausing = true
+            return true
+        }
         // Windows starts a thread in the program that runs into a breakpoint
         if (os_break_process(self.target.process) == 0) { return false }
         self.pausing = true
@@ -769,6 +836,7 @@ imp Session
     func begin_step(self: Session, kind: int) : bool
     {
         if (self.state != State.STOPPED) { return false }
+        if (self.is_wasm) { return self->wasm_begin_step(kind, StepUnit.LINE) }
         // A step is relative to the innermost function with source lines. When that is not where
         // the thread is, because it was paused inside a library, get back there first.
         let frames: List<Frame> = self->stack()
@@ -866,14 +934,14 @@ imp Session
 
     func read_task_state(self: Session, task: uint64) : int
     {
-        let buf: mut [uint8] = slice_alloc<uint8>(4)
+        let buf: mut [uint8] = [0; 4]
         if (task == 0 || !self.target->read(task + 8, buf, 4)) { return 0 - 1 }
         return win32::read_i32(buf, 0)
     }
 
     func read_task_sched(self: Session, task: uint64) : int
     {
-        let buf: mut [uint8] = slice_alloc<uint8>(4)
+        let buf: mut [uint8] = [0; 4]
         if (task == 0 || !self.target->read(task + 12, buf, 4)) { return 0 }
         return win32::read_i32(buf, 0)
     }
@@ -1066,7 +1134,7 @@ imp Session
     {
         let t: Target = self.target
         let rip: uint64 = self.ctx->rip()
-        let bytes: mut [uint8] = slice_alloc<uint8>(16)
+        let bytes: mut [uint8] = [0; 16]
         // Every instruction the compiler emits is shorter; near the end of the code read less
         let count: int = 16
         let left: int = self.info.text_rva + self.info.text_size - t->rva(rip)
@@ -1174,6 +1242,11 @@ imp Session
             if (bp.line == line && path_key(bp.file) == path_key(file))
             {
                 self.breakpoints->swap_remove(i)
+                if (self.is_wasm)
+                {
+                    self->wasm_sync_breakpoints()
+                    return true
+                }
                 let k: int = 0
                 while (self->is_loaded() && k < bp.rvas->len())
                 {
@@ -1190,11 +1263,17 @@ imp Session
     // True while there is a process image to patch.
     func is_loaded(self: Session) : bool
     {
+        if (self.is_wasm) { return self->is_active() && self.wasm_vm != null }
         return self->is_active() && !self.exiting && self.target.base != 0
     }
 
     func arm_breakpoint(self: Session, bp: Breakpoint)
     {
+        if (self.is_wasm)
+        {
+            self->wasm_sync_breakpoints()
+            return
+        }
         let i: int = 0
         while (self->is_loaded() && i < bp.rvas->len())
         {
@@ -1225,6 +1304,7 @@ imp Session
     func stack(self: Session) : List<Frame>
     {
         if (!self->is_stopped()) { return List<Frame>->new() }
+        if (self.is_wasm) { return self->wasm_stack() }
         self.ctx->load(self.target->thread(self.thread_id))
         let frames: List<Frame> = walk_stack(self.target, self.ctx, max_frames())
         if (self.state != State.FAILED) { return frames }
@@ -1280,6 +1360,405 @@ imp Session
     func read_memory(self: Session, addr: uint64, buf: mut [uint8], count: int) : bool
     {
         if (!self->is_active() || self.exiting) { return false }
+        if (self.is_wasm && self.wasm_vm != null)
+        {
+            self.target->set_wasm_mem(self.wasm_vm.mem, self.wasm_vm.mem_len)
+        }
         return self.target->read(addr, buf, count)
+    }
+
+    // ── WebAssembly Debug VM Integration ─────────────────────────────────────
+
+    func wasm_sync_breakpoints(self: Session)
+    {
+        if (self.wasm_vm == null) { return }
+        self.wasm_vm->clear_all_breakpoints()
+        let i: int = 0
+        while (i < self.breakpoints->len())
+        {
+            let bp: Breakpoint = self.breakpoints->get(i)
+            let k: int = 0
+            while (k < bp.rvas->len())
+            {
+                self.wasm_vm->set_breakpoint(bp.rvas->get(k))
+                k = k + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < self.addr_breakpoints->len())
+        {
+            self.wasm_vm->set_breakpoint(self.addr_breakpoints->get(i).rva)
+            i = i + 1
+        }
+    }
+
+    func wasm_drain_output(self: Session)
+    {
+        if (self.wasm_vm == null) { return }
+        let i: int = 0
+        while (i < self.wasm_vm.out_lines->len())
+        {
+            self.out_lines->push(self.wasm_vm.out_lines->get(i))
+            i = i + 1
+        }
+        self.wasm_vm.out_lines->clear()
+    }
+
+    func wasm_record_hit(self: Session, off: int)
+    {
+        let i: int = 0
+        while (i < self.breakpoints->len())
+        {
+            let bp: Breakpoint = self.breakpoints->get(i)
+            let k: int = 0
+            while (k < bp.rvas->len())
+            {
+                if (bp.rvas->get(k) == off) { bp.hits = bp.hits + 1 }
+                k = k + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < self.addr_breakpoints->len())
+        {
+            let ab: AddrBreakpoint = self.addr_breakpoints->get(i)
+            if (ab.rva == off) { ab.hits = ab.hits + 1 }
+            i = i + 1
+        }
+    }
+
+    func wasm_begin_step(self: Session, kind: int, unit: int) : bool
+    {
+        let vm: wasm::Vm = self.wasm_vm
+        if (vm == null || self.state != State.STOPPED) { return false }
+        let off: int = vm->current_file_off()
+        let fidx: int = self.info->func_at(off)
+        self.step_kind = kind
+        self.step_unit = unit
+        self.wasm_step_depth = vm.frames->len()
+        self.step_func = fidx
+        self.step_file = 0
+        self.step_line = 0
+        self.step_ir = 0 - 1
+        if (fidx >= 0)
+        {
+            let li: int = self.info->line_at(fidx, off)
+            if (li >= 0)
+            {
+                self.step_file = self.info.lines->get(li).file
+                self.step_line = self.info.lines->get(li).line
+            }
+            let map: IrMap = self.info->ir_of(fidx)
+            if (map != null) { self.step_ir = map->at(off) }
+        }
+        self.pausing = false
+        vm.skip_bp_off = off
+        vm.stop_kind = wasm::VmStop.NONE
+        self.state = State.RUNNING
+        self.reason = Reason.NONE
+        return true
+    }
+
+    func wasm_step_reached(self: Session) : bool
+    {
+        let vm: wasm::Vm = self.wasm_vm
+        if (vm.frames->len() == 0) { return false }
+        let off: int = vm->current_file_off()
+        let depth: int = vm.frames->len()
+
+        if (self.step_unit == StepUnit.INSTRUCTION)
+        {
+            if (self.step_kind == StepKind.STEP_INTO) { return true }
+            if (self.step_kind == StepKind.STEP_OVER) { return depth <= self.wasm_step_depth }
+            return depth < self.wasm_step_depth
+        }
+
+        let fidx: int = self.info->func_at(off)
+        if (self.step_unit == StepUnit.IR)
+        {
+            let map: IrMap = self.info->ir_of(fidx)
+            if (map == null) { return false }
+            let ir: int = map->at(off)
+            if (ir < 0) { return false }
+            if (self.step_kind == StepKind.STEP_OUT) { return depth < self.wasm_step_depth }
+            if (self.step_kind == StepKind.STEP_OVER && depth > self.wasm_step_depth) { return false }
+            return fidx != self.step_func || ir != self.step_ir
+        }
+
+        // Source-line stepping
+        if (self.step_kind == StepKind.STEP_OUT)
+        {
+            if (depth >= self.wasm_step_depth) { return false }
+            let li: int = self.info->line_at(fidx, off)
+            return li >= 0 && self.info.lines->get(li).file != 0
+        }
+        if (self.step_kind == StepKind.STEP_OVER && depth > self.wasm_step_depth) { return false }
+        let li: int = self.info->line_at(fidx, off)
+        if (li < 0) { return false }
+        let ln: Line = self.info.lines->get(li)
+        if (ln.file == 0 || ln.rva != off) { return false }
+        return ln.file != self.step_file || ln.line != self.step_line
+    }
+
+    func wasm_poll(self: Session) : bool
+    {
+        let vm: wasm::Vm = self.wasm_vm
+        if (vm == null)
+        {
+            self.state = State.EXITED
+            return false
+        }
+        // Always pump preview-window OS messages (even while paused at a breakpoint) so Windows
+        // never marks the preview window unresponsive.
+        vm->poll_host_window()
+        if (self.state != State.RUNNING)
+        {
+            self->wasm_drain_output()
+            return self->is_active()
+        }
+
+        let begun: uint64 = self->micros()
+        let stepping: bool = self.step_kind != StepKind.NO_STEP
+        let slice_us: uint64 = 12000
+        if (!stepping)
+        {
+            let chunks: int = 0
+            while (chunks < 40)
+            {
+                if (self.pausing && vm.frames->len() > 0)
+                {
+                    self.pausing = false
+                    self.step_kind = StepKind.NO_STEP
+                    self.target->set_wasm_mem(vm.mem, vm.mem_len)
+                    self->wasm_drain_output()
+                    self.state = State.STOPPED
+                    self.reason = Reason.PAUSE
+                    return true
+                }
+
+                let cont: bool = vm->run_steps(200000, true, true)
+                chunks = chunks + 1
+                self.poll_events = chunks
+
+                if (!cont)
+                {
+                    self.target->set_wasm_mem(vm.mem, vm.mem_len)
+                    self->wasm_drain_output()
+                    switch (vm.stop_kind)
+                    {
+                        wasm::VmStop.BREAKPOINT =>
+                        {
+                            self.step_kind = StepKind.NO_STEP
+                            self->wasm_record_hit(vm->current_file_off())
+                            self.state = State.STOPPED
+                            self.reason = Reason.BREAKPOINT
+                            return true
+                        }
+                        wasm::VmStop.EXITED =>
+                        {
+                            self.step_kind = StepKind.NO_STEP
+                            self.exit_code = vm.exit_code
+                            self.state = State.EXITED
+                            self.reason = Reason.NONE
+                            return false
+                        }
+                        wasm::VmStop.ABORTED =>
+                        {
+                            self.step_kind = StepKind.NO_STEP
+                            self.state = State.FAILED
+                            self.reason = Reason.FAILURE
+                            self.failure = Failure.ASSERTION
+                            self.failure_text = $"assertion failed: {vm.stop_msg}"
+                            return true
+                        }
+                        wasm::VmStop.TRAPPED =>
+                        {
+                            self.step_kind = StepKind.NO_STEP
+                            self.state = State.FAILED
+                            self.reason = Reason.FAILURE
+                            self.failure = Failure.RUNTIME
+                            self.failure_text = vm.stop_msg
+                            return true
+                        }
+                        wasm::VmStop.IDLE_WEB =>
+                        {
+                            if (!vm->pump_web_events())
+                            {
+                                if (vm.stop_kind == wasm::VmStop.EXITED)
+                                {
+                                    self.exit_code = vm.exit_code
+                                    self.state = State.EXITED
+                                    self.reason = Reason.NONE
+                                    return false
+                                }
+                                return true
+                            }
+                        }
+                        _ => return true
+                    }
+                }
+                else
+                {
+                    vm->poll_host_window()
+                }
+
+                if (self->micros() - begun >= slice_us) { break }
+            }
+            self.target->set_wasm_mem(vm.mem, vm.mem_len)
+            self->wasm_drain_output()
+            return true
+        }
+
+        let allow_intr: bool = self.step_unit != StepUnit.INSTRUCTION
+        let budget: int = 400000
+        let count: int = 0
+        while (count < budget)
+        {
+            if (self.pausing && vm.frames->len() > 0)
+            {
+                self.pausing = false
+                self.step_kind = StepKind.NO_STEP
+                self.target->set_wasm_mem(vm.mem, vm.mem_len)
+                self->wasm_drain_output()
+                self.state = State.STOPPED
+                self.reason = Reason.PAUSE
+                return true
+            }
+
+            let cont: bool = vm->run_steps(1, true, allow_intr)
+            count = count + 1
+            self.poll_events = count
+
+            if (!cont)
+            {
+                self.target->set_wasm_mem(vm.mem, vm.mem_len)
+                self->wasm_drain_output()
+                switch (vm.stop_kind)
+                {
+                    wasm::VmStop.BREAKPOINT =>
+                    {
+                        self.step_kind = StepKind.NO_STEP
+                        self->wasm_record_hit(vm->current_file_off())
+                        self.state = State.STOPPED
+                        self.reason = Reason.BREAKPOINT
+                        return true
+                    }
+                    wasm::VmStop.EXITED =>
+                    {
+                        self.step_kind = StepKind.NO_STEP
+                        self.exit_code = vm.exit_code
+                        self.state = State.EXITED
+                        self.reason = Reason.NONE
+                        return false
+                    }
+                    wasm::VmStop.ABORTED =>
+                    {
+                        self.step_kind = StepKind.NO_STEP
+                        self.state = State.FAILED
+                        self.reason = Reason.FAILURE
+                        self.failure = Failure.ASSERTION
+                        self.failure_text = $"assertion failed: {vm.stop_msg}"
+                        return true
+                    }
+                    wasm::VmStop.TRAPPED =>
+                    {
+                        self.step_kind = StepKind.NO_STEP
+                        self.state = State.FAILED
+                        self.reason = Reason.FAILURE
+                        self.failure = Failure.RUNTIME
+                        self.failure_text = vm.stop_msg
+                        return true
+                    }
+                    wasm::VmStop.IDLE_WEB =>
+                    {
+                        if (!vm->pump_web_events())
+                        {
+                            if (vm.stop_kind == wasm::VmStop.EXITED)
+                            {
+                                self.exit_code = vm.exit_code
+                                self.state = State.EXITED
+                                self.reason = Reason.NONE
+                                return false
+                            }
+                            return true
+                        }
+                    }
+                    _ => return true
+                }
+            }
+
+            if (self->wasm_step_reached())
+            {
+                self.step_kind = StepKind.NO_STEP
+                self.target->set_wasm_mem(vm.mem, vm.mem_len)
+                self->wasm_drain_output()
+                self.state = State.STOPPED
+                self.reason = Reason.STEP
+                return true
+            }
+
+            if ((count & 4095) == 0 && self->micros() - begun >= slice_us)
+            {
+                break
+            }
+        }
+        self.target->set_wasm_mem(vm.mem, vm.mem_len)
+        self->wasm_drain_output()
+        return true
+    }
+
+    func wasm_stack(self: Session) : List<Frame>
+    {
+        let res: List<Frame> = List<Frame>->new()
+        let vm: wasm::Vm = self.wasm_vm
+        if (vm == null) { return res }
+        let fi: int = vm.frames->len() - 1
+        while (fi >= 0)
+        {
+            let wf: wasm::Frame = vm.frames->get(fi)
+            let off: int = wf.body.code_off
+            if (wf.pc >= 0 && wf.pc < wf.body.insts->len()) { off = wf.body.insts->get(wf.pc).file_off }
+            elif (wf.body.end_off > wf.body.code_off) { off = wf.body.end_off - 1 }
+            let fidx: int = wf.def_idx
+            let nm: string = $"wasm_fn_{wf.func_idx}"
+            let file: string = ""
+            let line: int = 0
+            if (fidx >= 0 && fidx < self.info.funcs->len())
+            {
+                let fn: Func = self.info.funcs->get(fidx)
+                if (fn.name == "_start" && fn.file == 0) { break }
+                nm = fn.name
+                let li: int = self.info->line_at(fidx, off)
+                if (li >= 0)
+                {
+                    let ln: Line = self.info.lines->get(li)
+                    if (ln.file > 0)
+                    {
+                        file = self.info->file_name(ln.file)
+                        line = ln.line
+                    }
+                }
+            }
+            let fp: uint64 = vm->frame_fp(fi)
+            let sp_val: uint64 = 0
+            if (vm.globals.len > 0) { sp_val = vm.globals[0] }
+            res->push(Frame {
+                name: nm, file: file, line: line, base: fp,
+                pc: off as uint64, sp: sp_val, func_idx: fidx, lookup_rva: off
+            })
+            fi = fi - 1
+        }
+        if (self.state != State.FAILED) { return res }
+        let own: int = 0
+        while (own < res->len() && res->get(own).line == 0) { own = own + 1 }
+        if (own == 0 || own == res->len()) { return res }
+        let trimmed: List<Frame> = List<Frame>->new()
+        while (own < res->len())
+        {
+            trimmed->push(res->get(own))
+            own = own + 1
+        }
+        return trimmed
     }
 }

@@ -180,7 +180,21 @@ imp IrLower
         let e: ExprNode = self.prog.exprs->get(expr_idx)
         return switch (e.kind)
         {
-            ExprKind.EX_NULL | ExprKind.EX_ARRAY_LIT | ExprKind.EX_ARRAY_REPEAT => 0
+            ExprKind.EX_NULL => 0
+            ExprKind.EX_ARRAY_LIT =>
+            {
+                let elems: List<int> = self.prog->get_expr_list(e.list_idx)
+                let best: int = 0
+                let i: int = 0
+                while (i < elems->len())
+                {
+                    let w: int = self->arg_type_weight(elems->get(i))
+                    if (w > best) { best = w }
+                    i = i + 1
+                }
+                best
+            }
+            ExprKind.EX_ARRAY_REPEAT => self->arg_type_weight(e.lhs)
             ExprKind.EX_INT | ExprKind.EX_FLOAT => 1
             ExprKind.EX_UNARY if (e.op != TokKind.BANG) => self->arg_type_weight(e.lhs)
             _ => 2
@@ -225,10 +239,17 @@ imp IrLower
                 let bare: bool = ptn.kind == TypeKind.TY_NAMED && (ptn.name == fd.type_param || ptn.name == fd.type_param2)
                 let weight: int = self->arg_type_weight(args->get(i))
                 let now: bool = (round == 0 && !bare && weight == 2) || (round == 1 && bare && weight == 2)
-                if (round == 2 && bare && weight == 1)
+                if (round == 2 && weight == 1)
                 {
-                    let is_first: bool = ptn.name == fd.type_param
-                    now = (is_first && out.c1 < 0) || (!is_first && out.c2 < 0)
+                    if (bare)
+                    {
+                        let is_first: bool = ptn.name == fd.type_param
+                        now = (is_first && out.c1 < 0) || (!is_first && out.c2 < 0)
+                    }
+                    else
+                    {
+                        now = (out.c1 < 0) || (fd.type_param2 != "" && out.c2 < 0)
+                    }
                 }
                 if (now)
                 {
@@ -253,7 +274,7 @@ imp IrLower
         else if (fd.type_param2 != "" && found.b < 0) { missing = fd.type_param2 }
         if (missing != "")
         {
-            self->report("the call to '" + self->source_func_name(fd) + "' does not say what '" + missing + "' is: write " + e.text + "<...>(...)")
+            self->report($"the call to '{self->source_func_name(fd)}' does not say what '{missing}' is: write {e.text}<...>(...)")
             return IrPair { a: 0 - 2, b: 0 - 2 }
         }
         return found
@@ -263,7 +284,7 @@ imp IrLower
     func source_func_name(self: IrLower, fd: FuncDecl) : string
     {
         if (fd.owner_type == "") { return fd.name }
-        return fd.owner_type + "->" + fd.name.substring(fd.owner_type.length() + 2, fd.name.length())
+        return $"{fd.owner_type}->{fd.name.substring(fd.owner_type.length() + 2, fd.name.length())}"
     }
 
     // The type of the generic function `fidx` used as a value with its type arguments (`show<int>`).
@@ -341,7 +362,7 @@ imp IrLower
             let method: AttrConst = self->static_eval(args->get(args->len() - 1), 0)
             if (!method.ok || method.kind != AttrValKind.AV_STR) { return ir_no_const() }
             if (self->type_kind(about) != TypeKind.TY_NAMED) { return ir_bool_const(false) }
-            return ir_bool_const(self.prog->find_func(self.prog.types->get(about).name + "__" + method.str_val) >= 0)
+            return ir_bool_const(self.prog->find_func($"{self.prog.types->get(about).name}__{method.str_val}") >= 0)
         }
         if (extra != 0) { return ir_no_const() }
         if (bi == BuiltinKind.BI_TYPE_KIND) { return ir_str_const(self->type_kind_name(about)) }
@@ -371,7 +392,7 @@ imp IrLower
         if (!answer.ok)
         {
             if (bi == BuiltinKind.BI_HAS_METHOD) { self->report("'has_method' expects a type and the name of a method: has_method<T>(\"name\")") }
-            else { self->report("'" + e.text + "' expects a type or one value: " + e.text + "<T>() or " + e.text + "(value)") }
+            else { self->report($"'{e.text}' expects a type or one value: {e.text}<T>() or {e.text}(value)") }
             return self->e_const(0)
         }
         if (answer.kind == AttrValKind.AV_STR) { return self->str_literal(answer.str_val) }
@@ -384,15 +405,15 @@ imp IrLower
     {
         let at: int = self.cur_inst
         if (at < 0) { return "" }
-        let trail: string = " (in " + self.mono_queue->get(at).shown_name
+        let trail: string = $" (in {self.mono_queue->get(at).shown_name}"
         let steps: int = 0
         while (at >= 0 && steps < 6)
         {
-            trail = trail + ", called by " + self.mono_queue->get(at).asked_by
+            trail = $"{trail}, called by {self.mono_queue->get(at).asked_by}"
             at = self.mono_queue->get(at).asked_by_inst
             steps = steps + 1
         }
-        return trail + ")"
+        return $"{trail})"
     }
 
     // ── Conditions known while compiling ──────────────────────────────────────
@@ -417,6 +438,7 @@ imp IrLower
                 let v: AttrConst = self->static_eval(e.lhs, depth + 1)
                 if (!v.ok) { return v }
                 if (e.op == TokKind.BANG && v.kind == AttrValKind.AV_BOOL) { return ir_bool_const(v.int_val == 0) }
+                if (e.op == TokKind.PLUS && v.kind == AttrValKind.AV_INT) { return v }
                 if (e.op == TokKind.MINUS && v.kind == AttrValKind.AV_INT) { return ir_int_const(0 - v.int_val) }
                 return ir_no_const()
             }
@@ -656,7 +678,7 @@ imp IrLower
             }
             if (e.kind == ExprKind.EX_IDENT && e.text == v.name)
             {
-                self->report("'" + v.name + "' stands for a field, not a value: use value[" + v.name + "], " + v.name + ".name, " + v.name + ".key or " + v.name + ".index")
+                self->report($"'{v.name}' stands for a field, not a value: use value[{v.name}], {v.name}.name, {v.name}.key or {v.name}.index")
                 copy = self->field_literal(ExprKind.EX_INT, "0", 0)
                 break
             }
@@ -677,10 +699,10 @@ imp IrLower
         switch (e.text)
         {
             "name" => return self->field_literal(ExprKind.EX_STR, v.field, 0)
-            "key" => return self->field_literal(ExprKind.EX_STR, v.owner + "." + v.field, 0)
+            "key" => return self->field_literal(ExprKind.EX_STR, $"{v.owner}.{v.field}", 0)
             "index" => return self->field_literal(ExprKind.EX_INT, string(v.index), v.index)
         }
-        self->report("a field has no '" + e.text + "': it has '" + v.name + ".name', '" + v.name + ".key' and '" + v.name + ".index'")
+        self->report($"a field has no '{e.text}': it has '{v.name}.name', '{v.name}.key' and '{v.name}.index'")
         return self->field_literal(ExprKind.EX_INT, "0", 0)
     }
 
@@ -690,7 +712,7 @@ imp IrLower
         let st: StmtNode = self.prog.stmts->get(stmt_idx)
         if ((st.kind == StmtKind.ST_LET || st.kind == StmtKind.ST_FOR) && st.text == v.name)
         {
-            self->report("'" + v.name + "' already stands for a field here: give this variable another name")
+            self->report($"'{v.name}' already stands for a field here: give this variable another name")
         }
         let list: int = st.list_idx
         if (st.kind == StmtKind.ST_BLOCK && list >= 0)
@@ -750,12 +772,12 @@ imp IrLower
         let tid: int = self->resolve_type(call.type_idx)
         if (tid < 0 || self->type_kind(tid) != TypeKind.TY_NAMED || self.prog->find_struct(self.prog.types->get(tid).name) < 0)
         {
-            self->report("'fields' expects a struct or a class, got '" + self->type_display_name(tid) + "'")
+            self->report($"'fields' expects a struct or a class, got '{self->type_display_name(tid)}'")
             return bodies
         }
         if (self->find_local(st.text) >= 0)
         {
-            self->report("'" + st.text + "' is already a variable here: give the field of the loop another name")
+            self->report($"'{st.text}' is already a variable here: give the field of the loop another name")
         }
         let decl: StructDecl = self.prog.structs->get(self.prog->find_struct(self.prog.types->get(tid).name))
         let i: int = 0
@@ -797,7 +819,7 @@ imp IrLower
     {
         if (self.prog->get_expr_list(e.list_idx)->len() > 0)
         {
-            self->report("'" + e.text + "' is '" + self->type_display_name(tid) + "' here, which has no fields")
+            self->report($"'{e.text}' is '{self->type_display_name(tid)}' here, which has no fields")
         }
         let k: int = self->type_kind(tid)
         switch (k)

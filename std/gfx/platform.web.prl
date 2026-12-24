@@ -1,0 +1,127 @@
+/*
+ * Clock, event loop and clipboard on the web (`gfx/platform`)
+ *
+ * Browsers own the main loop, so `run_loop` records the callback, runs the first turn immediately,
+ * schedules subsequent wakes with `web_schedule`, and returns to JavaScript. `prolang_tick` drives
+ * each frame or timer wake and invokes the safe-point GC between turns when the WASM stack is
+ * empty, keeping long-lived browser apps at steady memory usage.
+ */
+
+namespace gfx
+
+@[extern(lib = "web", symbol = "now_ms")]
+extern func web_now_ms() : uint64
+
+@[extern(lib = "web", symbol = "schedule")]
+extern func web_schedule(delay_ms: int)
+
+@[extern(lib = "web", symbol = "clipboard_write")]
+extern func web_clipboard_write(ptr: *uint8, len: int)
+
+global web_loop_turn: func(uint64) : int = null
+global web_loop_state: uint64 = 0
+global web_loop_active: bool = false
+global web_clipboard: string = ""
+global web_clip_buf: mut [uint8] = [0; 1]
+global web_clip_ready: bool = false
+
+func now_ms() : uint64
+{
+    let t: uint64 = web_now_ms()
+    if (t == 0) { return 1 }
+    return t
+}
+
+func double_click_ms() : int
+{
+    return 500
+}
+
+func wait_events(timeout_ms: int)
+{
+    // Browsers never block the main thread; events wake `prolang_tick` asynchronously.
+}
+
+func run_loop(turn: func(uint64) : int, state: uint64)
+{
+    web_loop_turn = turn
+    web_loop_state = state
+    web_loop_active = true
+    let wait: int = turn(state)
+    if (wait == loop_end())
+    {
+        web_loop_active = false
+        web_loop_state = 0
+    }
+    web_schedule(wait)
+}
+
+func loop_end() : int
+{
+    return 0 - 2
+}
+
+func clipboard_text() : string
+{
+    return web_clipboard
+}
+
+func set_clipboard_text(text: string)
+{
+    web_clipboard = text
+    let ptr: *uint8 = 0 as *uint8
+    let n: int = text.length()
+    if (n > 0) { ptr = text as *uint8 }
+    web_clipboard_write(ptr, n)
+}
+
+// Invoked by `web/prolang-web.js` on animation frames, DOM input bursts, or timers.
+@[export("prolang_tick")]
+func web_tick() : int
+{
+    if (!web_loop_active) { return loop_end() }
+    let turn: func(uint64) : int = web_loop_turn
+    let wait: int = turn(web_loop_state)
+    if (wait == loop_end())
+    {
+        web_loop_active = false
+        web_loop_state = 0
+    }
+    __prl_gc_maybe_collect()
+    return wait
+}
+
+// Allocates a temporary byte buffer in linear memory so JS can copy pasted UTF-8 text into WASM.
+@[export("prolang_clip_prepare")]
+func web_clip_prepare(len: int) : *mut uint8
+{
+    let n: int = len
+    if (n <= 0) { n = 1 }
+    web_clip_buf = [0; n]
+    web_clip_ready = true
+    return &mut web_clip_buf[0]
+}
+
+// Commits `len` UTF-8 bytes written by JS into `web_clipboard`.
+@[export("prolang_clip_commit")]
+func web_clip_commit(len: int)
+{
+    if (len <= 0 || !web_clip_ready)
+    {
+        web_clipboard = ""
+        web_clip_ready = false
+        return
+    }
+    let n: int = len
+    if (n > web_clip_buf.len) { n = web_clip_buf.len }
+    let chars: mut [char] = ['\0'; n]
+    let i: int = 0
+    while (i < n)
+    {
+        chars[i] = web_clip_buf[i] as char
+        i = i + 1
+    }
+    web_clipboard = string_from_chars(chars)
+    web_clip_buf = [0; 1]
+    web_clip_ready = false
+}

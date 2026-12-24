@@ -1,0 +1,243 @@
+/*
+ * Native WebAssembly 1.0 backend verification (`tests/wasm`)
+ *
+ * Compiles and executes both natively on x86-64 and directly as WebAssembly (`--target wasm`).
+ * Covers integers, SLEB32/SLEB64 boundary immediates, signed/unsigned division & shifts,
+ * IEEE-754 f32/f64, structs, classes, slices, strings, HashMap, switch jump tables,
+ * indirect function pointers (`IR_CALL_IND`), cooperative `async`/`await`, `@[export]`
+ * wrappers, and safe-point GC reclamation across JS-driven calls.
+ */
+
+import "io"
+import "testing"
+import "collections/list"
+import "collections/hashmap"
+
+struct Vec2
+{
+    x: int;
+    y: int;
+}
+
+class Node
+{
+    id: int;
+    tag: string;
+    next: Node;
+}
+
+global g_root: Node = null
+
+func add_i(a: int, b: int) : int
+{
+    return a + b
+}
+
+func mul_i(a: int, b: int) : int
+{
+    return a * b
+}
+
+func apply2(fn: func(int, int) : int, x: int, y: int) : int
+{
+    return fn(x, y)
+}
+
+func switch_dense(v: int) : int
+{
+    return switch (v)
+    {
+        0 => 100
+        1 => 101
+        2 => 102
+        3 => 103
+        4 => 104
+        5 => 105
+        6 => 106
+        7 => 107
+        8 => 108
+        9 => 109
+        10 => 110
+        11 => 111
+        12 => 112
+        13 => 113
+        14 => 114
+        15 => 115
+        16 => 116
+        17 => 117
+        18 => 118
+        19 => 119
+        _ => 0 - 1
+    }
+}
+
+async func async_double(n: int) : Task<int>
+{
+    return n * 2
+}
+
+async func async_pipeline(x: int) : Task<int>
+{
+    let a: int = await async_double(x)
+    let b: int = await async_double(a + 3)
+    return a + b
+}
+
+@[export("wasm_test_add")]
+func exported_add(a: int, b: int) : int
+{
+    return a + b
+}
+
+@[export("wasm_test_churn")]
+func exported_churn(iters: int) : int
+{
+    let acc: int = 0
+    for (let i = 0 to iters - 1)
+    {
+        let buf: mut [uint8] = slice_alloc<uint8>(1024)
+        buf[0] = (i & 255) as uint8
+        let s: string = "churn-" + string(i)
+        acc = acc + (buf[0] as int) + s.length()
+    }
+    return acc
+}
+
+@[export("wasm_test_gc")]
+func exported_gc() : int
+{
+    gc_collect()
+    return 1
+}
+
+@[export("wasm_test_root_ok")]
+func exported_root_ok() : int
+{
+    if (g_root == null || g_root.next == null) { return 0 }
+    if (g_root.id != 7 || g_root.next.id != 13) { return 0 }
+    if (g_root.tag != "wasm-root" || g_root.next.tag != "wasm-leaf") { return 0 }
+    return 1
+}
+
+func test_integers()
+{
+    t_begin_module()
+    let neg1: int = 0 - 1
+    let neg8: int = 0 - 8
+    let neg128: int = 0 - 128
+    let min32: int = 0 - 2147483647 - 1
+    t_eq_int("neg1 + 1", neg1 + 1, 0)
+    t_eq_int("neg8 * neg8", neg8 * neg8, 64)
+    t_eq_int("neg128 / 4", neg128 / 4, 0 - 32)
+    t_eq_int("neg128 % 5", (0 - 128) % 5, 0 - 3)
+    t_true("min32 < 0", min32 < 0)
+    t_eq_int("min32 + max32", min32 + 2147483647, 0 - 1)
+
+    let u32: uint32 = 0xDEADBEEF
+    t_true("u32 shr", (u32 >> 16) == 0xDEAD)
+    t_true("u32 divu", (u32 / 2) == 0x6F56DF77)
+
+    let big: int64 = (1000000000 as int64) * 5
+    let expected_big: int64 = (2000000000 as int64) * 2 + (1000000000 as int64)
+    let nbig: int64 = (0 as int64) - big
+    t_true("i64 mul", big == expected_big)
+    t_true("i64 neg", nbig < 0)
+    t_true("i64 div", (nbig / 5) == ((0 as int64) - 1000000000))
+    t_end_module("wasm/integers")
+}
+
+func test_floats()
+{
+    t_begin_module()
+    let a: f32 = 1.5f
+    let b: f32 = 2.25f
+    t_true("f32 add", (a + b) == 3.75f)
+    t_true("f32 mul", (a * b) == 3.375f)
+    t_true("f32 sub", (b - a) == 0.75f)
+    t_true("f32 div", (3.0f / a) == 2.0f)
+
+    let x: f64 = 12.5
+    let y: f64 = 0.25
+    t_true("f64 div", (x / y) == 50.0)
+    t_eq_int("f64 to int", (x * 2.0) as int, 25)
+    t_true("f32 to f64", (a as f64) == 1.5)
+    t_true("f64 to f32", (y as f32) == 0.25f)
+    t_eq_int("f32_bits", f32_bits(1.0f) as int, 0x3F800000)
+    t_end_module("wasm/floats")
+}
+
+func test_aggregates_and_calls()
+{
+    t_begin_module()
+    let v: Vec2 = Vec2 { x: 10, y: 20 }
+    t_eq_int("struct fields", v.x + v.y, 30)
+
+    let map: HashMap<string, int> = HashMap<string, int>->new()
+    map->set("alpha", 11)
+    map->set("beta", 22)
+    map->set("gamma", 33)
+    t_eq_int("hashmap get", map->get_or("beta", 0), 22)
+    t_eq_int("hashmap miss", map->get_or("delta", 99), 99)
+
+    let list: List<int> = List<int>->new()
+    for (let i = 0 to 19)
+    {
+        list->push(switch_dense(i))
+    }
+    t_eq_int("switch dense 0", list->get(0), 100)
+    t_eq_int("switch dense 19", list->get(19), 119)
+    t_eq_int("switch dense default", switch_dense(99), 0 - 1)
+
+    t_eq_int("indirect add", apply2(add_i, 19, 23), 42)
+    t_eq_int("indirect mul", apply2(mul_i, 6, 7), 42)
+    t_end_module("wasm/aggregates")
+}
+
+func test_async_and_gc_roots()
+{
+    t_begin_module()
+    // x = 5 => a = 10, b = (10 + 3) * 2 = 26 => a + b = 36
+    let res: int = block_on<int>(async_pipeline(5))
+    t_eq_int("async await pipeline", res, 36)
+
+    let leaf: Node = Node { id: 13, tag: "wasm-leaf", next: null }
+    g_root = Node { id: 7, tag: "wasm-root", next: leaf }
+    t_eq_int("exported_add", exported_add(17, 25), 42)
+    t_eq_int("root ok", exported_root_ok(), 1)
+    t_end_module("wasm/async-and-roots")
+}
+
+func test_slices_and_interpolation()
+{
+    t_begin_module()
+    let n: int = 5
+    let z: mut [uint8] = [0; n]
+    t_eq_int("wasm zero repeat len", z.len, 5)
+    t_eq_int("wasm zero repeat zero", z[4] as int, 0)
+    let filled: mut [int] = [7; n]
+    t_eq_int("wasm fill repeat", filled[0] + filled[4], 14)
+
+    let chars: mut [char] = ['w', 'a', 's', 'm']
+    t_eq_str("wasm char slice lit", string_from_chars(chars), "wasm")
+
+    let arr: [int; 4] = [1, 2, 3, 4]
+    let view: mut [int] = arr[1..3]
+    view[0] = 20
+    t_eq_int("wasm stack slice alias", arr[1], 20)
+
+    let f: f64 = 3.5
+    let msg: string = $"n={n}, arr1={arr[1]}, f={f}, ok={true}, nest={$"[{(arr[3] * 2)}]"}"
+    t_eq_str("wasm interp", msg, "n=5, arr1=20, f=3.5, ok=True, nest=[8]")
+    t_end_module("wasm/slices-and-interp")
+}
+
+func main()
+{
+    t_reset()
+    test_integers()
+    test_floats()
+    test_aggregates_and_calls()
+    test_async_and_gc_roots()
+    test_slices_and_interpolation()
+    t_report()
+}

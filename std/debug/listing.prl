@@ -28,6 +28,8 @@ import "path"
 import "collections/list"
 import "x64/inst"
 import "x64/disasm"
+import "wasm/module"
+import "wasm/disasm"
 import "debug/info"
 
 namespace debug
@@ -35,7 +37,8 @@ namespace debug
 enum ListingKind
 {
     ASSEMBLY = 0,
-    IR = 1
+    IR = 1,
+    BINARY = 2
 }
 
 // The lines of one function: `first` .. `first + count - 1`, the last of them empty.
@@ -58,6 +61,10 @@ class Listing
     kind: int;
     info: Info;
     image: [uint8];             // the executable file
+    file_label: string;         // display name for Binary view
+    is_wasm: bool;
+    wasm_mod: wasm::Module;     // decoded module when `is_wasm`
+    wasm_names: List<string>;   // defined function names in order
     text_off: int;              // where its code is in it
     ir_text: string;
     ir_at: mut [int];           // where each function begins in `ir_text`, or -1
@@ -67,6 +74,10 @@ class Listing
     all: bool;                  // every function is listed, not only the program's own
     show_bytes: bool;
     next_func: int;
+    binary_done: bool;
+    binary_off: int;
+    binary_limit: int;
+    binary_base_line: int;
     lines: List<string>;
     rvas: List<int>;            // per line: the address of its code, or -1
     irs: List<int>;             // per line: the IR instruction, or -1
@@ -77,7 +88,7 @@ class Listing
 
 func ir_path(exe: string) : string
 {
-    return exe + ".prlir"
+    return $"{exe}.prlir"
 }
 
 // Width of the column of instruction bytes: ten bytes, the longest instruction the compiler emits.
@@ -89,9 +100,12 @@ func listing_byte_columns() : int
 func listing_empty(info: Info, kind: int, error: string) : Listing
 {
     return Listing {
-        error: error, kind: kind, info: info, image: slice_alloc<uint8>(0), text_off: 0, ir_text: "",
-        ir_at: slice_alloc<int>(0), sources: List<SourceText>->new(), own_dir: "", std_dir: "",
-        all: true, show_bytes: true, next_func: 0,
+        error: error, kind: kind, info: info, image: [], file_label: "",
+        is_wasm: false, wasm_mod: null, wasm_names: List<string>->new(),
+        text_off: 0, ir_text: "",
+        ir_at: [], sources: List<SourceText>->new(), own_dir: "", std_dir: "",
+        all: true, show_bytes: true, next_func: 0, binary_done: false,
+        binary_off: 0, binary_limit: 0, binary_base_line: 0 - 1,
         lines: List<string>->new(), rvas: List<int>->new(), irs: List<int>->new(),
         files: List<int>->new(), file_lines: List<int>->new(), blocks: List<ListingBlock>->new()
     }
@@ -125,14 +139,44 @@ func listing_section(image: [uint8], rva: int) : int
 func listing_new(info: Info, kind: int, image: [uint8], ir_text: string) : Listing
 {
     let l: Listing = listing_empty(info, kind, info.error)
-    if (info.error != "") { return l }
+    if (info.error != "" && kind != ListingKind.BINARY) { return l }
+    l.error = ""
     l.image = image
     l.ir_text = ir_text
-    l.text_off = listing_section(image, info.text_rva)
-    if (l.text_off < 0 || l.text_off + info.text_size > image.len)
+    l.is_wasm = wasm::is_wasm_magic(image)
+    if (l.is_wasm)
     {
-        l.error = "the executable does not match its debug info"
-        return l
+        l.text_off = 0
+        if (kind == ListingKind.ASSEMBLY)
+        {
+            let mod: wasm::Module = wasm::decode_module(image)
+            if (mod.error != "")
+            {
+                l.error = $"wasm decode failed: {mod.error}"
+                return l
+            }
+            l.wasm_mod = mod
+            let fi: int = 0
+            while (fi < info.funcs->len())
+            {
+                l.wasm_names->push(info.funcs->get(fi).name)
+                fi = fi + 1
+            }
+        }
+    }
+    else if (kind != ListingKind.BINARY)
+    {
+        l.text_off = listing_section(image, info.text_rva)
+        if (l.text_off < 0 || l.text_off + info.text_size > image.len)
+        {
+            l.error = "the executable does not match its debug info"
+            return l
+        }
+    }
+    else if (info.error == "")
+    {
+        l.text_off = listing_section(image, info.text_rva)
+        if (l.text_off < 0) { l.text_off = 0 }
     }
     let i: int = 0
     while (i < info.files->len())
@@ -144,11 +188,23 @@ func listing_new(info: Info, kind: int, image: [uint8], ir_text: string) : Listi
     return l
 }
 
+// Standalone Binary view of any file on disk (no `.prldbg` required).
+func listing_binary_file(file_path: string) : Listing
+{
+    if (!os::exists(file_path)) { return listing_empty(info_empty(""), ListingKind.BINARY, $"{file_path} does not exist") }
+    let img: [uint8] = os::read_file_bytes(file_path)
+    let info: Info = info_load(file_path)
+    let l: Listing = listing_new(info, ListingKind.BINARY, img, "")
+    l.file_label = path::file_name(file_path)
+    return l
+}
+
 // The listing of `exe` from the files beside it.
 func listing_load(exe: string, kind: int) : Listing
 {
+    if (kind == ListingKind.BINARY) { return listing_binary_file(exe) }
     let info: Info = info_load(exe)
-    if (info.error == "" && !os::exists(exe)) { info = info_empty(exe + " does not exist") }
+    if (info.error == "" && !os::exists(exe)) { info = info_empty($"{exe} does not exist") }
     if (info.error != "") { return listing_empty(info, kind, info.error) }
     return listing_open(exe, kind, info, os::read_file_bytes(exe))
 }
@@ -162,11 +218,13 @@ func listing_open(exe: string, kind: int, info: Info, image: [uint8]) : Listing
     {
         if (!os::exists(ir_path(exe)))
         {
-            return listing_empty(info, kind, "no IR: " + ir_path(exe) + " does not exist (build with prolangc build --listing)")
+            return listing_empty(info, kind, $"no IR: {ir_path(exe)} does not exist (build with prolangc build --listing)")
         }
         ir_text = os::read_file(ir_path(exe))
     }
-    return listing_new(info, kind, image, ir_text)
+    let l: Listing = listing_new(info, kind, image, ir_text)
+    l.file_label = path::file_name(exe)
+    return l
 }
 
 // `text` without the white space around it.
@@ -208,7 +266,7 @@ imp Listing
     func index_ir(self: Listing)
     {
         let funcs: List<Func> = self.info.funcs
-        let at: mut [int] = slice_alloc<int>(funcs->len())
+        let at: mut [int] = [0; funcs->len()]
         let fi: int = 0
         while (fi < funcs->len())
         {
@@ -275,6 +333,10 @@ imp Listing
         self.all = all
         self.show_bytes = bytes
         self.next_func = 0
+        self.binary_done = false
+        self.binary_off = 0
+        self.binary_limit = 0
+        self.binary_base_line = 0 - 1
         self->clear()
     }
 
@@ -293,6 +355,7 @@ imp Listing
     func can_list(self: Listing, func_idx: int) : bool
     {
         if (self.error != "" || func_idx < 0) { return false }
+        if (self.kind == ListingKind.BINARY) { return true }
         return self.kind == ListingKind.ASSEMBLY || self.info.funcs->get(func_idx).ir != null
     }
 
@@ -309,6 +372,17 @@ imp Listing
     // Adds the next function that belongs in the listing. False when there is none left.
     func advance(self: Listing) : bool
     {
+        if (self.kind == ListingKind.BINARY)
+        {
+            if (self.error != "" || self.binary_done) { return false }
+            if (self.binary_base_line < 0)
+            {
+                self->write_binary_header()
+                return true
+            }
+            self->write_binary_chunk()
+            return true
+        }
         let funcs: int = self.info.funcs->len()
         while (self.error == "" && self.next_func < funcs)
         {
@@ -327,6 +401,7 @@ imp Listing
     // False when it is there already or cannot be listed.
     func include(self: Listing, func_idx: int) : bool
     {
+        if (self.kind == ListingKind.BINARY) { return false }
         if (!self->can_list(func_idx) || self->block_of(func_idx) >= 0) { return false }
         let lines: List<string> = self.lines
         let rvas: List<int> = self.rvas
@@ -372,7 +447,7 @@ imp Listing
         let fn: Func = self.info.funcs->get(func_idx)
         let b: ListingBlock = ListingBlock { func_idx: func_idx, first: self.lines->len(), count: 0 }
         let place: string = ""
-        if (fn.file != 0) { place = "  ; " + self->place(fn.file, fn.line) }
+        if (fn.file != 0) { place = $"  ; {self->place(fn.file, fn.line)}" }
         if (self.kind == ListingKind.IR) { self->write_ir(func_idx, fn, place) }
         else { self->write_code(fn, place) }
         self->put("", 0 - 1, 0 - 1, 0, 0)
@@ -383,7 +458,7 @@ imp Listing
     // `main.prl:12`.
     func place(self: Listing, file: int, line: int) : string
     {
-        return path::file_name(self.info->file_name(file)) + ":" + string(line)
+        return $"{path::file_name(self.info->file_name(file))}:{line}"
     }
 
     // The comment before the code of a source line.
@@ -391,15 +466,15 @@ imp Listing
     {
         if (file == 0) { return "  ; no source line" }
         let text: string = self->source_text(file, line)
-        if (text == "") { return "  ; " + self->place(file, line) }
-        return "  ; " + self->place(file, line) + "  " + text
+        if (text == "") { return $"  ; {self->place(file, line)}" }
+        return $"  ; {self->place(file, line)}  {text}"
     }
 
     // Numbers the bytes of `code`, which starts at `start`, that something in it jumps to: 1, 2, 3
     // in address order, 0 for the others.
     func find_labels(self: Listing, code: [uint8], start: int) : mut [int]
     {
-        let labels: mut [int] = slice_alloc<int>(code.len + 1)
+        let labels: mut [int] = [0; code.len + 1]
         let at: int = 0
         while (at < code.len)
         {
@@ -425,9 +500,113 @@ imp Listing
         return labels
     }
 
+    func write_binary_header(self: Listing)
+    {
+        let label: string = self.file_label
+        if (label == "") { label = "binary" }
+        let cap: int = self.image.len
+        if (cap > 2097152 && !self.all) { cap = 2097152 }
+        self.binary_limit = cap
+        self.binary_off = 0
+        let hdr_lines: List<string> = List<string>->new()
+        let hdr_offs: List<int> = List<int>->new()
+        wasm::format_binary_header(label, self.image, cap, hdr_lines, hdr_offs)
+        let i: int = 0
+        while (i < hdr_lines->len())
+        {
+            self->put(hdr_lines->get(i), hdr_offs->get(i), 0 - 1, 0, 0)
+            i = i + 1
+        }
+        self.binary_base_line = self.lines->len()
+        if (self.binary_limit == 0) { self.binary_done = true }
+    }
+
+    func write_binary_chunk(self: Listing)
+    {
+        let end: int = self.binary_off + 4096
+        if (end > self.binary_limit) { end = self.binary_limit }
+        let dump_lines: List<string> = List<string>->new()
+        let dump_offs: List<int> = List<int>->new()
+        wasm::append_hex_dump(self.image, self.binary_off, end, dump_lines, dump_offs)
+        let i: int = 0
+        while (i < dump_lines->len())
+        {
+            self->put(dump_lines->get(i), dump_offs->get(i), 0 - 1, 0, 0)
+            i = i + 1
+        }
+        self.binary_off = end
+        if (self.binary_off >= self.binary_limit)
+        {
+            if (self.binary_limit < self.image.len)
+            {
+                self->put($"; ... ({self.image.len - self.binary_limit} more bytes - enable Include Library and Runtime Code for full dump)", 0 - 1, 0 - 1, 0, 0)
+            }
+            self.binary_done = true
+        }
+    }
+
+    func write_wasm_code(self: Listing, fn: Func, place: string)
+    {
+        self->put($"{fn.name}:{place}", 0 - 1, 0 - 1, fn.file, fn.line)
+        let mod: wasm::Module = self.wasm_mod
+        if (mod == null) { return }
+        // Locate matching decoded body by code_off
+        let body: wasm::FuncBody = null
+        let bi: int = 0
+        while (bi < mod.bodies->len())
+        {
+            let cand: wasm::FuncBody = mod.bodies->get(bi)
+            if (cand.code_off == fn.start)
+            {
+                body = cand
+                break
+            }
+            bi = bi + 1
+        }
+        if (body == null) { return }
+
+        let li: int = fn.line_from
+        let file: int = 0
+        let line: int = 0
+        let ii: int = 0
+        while (ii < body.insts->len())
+        {
+            let ins: wasm::Inst = body.insts->get(ii)
+            let rva: int = ins.file_off
+            while (li < fn.line_to && self.info.lines->get(li).rva <= rva)
+            {
+                file = self.info.lines->get(li).file
+                line = self.info.lines->get(li).line
+                self->put(self->annotation(file, line), 0 - 1, 0 - 1, file, line)
+                li = li + 1
+            }
+            let text: string = wasm::format_inst(mod, body, ins, self.wasm_names)
+            let row: string = $"  {wasm::hex_u32(rva)}  "
+            if (self.show_bytes)
+            {
+                let hx: string = wasm::hex_bytes_col(self.image, ins.file_off, ins.size, 8)
+                row = row + hx
+                let pad: int = 26 - hx.length()
+                while (pad > 0)
+                {
+                    row = $"{row} "
+                    pad = pad - 1
+                }
+            }
+            row = row + text
+            self->put(row, rva, 0 - 1, file, line)
+            ii = ii + 1
+        }
+    }
+
     func write_code(self: Listing, fn: Func, place: string)
     {
-        self->put(fn.name + ":" + place, 0 - 1, 0 - 1, fn.file, fn.line)
+        if (self.is_wasm)
+        {
+            self->write_wasm_code(fn, place)
+            return
+        }
+        self->put($"{fn.name}:{place}", 0 - 1, 0 - 1, fn.file, fn.line)
         // The slice ends with the function, so that a cut instruction reads nothing after it
         let image: [uint8] = self.image
         let shift: int = self.text_off - self.info.text_rva
@@ -440,7 +619,7 @@ imp Listing
         while (at < code.len)
         {
             let rva: int = fn.start + at
-            if (labels[at] != 0) { self->put("L" + string(labels[at]) + ":", 0 - 1, 0 - 1, file, line) }
+            if (labels[at] != 0) { self->put($"L{labels[at]}:", 0 - 1, 0 - 1, file, line) }
             while (li < fn.line_to && self.info.lines->get(li).rva <= rva)
             {
                 file = self.info.lines->get(li).file
@@ -461,7 +640,7 @@ imp Listing
         let width: int = 12
         if (self.show_bytes) { width = 12 + listing_byte_columns() + 2 }
         let digits: string = "0123456789abcdef"
-        let chars: mut [char] = slice_alloc<char>(width + text.length())
+        let chars: mut [char] = ['\0'; width + text.length()]
         let i: int = 0
         while (i < width)
         {
@@ -499,32 +678,32 @@ imp Listing
         let k: int = inst.kind
         switch (k)
         {
-            x64::OpKind.CALL_REL32 => return "call " + self->code_name(inst.target as int)
+            x64::OpKind.CALL_REL32 => return $"call {self->code_name(inst.target as int)}"
             x64::OpKind.JMP_REL32 | x64::OpKind.JCC_REL32 =>
             {
                 let op: string = "jmp "
-                if (k == x64::OpKind.JCC_REL32) { op = "j" + x64::cc_name(inst.cc) + " " }
+                if (k == x64::OpKind.JCC_REL32) { op = $"j{x64::cc_name(inst.cc)} " }
                 let dest: int = (inst.target as int) - start
-                if (dest >= 0 && dest < labels.len - 1) { return op + "L" + string(labels[dest]) }
+                if (dest >= 0 && dest < labels.len - 1) { return $"{op}L{labels[dest]}" }
                 return op + self->code_name(inst.target as int)
             }
             x64::OpKind.CALL_RIP_IND =>
             {
                 let name: string = self.info->import_at(inst.target as int)
-                if (name != "") { return "call [" + name + "]" }
+                if (name != "") { return $"call [{name}]" }
             }
             x64::OpKind.LEA_RIP =>
             {
                 let name: string = self->address_name(inst.target as int)
-                if (name != "") { return "lea " + x64::reg64_name(inst.dst) + ", [" + name + "]" }
+                if (name != "") { return $"lea {x64::reg64_name(inst.dst)}, [{name}]" }
             }
             x64::OpKind.MOV_M_RIP | x64::OpKind.SUB_R_RIP | x64::OpKind.CMP_R_RIP =>
             {
                 let name: string = self->address_name(inst.target as int)
                 let reg: string = x64::reg64_name(inst.dst)
-                if (name != "" && k == x64::OpKind.MOV_M_RIP) { return "mov [" + name + "], " + reg }
-                if (name != "" && k == x64::OpKind.SUB_R_RIP) { return "sub " + reg + ", [" + name + "]" }
-                if (name != "") { return "cmp " + reg + ", [" + name + "]" }
+                if (name != "" && k == x64::OpKind.MOV_M_RIP) { return $"mov [{name}], {reg}" }
+                if (name != "" && k == x64::OpKind.SUB_R_RIP) { return $"sub {reg}, [{name}]" }
+                if (name != "") { return $"cmp {reg}, [{name}]" }
             }
         }
         return x64::format_inst(inst)
@@ -534,10 +713,10 @@ imp Listing
     func code_name(self: Listing, rva: int) : string
     {
         let idx: int = self.info->func_at(rva)
-        if (idx < 0) { return "0x" + x64::hex_u64(rva as uint64) }
+        if (idx < 0) { return $"0x{x64::hex_u64(rva as uint64)}" }
         let fn: Func = self.info.funcs->get(idx)
         if (rva == fn.start) { return fn.name }
-        return fn.name + "+" + string(rva - fn.start)
+        return $"{fn.name}+{rva - fn.start}"
     }
 
     // What an instruction that takes the address `rva` is after: a function, a global, or a place
@@ -553,7 +732,7 @@ imp Listing
             if (info.globals->get(i).rva == rva) { return info.globals->get(i).name }
             i = i + 1
         }
-        return "data+" + string(rva - info.data_rva)
+        return $"data+{rva - info.data_rva}"
     }
 
     // The compiler's text for a function. Line n of it that is not a comment is instruction n.
@@ -583,7 +762,7 @@ imp Listing
                     line = self.info.lines->get(at).line
                     self->put(self->annotation(file, line), 0 - 1, 0 - 1, file, line)
                 }
-                else { self->put("  " + text.substring(i + 4, stop), 0 - 1, 0 - 1, file, line) }
+                else { self->put($"  {text.substring(i + 4, stop)}", 0 - 1, 0 - 1, file, line) }
             }
             else
             {
@@ -659,6 +838,23 @@ imp Listing
     // listed. In an IR listing code before the first IR instruction gives the function's heading.
     func line_of_rva(self: Listing, rva: int) : int
     {
+        if (self.kind == ListingKind.BINARY)
+        {
+            if (self.binary_base_line < 0 || rva < 0) { return 0 - 1 }
+            let want_off: int = rva
+            if (!self.is_wasm && self.text_off > 0 && rva >= self.info.text_rva && rva < self.info.text_rva + self.info.text_size)
+            {
+                want_off = self.text_off + (rva - self.info.text_rva)
+            }
+            if (want_off < 0 || want_off >= self.binary_limit) { return 0 - 1 }
+            let idx: int = self.binary_base_line + (want_off / 16)
+            if (idx >= self.binary_base_line && idx < self.rvas->len())
+            {
+                let roff: int = self.rvas->get(idx)
+                if (roff >= 0 && roff <= want_off && want_off < roff + 16) { return idx }
+            }
+            return 0 - 1
+        }
         let at: int = self->block_of(self.info->func_at(rva))
         if (at < 0) { return 0 - 1 }
         let b: ListingBlock = self.blocks->get(at)
@@ -678,10 +874,46 @@ imp Listing
         return best
     }
 
+    // Maps a 16-byte Binary hex-dump row starting at `base_rva` to a code address in that row:
+    // if a function starts within `[base_rva, base_rva + 16)`, returns its start so `Show in
+    // Binary` -> `Go to Source` lands on that function; otherwise returns `base_rva` when inside
+    // a function, or -1 for headers/data.
+    func binary_code_in_row(self: Listing, base_rva: int) : int
+    {
+        let lo: int = 0
+        let hi: int = self.info.funcs->len() - 1
+        while (lo <= hi)
+        {
+            let mid: int = (lo + hi) / 2
+            let fn: Func = self.info.funcs->get(mid)
+            if (fn.start < base_rva) { lo = mid + 1 }
+            else { hi = mid - 1 }
+        }
+        if (lo < self.info.funcs->len())
+        {
+            let fn: Func = self.info.funcs->get(lo)
+            if (fn.start >= base_rva && fn.start < base_rva + 16) { return fn.start }
+        }
+        if (self.info->func_at(base_rva) >= 0) { return base_rva }
+        return 0 - 1
+    }
+
     // The address a program can be stopped at for line `line`: its own code or that of the next
     // instruction of the function. -1 when there is none.
     func code_at(self: Listing, line: int) : int
     {
+        if (self.kind == ListingKind.BINARY)
+        {
+            if (line < 0 || line >= self.rvas->len() || self.info.error != "") { return 0 - 1 }
+            let off: int = self.rvas->get(line)
+            if (off < 0) { return 0 - 1 }
+            if (self.is_wasm) { return self->binary_code_in_row(off) }
+            if (self.text_off > 0 && off >= self.text_off && off < self.text_off + self.info.text_size)
+            {
+                return self->binary_code_in_row(self.info.text_rva + (off - self.text_off))
+            }
+            return 0 - 1
+        }
         let at: int = self->block_at(line)
         if (at < 0) { return 0 - 1 }
         let b: ListingBlock = self.blocks->get(at)

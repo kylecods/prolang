@@ -1,0 +1,642 @@
+/*
+ * Self-hosted ProLang Compiler — Web Project Scaffolding (`compiler/web_templates.prl`).
+ *
+ * Implements `prolangc new <dir> [--template fullstack|wasm|ssr|api] [--name <pkg>] [--std <path>]`
+ * to generate immediately buildable ProLang web applications.
+ */
+
+import "io"
+import "os/fs"
+import "path"
+import "collections/list"
+import "pkg/manifest"
+import "loader.prl"
+
+namespace prolangc::cli
+
+func print_new_help()
+{
+    print("Usage: prolangc new <dir> [options]")
+    print("")
+    print("  Scaffolds a new ProLang web application project ready to build and run.")
+    print("")
+    print("  --template <kind>    fullstack (default), wasm, ssr, or api")
+    print("  --name <pkg-name>    Package name (defaults to directory name)")
+    print("  --std <path>         Path to ProLang std/ package (auto-detected if omitted)")
+    print("  -h, --help           Show this help message")
+}
+
+func sanitize_pkg_name(raw: string) : string
+{
+    let low: string = path::ascii_lower(raw)
+    let out: string = ""
+    let i: int = 0
+    while (i < low.length())
+    {
+        let c: int = low.charCode(i)
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+        {
+            out = out + low.substring(i, i + 1)
+        }
+        else if (c == ' ' || c == '.')
+        {
+            out = out + "-"
+        }
+        i = i + 1
+    }
+    if (out.length() == 0) { return "my-app" }
+    let first: int = out.charCode(0)
+    if (first < 'a' || first > 'z') { out = $"app-{out}" }
+    return out
+}
+
+func split_path_segs(norm: string) : List<string>
+{
+    let out: List<string> = List<string>->new()
+    let n: int = norm.length()
+    let i: int = 0
+    while (i < n)
+    {
+        while (i < n && norm.charCode(i) == '/') { i = i + 1 }
+        let start: int = i
+        while (i < n && norm.charCode(i) != '/') { i = i + 1 }
+        if (i > start) { out->push(norm.substring(start, i)) }
+    }
+    return out
+}
+
+func relative_path(from_dir: string, to_dir: string) : string
+{
+    let f: string = path::normalize(os::full_path(from_dir))
+    let t: string = path::normalize(os::full_path(to_dir))
+    let fsegs: List<string> = split_path_segs(f)
+    let tsegs: List<string> = split_path_segs(t)
+    if (fsegs->len() == 0 || tsegs->len() == 0) { return t }
+    if (path::ascii_lower(fsegs->get(0)) != path::ascii_lower(tsegs->get(0))) { return t }
+
+    let common: int = 0
+    while (common < fsegs->len() && common < tsegs->len()
+        && path::ascii_lower(fsegs->get(common)) == path::ascii_lower(tsegs->get(common)))
+    {
+        common = common + 1
+    }
+    let res: string = ""
+    let up: int = fsegs->len() - common
+    let u: int = 0
+    while (u < up)
+    {
+        if (res != "") { res = $"{res}/.." }
+        else { res = ".." }
+        u = u + 1
+    }
+    let j: int = common
+    while (j < tsegs->len())
+    {
+        if (res != "") { res = $"{res}/{tsegs->get(j)}" }
+        else { res = tsegs->get(j) }
+        j = j + 1
+    }
+    if (res == "") { return "." }
+    return res
+}
+
+func scaffold_wasm(dir: string, pkg_name: string, std_rel: string, std_ver: string)
+{
+    os::create_dirs(path::join(dir, "client"))
+    let manifest: string = "{\n"
+        + $"  \"name\": \"{pkg_name}\",\n"
+        + "  \"version\": \"0.1.0\",\n"
+        + "  \"type\": \"web\",\n"
+        + "  \"web\": {\n"
+        + $"    \"title\": \"{pkg_name}\",\n"
+        + "    \"client\": \"client/main.prl\",\n"
+        + "    \"out\": \"dist\",\n"
+        + "    \"port\": 8080\n"
+        + "  },\n"
+        + "  \"dependencies\": {\n"
+        + $"    \"std\": {{ \"path\": \"{std_rel}\", \"version\": \"^{std_ver}\" }}\n"
+        + "  }\n"
+        + "}\n"
+    web_write_text(path::join(dir, "prolang.json"), manifest)
+
+    let client_src: string = """
+        import "gui/theme"
+        import "gui/icons"
+        import "gui/widget"
+        import "gui/form"
+
+        class AppState
+        {
+            count: int;
+            btn_inc: gui::Widget;
+            lbl_count: gui::Widget;
+        }
+
+        func on_turn(form: gui::Form, raw: uint64)
+        {
+            let st: AppState = raw as AppState
+            while (form->has_event())
+            {
+                let ev: gui::Event = form->take_event()
+                if (ev.kind == gui::EventKind.CLOSE)
+                {
+                    form->close()
+                    return
+                }
+                if (ev.kind == gui::EventKind.CLICK && ev.widget == st.btn_inc.id)
+                {
+                    st.count = st.count + 1
+                    form->set_text(st.lbl_count, $"Count: {st.count}")
+                }
+            }
+            if (form->begin_paint())
+            {
+                form->end_paint()
+            }
+        }
+
+        func main()
+        {
+            let form: gui::Form = gui::Form->create("ProLang WebApp", 900, 600)
+            if (!form->is_open()) { return }
+
+            let root: gui::Widget = form->root()
+            root.pad_left = 24
+            root.pad_top = 24
+            root.pad_right = 24
+            root.pad_bottom = 24
+            root.gap = 12
+
+            let title: gui::Widget = form->add_label(root, "Welcome to ProLang WebAssembly", gui::Dock.TOP)
+            title.h = 30
+
+            let bar: gui::Widget = form->add_panel(root, gui::Dock.TOP)
+            bar.h = 36
+            bar.gap = 12
+            bar.surface = gui::Surface.NONE
+
+            let btn: gui::Widget = form->add_button(bar, "Increment", gui::Dock.LEFT)
+            btn.primary = true
+            btn.icon = gui::Icon.RUN
+            btn.w = 140
+
+            let lbl: gui::Widget = form->add_label(bar, "Count: 0", gui::Dock.FILL)
+
+            let st: AppState = AppState { count: 0, btn_inc: btn, lbl_count: lbl }
+            form->run(on_turn, st as uint64)
+        }
+        """
+    web_write_text(path::join(dir, "client/main.prl"), client_src)
+}
+
+func scaffold_fullstack(dir: string, pkg_name: string, std_rel: string, std_ver: string)
+{
+    os::create_dirs(path::join(dir, "shared"))
+    os::create_dirs(path::join(dir, "server"))
+    os::create_dirs(path::join(dir, "client"))
+    os::create_dirs(path::join(dir, "templates"))
+    os::create_dirs(path::join(dir, "public"))
+
+    let manifest: string = "{\n"
+        + $"  \"name\": \"{pkg_name}\",\n"
+        + "  \"version\": \"0.1.0\",\n"
+        + "  \"type\": \"web\",\n"
+        + "  \"web\": {\n"
+        + $"    \"title\": \"{pkg_name}\",\n"
+        + "    \"client\": \"client/main.prl\",\n"
+        + "    \"server\": \"server/main.prl\",\n"
+        + "    \"public\": \"public\",\n"
+        + "    \"templates\": \"templates\",\n"
+        + "    \"wasm_mount\": \"/app\",\n"
+        + "    \"out\": \"dist\",\n"
+        + "    \"port\": 8080\n"
+        + "  },\n"
+        + "  \"dependencies\": {\n"
+        + $"    \"std\": {{ \"path\": \"{std_rel}\", \"version\": \"^{std_ver}\" }}\n"
+        + "  }\n"
+        + "}\n"
+    web_write_text(path::join(dir, "prolang.json"), manifest)
+
+    let shared_src: string = """
+        import "json/convert"
+
+        namespace models
+
+        class Item
+        {
+            id: int;
+            title: string;
+        }
+
+        class CreateItem
+        {
+            @[json::Required]
+            title: string;
+        }
+        """
+    web_write_text(path::join(dir, "shared/models.prl"), shared_src)
+
+    let server_src: string = """
+        import "collections/list"
+        import "web/app"
+        import "../shared/models.prl"
+
+        class HomeView
+        {
+            title: string;
+            items: List<models::Item>;
+        }
+
+        global g_items: List<models::Item> = List<models::Item>->new()
+        global g_next_id: int = 1
+
+        func handle_home(ctx: web::Context)
+        {
+            ctx->render("index.html", HomeView { title: "ProLang Full-Stack App", items: g_items })
+        }
+
+        func list_items(ctx: web::Context) : List<models::Item>
+        {
+            return g_items
+        }
+
+        func create_item(ctx: web::Context, req: models::CreateItem) : models::Item
+        {
+            let item: models::Item = models::Item { id: g_next_id, title: req.title }
+            g_next_id = g_next_id + 1
+            g_items->push(item)
+            return item
+        }
+
+        async func main(args: [string])
+        {
+            g_items->push(models::Item { id: g_next_id, title: "Hello from ProLang Server" })
+            g_next_id = g_next_id + 1
+
+            let app: web::App = web::App->site()
+            app->get("/", handle_home)
+            app->wasm_app("/app", "ProLang Full-Stack App")
+
+            let api: web::Group = app->group("/api")
+            api->get("/items", list_items)
+            api->post_json("/items", create_item)
+            app->use_openapi("/openapi.json", "App API", "0.1.0")
+
+            await app->serve_site(args, 8080)
+        }
+        """
+    web_write_text(path::join(dir, "server/main.prl"), server_src)
+
+    let client_src: string = """
+        import "collections/list"
+        import "json/convert"
+        import "gui/theme"
+        import "gui/icons"
+        import "gui/widget"
+        import "gui/form"
+        import "web/client"
+        import "../shared/models.prl"
+
+        class ClientApp
+        {
+            form: gui::Form;
+            btn_add: gui::Widget;
+            status: gui::Widget;
+            list: gui::Widget;
+            count: int;
+        }
+
+        global g_app: ClientApp = null
+
+        func on_items_loaded(resp: web::FetchResponse)
+        {
+            if (g_app == null) { return }
+            let parsed: json::Result<List<models::Item>> = web::decode_json<List<models::Item>>(resp)
+            if (!parsed.ok)
+            {
+                g_app.form->set_text(g_app.status, $"API error: {parsed.error}")
+                return
+            }
+            g_app.list.items->clear()
+            let i: int = 0
+            while (i < parsed.value->len())
+            {
+                let it: models::Item = parsed.value->get(i)
+                g_app.list.items->push($"#{it.id}  {it.title}")
+                i = i + 1
+            }
+            g_app.form->set_text(g_app.status, $"Loaded {parsed.value->len()} item(s) from /api/items")
+            g_app.form->invalidate()
+        }
+
+        func on_created(resp: web::FetchResponse)
+        {
+            web::fetch_get("/api/items", on_items_loaded)
+        }
+
+        func on_turn(form: gui::Form, raw: uint64)
+        {
+            let app: ClientApp = raw as ClientApp
+            while (form->has_event())
+            {
+                let ev: gui::Event = form->take_event()
+                if (ev.kind == gui::EventKind.CLOSE)
+                {
+                    form->close()
+                    return
+                }
+                if (ev.kind == gui::EventKind.CLICK && ev.widget == app.btn_add.id)
+                {
+                    app.count = app.count + 1
+                    let req: models::CreateItem = models::CreateItem { title: $"Client item #{app.count}" }
+                    web::fetch_post_json("/api/items", req, on_created)
+                }
+            }
+            if (form->begin_paint())
+            {
+                form->end_paint()
+            }
+        }
+
+        func main()
+        {
+            let form: gui::Form = gui::Form->create("ProLang Full-Stack Client", 960, 640)
+            if (!form->is_open()) { return }
+
+            let root: gui::Widget = form->root()
+            root.pad_left = 20
+            root.pad_top = 20
+            root.pad_right = 20
+            root.pad_bottom = 20
+            root.gap = 10
+
+            let heading: gui::Widget = form->add_label(root, "ProLang Full-Stack WebGL Client", gui::Dock.TOP)
+            heading.h = 28
+
+            let bar: gui::Widget = form->add_panel(root, gui::Dock.TOP)
+            bar.h = 34
+            bar.surface = gui::Surface.NONE
+
+            let btn: gui::Widget = form->add_button(bar, "Add Item via POST /api/items", gui::Dock.LEFT)
+            btn.primary = true
+            btn.icon = gui::Icon.RUN
+            btn.w = 240
+
+            let status: gui::Widget = form->add_label(root, "Loading /api/items...", gui::Dock.BOTTOM)
+            status.h = 24
+            status.dim = true
+
+            let list: gui::Widget = form->add_listbox(root, gui::Dock.FILL)
+            let app: ClientApp = ClientApp { form: form, btn_add: btn, status: status, list: list, count: 0 }
+            g_app = app
+            web::fetch_get("/api/items", on_items_loaded)
+            form->run(on_turn, app as uint64)
+        }
+        """
+    web_write_text(path::join(dir, "client/main.prl"), client_src)
+
+    let tpl_html: string = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <title>{{ title }}</title>
+          <link rel="stylesheet" href="/style.css" />
+        </head>
+        <body>
+          <main class="card">
+            <h1>{{ title }}</h1>
+            <p><a class="btn" href="/app">Launch WebGL WASM App</a> &nbsp; <a href="/openapi.json">OpenAPI JSON</a></p>
+            <h2>Items ({{ items.length }})</h2>
+            <ul>
+              {% for item in items %}
+                <li>#{{ item.id }} — {{ item.title }}</li>
+              {% endfor %}
+            </ul>
+          </main>
+        </body>
+        </html>
+        """
+    web_write_text(path::join(dir, "templates/index.html"), tpl_html)
+
+    let css: string = """
+        body { font-family: system-ui, -apple-system, sans-serif; background: #181825; color: #cdd6f4; margin: 0; padding: 40px; }
+        .card { max-width: 720px; margin: 0 auto; background: #1e1e2e; border: 1px solid #313244; border-radius: 12px; padding: 28px; }
+        a { color: #89b4fa; }
+        .btn { display: inline-block; padding: 8px 16px; background: #89b4fa; color: #1e1e2e; border-radius: 6px; text-decoration: none; font-weight: 600; }
+        """
+    web_write_text(path::join(dir, "public/style.css"), css)
+}
+
+func scaffold_ssr(dir: string, pkg_name: string, std_rel: string, std_ver: string)
+{
+    os::create_dirs(path::join(dir, "server"))
+    os::create_dirs(path::join(dir, "templates"))
+    os::create_dirs(path::join(dir, "public"))
+
+    let manifest: string = "{\n"
+        + $"  \"name\": \"{pkg_name}\",\n"
+        + "  \"version\": \"0.1.0\",\n"
+        + "  \"type\": \"web\",\n"
+        + "  \"web\": {\n"
+        + $"    \"title\": \"{pkg_name}\",\n"
+        + "    \"server\": \"server/main.prl\",\n"
+        + "    \"public\": \"public\",\n"
+        + "    \"templates\": \"templates\",\n"
+        + "    \"out\": \"dist\",\n"
+        + "    \"port\": 8080\n"
+        + "  },\n"
+        + "  \"dependencies\": {\n"
+        + $"    \"std\": {{ \"path\": \"{std_rel}\", \"version\": \"^{std_ver}\" }}\n"
+        + "  }\n"
+        + "}\n"
+    web_write_text(path::join(dir, "prolang.json"), manifest)
+
+    let server_src: string = """
+        import "collections/list"
+        import "web/app"
+
+        class PageModel
+        {
+            title: string;
+            features: List<string>;
+        }
+
+        func home(ctx: web::Context)
+        {
+            let fs: List<string> = List<string>->new()
+            fs->push("Native x86-64 HTTP/1.1 server")
+            fs->push("Zero-reflection HTML templates via fields<T>()")
+            fs->push("Automatic gzip compression, ETags, and structured logging")
+            ctx->render("index.html", PageModel { title: "ProLang Website", features: fs })
+        }
+
+        async func main(args: [string])
+        {
+            let app: web::App = web::App->site()
+            app->get("/", home)
+            await app->serve_site(args, 8080)
+        }
+        """
+    web_write_text(path::join(dir, "server/main.prl"), server_src)
+
+    let layout_html: string = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <title>{{ title }}</title>
+          <link rel="stylesheet" href="/style.css" />
+        </head>
+        <body>
+          <main class="card">{% block content %}{% endblock %}</main>
+        </body>
+        </html>
+        """
+    web_write_text(path::join(dir, "templates/layout.html"), layout_html)
+
+    let index_html: string = """
+        {% extends "layout.html" %}
+        {% block content %}
+          <h1>{{ title }}</h1>
+          <ul>
+            {% for f in features %}
+              <li>{{ loop.number }}. {{ f }}</li>
+            {% endfor %}
+          </ul>
+        {% endblock %}
+        """
+    web_write_text(path::join(dir, "templates/index.html"), index_html)
+
+    let css: string = "body { font-family: system-ui, sans-serif; background: #181825; color: #cdd6f4; padding: 40px; }\n.card { max-width: 720px; margin: 0 auto; background: #1e1e2e; border-radius: 12px; padding: 28px; }\n"
+    web_write_text(path::join(dir, "public/style.css"), css)
+}
+
+func scaffold_api(dir: string, pkg_name: string, std_rel: string, std_ver: string)
+{
+    os::create_dirs(path::join(dir, "server"))
+
+    let manifest: string = "{\n"
+        + $"  \"name\": \"{pkg_name}\",\n"
+        + "  \"version\": \"0.1.0\",\n"
+        + "  \"type\": \"web\",\n"
+        + "  \"web\": {\n"
+        + $"    \"title\": \"{pkg_name}\",\n"
+        + "    \"server\": \"server/main.prl\",\n"
+        + "    \"out\": \"dist\",\n"
+        + "    \"port\": 8080\n"
+        + "  },\n"
+        + "  \"dependencies\": {\n"
+        + $"    \"std\": {{ \"path\": \"{std_rel}\", \"version\": \"^{std_ver}\" }}\n"
+        + "  }\n"
+        + "}\n"
+    web_write_text(path::join(dir, "prolang.json"), manifest)
+
+    let server_src: string = """
+        import "web/app"
+
+        class Health
+        {
+            status: string;
+            service: string;
+        }
+
+        func health(ctx: web::Context) : Health
+        {
+            return Health { status: "ok", service: "prolang-api" }
+        }
+
+        async func main(args: [string])
+        {
+            let app: web::App = web::App->site()
+            app->get("/health", health)
+            app->use_openapi("/openapi.json", "ProLang API", "0.1.0")
+            await app->serve_site(args, 8080)
+        }
+        """
+    web_write_text(path::join(dir, "server/main.prl"), server_src)
+}
+
+func cmd_new(args: [string])
+{
+    let target_dir: string = ""
+    let template_kind: string = "fullstack"
+    let pkg_name: string = ""
+    let explicit_std: string = ""
+
+    let i: int = 1
+    while (i < args.len)
+    {
+        let a: string = args[i]
+        if (a == "-h" || a == "--help")
+        {
+            print_new_help()
+            return
+        }
+        else if (a == "--template" && i + 1 < args.len)
+        {
+            i = i + 1
+            template_kind = args[i]
+        }
+        else if (a == "--name" && i + 1 < args.len)
+        {
+            i = i + 1
+            pkg_name = args[i]
+        }
+        else if (a == "--std" && i + 1 < args.len)
+        {
+            i = i + 1
+            explicit_std = args[i]
+        }
+        else if (target_dir == "")
+        {
+            target_dir = a
+        }
+        i = i + 1
+    }
+
+    if (target_dir == "")
+    {
+        assert(false, "prolangc new: missing project directory (run 'prolangc new --help')")
+    }
+    if (template_kind != "fullstack" && template_kind != "wasm" && template_kind != "ssr" && template_kind != "api")
+    {
+        assert(false, $"prolangc new: unknown template '{template_kind}' (expected fullstack, wasm, ssr, or api)")
+    }
+
+    let norm_dir: string = path::normalize(target_dir)
+    if (os::exists(path::join(norm_dir, "prolang.json")))
+    {
+        assert(false, $"prolangc new: '{norm_dir}' already contains a prolang.json")
+    }
+    os::create_dirs(norm_dir)
+
+    if (pkg_name == "") { pkg_name = sanitize_pkg_name(path::file_name(norm_dir)) }
+    let name_err: string = pkg::name_error(pkg_name)
+    if (name_err != "")
+    {
+        assert(false, $"prolangc new: invalid package name '{pkg_name}': {name_err}")
+    }
+
+    let std_dir: string = loader_find_std_dir(norm_dir, explicit_std)
+    let std_rel: string = relative_path(norm_dir, std_dir)
+    let std_ver: string = "0.5.0"
+    let std_manifest: string = path::join(std_dir, "prolang.json")
+    if (os::exists(std_manifest))
+    {
+        let sm: pkg::Manifest = pkg::manifest_load(std_manifest)
+        if (sm.errors->len() == 0 && sm.version.length() > 0) { std_ver = sm.version }
+    }
+
+    switch (template_kind)
+    {
+        "wasm" => scaffold_wasm(norm_dir, pkg_name, std_rel, std_ver)
+        "ssr" => scaffold_ssr(norm_dir, pkg_name, std_rel, std_ver)
+        "api" => scaffold_api(norm_dir, pkg_name, std_rel, std_ver)
+        _ => scaffold_fullstack(norm_dir, pkg_name, std_rel, std_ver)
+    }
+
+    print($"created {template_kind} web project '{pkg_name}' in {norm_dir}")
+    print($"  build : prolangc build {target_dir}")
+    print($"  run   : prolangc run {target_dir}")
+}

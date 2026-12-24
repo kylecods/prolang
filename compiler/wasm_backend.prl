@@ -1,0 +1,2622 @@
+/*
+ * Self-hosted ProLang Compiler — Native WebAssembly 1.0 Binary Backend (`compiler/wasm_backend.prl`).
+ *
+ * Emits a standalone, spec-compliant WebAssembly 1.0 MVP binary module (`\0asm\x01\x00\x00\x00`)
+ * directly from `IrModule` (`prolangc build <file|pkg> --target wasm -o <out.wasm>`), with zero
+ * external toolchain (no clang, zig, emscripten, or C compiler).
+ *
+ * Linear memory layout (all addresses are 32-bit offsets zero-extended in `i64` IR registers):
+ *   0x000000 .. 0x000FFF  (4 KB)    : Null guard zone
+ *   0x001000 .. 0x100FFF  (1 MB)    : Shadow stack for frame objects (`IR_LEA_FRAME`/`LOADF`/`STOREF`)
+ *   0x101000 .. data_end            : Globals (`[data_start, data_end)` = user + `@[gc_root]` GC roots)
+ *   str_base .. str_end             : String literals (8-byte LE length + UTF-8 bytes + trailing NUL)
+ *   heap_base (64 KB aligned) ..    : GC heap chunks grown via WebAssembly `memory.grow`
+ *
+ * Calling conventions:
+ *   - Internal ProLang functions use uniform `(i64 x N) -> i64` signatures so function pointers
+ *     (`IR_LEA_FUNC` / `IR_CALL_IND`) work directly through a single `funcref` table; the optional
+ *     second return word (slices) passes through mutable global `$__prl_ret_b`.
+ *   - Host imports (`@[extern(lib = "...", symbol = "...")]`) and JS exports (`@[export("...")]`)
+ *     use natural JS-friendly WASM types (`i32` for ints/bools/chars/pointers, `f32`, `f64`, `void`,
+ *     and `i64` only for explicit `int64`/`uint64`).
+ *   - `@[extern(lib = "__wasm__", symbol = "...")]` intrinsics (`memory_grow`, `data_start`,
+ *     `data_end`, `unreachable`) lower inline to WebAssembly instructions without importing from JS.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "collections/bytebuf"
+import "ast.prl"
+import "ir.prl"
+import "ir_lower.prl"
+import "debug_info.prl"
+import "debug_writer.prl"
+import "x64_runtime.prl"
+
+namespace prolangc
+
+// WebAssembly binary value types & section IDs
+enum WasmType
+{
+    WT_VOID = 0x40,
+    WT_I32 = 0x7F,
+    WT_I64 = 0x7E,
+    WT_F32 = 0x7D,
+    WT_F64 = 0x7C
+}
+
+enum WasmSec
+{
+    SEC_TYPE = 1,
+    SEC_IMPORT = 2,
+    SEC_FUNC = 3,
+    SEC_TABLE = 4,
+    SEC_MEM = 5,
+    SEC_GLOBAL = 6,
+    SEC_EXPORT = 7,
+    SEC_ELEM = 9,
+    SEC_CODE = 10,
+    SEC_DATA = 11
+}
+
+// Global indices in the emitted module
+enum WasmGlobal
+{
+    G_SP = 0,           // mut i32: shadow stack pointer (grows down from WASM_STACK_TOP)
+    G_RET_B = 1,        // mut i64: second return value for 2-word slice returns
+    G_DATA_START = 2,   // const i64: start address of user globals (GC root range start)
+    G_DATA_END = 3,     // const i64: end address of user + @[gc_root] globals
+    G_INITED = 4        // mut i32: 1 once `__prl_init_globals` has run
+}
+
+func wasm_stack_top() : int
+{
+    return 0x101000
+}
+
+func wasm_data_base() : int
+{
+    return 0x101000
+}
+
+struct WasmOutput
+{
+    binary: ByteBuffer;
+    dbg_text: ByteBuffer;
+    ir_text: ByteBuffer;
+    func_count: int;
+    import_count: int;
+    export_count: int;
+    string_count: int;
+    errors: List<string>;
+}
+
+struct WasmDbgLine
+{
+    def_idx: int;
+    body_off: int;
+    is_stmt: bool;
+    file: int;
+    line: int;
+}
+
+class WasmDbgFuncRef
+{
+    def_idx: int;
+    dbg_id: int;
+}
+
+class WasmDbgIrRef
+{
+    def_idx: int;
+    map: DbgIrMap;
+}
+
+// One deduplicated function signature `(params) -> results`.
+class WasmSig
+{
+    key: string;
+    params: List<int>;
+    results: List<int>;
+}
+
+// One host function import.
+class WasmImport
+{
+    module_name: string;
+    field_name: string;
+    type_idx: int;
+    param_types: List<int>;
+    ret_type: int;
+    ret_signed_i32: bool;
+    ext_idx: int;
+}
+
+// One JS-callable export wrapper.
+class WasmExportSpec
+{
+    js_name: string;
+    internal_name: string;
+    func_idx: int;
+    type_idx: int;
+    param_types: List<int>;
+    param_signed_i32: List<bool>;
+    ret_type: int;
+}
+
+// ── LEB128 & WASM primitive encoders ─────────────────────────────────────────
+
+func wasm_uleb(buf: ByteBuffer, val: uint32)
+{
+    let v: uint32 = val
+    while (true)
+    {
+        let b: uint32 = v & 0x7F
+        v = v >> 7
+        if (v != 0) { buf->push_u8((b | 0x80) as uint8) }
+        else
+        {
+            buf->push_u8(b as uint8)
+            return
+        }
+    }
+}
+
+func wasm_sleb32(buf: ByteBuffer, val: int)
+{
+    let v: uint32 = val as uint32
+    let neg: bool = (v & 0x80000000) != 0
+    while (true)
+    {
+        let b: uint32 = v & 0x7F
+        v = v >> 7
+        if (neg) { v = v | 0xFE000000 }
+        let done: bool = (!neg && v == 0 && (b & 0x40) == 0) || (neg && v == 0xFFFFFFFF && (b & 0x40) != 0)
+        if (!done) { buf->push_u8((b | 0x80) as uint8) }
+        else
+        {
+            buf->push_u8(b as uint8)
+            return
+        }
+    }
+}
+
+func wasm_sleb64(buf: ByteBuffer, val: int64)
+{
+    let v: uint64 = val as uint64
+    let sign_bit: uint64 = 1
+    sign_bit = sign_bit << 63
+    let fill: uint64 = 0xFE
+    fill = fill << 56
+    let neg: bool = (v & sign_bit) != 0
+    let zero64: uint64 = 0
+    let all_ones: uint64 = zero64 - 1
+    while (true)
+    {
+        let b: uint64 = v & 0x7F
+        v = v >> 7
+        if (neg) { v = v | fill }
+        let done: bool = (!neg && v == 0 && (b & 0x40) == 0) || (neg && v == all_ones && (b & 0x40) != 0)
+        if (!done) { buf->push_u8((b | 0x80) as uint8) }
+        else
+        {
+            buf->push_u8(b as uint8)
+            return
+        }
+    }
+}
+
+func wasm_str(buf: ByteBuffer, text: string)
+{
+    let n: int = text.length()
+    wasm_uleb(buf, n as uint32)
+    buf->push_ascii(text)
+}
+
+func wasm_section(out: ByteBuffer, sec_id: int, payload: ByteBuffer)
+{
+    out->push_u8(sec_id as uint8)
+    wasm_uleb(out, payload->len() as uint32)
+    out->push_bytes(payload->as_slice())
+}
+
+func wasm_i32_const(buf: ByteBuffer, v: int)
+{
+    buf->push_u8(0x41)
+    wasm_sleb32(buf, v)
+}
+
+func wasm_i64_const(buf: ByteBuffer, v: int64)
+{
+    buf->push_u8(0x42)
+    wasm_sleb64(buf, v)
+}
+
+func wasm_local_get(buf: ByteBuffer, idx: int)
+{
+    buf->push_u8(0x20)
+    wasm_uleb(buf, idx as uint32)
+}
+
+func wasm_local_set(buf: ByteBuffer, idx: int)
+{
+    buf->push_u8(0x21)
+    wasm_uleb(buf, idx as uint32)
+}
+
+func wasm_local_tee(buf: ByteBuffer, idx: int)
+{
+    buf->push_u8(0x22)
+    wasm_uleb(buf, idx as uint32)
+}
+
+func wasm_global_get(buf: ByteBuffer, idx: int)
+{
+    buf->push_u8(0x23)
+    wasm_uleb(buf, idx as uint32)
+}
+
+func wasm_global_set(buf: ByteBuffer, idx: int)
+{
+    buf->push_u8(0x24)
+    wasm_uleb(buf, idx as uint32)
+}
+
+func wasm_call(buf: ByteBuffer, fidx: int)
+{
+    buf->push_u8(0x10)
+    wasm_uleb(buf, fidx as uint32)
+}
+
+func wasm_br(buf: ByteBuffer, depth: int)
+{
+    buf->push_u8(0x0C)
+    wasm_uleb(buf, depth as uint32)
+}
+
+func wasm_br_if(buf: ByteBuffer, depth: int)
+{
+    buf->push_u8(0x0D)
+    wasm_uleb(buf, depth as uint32)
+}
+
+func wasm_mem_op(buf: ByteBuffer, op: int, offset: int)
+{
+    buf->push_u8(op as uint8)
+    buf->push_u8(0) // align = 0 (1-byte alignment, safe for any unaligned pointer)
+    wasm_uleb(buf, offset as uint32)
+}
+
+func wasm_type_tag(wt: int) : string
+{
+    return switch (wt)
+    {
+        WasmType.WT_I32 => "i"
+        WasmType.WT_I64 => "l"
+        WasmType.WT_F32 => "f"
+        WasmType.WT_F64 => "d"
+        _ => "v"
+    }
+}
+
+// Maps an AST type to its JS-boundary WASM value type (`i32` for ints/bools/chars/pointers,
+// `f32`/`f64` for floats, `i64` only for explicit 64-bit ints, `WT_VOID` for void).
+func wasm_boundary_type(prog: Program, tid: int) : int
+{
+    if (tid < 0 || tid >= prog.types->len()) { return WasmType.WT_VOID }
+    let tn: TypeNode = prog.types->get(tid)
+    return switch (tn.kind)
+    {
+        TypeKind.TY_VOID => WasmType.WT_VOID
+        TypeKind.TY_FLOAT32 => WasmType.WT_F32
+        TypeKind.TY_FLOAT64 => WasmType.WT_F64
+        TypeKind.TY_INT64 | TypeKind.TY_UINT64 => WasmType.WT_I64
+        _ => WasmType.WT_I32
+    }
+}
+
+func wasm_is_signed_i32_type(prog: Program, tid: int) : bool
+{
+    if (tid < 0 || tid >= prog.types->len()) { return false }
+    let tn: TypeNode = prog.types->get(tid)
+    return tn.kind == TypeKind.TY_INT || tn.kind == TypeKind.TY_INT8 || tn.kind == TypeKind.TY_INT16
+}
+
+func wasm_is_slice_ast_type(prog: Program, tid: int) : bool
+{
+    if (tid < 0 || tid >= prog.types->len()) { return false }
+    return prog.types->get(tid).kind == TypeKind.TY_SLICE
+}
+
+// ── Backend state ────────────────────────────────────────────────────────────
+
+class WasmBackend
+{
+    prog: Program;
+    mod: IrModule;
+    errors: List<string>;
+
+    sigs: List<WasmSig>;
+    sig_map: HashMap<string, int>;
+
+    imports: List<WasmImport>;
+    ext_to_imp: List<int>;              // per mod.externs: WASM import index, or -1 for __wasm__
+    imp_abort_idx: int;                 // import index of env.prolang_abort
+
+    // Function index table (after imports)
+    fn_memcpy: int;
+    fn_memset: int;
+    fn_mul_high: int;
+    fn_slice_alloc: int;
+    fn_slice_alloc_atomic: int;
+    fn_start: int;
+    fn_main_wrap: int;
+
+    func_indices: HashMap<string, int>; // internal name -> WASM func index
+    def_type_idxs: List<int>;           // type index of every defined function (Section 3)
+    def_names: List<string>;            // symbol name of every defined function
+    code_bodies: List<ByteBuffer>;      // encoded body of every defined function (Section 10)
+    def_file_offs: List<int>;           // exact file byte offset of each body in final .wasm
+    code_sec_file_off: int;             // file byte offset of Code section payload
+    code_sec_size: int;                 // byte size of Code section payload
+    dbg_lines: List<WasmDbgLine>;       // pending line records (relocated in encode_module)
+    dbg_func_refs: List<WasmDbgFuncRef>;
+    dbg_ir_refs: List<WasmDbgIrRef>;
+    exports: List<WasmExportSpec>;
+
+    // Data segment (string literals + trap messages)
+    str_base: int;
+    str_data: ByteBuffer;
+    str_addrs: List<int>;               // per mod.strings: pointer to first UTF-8 byte
+    trap_addrs: List<int>;              // 6 trap messages: ptr
+    trap_lens: List<int>;               // 6 trap messages: byte length
+    init_pages: int;
+}
+
+imp WasmBackend
+{
+    func new(prog: Program, mod: IrModule) : WasmBackend
+    {
+        return WasmBackend {
+            prog: prog,
+            mod: mod,
+            errors: List<string>->new(),
+            sigs: List<WasmSig>->new(),
+            sig_map: HashMap<string, int>->new(),
+            imports: List<WasmImport>->new(),
+            ext_to_imp: List<int>->new(),
+            imp_abort_idx: 0 - 1,
+            fn_memcpy: 0 - 1,
+            fn_memset: 0 - 1,
+            fn_mul_high: 0 - 1,
+            fn_slice_alloc: 0 - 1,
+            fn_slice_alloc_atomic: 0 - 1,
+            fn_start: 0 - 1,
+            fn_main_wrap: 0 - 1,
+            func_indices: HashMap<string, int>->new(),
+            def_type_idxs: List<int>->new(),
+            def_names: List<string>->new(),
+            code_bodies: List<ByteBuffer>->new(),
+            def_file_offs: List<int>->new(),
+            code_sec_file_off: 0,
+            code_sec_size: 0,
+            dbg_lines: List<WasmDbgLine>->new(),
+            dbg_func_refs: List<WasmDbgFuncRef>->new(),
+            dbg_ir_refs: List<WasmDbgIrRef>->new(),
+            exports: List<WasmExportSpec>->new(),
+            str_base: 0,
+            str_data: ByteBuffer->with_capacity(4096),
+            str_addrs: List<int>->new(),
+            trap_addrs: List<int>->new(),
+            trap_lens: List<int>->new(),
+            init_pages: 18
+        }
+    }
+
+    func intern_sig(self: WasmBackend, params: List<int>, results: List<int>) : int
+    {
+        let key: string = ""
+        let i: int = 0
+        while (i < params->len())
+        {
+            key = key + wasm_type_tag(params->get(i))
+            i = i + 1
+        }
+        key = $"{key}:"
+        i = 0
+        while (i < results->len())
+        {
+            key = key + wasm_type_tag(results->get(i))
+            i = i + 1
+        }
+        if (self.sig_map->contains(key))
+        {
+            return self.sig_map->get_or(key, 0)
+        }
+        let idx: int = self.sigs->len()
+        self.sigs->push(WasmSig { key: key, params: params, results: results })
+        self.sig_map->set(key, idx)
+        return idx
+    }
+
+    // Internal ProLang signature: `(i64 x argc) -> i64`.
+    func intern_i64_sig(self: WasmBackend, argc: int) : int
+    {
+        let ps: List<int> = List<int>->new()
+        let i: int = 0
+        while (i < argc)
+        {
+            ps->push(WasmType.WT_I64)
+            i = i + 1
+        }
+        let rs: List<int> = List<int>->new()
+        rs->push(WasmType.WT_I64)
+        return self->intern_sig(ps, rs)
+    }
+
+    // ── String & trap literal layout ─────────────────────────────────────────
+
+    func append_str_bytes(self: WasmBackend, raw: [uint8]) : int
+    {
+        // Pad to 8-byte alignment
+        while ((self.str_data->len() & 7) != 0)
+        {
+            self.str_data->push_u8(0)
+        }
+        let len_off: int = self.str_base + self.str_data->len()
+        let ulen: uint64 = raw.len as uint64
+        let k: int = 0
+        while (k < 8)
+        {
+            self.str_data->push_u8(((ulen >> ((k * 8) as uint64)) & 255) as uint8)
+            k = k + 1
+        }
+        self.str_data->push_bytes(raw)
+        self.str_data->push_u8(0)
+        return len_off + 8
+    }
+
+    func layout_strings(self: WasmBackend)
+    {
+        let end_data: int = wasm_data_base() + self.mod.data_size
+        let rem16: int = end_data & 15
+        if (rem16 != 0) { end_data = end_data + (16 - rem16) }
+        self.str_base = end_data
+
+        let tmp: ByteBuffer = ByteBuffer->with_capacity(128)
+        let i: int = 0
+        while (i < self.mod.strings->len())
+        {
+            tmp->clear()
+            push_literal_bytes(tmp, self.mod.strings->get(i))
+            self.str_addrs->push(self->append_str_bytes(tmp->as_slice()))
+            i = i + 1
+        }
+
+        // Append fixed runtime trap messages
+        let traps: [string; 6] = [
+            "index out of bounds",
+            "slice bounds out of range",
+            "string index out of bounds",
+            "division by zero",
+            "arithmetic overflow",
+            "no arm of the switch fits the value"
+        ]
+        i = 0
+        while (i < 6)
+        {
+            tmp->clear()
+            tmp->push_ascii(traps[i])
+            self.trap_addrs->push(self->append_str_bytes(tmp->as_slice()))
+            self.trap_lens->push(tmp->len())
+            i = i + 1
+        }
+
+        let total_end: int = self.str_base + self.str_data->len()
+        let pages: int = (total_end + 65535) / 65536
+        if (pages < 18) { pages = 18 }
+        self.init_pages = pages
+    }
+
+    // ── Imports, helpers, and exports registration ───────────────────────────
+
+    func collect_imports(self: WasmBackend)
+    {
+        let i: int = 0
+        while (i < self.mod.externs->len())
+        {
+            let ext: IrExtern = self.mod.externs->get(i)
+            if (ext.lib == "__wasm__" || ext.is_psp)
+            {
+                self.ext_to_imp->push(0 - 1)
+                i = i + 1
+                continue
+            }
+            let mod_nm: string = ext.lib
+            if (mod_nm == "") { mod_nm = "env" }
+            let sym_nm: string = ext.symbol
+            if (sym_nm == "") { sym_nm = ext.name }
+
+            let ptypes: List<int> = List<int>->new()
+            let rtype: int = WasmType.WT_VOID
+            let rsigned: bool = false
+            let fidx: int = self.prog->find_func(ext.name)
+            if (fidx >= 0)
+            {
+                let fd: FuncDecl = self.prog.funcs->get(fidx)
+                let pi: int = 0
+                while (pi < fd.params->len())
+                {
+                    let ptid: int = fd.params->get(pi).type_idx
+                    if (wasm_is_slice_ast_type(self.prog, ptid))
+                    {
+                        ptypes->push(WasmType.WT_I32)
+                        ptypes->push(WasmType.WT_I32)
+                    }
+                    else
+                    {
+                        ptypes->push(wasm_boundary_type(self.prog, ptid))
+                    }
+                    pi = pi + 1
+                }
+                rtype = wasm_boundary_type(self.prog, fd.ret_type)
+                rsigned = wasm_is_signed_i32_type(self.prog, fd.ret_type)
+            }
+            let rlist: List<int> = List<int>->new()
+            if (rtype != WasmType.WT_VOID) { rlist->push(rtype) }
+            let tidx: int = self->intern_sig(ptypes, rlist)
+            let imp_idx: int = self.imports->len()
+            self.imports->push(WasmImport {
+                module_name: mod_nm, field_name: sym_nm, type_idx: tidx,
+                param_types: ptypes, ret_type: rtype, ret_signed_i32: rsigned, ext_idx: i
+            })
+            self.ext_to_imp->push(imp_idx)
+            if (mod_nm == "env" && sym_nm == "prolang_abort")
+            {
+                self.imp_abort_idx = imp_idx
+            }
+            i = i + 1
+        }
+
+        // Ensure `env.prolang_abort` is available for `IR_TRAP` even if no runtime was loaded
+        if (self.imp_abort_idx < 0)
+        {
+            let ptypes: List<int> = List<int>->new()
+            ptypes->push(WasmType.WT_I32)
+            ptypes->push(WasmType.WT_I32)
+            let rlist: List<int> = List<int>->new()
+            let tidx: int = self->intern_sig(ptypes, rlist)
+            self.imp_abort_idx = self.imports->len()
+            self.imports->push(WasmImport {
+                module_name: "env", field_name: "prolang_abort", type_idx: tidx,
+                param_types: ptypes, ret_type: WasmType.WT_VOID, ret_signed_i32: false, ext_idx: 0 - 1
+            })
+        }
+    }
+
+    func assign_func_indices(self: WasmBackend)
+    {
+        let next: int = self.imports->len()
+
+        // 5 built-in internal runtime helper functions
+        self.fn_memcpy = next
+        next = next + 1
+        self.fn_memset = next
+        next = next + 1
+        self.fn_mul_high = next
+        next = next + 1
+        self.fn_slice_alloc = next
+        self.func_indices->set("__prl_slice_alloc", self.fn_slice_alloc)
+        next = next + 1
+        self.fn_slice_alloc_atomic = next
+        self.func_indices->set("__prl_slice_alloc_atomic", self.fn_slice_alloc_atomic)
+        next = next + 1
+
+        // All lowered IR functions
+        let fi: int = 0
+        while (fi < self.mod.funcs->len())
+        {
+            let fn: IrFunc = self.mod.funcs->get(fi)
+            self.func_indices->set(fn.name, next)
+            next = next + 1
+            fi = fi + 1
+        }
+
+        // Entry wrappers: `_start` and `main`
+        if (self.func_indices->contains("main"))
+        {
+            self.fn_start = next
+            next = next + 1
+            self.fn_main_wrap = next
+            next = next + 1
+        }
+
+        // User `@[export]` / `@[export("js_name")]` wrappers
+        let pi: int = 0
+        while (pi < self.prog.funcs->len())
+        {
+            let fd: FuncDecl = self.prog.funcs->get(pi)
+            if (!fd.is_extern && fd.type_param == "" && self.func_indices->contains(fd.name))
+            {
+                let ai: int = 0
+                while (ai < fd.attrs->len())
+                {
+                    let at: Attr = fd.attrs->get(ai)
+                    if (at.name == "export")
+                    {
+                        let js_nm: string = at.str_arg1
+                        if (js_nm == "") { js_nm = fd.name }
+                        let ptypes: List<int> = List<int>->new()
+                        let psigned: List<bool> = List<bool>->new()
+                        let k: int = 0
+                        while (k < fd.params->len())
+                        {
+                            let ptid: int = fd.params->get(k).type_idx
+                            ptypes->push(wasm_boundary_type(self.prog, ptid))
+                            psigned->push(wasm_is_signed_i32_type(self.prog, ptid))
+                            k = k + 1
+                        }
+                        let rtype: int = wasm_boundary_type(self.prog, fd.ret_type)
+                        let rlist: List<int> = List<int>->new()
+                        if (rtype != WasmType.WT_VOID) { rlist->push(rtype) }
+                        let tidx: int = self->intern_sig(ptypes, rlist)
+                        self.exports->push(WasmExportSpec {
+                            js_name: js_nm, internal_name: fd.name, func_idx: next, type_idx: tidx,
+                            param_types: ptypes, param_signed_i32: psigned, ret_type: rtype
+                        })
+                        next = next + 1
+                        break
+                    }
+                    ai = ai + 1
+                }
+            }
+            pi = pi + 1
+        }
+    }
+
+    // ── Built-in WASM runtime helper bodies ──────────────────────────────────
+
+    func emit_builtin_helpers(self: WasmBackend)
+    {
+        // 1. __prl_rt_memcpy(dst: i32, src: i32, len: i32) -> ()
+        let p3: List<int> = List<int>->new()
+        p3->push(WasmType.WT_I32)
+        p3->push(WasmType.WT_I32)
+        p3->push(WasmType.WT_I32)
+        let r0: List<int> = List<int>->new()
+        let sig_3i_v: int = self->intern_sig(p3, r0)
+        self.def_type_idxs->push(sig_3i_v)
+        let b_mc: ByteBuffer = ByteBuffer->with_capacity(64)
+        b_mc->push_u8(1) // 1 local group: 1 x i32 (local 3 = i)
+        b_mc->push_u8(1)
+        b_mc->push_u8(WasmType.WT_I32 as uint8)
+        b_mc->push_u8(0x02) // block
+        b_mc->push_u8(WasmType.WT_VOID as uint8)
+        b_mc->push_u8(0x03) // loop
+        b_mc->push_u8(WasmType.WT_VOID as uint8)
+        wasm_local_get(b_mc, 3)
+        wasm_local_get(b_mc, 2)
+        b_mc->push_u8(0x4F) // i32.ge_u
+        wasm_br_if(b_mc, 1)
+        wasm_local_get(b_mc, 0)
+        wasm_local_get(b_mc, 3)
+        b_mc->push_u8(0x6A) // i32.add
+        wasm_local_get(b_mc, 1)
+        wasm_local_get(b_mc, 3)
+        b_mc->push_u8(0x6A) // i32.add
+        wasm_mem_op(b_mc, 0x2D, 0) // i32.load8_u
+        wasm_mem_op(b_mc, 0x3A, 0) // i32.store8
+        wasm_local_get(b_mc, 3)
+        wasm_i32_const(b_mc, 1)
+        b_mc->push_u8(0x6A)
+        wasm_local_set(b_mc, 3)
+        wasm_br(b_mc, 0)
+        b_mc->push_u8(0x0B)
+        b_mc->push_u8(0x0B)
+        b_mc->push_u8(0x0B)
+        self.code_bodies->push(b_mc)
+        self.def_names->push("__prl_rt_memcpy")
+
+        // 2. __prl_rt_memset(dst: i32, val: i32, len: i32) -> ()
+        self.def_type_idxs->push(sig_3i_v)
+        let b_ms: ByteBuffer = ByteBuffer->with_capacity(64)
+        b_ms->push_u8(1)
+        b_ms->push_u8(1)
+        b_ms->push_u8(WasmType.WT_I32 as uint8)
+        b_ms->push_u8(0x02)
+        b_ms->push_u8(WasmType.WT_VOID as uint8)
+        b_ms->push_u8(0x03)
+        b_ms->push_u8(WasmType.WT_VOID as uint8)
+        wasm_local_get(b_ms, 3)
+        wasm_local_get(b_ms, 2)
+        b_ms->push_u8(0x4F) // i32.ge_u
+        wasm_br_if(b_ms, 1)
+        wasm_local_get(b_ms, 0)
+        wasm_local_get(b_ms, 3)
+        b_ms->push_u8(0x6A)
+        wasm_local_get(b_ms, 1)
+        wasm_mem_op(b_ms, 0x3A, 0) // i32.store8
+        wasm_local_get(b_ms, 3)
+        wasm_i32_const(b_ms, 1)
+        b_ms->push_u8(0x6A)
+        wasm_local_set(b_ms, 3)
+        wasm_br(b_ms, 0)
+        b_ms->push_u8(0x0B)
+        b_ms->push_u8(0x0B)
+        b_ms->push_u8(0x0B)
+        self.code_bodies->push(b_ms)
+        self.def_names->push("__prl_rt_memset")
+
+        // 3. __prl_rt_mul_high(a: i64, b: i64) -> i64
+        let sig_2l_l: int = self->intern_i64_sig(2)
+        self.def_type_idxs->push(sig_2l_l)
+        let b_mh: ByteBuffer = ByteBuffer->with_capacity(128)
+        b_mh->push_u8(1)
+        b_mh->push_u8(6) // locals 2..7: al, ah, bl, bh, m, n (i64)
+        b_mh->push_u8(WasmType.WT_I64 as uint8)
+        // al = a & 0xFFFFFFFF
+        wasm_local_get(b_mh, 0)
+        wasm_i64_const(b_mh, 0xFFFFFFFF)
+        b_mh->push_u8(0x83)
+        wasm_local_set(b_mh, 2)
+        // ah = a >>u 32
+        wasm_local_get(b_mh, 0)
+        wasm_i64_const(b_mh, 32)
+        b_mh->push_u8(0x88)
+        wasm_local_set(b_mh, 3)
+        // bl = b & 0xFFFFFFFF
+        wasm_local_get(b_mh, 1)
+        wasm_i64_const(b_mh, 0xFFFFFFFF)
+        b_mh->push_u8(0x83)
+        wasm_local_set(b_mh, 4)
+        // bh = b >>u 32
+        wasm_local_get(b_mh, 1)
+        wasm_i64_const(b_mh, 32)
+        b_mh->push_u8(0x88)
+        wasm_local_set(b_mh, 5)
+        // m = ah * bl + ((al * bl) >>u 32)
+        wasm_local_get(b_mh, 3)
+        wasm_local_get(b_mh, 4)
+        b_mh->push_u8(0x7E)
+        wasm_local_get(b_mh, 2)
+        wasm_local_get(b_mh, 4)
+        b_mh->push_u8(0x7E)
+        wasm_i64_const(b_mh, 32)
+        b_mh->push_u8(0x88)
+        b_mh->push_u8(0x7C)
+        wasm_local_set(b_mh, 6)
+        // n = al * bh + (m & 0xFFFFFFFF)
+        wasm_local_get(b_mh, 2)
+        wasm_local_get(b_mh, 5)
+        b_mh->push_u8(0x7E)
+        wasm_local_get(b_mh, 6)
+        wasm_i64_const(b_mh, 0xFFFFFFFF)
+        b_mh->push_u8(0x83)
+        b_mh->push_u8(0x7C)
+        wasm_local_set(b_mh, 7)
+        // return ah * bh + (m >>u 32) + (n >>u 32)
+        wasm_local_get(b_mh, 3)
+        wasm_local_get(b_mh, 5)
+        b_mh->push_u8(0x7E)
+        wasm_local_get(b_mh, 6)
+        wasm_i64_const(b_mh, 32)
+        b_mh->push_u8(0x88)
+        b_mh->push_u8(0x7C)
+        wasm_local_get(b_mh, 7)
+        wasm_i64_const(b_mh, 32)
+        b_mh->push_u8(0x88)
+        b_mh->push_u8(0x7C)
+        b_mh->push_u8(0x0B)
+        self.code_bodies->push(b_mh)
+        self.def_names->push("__prl_rt_mul_high")
+
+        // 4 & 5. __prl_slice_alloc(count, esz) & __prl_slice_alloc_atomic(count, esz)
+        self->emit_slice_alloc_helper(sig_2l_l, 0)
+        self->emit_slice_alloc_helper(sig_2l_l, 8)
+    }
+
+    func emit_slice_alloc_helper(self: WasmBackend, sig_2l_l: int, flags: int)
+    {
+        self.def_type_idxs->push(sig_2l_l)
+        let b: ByteBuffer = ByteBuffer->with_capacity(64)
+        b->push_u8(0) // 0 extra locals
+        // Reject negative count
+        wasm_local_get(b, 0)
+        wasm_i64_const(b, 0)
+        b->push_u8(0x53) // i64.lt_s
+        b->push_u8(0x04)
+        b->push_u8(WasmType.WT_VOID as uint8)
+        wasm_i32_const(b, self.trap_addrs->get(1))
+        wasm_i32_const(b, self.trap_lens->get(1))
+        wasm_call(b, self.imp_abort_idx)
+        b->push_u8(0x00) // unreachable
+        b->push_u8(0x0B)
+        // G_RET_B = count
+        wasm_local_get(b, 0)
+        wasm_global_set(b, WasmGlobal.G_RET_B)
+        // return __prl_alloc_ex(count * esz, flags)
+        if (self.func_indices->contains("__prl_alloc_ex"))
+        {
+            wasm_local_get(b, 0)
+            wasm_local_get(b, 1)
+            b->push_u8(0x7E) // i64.mul
+            wasm_i64_const(b, flags as int64)
+            wasm_call(b, self.func_indices->get_or("__prl_alloc_ex", 0))
+        }
+        else
+        {
+            wasm_i64_const(b, 0)
+        }
+        b->push_u8(0x0B)
+        self.code_bodies->push(b)
+        if (flags == 0) { self.def_names->push("__prl_slice_alloc") }
+        else { self.def_names->push("__prl_slice_alloc_atomic") }
+    }
+
+    // ── Lowering IR functions to WebAssembly bytecode ────────────────────────
+
+    func emit_rhs(self: WasmBackend, b: ByteBuffer, ins: IrInst, vbase: int)
+    {
+        if (ins.b >= 0) { wasm_local_get(b, vbase + ins.b) }
+        else { wasm_i64_const(b, ins.imm as int64) }
+    }
+
+    func emit_cmp(self: WasmBackend, b: ByteBuffer, ins: IrInst, vbase: int)
+    {
+        wasm_local_get(b, vbase + ins.a)
+        self->emit_rhs(b, ins, vbase)
+        let op: int = switch (ins.aux)
+        {
+            IrCc.CC_EQ => 0x51
+            IrCc.CC_NE => 0x52
+            IrCc.CC_LT => 0x53
+            IrCc.CC_LE => 0x57
+            IrCc.CC_GT => 0x55
+            IrCc.CC_GE => 0x59
+            IrCc.CC_ULT => 0x54
+            IrCc.CC_ULE => 0x58
+            IrCc.CC_UGT => 0x56
+            _ => 0x5A
+        }
+        b->push_u8(op as uint8)
+    }
+
+    func emit_wasm_intrinsic(self: WasmBackend, b: ByteBuffer, fn: IrFunc, ins: IrInst, c: IrCall, ext: IrExtern, vbase: int)
+    {
+        if (ext.symbol == "memory_grow")
+        {
+            // pages: i64 -> addr: i64 (0 if grow failed)
+            let av: int = fn.args->get(c.arg_start)
+            wasm_local_get(b, vbase + av)
+            b->push_u8(0xA7) // i32.wrap_i64
+            b->push_u8(0x40) // memory.grow 0
+            b->push_u8(0x00)
+            b->push_u8(0xAD) // i64.extend_i32_u (0xFFFFFFFF if -1)
+            // If result == 0xFFFFFFFF -> 0, else result << 16
+            if (ins.dst >= 0)
+            {
+                wasm_local_tee(b, vbase + ins.dst)
+                wasm_i64_const(b, 0xFFFFFFFF)
+                b->push_u8(0x51) // i64.eq
+                b->push_u8(0x04)
+                b->push_u8(WasmType.WT_VOID as uint8)
+                wasm_i64_const(b, 0)
+                wasm_local_set(b, vbase + ins.dst)
+                b->push_u8(0x05)
+                wasm_local_get(b, vbase + ins.dst)
+                wasm_i64_const(b, 16)
+                b->push_u8(0x86) // i64.shl
+                wasm_local_set(b, vbase + ins.dst)
+                b->push_u8(0x0B)
+            }
+            else
+            {
+                b->push_u8(0x1A) // drop
+            }
+            return
+        }
+        if (ext.symbol == "data_start")
+        {
+            if (ins.dst >= 0)
+            {
+                wasm_global_get(b, WasmGlobal.G_DATA_START)
+                wasm_local_set(b, vbase + ins.dst)
+            }
+            return
+        }
+        if (ext.symbol == "data_end")
+        {
+            if (ins.dst >= 0)
+            {
+                wasm_global_get(b, WasmGlobal.G_DATA_END)
+                wasm_local_set(b, vbase + ins.dst)
+            }
+            return
+        }
+        if (ext.symbol == "unreachable")
+        {
+            b->push_u8(0x00)
+            return
+        }
+        self.errors->push($"wasm_backend: unknown __wasm__ intrinsic '{ext.symbol}'")
+    }
+
+    func emit_extern_call(self: WasmBackend, b: ByteBuffer, fn: IrFunc, ins: IrInst, c: IrCall, vbase: int)
+    {
+        let ext: IrExtern = self.mod.externs->get(c.import_idx)
+        if (ext.lib == "__wasm__")
+        {
+            self->emit_wasm_intrinsic(b, fn, ins, c, ext, vbase)
+            return
+        }
+        let imp_idx: int = self.ext_to_imp->get(c.import_idx)
+        if (imp_idx < 0)
+        {
+            if (ins.dst >= 0)
+            {
+                wasm_i64_const(b, 0)
+                wasm_local_set(b, vbase + ins.dst)
+            }
+            return
+        }
+        let imp_info: WasmImport = self.imports->get(imp_idx)
+        let i: int = 0
+        while (i < c.arg_count)
+        {
+            let av: int = fn.args->get(c.arg_start + i)
+            let pt: int = WasmType.WT_I32
+            if (i < imp_info.param_types->len()) { pt = imp_info.param_types->get(i) }
+            wasm_local_get(b, vbase + av)
+            switch (pt)
+            {
+                WasmType.WT_I32 => b->push_u8(0xA7) // i32.wrap_i64
+                WasmType.WT_F32 =>
+                {
+                    b->push_u8(0xA7) // i32.wrap_i64
+                    b->push_u8(0xBE) // f32.reinterpret_i32
+                }
+                WasmType.WT_F64 => b->push_u8(0xBF) // f64.reinterpret_i64
+            }
+            i = i + 1
+        }
+        wasm_call(b, imp_idx)
+        if (imp_info.ret_type == WasmType.WT_VOID)
+        {
+            if (ins.dst >= 0)
+            {
+                wasm_i64_const(b, 0)
+                wasm_local_set(b, vbase + ins.dst)
+            }
+            return
+        }
+        if (ins.dst < 0)
+        {
+            b->push_u8(0x1A) // drop
+            return
+        }
+        switch (imp_info.ret_type)
+        {
+            WasmType.WT_I32 =>
+            {
+                if (imp_info.ret_signed_i32) { b->push_u8(0xAC) } // i64.extend_i32_s
+                else { b->push_u8(0xAD) } // i64.extend_i32_u
+            }
+            WasmType.WT_F32 =>
+            {
+                b->push_u8(0xBC) // i32.reinterpret_f32
+                b->push_u8(0xAD) // i64.extend_i32_u
+            }
+            WasmType.WT_F64 => b->push_u8(0xBD) // i64.reinterpret_f64
+        }
+        wasm_local_set(b, vbase + ins.dst)
+    }
+
+    func emit_inst(
+        self: WasmBackend,
+        b: ByteBuffer,
+        fn: IrFunc,
+        ins: IrInst,
+        vbase: int,
+        fp_local: int,
+        pc_local: int,
+        frame_offs: List<int>,
+        frame_total: int,
+        label_to_bb: mut [int],
+        cur_bb: int,
+        chunk_end_bb: int,
+        dispatch_depth: int)
+    {
+        let op: int = ins.op
+        switch (op)
+        {
+            IrOp.IR_NOP | IrOp.IR_LABEL | IrOp.IR_DBG | IrOp.IR_ASM => return
+            IrOp.IR_JMP =>
+            {
+                let target: int = label_to_bb[ins.aux2]
+                if (target > cur_bb && target < chunk_end_bb)
+                {
+                    wasm_br(b, target - cur_bb - 1)
+                }
+                else
+                {
+                    wasm_i32_const(b, target)
+                    wasm_local_set(b, pc_local)
+                    wasm_br(b, dispatch_depth)
+                }
+                return
+            }
+            IrOp.IR_BR =>
+            {
+                let target: int = label_to_bb[ins.aux2]
+                self->emit_cmp(b, ins, vbase)
+                if (target > cur_bb && target < chunk_end_bb)
+                {
+                    wasm_br_if(b, target - cur_bb - 1)
+                }
+                else
+                {
+                    b->push_u8(0x04) // if (void)
+                    b->push_u8(WasmType.WT_VOID as uint8)
+                    wasm_i32_const(b, target)
+                    wasm_local_set(b, pc_local)
+                    wasm_br(b, dispatch_depth + 1)
+                    b->push_u8(0x0B)
+                }
+                return
+            }
+            IrOp.IR_CONST =>
+            {
+                if (ins.aux == 1)
+                {
+                    let u32v: uint64 = ((ins.imm as uint32) | 0x80000000) as uint64
+                    wasm_i64_const(b, u32v as int64)
+                }
+                else
+                {
+                    wasm_i64_const(b, ins.imm as int64)
+                }
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_CONST64 =>
+            {
+                wasm_i64_const(b, self.mod.const64s->get(ins.aux) as int64)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_MOV =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_PARAM =>
+            {
+                wasm_local_get(b, ins.imm)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_LEA_FRAME =>
+            {
+                wasm_local_get(b, fp_local)
+                let off: int = frame_offs->get(ins.aux) + ins.imm
+                if (off != 0)
+                {
+                    wasm_i32_const(b, off)
+                    b->push_u8(0x6A) // i32.add
+                }
+                b->push_u8(0xAD) // i64.extend_i32_u
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_LEA_STR =>
+            {
+                wasm_i64_const(b, self.str_addrs->get(ins.aux) as int64)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_LEA_DATA =>
+            {
+                wasm_i64_const(b, (wasm_data_base() + ins.imm) as int64)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_LEA_FUNC =>
+            {
+                // Table slot 1 + ins.aux (0 reserved for null)
+                wasm_i64_const(b, (ins.aux + 1) as int64)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_ADD to IrOp.IR_XOR =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                self->emit_rhs(b, ins, vbase)
+                let wop: int = switch (op)
+                {
+                    IrOp.IR_SUB => 0x7D
+                    IrOp.IR_MUL => 0x7E
+                    IrOp.IR_AND => 0x83
+                    IrOp.IR_OR => 0x84
+                    IrOp.IR_XOR => 0x85
+                    _ => 0x7C
+                }
+                b->push_u8(wop as uint8)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_SHL | IrOp.IR_SHR | IrOp.IR_SAR =>
+            {
+                if (ins.aux == 4)
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    b->push_u8(0xA7)
+                    self->emit_rhs(b, ins, vbase)
+                    b->push_u8(0xA7)
+                    let sop32: int = 0x74 // i32.shl
+                    if (op == IrOp.IR_SHR) { sop32 = 0x76 } // i32.shr_u
+                    else if (op == IrOp.IR_SAR) { sop32 = 0x75 } // i32.shr_s
+                    b->push_u8(sop32 as uint8)
+                    b->push_u8(0xAD) // i64.extend_i32_u
+                }
+                else
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    self->emit_rhs(b, ins, vbase)
+                    let sop64: int = 0x86 // i64.shl
+                    if (op == IrOp.IR_SHR) { sop64 = 0x88 } // i64.shr_u
+                    else if (op == IrOp.IR_SAR) { sop64 = 0x87 } // i64.shr_s
+                    b->push_u8(sop64 as uint8)
+                }
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_DIVS | IrOp.IR_REMS | IrOp.IR_DIVU | IrOp.IR_REMU =>
+            {
+                let is_signed: bool = op == IrOp.IR_DIVS || op == IrOp.IR_REMS
+                let is_rem: bool = op == IrOp.IR_REMS || op == IrOp.IR_REMU
+                if (ins.aux == 4)
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    b->push_u8(0xA7)
+                    self->emit_rhs(b, ins, vbase)
+                    b->push_u8(0xA7)
+                    if (is_signed)
+                    {
+                        if (is_rem) { b->push_u8(0x6F) } else { b->push_u8(0x6D) }
+                        b->push_u8(0xAC) // i64.extend_i32_s
+                    }
+                    else
+                    {
+                        if (is_rem) { b->push_u8(0x70) } else { b->push_u8(0x6E) }
+                        b->push_u8(0xAD) // i64.extend_i32_u
+                    }
+                }
+                else
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    self->emit_rhs(b, ins, vbase)
+                    if (is_signed)
+                    {
+                        if (is_rem) { b->push_u8(0x81) } else { b->push_u8(0x7F) }
+                    }
+                    else
+                    {
+                        if (is_rem) { b->push_u8(0x82) } else { b->push_u8(0x80) }
+                    }
+                }
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_NEG =>
+            {
+                wasm_i64_const(b, 0)
+                wasm_local_get(b, vbase + ins.a)
+                b->push_u8(0x7D)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_NOT =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                wasm_i64_const(b, 0 - 1)
+                b->push_u8(0x85)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_EXT =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                switch (ins.aux)
+                {
+                    IrExt.EXT_SX8 =>
+                    {
+                        wasm_i64_const(b, 56)
+                        b->push_u8(0x86)
+                        wasm_i64_const(b, 56)
+                        b->push_u8(0x87)
+                    }
+                    IrExt.EXT_SX16 =>
+                    {
+                        wasm_i64_const(b, 48)
+                        b->push_u8(0x86)
+                        wasm_i64_const(b, 48)
+                        b->push_u8(0x87)
+                    }
+                    IrExt.EXT_SX32 =>
+                    {
+                        b->push_u8(0xA7) // i32.wrap_i64
+                        b->push_u8(0xAC) // i64.extend_i32_s
+                    }
+                    IrExt.EXT_ZX8 =>
+                    {
+                        wasm_i64_const(b, 0xFF)
+                        b->push_u8(0x83)
+                    }
+                    IrExt.EXT_ZX16 =>
+                    {
+                        wasm_i64_const(b, 0xFFFF)
+                        b->push_u8(0x83)
+                    }
+                    _ =>
+                    {
+                        b->push_u8(0xA7)
+                        b->push_u8(0xAD)
+                    }
+                }
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_SETCC =>
+            {
+                self->emit_cmp(b, ins, vbase)
+                b->push_u8(0xAD) // i64.extend_i32_u
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_LOAD | IrOp.IR_LOADF =>
+            {
+                let off: int = ins.imm
+                if (op == IrOp.IR_LOAD)
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    b->push_u8(0xA7) // i32.wrap_i64
+                }
+                else
+                {
+                    wasm_local_get(b, fp_local)
+                    off = frame_offs->get(ins.a) + ins.imm
+                }
+                if (off < 0)
+                {
+                    wasm_i32_const(b, off)
+                    b->push_u8(0x6A) // i32.add
+                    off = 0
+                }
+                let lop: int = 0x29 // i64.load
+                switch (ins.aux)
+                {
+                    1 =>
+                    {
+                        if (ins.aux2 != 0) { lop = 0x30 } else { lop = 0x31 }
+                    }
+                    2 =>
+                    {
+                        if (ins.aux2 != 0) { lop = 0x32 } else { lop = 0x33 }
+                    }
+                    4 =>
+                    {
+                        if (ins.aux2 != 0) { lop = 0x34 } else { lop = 0x35 }
+                    }
+                }
+                wasm_mem_op(b, lop, off)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_STORE | IrOp.IR_STOREF =>
+            {
+                let off: int = ins.imm
+                if (op == IrOp.IR_STORE)
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    b->push_u8(0xA7)
+                }
+                else
+                {
+                    wasm_local_get(b, fp_local)
+                    off = frame_offs->get(ins.a) + ins.imm
+                }
+                if (off < 0)
+                {
+                    wasm_i32_const(b, off)
+                    b->push_u8(0x6A)
+                    off = 0
+                }
+                wasm_local_get(b, vbase + ins.b)
+                let sop: int = switch (ins.aux)
+                {
+                    1 => 0x3C // i64.store8
+                    2 => 0x3D // i64.store16
+                    4 => 0x3E // i64.store32
+                    _ => 0x37 // i64.store
+                }
+                wasm_mem_op(b, sop, off)
+                return
+            }
+            IrOp.IR_COPY =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                b->push_u8(0xA7)
+                wasm_local_get(b, vbase + ins.b)
+                b->push_u8(0xA7)
+                wasm_i32_const(b, ins.imm)
+                wasm_call(b, self.fn_memcpy)
+                return
+            }
+            IrOp.IR_ZERO =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                b->push_u8(0xA7)
+                wasm_i32_const(b, 0)
+                wasm_i32_const(b, ins.imm)
+                wasm_call(b, self.fn_memset)
+                return
+            }
+            IrOp.IR_CALL =>
+            {
+                let c: IrCall = fn.calls->get(ins.aux)
+                if (c.kind == IrCallKind.CALL_EXTERN)
+                {
+                    self->emit_extern_call(b, fn, ins, c, vbase)
+                    return
+                }
+                if (!self.func_indices->contains(c.name))
+                {
+                    self.errors->push($"wasm_backend: undefined function '{c.name}'")
+                    return
+                }
+                let ci: int = 0
+                while (ci < c.arg_count)
+                {
+                    wasm_local_get(b, vbase + fn.args->get(c.arg_start + ci))
+                    ci = ci + 1
+                }
+                wasm_call(b, self.func_indices->get_or(c.name, 0))
+                if (ins.dst >= 0) { wasm_local_set(b, vbase + ins.dst) }
+                else { b->push_u8(0x1A) } // drop
+                if (ins.aux2 >= 0)
+                {
+                    wasm_global_get(b, WasmGlobal.G_RET_B)
+                    wasm_local_set(b, vbase + ins.aux2)
+                }
+                return
+            }
+            IrOp.IR_CALL_IND =>
+            {
+                let c: IrCall = fn.calls->get(ins.aux)
+                let ci: int = 0
+                while (ci < c.arg_count)
+                {
+                    wasm_local_get(b, vbase + fn.args->get(c.arg_start + ci))
+                    ci = ci + 1
+                }
+                wasm_local_get(b, vbase + ins.a)
+                b->push_u8(0xA7) // i32.wrap_i64 (table slot)
+                let sig_idx: int = self->intern_i64_sig(c.arg_count)
+                b->push_u8(0x11) // call_indirect
+                wasm_uleb(b, sig_idx as uint32)
+                b->push_u8(0x00) // table 0
+                if (ins.dst >= 0) { wasm_local_set(b, vbase + ins.dst) }
+                else { b->push_u8(0x1A) }
+                if (ins.aux2 >= 0)
+                {
+                    wasm_global_get(b, WasmGlobal.G_RET_B)
+                    wasm_local_set(b, vbase + ins.aux2)
+                }
+                return
+            }
+            IrOp.IR_RET =>
+            {
+                if (ins.b >= 0)
+                {
+                    wasm_local_get(b, vbase + ins.b)
+                    wasm_global_set(b, WasmGlobal.G_RET_B)
+                }
+                if (frame_total > 0)
+                {
+                    wasm_local_get(b, fp_local)
+                    wasm_i32_const(b, frame_total)
+                    b->push_u8(0x6A) // i32.add
+                    wasm_global_set(b, WasmGlobal.G_SP)
+                }
+                if (ins.a >= 0) { wasm_local_get(b, vbase + ins.a) }
+                else { wasm_i64_const(b, 0) }
+                b->push_u8(0x0F) // return
+                return
+            }
+            IrOp.IR_TRAP =>
+            {
+                let ti: int = switch (ins.aux)
+                {
+                    IrTrap.TRAP_BOUNDS => 0
+                    IrTrap.TRAP_SLICE => 1
+                    IrTrap.TRAP_STR_INDEX => 2
+                    IrTrap.TRAP_DIV_ZERO => 3
+                    IrTrap.TRAP_DIV_OVERFLOW => 4
+                    _ => 5
+                }
+                wasm_i32_const(b, self.trap_addrs->get(ti))
+                wasm_i32_const(b, self.trap_lens->get(ti))
+                wasm_call(b, self.imp_abort_idx)
+                b->push_u8(0x00) // unreachable
+                return
+            }
+            IrOp.IR_INTRIN =>
+            {
+                let a0: int = fn.args->get(ins.aux2)
+                if (ins.aux == BuiltinKind.BI_ALLEGREX_CLZ)
+                {
+                    wasm_local_get(b, vbase + a0)
+                    b->push_u8(0xA7) // i32.wrap_i64
+                    b->push_u8(0x67) // i32.clz
+                    b->push_u8(0xAD) // i64.extend_i32_u
+                    wasm_local_set(b, vbase + ins.dst)
+                    return
+                }
+                if (ins.aux == BuiltinKind.BI_MUL_HIGH)
+                {
+                    wasm_local_get(b, vbase + a0)
+                    wasm_local_get(b, vbase + fn.args->get(ins.aux2 + 1))
+                    wasm_call(b, self.fn_mul_high)
+                    wasm_local_set(b, vbase + ins.dst)
+                    return
+                }
+                self.errors->push($"wasm_backend: unsupported intrinsic {ins.aux}")
+                return
+            }
+            IrOp.IR_FADD to IrOp.IR_FDIV =>
+            {
+                if (ins.aux == 1)
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    b->push_u8(0xA7)
+                    b->push_u8(0xBE) // f32.reinterpret_i32
+                    wasm_local_get(b, vbase + ins.b)
+                    b->push_u8(0xA7)
+                    b->push_u8(0xBE)
+                    let fop: int = switch (op)
+                    {
+                        IrOp.IR_FSUB => 0x93
+                        IrOp.IR_FMUL => 0x94
+                        IrOp.IR_FDIV => 0x95
+                        _ => 0x92
+                    }
+                    b->push_u8(fop as uint8)
+                    b->push_u8(0xBC) // i32.reinterpret_f32
+                    b->push_u8(0xAD) // i64.extend_i32_u
+                }
+                else
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    b->push_u8(0xBF) // f64.reinterpret_i64
+                    wasm_local_get(b, vbase + ins.b)
+                    b->push_u8(0xBF)
+                    let dop: int = switch (op)
+                    {
+                        IrOp.IR_FSUB => 0xA1
+                        IrOp.IR_FMUL => 0xA2
+                        IrOp.IR_FDIV => 0xA3
+                        _ => 0xA0
+                    }
+                    b->push_u8(dop as uint8)
+                    b->push_u8(0xBD) // i64.reinterpret_f64
+                }
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_FNEG =>
+            {
+                if (ins.aux == 1)
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    b->push_u8(0xA7)
+                    b->push_u8(0xBE)
+                    b->push_u8(0x8C) // f32.neg
+                    b->push_u8(0xBC)
+                    b->push_u8(0xAD)
+                }
+                else
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    b->push_u8(0xBF)
+                    b->push_u8(0x9A) // f64.neg
+                    b->push_u8(0xBD)
+                }
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_FCMP =>
+            {
+                if (ins.aux2 == 1)
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    b->push_u8(0xA7)
+                    b->push_u8(0xBE)
+                    wasm_local_get(b, vbase + ins.b)
+                    b->push_u8(0xA7)
+                    b->push_u8(0xBE)
+                    let fcop: int = switch (ins.aux)
+                    {
+                        IrCc.CC_NE => 0x5C
+                        IrCc.CC_LT => 0x5D
+                        IrCc.CC_GT => 0x5E
+                        IrCc.CC_LE => 0x5F
+                        IrCc.CC_GE => 0x60
+                        _ => 0x5B
+                    }
+                    b->push_u8(fcop as uint8)
+                }
+                else
+                {
+                    wasm_local_get(b, vbase + ins.a)
+                    b->push_u8(0xBF)
+                    wasm_local_get(b, vbase + ins.b)
+                    b->push_u8(0xBF)
+                    let dcop: int = switch (ins.aux)
+                    {
+                        IrCc.CC_NE => 0x62
+                        IrCc.CC_LT => 0x63
+                        IrCc.CC_GT => 0x64
+                        IrCc.CC_LE => 0x65
+                        IrCc.CC_GE => 0x66
+                        _ => 0x61
+                    }
+                    b->push_u8(dcop as uint8)
+                }
+                b->push_u8(0xAD) // i64.extend_i32_u
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_I2F =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                if (ins.aux == 1)
+                {
+                    b->push_u8(0xB4) // f32.convert_i64_s
+                    b->push_u8(0xBC)
+                    b->push_u8(0xAD)
+                }
+                else
+                {
+                    b->push_u8(0xB9) // f64.convert_i64_s
+                    b->push_u8(0xBD)
+                }
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_U2F =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                if (ins.aux == 1)
+                {
+                    b->push_u8(0xB5) // f32.convert_i64_u
+                    b->push_u8(0xBC)
+                    b->push_u8(0xAD)
+                }
+                else
+                {
+                    b->push_u8(0xBA) // f64.convert_i64_u
+                    b->push_u8(0xBD)
+                }
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_F2I =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                if (ins.aux == 1)
+                {
+                    b->push_u8(0xA7)
+                    b->push_u8(0xBE)
+                    b->push_u8(0xAE) // i64.trunc_f32_s
+                }
+                else
+                {
+                    b->push_u8(0xBF)
+                    b->push_u8(0xB0) // i64.trunc_f64_s
+                }
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_F32_TO_F64 =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                b->push_u8(0xA7)
+                b->push_u8(0xBE)
+                b->push_u8(0xBB) // f64.promote_f32
+                b->push_u8(0xBD)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+            IrOp.IR_F64_TO_F32 =>
+            {
+                wasm_local_get(b, vbase + ins.a)
+                b->push_u8(0xBF)
+                b->push_u8(0xB6) // f32.demote_f64
+                b->push_u8(0xBC)
+                b->push_u8(0xAD)
+                wasm_local_set(b, vbase + ins.dst)
+                return
+            }
+        }
+        self.errors->push($"wasm_backend: unhandled IR opcode {op}")
+    }
+
+    func emit_ir_func(self: WasmBackend, fn: IrFunc)
+    {
+        let sig_idx: int = self->intern_i64_sig(fn.param_slots)
+        self.def_type_idxs->push(sig_idx)
+        let def_idx: int = self.code_bodies->len()
+        self.def_names->push(fn.name)
+
+        // Compute frame object offsets on the shadow stack
+        let frame_offs: List<int> = List<int>->new()
+        let frame_total: int = 0
+        let fi: int = 0
+        while (fi < fn.frame_sizes->len())
+        {
+            frame_offs->push(frame_total)
+            let sz: int = fn.frame_sizes->get(fi)
+            if (sz < 8) { sz = 8 }
+            let rem: int = sz & 7
+            if (rem != 0) { sz = sz + (8 - rem) }
+            frame_total = frame_total + sz
+            fi = fi + 1
+        }
+        let rem16: int = frame_total & 15
+        if (rem16 != 0) { frame_total = frame_total + (16 - rem16) }
+
+        // Partition `fn.insts` into basic blocks on every `IR_LABEL`
+        let n: int = fn.insts->len()
+        let label_to_bb: mut [int] = [0; fn.label_count + 1]
+        let bb_starts: List<int> = List<int>->new()
+        let bb_ends: List<int> = List<int>->new()
+        let cur_start: int = 0
+        let cur_has_code: bool = false
+        let p: int = 0
+        while (p < n)
+        {
+            let ins: IrInst = fn.insts->get(p)
+            if (ins.op == IrOp.IR_LABEL)
+            {
+                if (cur_has_code)
+                {
+                    bb_starts->push(cur_start)
+                    bb_ends->push(p)
+                    cur_start = p
+                    cur_has_code = false
+                }
+                label_to_bb[ins.aux2] = bb_starts->len()
+            }
+            else if (ins.op != IrOp.IR_NOP && ins.op != IrOp.IR_DBG)
+            {
+                cur_has_code = true
+            }
+            p = p + 1
+        }
+        bb_starts->push(cur_start)
+        bb_ends->push(n)
+        let k: int = bb_starts->len()
+
+        // Local layout:
+        //   0 .. param_slots - 1        : params (i64)
+        //   vbase .. vbase+vreg_count-1 : vregs (i64)
+        //   fp_local (i32, if frame_total > 0)
+        //   pc_local (i32, if k > 1)
+        let vbase: int = fn.param_slots
+        let next_loc: int = vbase + fn.vreg_count
+        let i32_count: int = 0
+        let fp_local: int = 0 - 1
+        let pc_local: int = 0 - 1
+        if (frame_total > 0)
+        {
+            fp_local = next_loc
+            next_loc = next_loc + 1
+            i32_count = i32_count + 1
+        }
+        if (k > 1)
+        {
+            pc_local = next_loc
+            next_loc = next_loc + 1
+            i32_count = i32_count + 1
+        }
+
+        let b: ByteBuffer = ByteBuffer->with_capacity(n * 12 + 64)
+        let groups: int = 0
+        if (fn.vreg_count > 0) { groups = groups + 1 }
+        if (i32_count > 0) { groups = groups + 1 }
+        wasm_uleb(b, groups as uint32)
+        if (fn.vreg_count > 0)
+        {
+            wasm_uleb(b, fn.vreg_count as uint32)
+            b->push_u8(WasmType.WT_I64 as uint8)
+        }
+        if (i32_count > 0)
+        {
+            wasm_uleb(b, i32_count as uint32)
+            b->push_u8(WasmType.WT_I32 as uint8)
+        }
+
+        let code_start: int = b->len()
+        let dbg: DebugInfo = self.mod.dbg
+        let dbg_id: int = 0 - 1
+        if (dbg.enabled)
+        {
+            dbg_id = dbg->begin_code(fn.name, code_start, code_start)
+            if (dbg_id >= 0)
+            {
+                self.dbg_func_refs->push(WasmDbgFuncRef { def_idx: def_idx, dbg_id: dbg_id })
+            }
+        }
+        let track_ir: bool = dbg.enabled
+        let ir_map: DbgIrMap = DbgIrMap { symbol: fn.name, start: 0 - 1, sizes: List<int>->new(), live: List<DbgLive>->new() }
+        let ir_prev: int = 0 - 1
+        let list_file: int = 0
+        let list_line: int = 0
+        let last_ln_off: int = 0 - 1
+
+        // Frame prologue: reserve & zero shadow stack space
+        if (frame_total > 0)
+        {
+            wasm_global_get(b, WasmGlobal.G_SP)
+            wasm_i32_const(b, frame_total)
+            b->push_u8(0x6B) // i32.sub
+            wasm_local_tee(b, fp_local)
+            wasm_global_set(b, WasmGlobal.G_SP)
+            wasm_local_get(b, fp_local)
+            wasm_i32_const(b, 0)
+            wasm_i32_const(b, frame_total)
+            wasm_call(b, self.fn_memset)
+        }
+
+        if (k == 1)
+        {
+            let ip: int = bb_starts->get(0)
+            let iend: int = bb_ends->get(0)
+            while (ip < iend)
+            {
+                self->emit_inst_traced(b, fn, ip, def_idx, dbg_id, track_ir, ir_map, &mut ir_prev, &mut list_file, &mut list_line, &mut last_ln_off, vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, 0, 1, 0)
+                ip = ip + 1
+            }
+        }
+        else if (k <= 128)
+        {
+            // 1-level structured dispatcher: direct forward `br`/`br_if`, zero overhead on fallthrough
+            b->push_u8(0x03) // loop $dispatch
+            b->push_u8(WasmType.WT_VOID as uint8)
+            let bi: int = 0
+            while (bi < k)
+            {
+                b->push_u8(0x02) // block
+                b->push_u8(WasmType.WT_VOID as uint8)
+                bi = bi + 1
+            }
+            wasm_local_get(b, pc_local)
+            b->push_u8(0x0E) // br_table
+            wasm_uleb(b, k as uint32)
+            bi = 0
+            while (bi < k)
+            {
+                wasm_uleb(b, bi as uint32)
+                bi = bi + 1
+            }
+            wasm_uleb(b, 0) // default
+
+            bi = 0
+            while (bi < k)
+            {
+                b->push_u8(0x0B) // close block $b_{bi}
+                let ip: int = bb_starts->get(bi)
+                let iend: int = bb_ends->get(bi)
+                let d_disp: int = k - 1 - bi
+                while (ip < iend)
+                {
+                    self->emit_inst_traced(b, fn, ip, def_idx, dbg_id, track_ir, ir_map, &mut ir_prev, &mut list_file, &mut list_line, &mut last_ln_off, vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, bi, k, d_disp)
+                    ip = ip + 1
+                }
+                bi = bi + 1
+            }
+            b->push_u8(0x0B) // close loop $dispatch
+        }
+        else
+        {
+            // 2-level radix-64 chunked dispatcher (keeps nesting depth well under V8's 1000 limit)
+            let chunks: int = (k + 63) / 64
+            b->push_u8(0x03) // loop $dispatch
+            b->push_u8(WasmType.WT_VOID as uint8)
+            let ci: int = 0
+            while (ci < chunks)
+            {
+                b->push_u8(0x02) // outer chunk block
+                b->push_u8(WasmType.WT_VOID as uint8)
+                ci = ci + 1
+            }
+            wasm_local_get(b, pc_local)
+            wasm_i32_const(b, 6)
+            b->push_u8(0x76) // i32.shr_u
+            b->push_u8(0x0E) // br_table
+            wasm_uleb(b, chunks as uint32)
+            ci = 0
+            while (ci < chunks)
+            {
+                wasm_uleb(b, ci as uint32)
+                ci = ci + 1
+            }
+            wasm_uleb(b, 0)
+
+            ci = 0
+            while (ci < chunks)
+            {
+                b->push_u8(0x0B) // close outer chunk block $c_{ci}
+                let b_start: int = ci * 64
+                let b_count: int = k - b_start
+                if (b_count > 64) { b_count = 64 }
+                let b_end: int = b_start + b_count
+
+                let ii: int = 0
+                while (ii < b_count)
+                {
+                    b->push_u8(0x02) // inner block
+                    b->push_u8(WasmType.WT_VOID as uint8)
+                    ii = ii + 1
+                }
+                wasm_local_get(b, pc_local)
+                wasm_i32_const(b, 63)
+                b->push_u8(0x71) // i32.and
+                b->push_u8(0x0E) // br_table
+                wasm_uleb(b, b_count as uint32)
+                ii = 0
+                while (ii < b_count)
+                {
+                    wasm_uleb(b, ii as uint32)
+                    ii = ii + 1
+                }
+                wasm_uleb(b, 0)
+
+                ii = 0
+                while (ii < b_count)
+                {
+                    let bi: int = b_start + ii
+                    b->push_u8(0x0B) // close inner block $b_{ii}
+                    let d_disp: int = (b_count - 1 - ii) + (chunks - 1 - ci)
+                    let ip: int = bb_starts->get(bi)
+                    let iend: int = bb_ends->get(bi)
+                    while (ip < iend)
+                    {
+                        self->emit_inst_traced(b, fn, ip, def_idx, dbg_id, track_ir, ir_map, &mut ir_prev, &mut list_file, &mut list_line, &mut last_ln_off, vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, bi, b_end, d_disp)
+                        ip = ip + 1
+                    }
+                    ii = ii + 1
+                }
+                if (ci + 1 < chunks)
+                {
+                    // Fallthrough from last block of chunk `ci` into block 0 of chunk `ci + 1`
+                    wasm_i32_const(b, b_end)
+                    wasm_local_set(b, pc_local)
+                }
+                ci = ci + 1
+            }
+            b->push_u8(0x0B) // close loop $dispatch
+        }
+
+        // Fallthrough epilogue
+        if (frame_total > 0)
+        {
+            wasm_local_get(b, fp_local)
+            wasm_i32_const(b, frame_total)
+            b->push_u8(0x6A)
+            wasm_global_set(b, WasmGlobal.G_SP)
+        }
+        wasm_i64_const(b, 0)
+        b->push_u8(0x0B) // end function
+        if (dbg_id >= 0)
+        {
+            dbg->end_code(dbg_id, b->len())
+        }
+        if (track_ir)
+        {
+            if (ir_map.start < 0) { ir_map.start = code_start }
+            self.dbg_ir_refs->push(WasmDbgIrRef { def_idx: def_idx, map: ir_map })
+        }
+        self.code_bodies->push(b)
+    }
+
+    func emit_inst_traced(
+        self: WasmBackend,
+        b: ByteBuffer,
+        fn: IrFunc,
+        ip: int,
+        def_idx: int,
+        dbg_id: int,
+        track_ir: bool,
+        ir_map: DbgIrMap,
+        ir_prev: *mut int,
+        list_file: *mut int,
+        list_line: *mut int,
+        last_ln_off: *mut int,
+        vbase: int,
+        fp_local: int,
+        pc_local: int,
+        frame_offs: List<int>,
+        frame_total: int,
+        label_to_bb: mut [int],
+        cur_bb: int,
+        chunk_end_bb: int,
+        dispatch_depth: int)
+    {
+        let ins: IrInst = fn.insts->get(ip)
+        let dbg: DebugInfo = self.mod.dbg
+        if (ins.op == IrOp.IR_DBG)
+        {
+            if (dbg_id >= 0)
+            {
+                switch (ins.aux)
+                {
+                    IrDbg.DBG_LINE | IrDbg.DBG_CONT =>
+                    {
+                        if (last_ln_off.* == b->len()) { b->push_u8(0x01) } // wasm nop
+                        last_ln_off.* = b->len()
+                        self.dbg_lines->push(WasmDbgLine {
+                            def_idx: def_idx, body_off: b->len(), is_stmt: ins.aux == IrDbg.DBG_LINE,
+                            file: ins.aux2, line: ins.imm
+                        })
+                    }
+                    IrDbg.DBG_BODY => dbg->set_body(dbg_id, b->len())
+                    IrDbg.DBG_VAR_ON =>
+                    {
+                        let v: DbgVar = dbg.funcs->get(dbg_id).vars->get(ins.aux2)
+                        let disp: int = ins.imm
+                        if (v.kind != DbgVarKind.APARAM && v.kind != DbgVarKind.ALOCAL)
+                        {
+                            disp = frame_offs->get(ins.imm)
+                        }
+                        dbg->var_on(dbg_id, ins.aux2, b->len(), disp)
+                    }
+                    IrDbg.DBG_VAR_OFF => dbg->var_off(dbg_id, ins.aux2, b->len())
+                }
+            }
+            return
+        }
+
+        // In `--listing` builds without `--debug`, attach source lines from `fn.inst_files`/`inst_lines`
+        if (dbg_id >= 0 && !dbg.debug && ip < fn.inst_files->len())
+        {
+            let lf: int = fn.inst_files->get(ip)
+            let ll: int = fn.inst_lines->get(ip)
+            if (lf > 0 && ll > 0 && (lf != list_file.* || ll != list_line.*))
+            {
+                if (last_ln_off.* == b->len()) { b->push_u8(0x01) }
+                last_ln_off.* = b->len()
+                list_file.* = lf
+                list_line.* = ll
+                self.dbg_lines->push(WasmDbgLine {
+                    def_idx: def_idx, body_off: b->len(), is_stmt: true, file: lf, line: ll
+                })
+            }
+        }
+
+        if (track_ir && ir_map.start < 0)
+        {
+            ir_map.start = b->len()
+            ir_prev.* = b->len()
+        }
+
+        self->emit_inst(b, fn, ins, vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, cur_bb, chunk_end_bb, dispatch_depth)
+
+        if (track_ir)
+        {
+            let cur: int = b->len()
+            let sz: int = cur - ir_prev.*
+            if (sz < 0) { sz = 0 }
+            ir_map.sizes->push(sz)
+            ir_prev.* = cur
+        }
+    }
+
+    // ── Entry & `@[export]` JS wrapper bodies ────────────────────────────────
+
+    func emit_entry_and_exports(self: WasmBackend)
+    {
+        if (self.fn_start >= 0)
+        {
+            let main_idx: int = self.func_indices->get_or("main", 0)
+            let p0: List<int> = List<int>->new()
+            let r0: List<int> = List<int>->new()
+            let ri: List<int> = List<int>->new()
+            ri->push(WasmType.WT_I32)
+
+            // `_start() -> ()`
+            self.def_type_idxs->push(self->intern_sig(p0, r0))
+            let bs: ByteBuffer = ByteBuffer->with_capacity(64)
+            bs->push_u8(0)
+            self->emit_init_once(bs)
+            if (self.mod.main_takes_args)
+            {
+                wasm_i64_const(bs, 0)
+                wasm_i64_const(bs, 0)
+            }
+            wasm_call(bs, main_idx)
+            bs->push_u8(0x1A) // drop
+            bs->push_u8(0x0B)
+            self.code_bodies->push(bs)
+            self.def_names->push("_start")
+
+            // `main() -> i32`
+            self.def_type_idxs->push(self->intern_sig(p0, ri))
+            let bm: ByteBuffer = ByteBuffer->with_capacity(64)
+            bm->push_u8(0)
+            self->emit_init_once(bm)
+            if (self.mod.main_takes_args)
+            {
+                wasm_i64_const(bm, 0)
+                wasm_i64_const(bm, 0)
+            }
+            wasm_call(bm, main_idx)
+            bm->push_u8(0xA7) // i32.wrap_i64
+            bm->push_u8(0x0B)
+            self.code_bodies->push(bm)
+            self.def_names->push("__wasm_main_wrap")
+        }
+
+        let ei: int = 0
+        while (ei < self.exports->len())
+        {
+            let ex: WasmExportSpec = self.exports->get(ei)
+            self.def_type_idxs->push(ex.type_idx)
+            let b: ByteBuffer = ByteBuffer->with_capacity(64)
+            b->push_u8(0) // 0 extra locals
+            let pi: int = 0
+            while (pi < ex.param_types->len())
+            {
+                wasm_local_get(b, pi)
+                let pt: int = ex.param_types->get(pi)
+                switch (pt)
+                {
+                    WasmType.WT_I32 =>
+                    {
+                        if (ex.param_signed_i32->get(pi)) { b->push_u8(0xAC) } // i64.extend_i32_s
+                        else { b->push_u8(0xAD) } // i64.extend_i32_u
+                    }
+                    WasmType.WT_F32 =>
+                    {
+                        b->push_u8(0xBC) // i32.reinterpret_f32
+                        b->push_u8(0xAD) // i64.extend_i32_u
+                    }
+                    WasmType.WT_F64 => b->push_u8(0xBD) // i64.reinterpret_f64
+                }
+                pi = pi + 1
+            }
+            wasm_call(b, self.func_indices->get_or(ex.internal_name, 0))
+            switch (ex.ret_type)
+            {
+                WasmType.WT_VOID => b->push_u8(0x1A) // drop
+                WasmType.WT_I32 => b->push_u8(0xA7)  // i32.wrap_i64
+                WasmType.WT_F32 =>
+                {
+                    b->push_u8(0xA7)
+                    b->push_u8(0xBE) // f32.reinterpret_i32
+                }
+                WasmType.WT_F64 => b->push_u8(0xBF) // f64.reinterpret_i64
+            }
+            b->push_u8(0x0B)
+            self.code_bodies->push(b)
+            self.def_names->push($"__export_{ex.js_name}")
+            ei = ei + 1
+        }
+    }
+
+    func emit_init_once(self: WasmBackend, b: ByteBuffer)
+    {
+        if (!self.mod.has_init_globals || !self.func_indices->contains("__prl_init_globals"))
+        {
+            return
+        }
+        wasm_global_get(b, WasmGlobal.G_INITED)
+        b->push_u8(0x45) // i32.eqz
+        b->push_u8(0x04) // if (void)
+        b->push_u8(WasmType.WT_VOID as uint8)
+        wasm_i32_const(b, 1)
+        wasm_global_set(b, WasmGlobal.G_INITED)
+        wasm_call(b, self.func_indices->get_or("__prl_init_globals", 0))
+        b->push_u8(0x1A) // drop
+        b->push_u8(0x0B)
+    }
+
+    // ── Final WASM binary assembly ───────────────────────────────────────────
+
+    func encode_module(self: WasmBackend) : ByteBuffer
+    {
+        let out: ByteBuffer = ByteBuffer->with_capacity(65536)
+        // Magic `\0asm` + version 1
+        out->push_u8(0x00)
+        out->push_u8(0x61)
+        out->push_u8(0x73)
+        out->push_u8(0x6D)
+        out->push_u8(0x01)
+        out->push_u8(0x00)
+        out->push_u8(0x00)
+        out->push_u8(0x00)
+
+        // Section 1: Type
+        let sec_type: ByteBuffer = ByteBuffer->with_capacity(256)
+        wasm_uleb(sec_type, self.sigs->len() as uint32)
+        let i: int = 0
+        while (i < self.sigs->len())
+        {
+            let sig: WasmSig = self.sigs->get(i)
+            sec_type->push_u8(0x60)
+            wasm_uleb(sec_type, sig.params->len() as uint32)
+            let pi: int = 0
+            while (pi < sig.params->len())
+            {
+                sec_type->push_u8(sig.params->get(pi) as uint8)
+                pi = pi + 1
+            }
+            wasm_uleb(sec_type, sig.results->len() as uint32)
+            let ri: int = 0
+            while (ri < sig.results->len())
+            {
+                sec_type->push_u8(sig.results->get(ri) as uint8)
+                ri = ri + 1
+            }
+            i = i + 1
+        }
+        wasm_section(out, WasmSec.SEC_TYPE, sec_type)
+
+        // Section 2: Import
+        if (self.imports->len() > 0)
+        {
+            let sec_imp: ByteBuffer = ByteBuffer->with_capacity(256)
+            wasm_uleb(sec_imp, self.imports->len() as uint32)
+            i = 0
+            while (i < self.imports->len())
+            {
+                let imp_item: WasmImport = self.imports->get(i)
+                wasm_str(sec_imp, imp_item.module_name)
+                wasm_str(sec_imp, imp_item.field_name)
+                sec_imp->push_u8(0x00) // func import
+                wasm_uleb(sec_imp, imp_item.type_idx as uint32)
+                i = i + 1
+            }
+            wasm_section(out, WasmSec.SEC_IMPORT, sec_imp)
+        }
+
+        // Section 3: Function
+        let sec_fn: ByteBuffer = ByteBuffer->with_capacity(self.def_type_idxs->len() * 2 + 8)
+        wasm_uleb(sec_fn, self.def_type_idxs->len() as uint32)
+        i = 0
+        while (i < self.def_type_idxs->len())
+        {
+            wasm_uleb(sec_fn, self.def_type_idxs->get(i) as uint32)
+            i = i + 1
+        }
+        wasm_section(out, WasmSec.SEC_FUNC, sec_fn)
+
+        // Section 4: Table (`funcref` for `IR_LEA_FUNC` / `IR_CALL_IND`)
+        let table_len: int = 1 + self.mod.func_refs->len()
+        let sec_tbl: ByteBuffer = ByteBuffer->with_capacity(16)
+        wasm_uleb(sec_tbl, 1)
+        sec_tbl->push_u8(0x70) // funcref
+        sec_tbl->push_u8(0x00) // min only
+        wasm_uleb(sec_tbl, table_len as uint32)
+        wasm_section(out, WasmSec.SEC_TABLE, sec_tbl)
+
+        // Section 5: Memory
+        let sec_mem: ByteBuffer = ByteBuffer->with_capacity(16)
+        wasm_uleb(sec_mem, 1)
+        sec_mem->push_u8(0x00) // min only (growable via memory.grow)
+        wasm_uleb(sec_mem, self.init_pages as uint32)
+        wasm_section(out, WasmSec.SEC_MEM, sec_mem)
+
+        // Section 6: Global (5 globals)
+        let sec_glob: ByteBuffer = ByteBuffer->with_capacity(64)
+        wasm_uleb(sec_glob, 5)
+        // G_SP (0): mut i32 = wasm_stack_top()
+        sec_glob->push_u8(WasmType.WT_I32 as uint8)
+        sec_glob->push_u8(1)
+        wasm_i32_const(sec_glob, wasm_stack_top())
+        sec_glob->push_u8(0x0B)
+        // G_RET_B (1): mut i64 = 0
+        sec_glob->push_u8(WasmType.WT_I64 as uint8)
+        sec_glob->push_u8(1)
+        wasm_i64_const(sec_glob, 0)
+        sec_glob->push_u8(0x0B)
+        // G_DATA_START (2): const i64 = wasm_data_base()
+        sec_glob->push_u8(WasmType.WT_I64 as uint8)
+        sec_glob->push_u8(0)
+        wasm_i64_const(sec_glob, wasm_data_base() as int64)
+        sec_glob->push_u8(0x0B)
+        // G_DATA_END (3): const i64 = wasm_data_base() + mod.user_data_end
+        sec_glob->push_u8(WasmType.WT_I64 as uint8)
+        sec_glob->push_u8(0)
+        wasm_i64_const(sec_glob, (wasm_data_base() + self.mod.user_data_end) as int64)
+        sec_glob->push_u8(0x0B)
+        // G_INITED (4): mut i32 = 0
+        sec_glob->push_u8(WasmType.WT_I32 as uint8)
+        sec_glob->push_u8(1)
+        wasm_i32_const(sec_glob, 0)
+        sec_glob->push_u8(0x0B)
+        wasm_section(out, WasmSec.SEC_GLOBAL, sec_glob)
+
+        // Section 7: Export
+        let exp_count: int = 1 + self.exports->len() // memory + user exports
+        if (self.fn_start >= 0) { exp_count = exp_count + 2 } // _start, main
+        let sec_exp: ByteBuffer = ByteBuffer->with_capacity(256)
+        wasm_uleb(sec_exp, exp_count as uint32)
+        wasm_str(sec_exp, "memory")
+        sec_exp->push_u8(0x02) // memory export
+        wasm_uleb(sec_exp, 0)
+        if (self.fn_start >= 0)
+        {
+            wasm_str(sec_exp, "_start")
+            sec_exp->push_u8(0x00)
+            wasm_uleb(sec_exp, self.fn_start as uint32)
+            wasm_str(sec_exp, "main")
+            sec_exp->push_u8(0x00)
+            wasm_uleb(sec_exp, self.fn_main_wrap as uint32)
+        }
+        i = 0
+        while (i < self.exports->len())
+        {
+            let ex: WasmExportSpec = self.exports->get(i)
+            wasm_str(sec_exp, ex.js_name)
+            sec_exp->push_u8(0x00)
+            wasm_uleb(sec_exp, ex.func_idx as uint32)
+            i = i + 1
+        }
+        wasm_section(out, WasmSec.SEC_EXPORT, sec_exp)
+
+        // Section 9: Element (indirect function table at slot 1..)
+        if (self.mod.func_refs->len() > 0)
+        {
+            let sec_elem: ByteBuffer = ByteBuffer->with_capacity(self.mod.func_refs->len() * 4 + 16)
+            wasm_uleb(sec_elem, 1) // 1 active segment
+            wasm_uleb(sec_elem, 0) // table 0
+            wasm_i32_const(sec_elem, 1) // start at slot 1
+            sec_elem->push_u8(0x0B)
+            wasm_uleb(sec_elem, self.mod.func_refs->len() as uint32)
+            i = 0
+            while (i < self.mod.func_refs->len())
+            {
+                let ref_nm: string = self.mod.func_refs->get(i)
+                if (!self.func_indices->contains(ref_nm))
+                {
+                    self.errors->push($"wasm_backend: undefined function reference '{ref_nm}'")
+                    wasm_uleb(sec_elem, 0)
+                }
+                else
+                {
+                    wasm_uleb(sec_elem, self.func_indices->get_or(ref_nm, 0) as uint32)
+                }
+                i = i + 1
+            }
+            wasm_section(out, WasmSec.SEC_ELEM, sec_elem)
+        }
+
+        // Section 10: Code (record exact `.wasm` file byte offsets for `.prldbg`)
+        let sec_code: ByteBuffer = ByteBuffer->with_capacity(65536)
+        wasm_uleb(sec_code, self.code_bodies->len() as uint32)
+        let rel_offs: List<int> = List<int>->new()
+        i = 0
+        while (i < self.code_bodies->len())
+        {
+            let body: ByteBuffer = self.code_bodies->get(i)
+            wasm_uleb(sec_code, body->len() as uint32)
+            rel_offs->push(sec_code->len())
+            sec_code->push_bytes(body->as_slice())
+            i = i + 1
+        }
+        // Compute exact file offset where `sec_code` payload begins after section ID + ULEB size
+        let sec_hdr: ByteBuffer = ByteBuffer->with_capacity(8)
+        sec_hdr->push_u8(WasmSec.SEC_CODE as uint8)
+        wasm_uleb(sec_hdr, sec_code->len() as uint32)
+        self.code_sec_file_off = out->len() + sec_hdr->len()
+        self.code_sec_size = sec_code->len()
+        self.def_file_offs->clear()
+        i = 0
+        while (i < rel_offs->len())
+        {
+            self.def_file_offs->push(self.code_sec_file_off + rel_offs->get(i))
+            i = i + 1
+        }
+        wasm_section(out, WasmSec.SEC_CODE, sec_code)
+
+        // Section 11: Data (string literals + trap messages at `str_base`)
+        if (self.str_data->len() > 0)
+        {
+            let sec_data: ByteBuffer = ByteBuffer->with_capacity(self.str_data->len() + 32)
+            wasm_uleb(sec_data, 1) // 1 active data segment
+            wasm_uleb(sec_data, 0) // memory 0
+            wasm_i32_const(sec_data, self.str_base)
+            sec_data->push_u8(0x0B)
+            wasm_uleb(sec_data, self.str_data->len() as uint32)
+            sec_data->push_bytes(self.str_data->as_slice())
+            wasm_section(out, WasmSec.SEC_DATA, sec_data)
+        }
+
+        return out
+    }
+
+    // Skips the local declarations at the start of a WASM function body and returns the byte
+    // offset of its first instruction.
+    func body_code_start(self: WasmBackend, body: ByteBuffer) : int
+    {
+        let s: [uint8] = body->as_slice()
+        let pos: int = 0
+        let groups: int = 0
+        let shift: int = 0
+        while (pos < s.len)
+        {
+            let byte: int = s[pos] as int
+            pos = pos + 1
+            groups = groups | ((byte & 0x7F) << shift)
+            if ((byte & 0x80) == 0) { break }
+            shift = shift + 7
+        }
+        let gi: int = 0
+        while (gi < groups && pos < s.len)
+        {
+            while (pos < s.len)
+            {
+                let byte: int = s[pos] as int
+                pos = pos + 1
+                if ((byte & 0x80) == 0) { break }
+            }
+            if (pos < s.len) { pos = pos + 1 } // valtype byte
+            gi = gi + 1
+        }
+        return pos
+    }
+
+    // Renders `.wasm.prldbg` (format v2) using exact `.wasm` file byte offsets as RVAs.
+    func render_prldbg(self: WasmBackend) : ByteBuffer
+    {
+        let dbg: DebugInfo = self.mod.dbg
+        let buf: ByteBuffer = ByteBuffer->new()
+        let def_n: int = self.code_bodies->len()
+        if (def_n == 0 || self.def_file_offs->len() != def_n) { return buf }
+
+        // Map defined func index -> DbgFunc id (-1 when runtime/helper has no DbgFunc)
+        let def_to_dbg: mut [int] = [0 - 1; def_n]
+        let i: int = 0
+        while (i < self.dbg_func_refs->len())
+        {
+            let r: WasmDbgFuncRef = self.dbg_func_refs->get(i)
+            if (r.def_idx >= 0 && r.def_idx < def_n) { def_to_dbg[r.def_idx] = r.dbg_id }
+            i = i + 1
+        }
+
+        // Entry offset: `_start` body instruction start (or first function)
+        let entry_off: int = self.def_file_offs->get(0) + self->body_code_start(self.code_bodies->get(0))
+        if (self.fn_start >= 0)
+        {
+            let start_di: int = self.fn_start - self.imports->len()
+            if (start_di >= 0 && start_di < def_n)
+            {
+                entry_off = self.def_file_offs->get(start_di) + self->body_code_start(self.code_bodies->get(start_di))
+            }
+        }
+
+        dbg_put(buf, $"prldbg {dbg_format_version()}")
+        let build_kind: string = "plain"
+        if (dbg.debug) { build_kind = "debug" }
+        dbg_put(buf, $"build {build_kind}")
+        dbg_put(buf, $"image {dbg_hex(entry_off)} {dbg_hex(self.code_sec_file_off)} {dbg_hex(self.code_sec_size)} {dbg_hex(wasm_data_base())} {dbg_hex(self.mod.data_size)}")
+
+        dbg_put(buf, $"files {self.prog.source_files->len()}")
+        i = 0
+        while (i < self.prog.source_files->len())
+        {
+            dbg_put(buf, $"file {dbg_absolute_path(self.prog.source_files->get(i))}")
+            i = i + 1
+        }
+
+        dbg_render_types(buf, dbg.types)
+
+        dbg_put(buf, $"globals {dbg.globals->len()}")
+        i = 0
+        while (i < dbg.globals->len())
+        {
+            let g: DbgGlobal = dbg.globals->get(i)
+            dbg_put(buf, $"global {dbg_hex(wasm_data_base() + g.data_off)} {g.type_id} {g.file} {g.line} {g.name}")
+            i = i + 1
+        }
+
+        dbg_put(buf, $"imports {self.imports->len()}")
+        i = 0
+        while (i < self.imports->len())
+        {
+            let im: WasmImport = self.imports->get(i)
+            dbg_put(buf, $"import {dbg_hex(i)} {im.module_name}!{im.field_name}")
+            i = i + 1
+        }
+
+        dbg_put(buf, $"funcs {def_n}")
+        i = 0
+        while (i < def_n)
+        {
+            let fbase: int = self.def_file_offs->get(i)
+            let body: ByteBuffer = self.code_bodies->get(i)
+            let cstart: int = self->body_code_start(body)
+            let fstart: int = fbase + cstart
+            let fend: int = fbase + body->len()
+            let fbody: int = fstart
+            let fname: string = self.def_names->get(i)
+            let ffile: int = 0
+            let fline: int = 0
+            let did: int = def_to_dbg[i]
+            if (did >= 0)
+            {
+                let fn: DbgFunc = dbg.funcs->get(did)
+                fname = fn.name
+                ffile = fn.file
+                fline = fn.line
+                let rel_body: int = fn.body
+                if (rel_body >= cstart && fbase + rel_body <= fend) { fbody = fbase + rel_body }
+                dbg_put(buf, $"func {dbg_hex(fstart)} {dbg_hex(fend)} {dbg_hex(fbody)} wasm {ffile} {fline} {fn.vars->len()} {fname}")
+                let vi: int = 0
+                while (vi < fn.vars->len())
+                {
+                    let v: DbgVar = fn.vars->get(vi)
+                    let vk: string = switch (v.kind)
+                    {
+                        DbgVarKind.PARAM => "param"
+                        DbgVarKind.AFRAME => "aframe"
+                        DbgVarKind.APARAM => "aparam"
+                        DbgVarKind.ALOCAL => "alocal"
+                        _ => "local"
+                    }
+                    let vfrom: int = fbase + v.from_off
+                    let vto: int = fbase + v.to_off
+                    if (vfrom < fstart) { vfrom = fstart }
+                    if (vto < vfrom || vto > fend) { vto = fend }
+                    dbg_put(buf, $"var {vk} {v.disp} {dbg_hex(vfrom)} {dbg_hex(vto)} {v.type_id} {v.name}")
+                    vi = vi + 1
+                }
+            }
+            else
+            {
+                dbg_put(buf, $"func {dbg_hex(fstart)} {dbg_hex(fend)} {dbg_hex(fbody)} wasm 0 0 0 {fname}")
+            }
+            i = i + 1
+        }
+
+        // Emit lines strictly sorted by file offset (functions were emitted in ascending file offset)
+        dbg_put(buf, $"lines {self.dbg_lines->len()}")
+        i = 0
+        while (i < self.dbg_lines->len())
+        {
+            let ln: WasmDbgLine = self.dbg_lines->get(i)
+            let abs_off: int = self.def_file_offs->get(ln.def_idx) + ln.body_off
+            let kind: string = "cont"
+            if (ln.file == 0) { kind = "none" }
+            else if (ln.is_stmt) { kind = "stmt" }
+            dbg_put(buf, $"line {dbg_hex(abs_off)} {kind} {ln.file} {ln.line}")
+            i = i + 1
+        }
+
+        dbg_put(buf, $"irs {self.dbg_ir_refs->len()}")
+        i = 0
+        while (i < self.dbg_ir_refs->len())
+        {
+            let irref: WasmDbgIrRef = self.dbg_ir_refs->get(i)
+            let abs_start: int = self.def_file_offs->get(irref.def_idx) + irref.map.start
+            buf->push_ascii($"ir {irref.def_idx} {dbg_hex(abs_start)} {irref.map.sizes->len()}")
+            let k: int = 0
+            while (k < irref.map.sizes->len())
+            {
+                buf->push_ascii($" {irref.map.sizes->get(k)}")
+                k = k + 1
+            }
+            buf->push_u8(10)
+            i = i + 1
+        }
+        dbg_put(buf, "lives 0")
+        dbg_put(buf, "end")
+        return buf
+    }
+}
+
+func wasm_ir_dump(prog: Program) : List<string>
+{
+    let errs: List<string> = List<string>->new()
+    validate_program_types(prog, errs)
+    if (errs->len() > 0) { return errs }
+    let user_global_count: int = prog.globals->len()
+    if (prog.runtime_globals_from >= 0) { user_global_count = prog.runtime_globals_from }
+    let lw: IrLower = IrLower->new(prog, IrTarget {
+        ptr_size: 8, managed_strings: true, is_exe: true, data_base: 0, psp_stubs: false, is_mips: false
+    })
+    lw->layout_globals(user_global_count)
+    lw->lower_program()
+    if (lw.mod.errors->len() > 0) { return lw.mod.errors }
+    return ir_dump_module(lw.mod, prog.source_files)
+}
+
+// Lowers `prog` through the target-independent IR and emits a native WebAssembly 1.0 `.wasm` binary.
+func compile_to_wasm(prog: Program) : WasmOutput
+{
+    let errors: List<string> = List<string>->new()
+    validate_program_types(prog, errors)
+
+    let user_global_count: int = prog.globals->len()
+    if (prog.runtime_globals_from >= 0) { user_global_count = prog.runtime_globals_from }
+
+    let lw: IrLower = IrLower->new(prog, IrTarget {
+        ptr_size: 8, managed_strings: true, is_exe: true, data_base: 0, psp_stubs: false, is_mips: false
+    })
+    lw->layout_globals(user_global_count)
+    lw->lower_program()
+    let mod: IrModule = lw.mod
+
+    let ei: int = 0
+    while (ei < mod.errors->len())
+    {
+        errors->push(mod.errors->get(ei))
+        ei = ei + 1
+    }
+
+    let be: WasmBackend = WasmBackend->new(prog, mod)
+    let bin: ByteBuffer = ByteBuffer->new()
+    let dbg_text: ByteBuffer = ByteBuffer->new()
+    let ir_text: ByteBuffer = ByteBuffer->new()
+    if (errors->len() == 0)
+    {
+        be->layout_strings()
+        be->collect_imports()
+        be->assign_func_indices()
+        be->emit_builtin_helpers()
+        let fi: int = 0
+        while (fi < mod.funcs->len())
+        {
+            be->emit_ir_func(mod.funcs->get(fi))
+            fi = fi + 1
+        }
+        be->emit_entry_and_exports()
+        bin = be->encode_module()
+        let bi: int = 0
+        while (bi < be.errors->len())
+        {
+            errors->push(be.errors->get(bi))
+            bi = bi + 1
+        }
+        if (errors->len() == 0 && (prog.debug || prog.listing))
+        {
+            dbg_text = be->render_prldbg()
+            if (prog.listing)
+            {
+                let lines: List<string> = ir_dump_module(mod, prog.source_files)
+                let li: int = 0
+                while (li < lines->len())
+                {
+                    ir_text->push_ascii(lines->get(li))
+                    ir_text->push_u8(10)
+                    li = li + 1
+                }
+            }
+        }
+    }
+
+    let exp_n: int = 1 + be.exports->len()
+    if (be.fn_start >= 0) { exp_n = exp_n + 2 }
+    return WasmOutput {
+        binary: bin,
+        dbg_text: dbg_text,
+        ir_text: ir_text,
+        func_count: be.code_bodies->len(),
+        import_count: be.imports->len(),
+        export_count: exp_n,
+        string_count: mod.strings->len(),
+        errors: errors
+    }
+}

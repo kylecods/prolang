@@ -1,0 +1,274 @@
+/*
+ * Tests for web manifest (`pkg/manifest` "type": "web"), HTML templates (`web/template`),
+ * WASM site hosting (`web/site` + `web::App->wasm_app` + `ctx->render`), and client bridge
+ * (`web/client`).
+ */
+
+import "testing"
+import "os/fs"
+import "path"
+import "collections/list"
+import "pkg/manifest"
+import "http/message"
+import "json/convert"
+import "web/app"
+import "web/template"
+import "web/site"
+import "web/client"
+import "context.prl"
+
+namespace site_template_tests
+
+class TplItem
+{
+    name: string;
+    done: bool;
+}
+
+struct TplStats
+{
+    total: int;
+    active: int;
+}
+
+class TplPage
+{
+    title: string;
+    raw_html: string;
+    count: int;
+    stats: TplStats;
+    items: List<TplItem>;
+}
+
+class ClientDto
+{
+    id: int;
+    label: string;
+}
+
+global g_fetch_seen_method: string = ""
+global g_fetch_seen_url: string = ""
+global g_fetch_seen_body: string = ""
+global g_fetch_decoded_id: int = 0
+global g_fetch_decoded_label: string = ""
+global g_fetch_err_ok: bool = false
+
+func mock_transport(method: string, url: string, body: string, ct: string) : web::FetchResponse
+{
+    g_fetch_seen_method = method
+    g_fetch_seen_url = url
+    g_fetch_seen_body = body
+    if (url == "/api/ok")
+    {
+        return web::FetchResponse { ok: true, status: 200, body: "{\"id\":42,\"label\":\"hello\"}", error: "" }
+    }
+    return web::FetchResponse { ok: false, status: 404, body: "", error: "not found" }
+}
+
+func on_dto_reply(resp: web::FetchResponse)
+{
+    let res: json::Result<ClientDto> = web::decode_json<ClientDto>(resp)
+    if (res.ok)
+    {
+        g_fetch_decoded_id = res.value.id
+        g_fetch_decoded_label = res.value.label
+    }
+    else
+    {
+        g_fetch_err_ok = true
+    }
+}
+
+func test_manifest_web()
+{
+    t_begin_module()
+
+    let valid: string = """
+        {
+          "name": "demo-web",
+          "version": "0.1.0",
+          "type": "web",
+          "web": {
+            "title": "Demo Site",
+            "client": "client/main.prl",
+            "server": "server/main.prl",
+            "public": "public",
+            "templates": "templates",
+            "wasm_mount": "/app",
+            "wasm_file": "demo.wasm",
+            "out": "dist",
+            "port": 9090
+          }
+        }
+        """
+    let m: pkg::Manifest = pkg::manifest_parse(valid, "demo/prolang.json")
+    t_true("valid web manifest ok", m->ok())
+    t_true("manifest is_web", m->is_web())
+    t_eq_int("manifest fullstack mode", m->web_mode(), pkg::WebMode.FULLSTACK)
+    t_eq_str("web title", m->effective_web_title(), "Demo Site")
+    t_eq_str("web wasm_file", m->effective_web_wasm_file(), "demo.wasm")
+    t_eq_str("web wasm_mount", m->effective_web_wasm_mount(), "/app")
+    t_eq_int("web port", m.web.port, 9090)
+
+    let client_only: pkg::Manifest = pkg::manifest_parse(
+        "{\"name\":\"c\",\"version\":\"0.1.0\",\"type\":\"web\",\"web\":{\"client\":\"client/main.prl\"}}",
+        "c/prolang.json")
+    t_true("client-only manifest ok", client_only->ok())
+    t_eq_int("client-only mode", client_only->web_mode(), pkg::WebMode.CLIENT)
+    t_eq_str("default wasm_file", client_only->effective_web_wasm_file(), "app.wasm")
+    t_eq_str("default wasm_mount", client_only->effective_web_wasm_mount(), "/")
+
+    let srv_only: pkg::Manifest = pkg::manifest_parse(
+        "{\"name\":\"s\",\"version\":\"0.1.0\",\"type\":\"web\",\"web\":{\"server\":\"server/main.prl\"}}",
+        "s/prolang.json")
+    t_true("server-only manifest ok", srv_only->ok())
+    t_eq_int("server-only mode", srv_only->web_mode(), pkg::WebMode.SERVER)
+
+    // Validation failures
+    let bad_type: pkg::Manifest = pkg::manifest_parse("{\"name\":\"a\",\"version\":\"0.1.0\",\"type\":\"mobile\"}", "a/prolang.json")
+    t_false("reject invalid package type", bad_type->ok())
+
+    let web_without_type: pkg::Manifest = pkg::manifest_parse("{\"name\":\"a\",\"version\":\"0.1.0\",\"web\":{\"client\":\"a.prl\"}}", "a/prolang.json")
+    t_false("reject web block without type=web", web_without_type->ok())
+
+    let bad_key: pkg::Manifest = pkg::manifest_parse("{\"name\":\"a\",\"version\":\"0.1.0\",\"type\":\"web\",\"web\":{\"bogus\":\"x\"}}", "a/prolang.json")
+    t_false("reject unknown web key", bad_key->ok())
+
+    let bad_mount: pkg::Manifest = pkg::manifest_parse("{\"name\":\"a\",\"version\":\"0.1.0\",\"type\":\"web\",\"web\":{\"wasm_mount\":\"app\"}}", "a/prolang.json")
+    t_false("reject wasm_mount without leading /", bad_mount->ok())
+
+    let bad_port: pkg::Manifest = pkg::manifest_parse("{\"name\":\"a\",\"version\":\"0.1.0\",\"type\":\"web\",\"web\":{\"port\":99999}}", "a/prolang.json")
+    t_false("reject out-of-range web.port", bad_port->ok())
+
+    let bad_escape: pkg::Manifest = pkg::manifest_parse("{\"name\":\"a\",\"version\":\"0.1.0\",\"type\":\"web\",\"web\":{\"client\":\"../evil.prl\"}}", "a/prolang.json")
+    t_false("reject escaping web.client path", bad_escape->ok())
+
+    t_end_module("pkg/manifest-web")
+}
+
+func make_sample_page() : TplPage
+{
+    let items: List<TplItem> = List<TplItem>->new()
+    items->push(TplItem { name: "Alpha <1>", done: true })
+    items->push(TplItem { name: "Beta & 2", done: false })
+    return TplPage {
+        title: "Board <\"Pro\">",
+        raw_html: "<b>RAW</b>",
+        count: 2,
+        stats: TplStats { total: 2, active: 1 },
+        items: items
+    }
+}
+
+func test_templates()
+{
+    t_begin_module()
+
+    let eng: web::TemplateEngine = web::TemplateEngine->new(".")
+    let model: TplPage = make_sample_page()
+
+    // Escaping, raw output, comments, nested struct dot paths
+    let out1: string = eng->render_string(
+        "{# ignored #}<h1>{{ title }}</h1>{{{ raw_html }}}({{ stats.total }}/{{ stats.active }})",
+        model)
+    t_eq_str("escape raw comment dot-path", out1, "<h1>Board &lt;&quot;Pro&quot;&gt;</h1><b>RAW</b>(2/1)")
+
+    // Conditionals + loops + loop metadata
+    let out2: string = eng->render_string(
+        "{% if count == 0 %}empty{% elif count > 1 %}{% for it in items %}{{ loop.number }}:{{ it.name }}={% if it.done %}Y{% else %}N{% endif %}{% if !loop.last %},{% endif %}{% endfor %}{% else %}one{% endif %}",
+        model)
+    t_eq_str("if elif for loop meta", out2, "1:Alpha &lt;1&gt;=Y,2:Beta &amp; 2=N")
+
+    // Disk templates with extends/block and include + path-traversal blocking
+    let tmp_dir: string = "artifacts/tmp_web_tpl_test"
+    os::create_dirs(path::join(tmp_dir, "partials"))
+    os::write_file_bytes(path::join(tmp_dir, "partials/hdr.html"), http::bytes("<nav>{{ title }}</nav>"))
+    os::write_file_bytes(path::join(tmp_dir, "layout.html"), http::bytes("<html>{% include \"partials/hdr.html\" %}<main>{% block body %}default{% endblock %}</main></html>"))
+    os::write_file_bytes(path::join(tmp_dir, "home.html"), http::bytes("{% extends \"layout.html\" %}{% block body %}n={{ items.length }}{% endblock %}"))
+
+    let disk_eng: web::TemplateEngine = web::TemplateEngine->new(tmp_dir)
+    t_eq_str("extends block include", disk_eng->render("home.html", model),
+        "<html><nav>Board &lt;&quot;Pro&quot;&gt;</nav><main>n=2</main></html>")
+    t_eq_str("reject traversal template", disk_eng->render("../secret.html", model), "")
+    t_true("traversal sets error", disk_eng.error.length() > 0)
+
+    os::remove_file(path::join(tmp_dir, "partials/hdr.html"))
+    os::remove_dir(path::join(tmp_dir, "partials"))
+    os::remove_file(path::join(tmp_dir, "layout.html"))
+    os::remove_file(path::join(tmp_dir, "home.html"))
+    os::remove_dir(tmp_dir)
+
+    t_end_module("web/template")
+}
+
+func render_page_handler(ctx: web::Context)
+{
+    ctx->render("page.html", make_sample_page())
+}
+
+async func test_site_and_wasm_mount()
+{
+    t_begin_module()
+
+    let tmp_dir: string = "artifacts/tmp_web_site_test"
+    os::create_dirs(tmp_dir)
+    os::write_file_bytes(path::join(tmp_dir, "page.html"), http::bytes("<p>{{ title }}:{{ count }}</p>"))
+
+    let app: web::App = web::App->new()
+    app->use_templates(tmp_dir)
+    app->get("/page", render_page_handler)
+    app->wasm_app("/studio", "My Studio")
+
+    let req1: http::Request = context_tests::make_req("GET /page HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let res1: http::Response = http::Response->new()
+    await app->handle(req1, res1)
+    t_eq_int("ctx->render status 200", res1.status, 200)
+    t_true("ctx->render content-type html", res1.content_type.indexOf("text/html") >= 0)
+    t_eq_str("ctx->render body", http::text(res1.body->as_slice(), 0, res1.body->len()), "<p>Board &lt;&quot;Pro&quot;&gt;:2</p>")
+
+    let req2: http::Request = context_tests::make_req("GET /studio HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let res2: http::Response = http::Response->new()
+    await app->handle(req2, res2)
+    t_eq_int("wasm_app status 200", res2.status, 200)
+    let shell: string = http::text(res2.body->as_slice(), 0, res2.body->len())
+    t_true("wasm_app has title", shell.indexOf("<title>My Studio</title>") >= 0)
+    t_true("wasm_app has runtime js", shell.indexOf("/_prolang/prolang-web.js") >= 0)
+    t_true("wasm_app has app.wasm", shell.indexOf("/_prolang/app.wasm") >= 0)
+
+    os::remove_file(path::join(tmp_dir, "page.html"))
+    os::remove_dir(tmp_dir)
+
+    t_end_module("web/site")
+}
+
+func test_client_bridge()
+{
+    t_begin_module()
+    g_fetch_seen_method = ""
+    g_fetch_seen_url = ""
+    g_fetch_seen_body = ""
+    g_fetch_decoded_id = 0
+    g_fetch_decoded_label = ""
+    g_fetch_err_ok = false
+
+    web::client_set_handler(mock_transport)
+    web::fetch_post_json("/api/ok", ClientDto { id: 7, label: "sent" }, on_dto_reply)
+    t_eq_str("client post method", g_fetch_seen_method, "POST")
+    t_eq_str("client post url", g_fetch_seen_url, "/api/ok")
+    t_true("client post body json", g_fetch_seen_body.indexOf("\"label\":\"sent\"") >= 0)
+    t_eq_int("client decode id", g_fetch_decoded_id, 42)
+    t_eq_str("client decode label", g_fetch_decoded_label, "hello")
+
+    web::fetch_get("/api/missing", on_dto_reply)
+    t_true("client decode 404 error", g_fetch_err_ok)
+    web::client_set_handler(null)
+    t_end_module("web/client")
+}
+
+async func run()
+{
+    test_manifest_web()
+    test_templates()
+    await test_site_and_wasm_mount()
+    test_client_bridge()
+}

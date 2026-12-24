@@ -59,6 +59,28 @@ import "semver"
 
 namespace pkg
 
+enum WebMode
+{
+    NONE = 0,
+    CLIENT = 1,
+    SERVER = 2,
+    FULLSTACK = 3
+}
+
+class WebConfig
+{
+    title: string;
+    client: string;
+    server: string;
+    public_dir: string;
+    templates_dir: string;
+    out_dir: string;
+    wasm_mount: string;
+    wasm_file: string;
+    port: int;
+    has_block: bool;
+}
+
 // One entry of `dependencies`.
 struct Dep
 {
@@ -78,11 +100,13 @@ class Manifest
     name: string;
     version: string;
     description: string;
+    pkg_type: string;  // "", "app", "lib", or "web"
     entry: string;
     source: string;
     target: string;
     format: string;
     output: string;
+    web: WebConfig;
     deps: List<Dep>;
     dep_packages: List<int>;   // per dependency, the package `pkg/graph` resolved it to, or -1
     errors: List<string>;
@@ -125,7 +149,7 @@ func name_error(name: string) : string
     let n: int = name.length()
     let rule: string = "use lowercase letters, digits, '-' and '_', starting with a letter"
     if (n == 0) { return "the name is empty" }
-    if (n > max_name_length()) { return "the name is longer than " + string(max_name_length()) + " characters" }
+    if (n > max_name_length()) { return $"the name is longer than {max_name_length()} characters" }
     let first: int = name.charCode(0)
     if (first < 'a' || first > 'z') { return rule }
     let i: int = 1
@@ -136,7 +160,7 @@ func name_error(name: string) : string
         if (!ok) { return rule }
         i = i + 1
     }
-    if (is_reserved_name(name)) { return "'" + name + "' is the name of a built-in module" }
+    if (is_reserved_name(name)) { return $"'{name}' is the name of a built-in module" }
     return ""
 }
 
@@ -153,8 +177,19 @@ func is_inner_path(value: string) : bool
 func library_key(name: string) : string
 {
     let lower: string = path::ascii_lower(name)
-    if (path::extension(lower) == "") { return lower + ".dll" }
+    if (path::extension(lower) == "") { return $"{lower}.dll" }
     return lower
+}
+
+imp WebConfig
+{
+    func new() : WebConfig
+    {
+        return WebConfig {
+            title: "", client: "", server: "", public_dir: "", templates_dir: "",
+            out_dir: "", wasm_mount: "", wasm_file: "", port: 8080, has_block: false
+        }
+    }
 }
 
 imp Manifest
@@ -163,10 +198,88 @@ imp Manifest
     {
         let norm: string = path::normalize(file)
         return Manifest {
-            file: norm, dir: path::dir_of(norm), name: "", version: "", description: "", entry: "", source: "",
-            target: "", format: "", output: "", deps: List<Dep>->new(), dep_packages: List<int>->new(),
-            errors: List<string>->new()
+            file: norm, dir: path::dir_of(norm), name: "", version: "", description: "", pkg_type: "",
+            entry: "", source: "", target: "", format: "", output: "", web: WebConfig->new(),
+            deps: List<Dep>->new(), dep_packages: List<int>->new(), errors: List<string>->new()
         }
+    }
+
+    func is_web(self: Manifest) : bool
+    {
+        return self.pkg_type == "web"
+    }
+
+    func effective_web_client(self: Manifest) : string
+    {
+        if (!self->is_web()) { return "" }
+        if (self.web.client != "") { return path::join(self->source_dir(), self.web.client) }
+        let conv: string = path::join(self->source_dir(), "client/main.prl")
+        if (os::exists(conv)) { return conv }
+        return ""
+    }
+
+    func effective_web_server(self: Manifest) : string
+    {
+        if (!self->is_web()) { return "" }
+        if (self.web.server != "") { return path::join(self->source_dir(), self.web.server) }
+        let conv: string = path::join(self->source_dir(), "server/main.prl")
+        if (os::exists(conv)) { return conv }
+        if (self.entry != "" && self->effective_web_client() == "") { return self->entry_file() }
+        return ""
+    }
+
+    func effective_web_public(self: Manifest) : string
+    {
+        if (!self->is_web()) { return "" }
+        if (self.web.public_dir != "") { return path::join(self.dir, self.web.public_dir) }
+        let conv: string = path::join(self.dir, "public")
+        if (os::is_dir(conv)) { return conv }
+        return ""
+    }
+
+    func effective_web_templates(self: Manifest) : string
+    {
+        if (!self->is_web()) { return "" }
+        if (self.web.templates_dir != "") { return path::join(self.dir, self.web.templates_dir) }
+        let conv: string = path::join(self.dir, "templates")
+        if (os::is_dir(conv)) { return conv }
+        return ""
+    }
+
+    func effective_web_out(self: Manifest) : string
+    {
+        if (self.web.out_dir != "") { return path::join(self.dir, self.web.out_dir) }
+        if (self.output != "") { return path::join(self.dir, self.output) }
+        return path::join(self.dir, "dist")
+    }
+
+    func effective_web_title(self: Manifest) : string
+    {
+        if (self.web.title != "") { return self.web.title }
+        return self.name
+    }
+
+    func effective_web_wasm_file(self: Manifest) : string
+    {
+        if (self.web.wasm_file != "") { return self.web.wasm_file }
+        return "app.wasm"
+    }
+
+    func effective_web_wasm_mount(self: Manifest) : string
+    {
+        if (self.web.wasm_mount != "") { return self.web.wasm_mount }
+        return "/"
+    }
+
+    func web_mode(self: Manifest) : int
+    {
+        if (!self->is_web()) { return WebMode.NONE }
+        let has_c: bool = self->effective_web_client() != ""
+        let has_s: bool = self->effective_web_server() != ""
+        if (has_c && has_s) { return WebMode.FULLSTACK }
+        if (has_c) { return WebMode.CLIENT }
+        if (has_s) { return WebMode.SERVER }
+        return WebMode.NONE
     }
 
     // True when the manifest was read and nothing is wrong with it.
@@ -226,12 +339,12 @@ imp Manifest
 
     func fail(self: Manifest, message: string)
     {
-        self.errors->push(self.file + ": " + message)
+        self.errors->push($"{self.file}: {message}")
     }
 
     func fail_at(self: Manifest, doc: json::Doc, node: int, message: string)
     {
-        self.errors->push(self.file + ": " + doc->location(node) + ": " + message)
+        self.errors->push($"{self.file}: {doc->location(node)}: {message}")
     }
 
     // The string field `key` of object `obj`, or "" when it is absent. Anything but a string is
@@ -242,12 +355,12 @@ imp Manifest
         if (node < 0) { return "" }
         if (doc->kind(node) != json::Kind.JSON_STRING)
         {
-            self->fail_at(doc, node, label + " must be a string, not " + json::kind_name(doc->kind(node)))
+            self->fail_at(doc, node, $"{label} must be a string, not {json::kind_name(doc->kind(node))}")
             return ""
         }
         if (doc->text(node) == "")
         {
-            self->fail_at(doc, node, label + " must not be empty")
+            self->fail_at(doc, node, $"{label} must not be empty")
             return ""
         }
         return doc->text(node)
@@ -259,12 +372,12 @@ imp Manifest
         let name_error: string = pkg::name_error(name)
         if (name_error != "")
         {
-            self->fail_at(doc, node, "invalid dependency name '" + name + "': " + name_error)
+            self->fail_at(doc, node, $"invalid dependency name '{name}': {name_error}")
             return
         }
         if (doc->kind(node) != json::Kind.JSON_OBJECT)
         {
-            self->fail_at(doc, node, "dependency '" + name + "' must be an object, not " + json::kind_name(doc->kind(node)))
+            self->fail_at(doc, node, $"dependency '{name}' must be an object, not {json::kind_name(doc->kind(node))}")
             return
         }
 
@@ -275,15 +388,15 @@ imp Manifest
             let key: string = doc->key(field)
             if (key != "path" && key != "version" && key != "native")
             {
-                self->fail_at(doc, field, "unknown field '" + key + "' in dependency '" + name + "'")
+                self->fail_at(doc, field, $"unknown field '{key}' in dependency '{name}'")
             }
             field = doc->next(field)
         }
 
-        let label: string = " of dependency '" + name + "'"
-        let dep_path: string = self->read_string(doc, node, "path", "'path'" + label)
-        let version: string = self->read_string(doc, node, "version", "'version'" + label)
-        let library: string = self->read_string(doc, node, "native", "'native'" + label)
+        let label: string = $" of dependency '{name}'"
+        let dep_path: string = self->read_string(doc, node, "path", $"'path'{label}")
+        let version: string = self->read_string(doc, node, "version", $"'version'{label}")
+        let library: string = self->read_string(doc, node, "native", $"'native'{label}")
         if (self.errors->len() != before)
         {
             return
@@ -294,12 +407,12 @@ imp Manifest
         {
             if (path::file_name(library) != library || path::root_length(library) != 0)
             {
-                self->fail_at(doc, doc->member(node, "native"), "'native'" + label + " must be a file name without a directory, such as 'sqlite3.dll'; the file to ship goes in 'path'")
+                self->fail_at(doc, doc->member(node, "native"), $"'native'{label} must be a file name without a directory, such as 'sqlite3.dll'; the file to ship goes in 'path'")
                 return
             }
             if (version != "")
             {
-                self->fail_at(doc, doc->member(node, "version"), "native dependency '" + name + "' cannot have a 'version'")
+                self->fail_at(doc, doc->member(node, "version"), $"native dependency '{name}' cannot have a 'version'")
                 return
             }
         }
@@ -307,12 +420,12 @@ imp Manifest
         {
             if (dep_path == "")
             {
-                self->fail_at(doc, node, "dependency '" + name + "' needs 'path' (a ProLang package) or 'native' (a native library)")
+                self->fail_at(doc, node, $"dependency '{name}' needs 'path' (a ProLang package) or 'native' (a native library)")
                 return
             }
             if (name == self.name)
             {
-                self->fail_at(doc, node, "package '" + name + "' cannot depend on itself")
+                self->fail_at(doc, node, $"package '{name}' cannot depend on itself")
                 return
             }
             if (version != "")
@@ -320,7 +433,7 @@ imp Manifest
                 let constraint_error: string = semver::constraint_error(version)
                 if (constraint_error != "")
                 {
-                    self->fail_at(doc, doc->member(node, "version"), "'version'" + label + ": " + constraint_error)
+                    self->fail_at(doc, doc->member(node, "version"), $"'version'{label}: {constraint_error}")
                     return
                 }
             }
@@ -333,12 +446,136 @@ imp Manifest
         self.dep_packages->push(0 - 1)
     }
 
+    func read_web(self: Manifest, doc: json::Doc, node: int)
+    {
+        if (doc->kind(node) != json::Kind.JSON_OBJECT)
+        {
+            self->fail_at(doc, node, $"'web' must be an object, not {json::kind_name(doc->kind(node))}")
+            return
+        }
+        if (self.pkg_type != "web")
+        {
+            self->fail_at(doc, node, "field 'web' requires \"type\": \"web\"")
+        }
+        self.web.has_block = true
+
+        let field: int = doc->first(node)
+        while (field >= 0)
+        {
+            let key: string = doc->key(field)
+            let known: bool = (key == "title") || (key == "client") || (key == "server")
+                || (key == "public") || (key == "templates") || (key == "out")
+                || (key == "wasm_mount") || (key == "wasm_file") || (key == "port")
+            if (!known)
+            {
+                self->fail_at(doc, field, $"unknown field '{key}' in 'web'")
+            }
+            field = doc->next(field)
+        }
+
+        self.web.title = self->read_string(doc, node, "title", "'web.title'")
+
+        self.web.client = self->read_string(doc, node, "client", "'web.client'")
+        if (self.web.client != "")
+        {
+            if (!is_inner_path(self.web.client))
+            {
+                self->fail_at(doc, doc->member(node, "client"), $"'web.client' must be a relative path inside the package, not '{self.web.client}'")
+            }
+            else if (!path::has_extension(self.web.client, ".prl"))
+            {
+                self->fail_at(doc, doc->member(node, "client"), $"'web.client' must name a .prl file, not '{self.web.client}'")
+            }
+        }
+
+        self.web.server = self->read_string(doc, node, "server", "'web.server'")
+        if (self.web.server != "")
+        {
+            if (!is_inner_path(self.web.server))
+            {
+                self->fail_at(doc, doc->member(node, "server"), $"'web.server' must be a relative path inside the package, not '{self.web.server}'")
+            }
+            else if (!path::has_extension(self.web.server, ".prl"))
+            {
+                self->fail_at(doc, doc->member(node, "server"), $"'web.server' must name a .prl file, not '{self.web.server}'")
+            }
+        }
+
+        self.web.public_dir = self->read_string(doc, node, "public", "'web.public'")
+        if (self.web.public_dir != "" && !is_inner_path(self.web.public_dir))
+        {
+            self->fail_at(doc, doc->member(node, "public"), $"'web.public' must be a relative path inside the package, not '{self.web.public_dir}'")
+        }
+
+        self.web.templates_dir = self->read_string(doc, node, "templates", "'web.templates'")
+        if (self.web.templates_dir != "" && !is_inner_path(self.web.templates_dir))
+        {
+            self->fail_at(doc, doc->member(node, "templates"), $"'web.templates' must be a relative path inside the package, not '{self.web.templates_dir}'")
+        }
+
+        self.web.out_dir = self->read_string(doc, node, "out", "'web.out'")
+        if (self.web.out_dir != "" && !is_inner_path(self.web.out_dir))
+        {
+            self->fail_at(doc, doc->member(node, "out"), $"'web.out' must be a relative path inside the package, not '{self.web.out_dir}'")
+        }
+
+        self.web.wasm_mount = self->read_string(doc, node, "wasm_mount", "'web.wasm_mount'")
+        if (self.web.wasm_mount != "" && self.web.wasm_mount.charCode(0) != '/')
+        {
+            self->fail_at(doc, doc->member(node, "wasm_mount"), $"'web.wasm_mount' must start with '/', not '{self.web.wasm_mount}'")
+        }
+
+        self.web.wasm_file = self->read_string(doc, node, "wasm_file", "'web.wasm_file'")
+        if (self.web.wasm_file != "")
+        {
+            if (path::file_name(self.web.wasm_file) != self.web.wasm_file || path::root_length(self.web.wasm_file) != 0)
+            {
+                self->fail_at(doc, doc->member(node, "wasm_file"), $"'web.wasm_file' must be a file name without a directory, not '{self.web.wasm_file}'")
+            }
+            else if (!path::has_extension(self.web.wasm_file, ".wasm"))
+            {
+                self->fail_at(doc, doc->member(node, "wasm_file"), $"'web.wasm_file' must end with '.wasm', not '{self.web.wasm_file}'")
+            }
+        }
+
+        let pnode: int = doc->member(node, "port")
+        if (pnode >= 0)
+        {
+            if (doc->kind(pnode) != json::Kind.JSON_NUMBER)
+            {
+                self->fail_at(doc, pnode, $"'web.port' must be an integer, not {json::kind_name(doc->kind(pnode))}")
+            }
+            else
+            {
+                let ptxt: string = doc->text(pnode)
+                let pv: int = 0
+                let ok_p: bool = ptxt.length() > 0 && ptxt.length() <= 5
+                let pi: int = 0
+                while (ok_p && pi < ptxt.length())
+                {
+                    let c: int = ptxt.charCode(pi)
+                    if (c < '0' || c > '9') { ok_p = false }
+                    else { pv = pv * 10 + (c - '0') }
+                    pi = pi + 1
+                }
+                if (!ok_p || pv < 0 || pv > 65535)
+                {
+                    self->fail_at(doc, pnode, $"'web.port' must be an integer between 0 and 65535, not '{ptxt}'")
+                }
+                else
+                {
+                    self.web.port = pv
+                }
+            }
+        }
+    }
+
     func read(self: Manifest, doc: json::Doc)
     {
         let root: int = doc.root
         if (doc->kind(root) != json::Kind.JSON_OBJECT)
         {
-            self->fail_at(doc, root, "a manifest must be an object, not " + json::kind_name(doc->kind(root)))
+            self->fail_at(doc, root, $"a manifest must be an object, not {json::kind_name(doc->kind(root))}")
             return
         }
 
@@ -346,10 +583,13 @@ imp Manifest
         while (field >= 0)
         {
             let key: string = doc->key(field)
-            let known: bool = (key == "name") || (key == "version") || (key == "description") || (key == "entry") || (key == "source") || (key == "target") || (key == "format") || (key == "output") || (key == "dependencies")
+            let known: bool = (key == "name") || (key == "version") || (key == "description")
+                || (key == "type") || (key == "entry") || (key == "source")
+                || (key == "target") || (key == "format") || (key == "output")
+                || (key == "web") || (key == "dependencies")
             if (!known)
             {
-                self->fail_at(doc, field, "unknown field '" + key + "'")
+                self->fail_at(doc, field, $"unknown field '{key}'")
             }
             field = doc->next(field)
         }
@@ -363,7 +603,7 @@ imp Manifest
             let name_error: string = pkg::name_error(self.name)
             if (name_error != "")
             {
-                self->fail_at(doc, doc->member(root, "name"), "invalid package name '" + self.name + "': " + name_error)
+                self->fail_at(doc, doc->member(root, "name"), $"invalid package name '{self.name}': {name_error}")
             }
         }
 
@@ -372,18 +612,24 @@ imp Manifest
         {
             if (!semver::is_valid(self.version))
             {
-                self->fail_at(doc, doc->member(root, "version"), "invalid version '" + self.version + "' (expected MAJOR.MINOR.PATCH)")
+                self->fail_at(doc, doc->member(root, "version"), $"invalid version '{self.version}' (expected MAJOR.MINOR.PATCH)")
             }
         }
 
         self.description = self->read_string(doc, root, "description", "'description'")
+
+        self.pkg_type = self->read_string(doc, root, "type", "'type'")
+        if (self.pkg_type != "" && self.pkg_type != "app" && self.pkg_type != "lib" && self.pkg_type != "web")
+        {
+            self->fail_at(doc, doc->member(root, "type"), $"invalid package type '{self.pkg_type}' (expected 'app', 'lib', or 'web')")
+        }
 
         self.source = self->read_string(doc, root, "source", "'source'")
         if (self.source != "")
         {
             if (!is_inner_path(self.source))
             {
-                self->fail_at(doc, doc->member(root, "source"), "'source' must be a relative path inside the package, not '" + self.source + "'")
+                self->fail_at(doc, doc->member(root, "source"), $"'source' must be a relative path inside the package, not '{self.source}'")
             }
         }
 
@@ -392,11 +638,11 @@ imp Manifest
         {
             if (!is_inner_path(self.entry))
             {
-                self->fail_at(doc, doc->member(root, "entry"), "'entry' must be a relative path inside the package's source directory, not '" + self.entry + "'")
+                self->fail_at(doc, doc->member(root, "entry"), $"'entry' must be a relative path inside the package's source directory, not '{self.entry}'")
             }
             else if (!path::has_extension(self.entry, ".prl"))
             {
-                self->fail_at(doc, doc->member(root, "entry"), "'entry' must name a .prl file, not '" + self.entry + "'")
+                self->fail_at(doc, doc->member(root, "entry"), $"'entry' must name a .prl file, not '{self.entry}'")
             }
         }
 
@@ -404,12 +650,18 @@ imp Manifest
         self.format = self->read_string(doc, root, "format", "'format'")
         self.output = self->read_string(doc, root, "output", "'output'")
 
+        let web_node: int = doc->member(root, "web")
+        if (web_node >= 0)
+        {
+            self->read_web(doc, web_node)
+        }
+
         let deps: int = doc->member(root, "dependencies")
         if (deps >= 0)
         {
             if (doc->kind(deps) != json::Kind.JSON_OBJECT)
             {
-                self->fail_at(doc, deps, "'dependencies' must be an object, not " + json::kind_name(doc->kind(deps)))
+                self->fail_at(doc, deps, $"'dependencies' must be an object, not {json::kind_name(doc->kind(deps))}")
             }
             else
             {
@@ -448,7 +700,7 @@ func manifest_load(file: string) : Manifest
     if (!os::exists(norm))
     {
         let manifest: Manifest = Manifest->new(norm)
-        manifest.errors->push("manifest not found: " + norm)
+        manifest.errors->push($"manifest not found: {norm}")
         return manifest
     }
     return manifest_parse(os::read_file(norm), norm)

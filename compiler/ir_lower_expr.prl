@@ -129,6 +129,13 @@ imp IrLower
                 return self->e_const64(self.prog.float_consts->get(fidx))
             }
             ExprKind.EX_STR => return self->str_literal(e.text)
+            ExprKind.EX_INTERP_STR => return self->lower_interp_str(e)
+            ExprKind.EX_ARRAY_LIT | ExprKind.EX_ARRAY_REPEAT =>
+            {
+                let apair: IrPair = self->lower_slice_pair_for(expr_idx, 0 - 1)
+                self.pair_b = apair.b
+                return apair.a
+            }
             ExprKind.EX_IDENT => return self->lower_ident(e)
             ExprKind.EX_STRUCT_LIT => return self->lower_struct_lit(e)
             ExprKind.EX_CAST =>
@@ -220,7 +227,7 @@ imp IrLower
                 let ctn: TypeNode = self.prog.types->get(ct)
                 if (ctn.elem_type < 0)
                 {
-                    self->report("cannot index value of type '" + self->type_display_name(ct) + "'")
+                    self->report($"cannot index value of type '{self->type_display_name(ct)}'")
                     return self->e_const(0)
                 }
                 let etid: int = self->resolve_type(ctn.elem_type)
@@ -273,12 +280,12 @@ imp IrLower
             let gfi: int = self.prog->find_func(e.text)
             if (gfi < 0 || self.prog.funcs->get(gfi).type_param == "")
             {
-                self->report("'" + e.text + "<...>' needs a generic function named '" + e.text + "'")
+                self->report($"'{e.text}<...>' needs a generic function named '{e.text}'")
                 return self->e_const(0)
             }
             if (self.prog.funcs->get(gfi).type_param2 != "" && e.extra < 0)
             {
-                self->report("'" + e.text + "' needs two types: " + e.text + "<..., ...>")
+                self->report($"'{e.text}' needs two types: {e.text}<..., ...>")
                 return self->e_const(0)
             }
             return self->e_lea_func(self->enqueue_mono_and_mangle(gfi, e.type_idx, e.extra))
@@ -326,11 +333,11 @@ imp IrLower
             }
             if (fd.type_param != "")
             {
-                self->report("generic function '" + e.text + "' is used as a value without its type: write " + e.text + "<...>")
+                self->report($"generic function '{e.text}' is used as a value without its type: write {e.text}<...>")
                 return self->e_const(0)
             }
         }
-        self->report("undefined identifier '" + e.text + "'")
+        self->report($"undefined identifier '{e.text}'")
         return self->e_const(0)
     }
 
@@ -342,7 +349,7 @@ imp IrLower
         let sidx: int = self.prog->find_struct(rtn.name)
         if (sidx < 0)
         {
-            self->report("unknown struct/class '" + rtn.name + "'")
+            self->report($"unknown struct/class '{rtn.name}'")
             return self->e_const(0)
         }
         let obj_sz: int = self->struct_layout_size(sidx, rtn.type_arg, rtn.type_arg2)
@@ -390,7 +397,7 @@ imp IrLower
             }
             if (!self->has_struct_field(sidx, fname))
             {
-                self->report("unknown field '" + fname + "' on struct/class '" + st_decl.name + "'")
+                self->report($"unknown field '{fname}' on struct/class '{st_decl.name}'")
                 i = i + 1
                 continue
             }
@@ -401,7 +408,7 @@ imp IrLower
 
             if (self->is_slice_type(ftype))
             {
-                let pair: IrPair = self->lower_slice_pair(vals->get(i))
+                let pair: IrPair = self->lower_slice_pair_for(vals->get(i), ftype)
                 self->store_slice(fplace, pair)
             }
             else if (self->is_aggregate_type(ftype))
@@ -452,7 +459,7 @@ imp IrLower
             let elems: List<int> = self.prog->get_expr_list(e.list_idx)
             if (elems->len() != tn.fixed_len)
             {
-                self->report("fixed array length mismatch: expected " + string(tn.fixed_len) + " element(s), got " + string(elems->len()))
+                self->report($"fixed array length mismatch: expected {tn.fixed_len} element(s), got {elems->len()}")
                 return
             }
             let i: int = 0
@@ -461,7 +468,7 @@ imp IrLower
                 let eplace: IrAddr = self->addr_add(dest, i * esz)
                 if (self->is_slice_type(etid))
                 {
-                    let epair: IrPair = self->lower_slice_pair(elems->get(i))
+                    let epair: IrPair = self->lower_slice_pair_for(elems->get(i), etid)
                     self->store_slice(eplace, epair)
                 }
                 else if (self->is_aggregate_type(etid))
@@ -483,9 +490,33 @@ imp IrLower
         {
             let etid: int = self->resolve_type(tn.elem_type)
             let esz: int = self->type_byte_size(etid)
-            if (e.extra != tn.fixed_len)
+            let cnt_val: AttrConst = self->static_eval(e.rhs, 0)
+            if (!cnt_val.ok || cnt_val.kind != AttrValKind.AV_INT)
             {
-                self->report("fixed array length mismatch: expected " + string(tn.fixed_len) + " element(s), got " + string(e.extra))
+                self->report("fixed array repeat count must be a constant integer")
+                return
+            }
+            if (cnt_val.int_val != tn.fixed_len)
+            {
+                self->report($"fixed array length mismatch: expected {tn.fixed_len} element(s), got {cnt_val.int_val}")
+                return
+            }
+            if (self->is_slice_type(etid))
+            {
+                let vpair: IrPair = self->lower_slice_pair_for(e.lhs, etid)
+                if (tn.fixed_len > 0)
+                {
+                    let cursor: int = self->new_raw_var()
+                    self->e_mov(cursor, self->addr_value(dest))
+                    let remaining: int = self->new_raw_var()
+                    self.fn->emit(IrOp.IR_CONST, remaining, 0 - 1, 0 - 1, tn.fixed_len, 0, 0)
+                    let lbl_rep: int = self.fn->new_label()
+                    self->e_label(lbl_rep)
+                    self->store_slice(self->addr_vreg(cursor, 0), vpair)
+                    self.fn->emit(IrOp.IR_ADD, cursor, cursor, 0 - 1, esz, 0, 0)
+                    self.fn->emit(IrOp.IR_SUB, remaining, remaining, 0 - 1, 1, 0, 0)
+                    self->e_bri(IrCc.CC_NE, remaining, 0, lbl_rep)
+                }
                 return
             }
             let rv_src_ty: int = self->infer_expr_type(e.lhs)
@@ -570,7 +601,7 @@ imp IrLower
             {
                 if (!self->has_struct_field(sidx, "len"))
                 {
-                    self->report("unknown field 'len' on struct/class '" + ctn.name + "'")
+                    self->report($"unknown field 'len' on struct/class '{ctn.name}'")
                     return self->e_const(0)
                 }
                 let foff: int = self->struct_field_offset(sidx, "len", ctn.type_arg, ctn.type_arg2)
@@ -597,7 +628,7 @@ imp IrLower
         {
             if (!self.prog->has_enum_item(lhs_node.text, e.text))
             {
-                self->report("unknown enum variant '" + lhs_node.text + "." + e.text + "'")
+                self->report($"unknown enum variant '{lhs_node.text}.{e.text}'")
                 return self->e_const(0)
             }
             return self->e_const(self.prog->find_enum_value(lhs_node.text, e.text))
@@ -612,7 +643,7 @@ imp IrLower
             {
                 if (!self->has_struct_field(sidx, e.text))
                 {
-                    self->report("unknown field '" + e.text + "' on struct/class '" + ltn.name + "'")
+                    self->report($"unknown field '{e.text}' on struct/class '{ltn.name}'")
                     return self->e_const(0)
                 }
                 let foff: int = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
@@ -628,7 +659,7 @@ imp IrLower
                 return self->load_typed(place, fty)
             }
         }
-        self->report("cannot access field '" + e.text + "' on non-struct/class value")
+        self->report($"cannot access field '{e.text}' on non-struct/class value")
         return self->e_const(0)
     }
 
@@ -732,7 +763,7 @@ imp IrLower
             {
                 let lv: IrLocal = self.locals->get(li)
                 if (self->local_in_mem(lv)) { return self->addr_value(self->local_addr(lv)) }
-                self->report("internal error: address of register local '" + e.text + "'")
+                self->report($"internal error: address of register local '{e.text}'")
                 return self->e_const(0)
             }
             let gi: int = self->find_global_slot(e.text)
@@ -762,7 +793,7 @@ imp IrLower
                     {
                         if (!self->has_struct_field(sidx, e.text))
                         {
-                            self->report("unknown field '" + e.text + "' on struct/class '" + ltn.name + "'")
+                            self->report($"unknown field '{e.text}' on struct/class '{ltn.name}'")
                             return self->e_const(0)
                         }
                         foff = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
@@ -789,9 +820,193 @@ imp IrLower
 
     // ── Slices (pointer, length) ──────────────────────────────────────────────
 
-    func lower_slice_pair(self: IrLower, expr_idx: int) : IrPair
+    // True when `expr_idx` is a compile-time zero literal whose bit pattern is all zeros
+    // (`0`, `0.0`, `false`, `'\0'`, `null`), so a zero-initialized slice needs no fill loop.
+    func is_zero_literal(self: IrLower, expr_idx: int) : bool
+    {
+        if (expr_idx < 0) { return false }
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        return switch (e.kind)
+        {
+            ExprKind.EX_INT | ExprKind.EX_BOOL | ExprKind.EX_CHAR | ExprKind.EX_NULL => e.u32_val == 0
+            ExprKind.EX_FLOAT => self.prog.float_consts->get(e.u32_val) == 0
+            _ => false
+        }
+    }
+
+    func alloc_slice_raw(self: IrLower, count_v: int, etid: int) : IrPair
+    {
+        let sa_vals: List<int> = List<int>->new()
+        sa_vals->push(count_v)
+        sa_vals->push(self->e_const(self->type_byte_size(etid)))
+        let ptr: int = 0
+        if (self->is_primitive_scalar_type(etid))
+        {
+            ptr = self->rt_call("__prl_slice_alloc_atomic", sa_vals, true)
+        }
+        else
+        {
+            ptr = self->rt_call("__prl_slice_alloc", sa_vals, true)
+        }
+        return IrPair { a: ptr, b: self.pair_b }
+    }
+
+    // Lowers a heap-allocated slice literal (`[e0, e1, ...]`, `[]`) or repeat literal
+    // (`[val; count_expr]`) using `target_tid` when known or inferring the element type otherwise.
+    func lower_slice_lit(self: IrLower, expr_idx: int, target_tid: int) : IrPair
     {
         let e: ExprNode = self.prog.exprs->get(expr_idx)
+        let etid: int = 0 - 1
+        if (target_tid >= 0)
+        {
+            let rt: int = self->resolve_type(target_tid)
+            let rtn: TypeNode = self.prog.types->get(rt)
+            if (rtn.kind == TypeKind.TY_SLICE && rtn.elem_type >= 0)
+            {
+                etid = self->resolve_type(rtn.elem_type)
+            }
+        }
+        if (etid < 0)
+        {
+            if (e.kind == ExprKind.EX_ARRAY_LIT && self.prog->get_expr_list(e.list_idx)->len() == 0)
+            {
+                self->report("cannot infer element type of empty slice literal '[]'; add an explicit type annotation")
+                return IrPair { a: self->e_const(0), b: self->e_const(0) }
+            }
+            let inf_ty: int = self->resolve_type(self->infer_expr_type(expr_idx))
+            let inf_tn: TypeNode = self.prog.types->get(inf_ty)
+            if (inf_tn.kind == TypeKind.TY_SLICE && inf_tn.elem_type >= 0)
+            {
+                etid = self->resolve_type(inf_tn.elem_type)
+            }
+            else
+            {
+                etid = self.ty_int
+            }
+        }
+        let esz: int = self->type_byte_size(etid)
+
+        if (e.kind == ExprKind.EX_ARRAY_LIT)
+        {
+            let elems: List<int> = self.prog->get_expr_list(e.list_idx)
+            let n: int = elems->len()
+            let spair: IrPair = self->alloc_slice_raw(self->e_const(n), etid)
+            let i: int = 0
+            while (i < n)
+            {
+                let el: int = elems->get(i)
+                self->check_kind_compatible(etid, el, "slice literal")
+                let eplace: IrAddr = self->addr_vreg(spair.a, i * esz)
+                if (self->is_slice_type(etid))
+                {
+                    let epair: IrPair = self->lower_slice_pair_for(el, etid)
+                    self->store_slice(eplace, epair)
+                }
+                else if (self->is_aggregate_type(etid))
+                {
+                    self->lower_aggregate_into(el, eplace, etid, true)
+                }
+                else
+                {
+                    let esrc_ty: int = self->infer_expr_type(el)
+                    let ev: int = self->coerce_typed(self->lower_expr(el), esrc_ty, etid)
+                    self->store_typed(eplace, ev, etid)
+                }
+                i = i + 1
+            }
+            return spair
+        }
+
+        // EX_ARRAY_REPEAT: `[val; count_expr]`
+        self->check_kind_compatible(etid, e.lhs, "slice repeat literal")
+        self->check_kind_compatible(self.ty_int, e.rhs, "slice repeat count")
+        if (self->is_zero_literal(e.lhs))
+        {
+            let cnt_z: int = self->coerce(self->lower_expr(e.rhs), self.ty_int)
+            return self->alloc_slice_raw(cnt_z, etid)
+        }
+        if (self->is_slice_type(etid))
+        {
+            let vpair: IrPair = self->lower_slice_pair_for(e.lhs, etid)
+            let va: int = self->hold(vpair.a, e.rhs)
+            let vb: int = self->hold(vpair.b, e.rhs)
+            let cnt_s: int = self->coerce(self->lower_expr(e.rhs), self.ty_int)
+            let spair_s: IrPair = self->alloc_slice_raw(cnt_s, etid)
+            let lbl_done_s: int = self.fn->new_label()
+            let rem_s: int = self->new_raw_var()
+            self->e_mov(rem_s, spair_s.b)
+            self->e_bri(IrCc.CC_LE, rem_s, 0, lbl_done_s)
+            let cur_s: int = self->new_raw_var()
+            self->e_mov(cur_s, spair_s.a)
+            let lbl_rep_s: int = self.fn->new_label()
+            self->e_label(lbl_rep_s)
+            self->store_slice(self->addr_vreg(cur_s, 0), IrPair { a: va, b: vb })
+            self.fn->emit(IrOp.IR_ADD, cur_s, cur_s, 0 - 1, esz, 0, 0)
+            self.fn->emit(IrOp.IR_SUB, rem_s, rem_s, 0 - 1, 1, 0, 0)
+            self->e_bri(IrCc.CC_NE, rem_s, 0, lbl_rep_s)
+            self->e_label(lbl_done_s)
+            return spair_s
+        }
+        let rv: int = 0 - 1
+        if (self->is_aggregate_type(etid))
+        {
+            let obj: int = self.fn->new_frame_object(esz)
+            self->lower_aggregate_into(e.lhs, self->addr_frame(obj, 0), etid, true)
+            rv = self->addr_value(self->addr_frame(obj, 0))
+        }
+        else
+        {
+            let rv_src_ty: int = self->infer_expr_type(e.lhs)
+            rv = self->hold(self->coerce_typed(self->lower_expr(e.lhs), rv_src_ty, etid), e.rhs)
+        }
+        let cnt_v: int = self->coerce(self->lower_expr(e.rhs), self.ty_int)
+        let spair_r: IrPair = self->alloc_slice_raw(cnt_v, etid)
+        let lbl_done: int = self.fn->new_label()
+        let remaining: int = self->new_raw_var()
+        self->e_mov(remaining, spair_r.b)
+        self->e_bri(IrCc.CC_LE, remaining, 0, lbl_done)
+        let cursor: int = self->new_raw_var()
+        self->e_mov(cursor, spair_r.a)
+        let lbl_rep: int = self.fn->new_label()
+        self->e_label(lbl_rep)
+        if (self->is_aggregate_type(etid))
+        {
+            self.fn->emit(IrOp.IR_COPY, 0 - 1, cursor, rv, esz, 0, 0)
+        }
+        else
+        {
+            self->store_typed(self->addr_vreg(cursor, 0), rv, etid)
+        }
+        self.fn->emit(IrOp.IR_ADD, cursor, cursor, 0 - 1, esz, 0, 0)
+        self.fn->emit(IrOp.IR_SUB, remaining, remaining, 0 - 1, 1, 0, 0)
+        self->e_bri(IrCc.CC_NE, remaining, 0, lbl_rep)
+        self->e_label(lbl_done)
+        return spair_r
+    }
+
+    func lower_slice_pair(self: IrLower, expr_idx: int) : IrPair
+    {
+        return self->lower_slice_pair_for(expr_idx, 0 - 1)
+    }
+
+    func lower_slice_pair_for(self: IrLower, expr_idx: int, target_tid: int) : IrPair
+    {
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+
+        if (e.kind == ExprKind.EX_ARRAY_LIT || e.kind == ExprKind.EX_ARRAY_REPEAT)
+        {
+            return self->lower_slice_lit(expr_idx, target_tid)
+        }
+
+        if (e.kind == ExprKind.EX_SWITCH && target_tid >= 0)
+        {
+            let sa: int = self->new_raw_var()
+            let sb: int = self->new_raw_var()
+            self->lower_switch(e.lhs, e.extra, e.u32_val, IrResult {
+                tid: self->resolve_type(target_tid), a: sa, b: sb, dest: self->addr_frame(0, 0), fresh: true, untyped: false
+            })
+            return IrPair { a: sa, b: sb }
+        }
 
         if (e.kind == ExprKind.EX_SLICE)
         {
@@ -868,7 +1083,7 @@ imp IrLower
                 {
                     if (!self->has_struct_field(sidx, e.text))
                     {
-                        self->report("unknown field '" + e.text + "' on struct/class '" + ltn.name + "'")
+                        self->report($"unknown field '{e.text}' on struct/class '{ltn.name}'")
                         return IrPair { a: self->e_const(0), b: self->e_const(0) }
                     }
                     let foff: int = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
@@ -905,7 +1120,7 @@ imp IrLower
         if (op == TokKind.MINUSEQ && self->is_string_type(tid))
         {
             let mrt: int = self->resolve_type(self->infer_expr_type(rhs))
-            self->report("binary operator '-=' is not defined for types 'string' and '" + self->type_display_name(mrt) + "'")
+            self->report($"binary operator '-=' is not defined for types 'string' and '{self->type_display_name(mrt)}'")
             return 0 - 1
         }
         if (op == TokKind.PLUSEQ && self->is_string_type(tid))
@@ -913,7 +1128,7 @@ imp IrLower
             let prt: int = self->resolve_type(self->infer_expr_type(rhs))
             if (!self->can_concat_with_string(prt))
             {
-                self->report("binary operator '+=' is not defined for types 'string' and '" + self->type_display_name(prt) + "'")
+                self->report($"binary operator '+=' is not defined for types 'string' and '{self->type_display_name(prt)}'")
                 return 0 - 1
             }
             return 1
@@ -978,12 +1193,22 @@ imp IrLower
     {
         if (self->is_slice_type(tid))
         {
-            let pair: IrPair = self->lower_slice_pair(rhs)
+            let pair: IrPair = self->lower_slice_pair_for(rhs, tid)
             self->store_slice(place, pair)
             return pair.a
         }
         if (self->is_aggregate_type(tid))
         {
+            let rn: ExprNode = self.prog.exprs->get(rhs)
+            if (rn.kind == ExprKind.EX_ARRAY_LIT || rn.kind == ExprKind.EX_ARRAY_REPEAT)
+            {
+                let tmp_obj: int = self.fn->new_frame_object(self->type_byte_size(tid))
+                let tmp_addr: IrAddr = self->addr_frame(tmp_obj, 0)
+                self->lower_aggregate_into(rhs, tmp_addr, tid, true)
+                let src_a: int = self->addr_value(tmp_addr)
+                self->copy_bytes(place, src_a, self->type_byte_size(tid))
+                return src_a
+            }
             let src: int = self->lower_expr(rhs)
             self->copy_bytes(place, src, self->type_byte_size(tid))
             return src
@@ -1008,7 +1233,7 @@ imp IrLower
             let gi: int = self->find_global_slot(e.text)
             if (gi < 0)
             {
-                self->report("cannot assign to undefined variable '" + e.text + "'")
+                self->report($"cannot assign to undefined variable '{e.text}'")
                 return self->e_const(0)
             }
             let gv: IrGlobal = self.globals->get(gi)
@@ -1017,12 +1242,22 @@ imp IrLower
             // The right-hand side is evaluated before the global is addressed
             if (self->is_slice_type(gv.type_idx))
             {
-                let gpair: IrPair = self->lower_slice_pair(e.rhs)
+                let gpair: IrPair = self->lower_slice_pair_for(e.rhs, gv.type_idx)
                 self->store_slice(self->global_addr(gv), gpair)
                 return gpair.a
             }
             if (self->is_aggregate_type(gv.type_idx))
             {
+                let grn: ExprNode = self.prog.exprs->get(e.rhs)
+                if (grn.kind == ExprKind.EX_ARRAY_LIT || grn.kind == ExprKind.EX_ARRAY_REPEAT)
+                {
+                    let gtmp: int = self.fn->new_frame_object(self->type_byte_size(gv.type_idx))
+                    let gaddr: IrAddr = self->addr_frame(gtmp, 0)
+                    self->lower_aggregate_into(e.rhs, gaddr, gv.type_idx, true)
+                    let gsrc_a: int = self->addr_value(gaddr)
+                    self->copy_bytes(self->global_addr(gv), gsrc_a, self->type_byte_size(gv.type_idx))
+                    return gsrc_a
+                }
                 let gsrc: int = self->lower_expr(e.rhs)
                 self->copy_bytes(self->global_addr(gv), gsrc, self->type_byte_size(gv.type_idx))
                 return gsrc
@@ -1052,7 +1287,7 @@ imp IrLower
         }
         if (self->is_slice_type(lv.type_idx))
         {
-            let pair: IrPair = self->lower_slice_pair(e.rhs)
+            let pair: IrPair = self->lower_slice_pair_for(e.rhs, lv.type_idx)
             // Both halves are read before either is written (`s = s[1..]`)
             let np: int = pair.a
             if (np == lv.vreg2)
@@ -1075,7 +1310,7 @@ imp IrLower
         let ctn: TypeNode = self.prog.types->get(ct)
         if (ctn.elem_type < 0)
         {
-            self->report("cannot index value of type '" + self->type_display_name(ct) + "'")
+            self->report($"cannot index value of type '{self->type_display_name(ct)}'")
             return self->e_const(0)
         }
         let etid: int = self->resolve_type(ctn.elem_type)
@@ -1096,12 +1331,12 @@ imp IrLower
         }
         if (sidx < 0)
         {
-            self->report("cannot assign field '" + e.text + "' on non-struct/class value")
+            self->report($"cannot assign field '{e.text}' on non-struct/class value")
             return self->e_const(0)
         }
         if (!self->has_struct_field(sidx, e.text))
         {
-            self->report("unknown field '" + e.text + "' on struct/class '" + ltn.name + "'")
+            self->report($"unknown field '{e.text}' on struct/class '{ltn.name}'")
             return self->e_const(0)
         }
         let foff: int = self->struct_field_offset(sidx, e.text, ltn.type_arg, ltn.type_arg2)
@@ -1118,7 +1353,7 @@ imp IrLower
         let ptn: TypeNode = self.prog.types->get(pt)
         if (ptn.elem_type < 0)
         {
-            self->report("cannot dereference value of type '" + self->type_display_name(pt) + "'")
+            self->report($"cannot dereference value of type '{self->type_display_name(pt)}'")
             return self->e_const(0)
         }
         let etid: int = self->resolve_type(ptn.elem_type)
@@ -1138,6 +1373,112 @@ imp IrLower
         if (k == TypeKind.TY_BOOL) { return self->rt_call1("__prl_bool_to_str", v) }
         if (k == TypeKind.TY_CHAR) { return self->rt_call1("__prl_char_to_str", v) }
         return self->rt_call1("__prl_int_to_str", self->ext_to(v, IrExt.EXT_SX32))
+    }
+
+    // Lowers one segment of an interpolated string `$"..."` into a string value.
+    func lower_interp_part(self: IrLower, expr_idx: int) : int
+    {
+        let e: ExprNode = self.prog.exprs->get(expr_idx)
+        if (e.kind == ExprKind.EX_STR)
+        {
+            return self->str_literal(e.text)
+        }
+        let ty: int = self->resolve_type(self->infer_expr_type(expr_idx))
+        let tk: int = self->type_kind(ty)
+        let sv: int = self->lower_expr(expr_idx)
+        return switch (tk)
+        {
+            TypeKind.TY_STRING => sv
+            TypeKind.TY_BOOL => self->rt_call1("__prl_bool_to_str", sv)
+            TypeKind.TY_CHAR => self->rt_call1("__prl_char_to_str", sv)
+            TypeKind.TY_UINT32 => self->rt_call1("__prl_u32_to_str", sv)
+            TypeKind.TY_UINT64 => self->rt_call1("__prl_u64_to_str", sv)
+            TypeKind.TY_FLOAT32 => self->rt_call1("__prl_f32_to_str", sv)
+            TypeKind.TY_FLOAT64 => self->rt_call1("__prl_f64_to_str", sv)
+            TypeKind.TY_INT | TypeKind.TY_INT8 | TypeKind.TY_UINT8
+                | TypeKind.TY_INT16 | TypeKind.TY_UINT16 | TypeKind.TY_INT64 => self->rt_call1("__prl_int_to_str", sv)
+            _ =>
+            {
+                self->report($"cannot interpolate value of type '{self->type_display_name(ty)}' in interpolated string")
+                self->str_literal("")
+            }
+        }
+    }
+
+    func lower_interp_str(self: IrLower, e: ExprNode) : int
+    {
+        let parts: List<int> = self.prog->get_expr_list(e.list_idx)
+        let n: int = parts->len()
+        if (n == 0)
+        {
+            return self->str_literal("")
+        }
+        // Fold adjacent compile-time string literals (e.g. from `for (let f in fields<T>())`)
+        let folded: List<int> = List<int>->new()
+        let i: int = 0
+        while (i < n)
+        {
+            let cur: int = parts->get(i)
+            let lt: AttrConst = self->literal_text(cur)
+            if (lt.ok)
+            {
+                let text: string = lt.str_val
+                let j: int = i + 1
+                while (j < n && text.length() < 4096)
+                {
+                    let nt: AttrConst = self->literal_text(parts->get(j))
+                    if (!nt.ok) { break }
+                    text = text + nt.str_val
+                    j = j + 1
+                }
+                if (text.length() > 0)
+                {
+                    if (j == i + 1)
+                    {
+                        folded->push(cur)
+                    }
+                    else
+                    {
+                        folded->push(self.prog->add_expr(ExprNode {
+                            kind: ExprKind.EX_STR, op: 0, u32_val: 0, text: text,
+                            lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
+                        }))
+                    }
+                }
+                i = j
+            }
+            else
+            {
+                folded->push(cur)
+                i = i + 1
+            }
+        }
+        let fn_len: int = folded->len()
+        if (fn_len == 0)
+        {
+            return self->str_literal("")
+        }
+        if (fn_len == 1)
+        {
+            let only: ExprNode = self.prog.exprs->get(folded->get(0))
+            if (only.kind == ExprKind.EX_STR) { return self->str_literal(only.text) }
+        }
+        if (self.tgt.is_mips)
+        {
+            self->report("interpolated strings are not supported on the mips target")
+            return self->str_literal("")
+        }
+        let acc: int = self->lower_interp_part(folded->get(0))
+        let k: int = 1
+        while (k < fn_len)
+        {
+            let p: int = folded->get(k)
+            acc = self->hold(acc, p)
+            let piece: int = self->lower_interp_part(p)
+            acc = self->rt_call2("__prl_str_concat", acc, piece)
+            k = k + 1
+        }
+        return acc
     }
 
     // String methods: `.length()`, `.charCode(i)`, `.charAt(i)`, `.substring(a, b)`, `.indexOf(s)`
@@ -1168,7 +1509,7 @@ imp IrLower
             {
                 if (args->len() != 0)
                 {
-                    self->report("method '.length()' expects 0 argument(s), got " + string(args->len()))
+                    self->report($"method '.length()' expects 0 argument(s), got {args->len()}")
                     return self->e_const(0)
                 }
                 if (!self.tgt.managed_strings) { return self->rt_call1("__prl_strlen", sv) }
@@ -1178,7 +1519,7 @@ imp IrLower
             {
                 if (args->len() != 1)
                 {
-                    self->report("method '." + e.text + "()' expects 1 argument(s), got " + string(args->len()))
+                    self->report($"method '.{e.text}()' expects 1 argument(s), got {args->len()}")
                     return self->e_const(0)
                 }
                 let s1: int = self->hold(sv, args->get(0))
@@ -1200,7 +1541,7 @@ imp IrLower
             {
                 if (args->len() != 2)
                 {
-                    self->report("method '.substring()' expects 2 argument(s), got " + string(args->len()))
+                    self->report($"method '.substring()' expects 2 argument(s), got {args->len()}")
                     return self->e_const(0)
                 }
                 let s2: int = self->hold(self->hold(sv, args->get(0)), args->get(1))
@@ -1212,7 +1553,7 @@ imp IrLower
             {
                 if (args->len() != 1)
                 {
-                    self->report("method '.indexOf()' expects 1 argument(s), got " + string(args->len()))
+                    self->report($"method '.indexOf()' expects 1 argument(s), got {args->len()}")
                     return self->e_const(0)
                 }
                 let s3: int = self->hold(sv, args->get(0))
@@ -1221,7 +1562,7 @@ imp IrLower
                 return self->ext_to(self->rt_call2("__prl_str_index_of", s3, needle), IrExt.EXT_SX32)
             }
         }
-        self->report("unsupported dot method '." + e.text + "()'")
+        self->report($"unsupported dot method '.{e.text}()'")
         return self->e_const(0)
     }
 
@@ -1410,7 +1751,7 @@ imp IrLower
                 self.bin_ty = self.ty_str
                 if (!self->can_concat_with_string(lt) || !self->can_concat_with_string(rt))
                 {
-                    self->report("binary operator '+' is not defined for types '" + self->type_display_name(lt) + "' and '" + self->type_display_name(rt) + "'")
+                    self->report($"binary operator '+' is not defined for types '{self->type_display_name(lt)}' and '{self->type_display_name(rt)}'")
                     return lv
                 }
                 let ls: int = self->hold(self->to_string_value(lv, lt), e.rhs)
@@ -1422,7 +1763,7 @@ imp IrLower
             {
                 let op_s: string = "=="
                 if (e.op == TokKind.NEQ) { op_s = "!=" }
-                self->report("Binary operator '" + op_s + "' is not defined for types " + self->type_display_name(lt) + " and " + self->type_display_name(rt))
+                self->report($"Binary operator '{op_s}' is not defined for types {self->type_display_name(lt)} and {self->type_display_name(rt)}")
                 return lv
             }
             if (e.op == TokKind.EQEQ || e.op == TokKind.NEQ)
@@ -1445,7 +1786,7 @@ imp IrLower
                 self.vnorm->set(eq, 63)
                 return eq
             }
-            self->report("binary operator is not defined for types '" + self->type_display_name(lt) + "' and '" + self->type_display_name(rt) + "'")
+            self->report($"binary operator is not defined for types '{self->type_display_name(lt)}' and '{self->type_display_name(rt)}'")
             return lv
         }
 
@@ -1458,7 +1799,7 @@ imp IrLower
             let rtn_eq: TypeNode = self.prog.types->get(self->resolve_type(rt))
             let op_s: string = "=="
             if (e.op == TokKind.NEQ) { op_s = "!=" }
-            self->report("Binary operator '" + op_s + "' is not defined for types " + ltn_eq.name + " and " + rtn_eq.name)
+            self->report($"Binary operator '{op_s}' is not defined for types {ltn_eq.name} and {rtn_eq.name}")
             self.bin_ty = self.ty_bool
             return lv
         }

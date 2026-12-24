@@ -1,0 +1,316 @@
+/*
+ * Tests for `os/console`, environment variables, `os::run_attached`, and `std/console`.
+ * Also tests real child-process color propagation (`--child-log` / `--child-exit N`).
+ */
+
+import "io"
+import "testing"
+import "collections/list"
+import "collections/bytebuf"
+import "os/fs"
+import "os/console"
+import "os/process"
+import "console"
+import "log"
+
+func esc_str(text: string) : string
+{
+    let chars: mut [char] = ['\0'; text.length()]
+    let i: int = 0
+    while (i < text.length())
+    {
+        let c: int = text.charCode(i)
+        if (c == '?') { chars[i] = 27 as uint8 as char }
+        else { chars[i] = c as uint8 as char }
+        i = i + 1
+    }
+    return string_from_chars(chars)
+}
+
+func test_env()
+{
+    t_begin_module()
+    let k: string = "PROLANG_TEST_CONSOLE_ENV_KEY"
+    os::remove_env(k)
+    t_false("unset env has_env", os::has_env(k))
+    t_eq_str("unset env get", os::env(k), "")
+
+    t_true("set_env ascii", os::set_env(k, "hello-world"))
+    t_true("set env has_env", os::has_env(k))
+    t_eq_str("set env get", os::env(k), "hello-world")
+
+    t_true("set_env unicode", os::set_env(k, "größer 日本語"))
+    t_eq_str("unicode env round-trip", os::env(k), "größer 日本語")
+
+    t_true("remove_env", os::remove_env(k))
+    t_false("removed env has_env", os::has_env(k))
+    t_eq_str("removed env get", os::env(k), "")
+    t_end_module("env")
+}
+
+func save_env(name: string, present: *mut bool, value: *mut string)
+{
+    present.* = os::has_env(name)
+    value.* = os::env(name)
+}
+
+func restore_env(name: string, present: bool, value: string)
+{
+    if (present) { os::set_env(name, value) }
+    else { os::remove_env(name) }
+}
+
+func test_color_detection()
+{
+    t_begin_module()
+    let has_no: bool = false
+    let val_no: string = ""
+    let has_fc: bool = false
+    let val_fc: string = ""
+    let has_cf: bool = false
+    let val_cf: string = ""
+    let has_cl: bool = false
+    let val_cl: string = ""
+    let has_tm: bool = false
+    let val_tm: string = ""
+
+    save_env("NO_COLOR", &mut has_no, &mut val_no)
+    save_env("FORCE_COLOR", &mut has_fc, &mut val_fc)
+    save_env("CLICOLOR_FORCE", &mut has_cf, &mut val_cf)
+    save_env("CLICOLOR", &mut has_cl, &mut val_cl)
+    save_env("TERM", &mut has_tm, &mut val_tm)
+
+    os::remove_env("NO_COLOR")
+    os::remove_env("FORCE_COLOR")
+    os::remove_env("CLICOLOR_FORCE")
+    os::remove_env("CLICOLOR")
+    console::reset_color_auto()
+
+    // FORCE_COLOR levels work even when stdout is redirected/piped
+    os::set_env("FORCE_COLOR", "1")
+    t_eq_int("FORCE_COLOR=1 => ANSI16", os::stdout_color_level(), os::ColorLevel.ANSI16)
+    t_true("os::supports_color with FORCE_COLOR=1", os::supports_color())
+    t_true("os::File->stdout()->supports_color with FORCE_COLOR=1", os::File->stdout()->supports_color())
+    t_true("console::supports_color with FORCE_COLOR=1", console::supports_color())
+
+    os::set_env("FORCE_COLOR", "2")
+    t_eq_int("FORCE_COLOR=2 => ANSI256", os::stdout_color_level(), os::ColorLevel.ANSI256)
+
+    os::set_env("FORCE_COLOR", "3")
+    t_eq_int("FORCE_COLOR=3 => TRUECOLOR", os::stdout_color_level(), os::ColorLevel.TRUECOLOR)
+
+    os::set_env("FORCE_COLOR", "0")
+    t_eq_int("FORCE_COLOR=0 => NONE", os::stdout_color_level(), os::ColorLevel.NONE)
+    t_false("os::supports_color with FORCE_COLOR=0", os::supports_color())
+
+    // NO_COLOR overrides FORCE_COLOR unconditionally
+    os::set_env("FORCE_COLOR", "3")
+    os::set_env("NO_COLOR", "1")
+    t_eq_int("NO_COLOR wins over FORCE_COLOR", os::stdout_color_level(), os::ColorLevel.NONE)
+    t_false("File->supports_color respects NO_COLOR", os::File->stdout()->supports_color())
+
+    // CLICOLOR_FORCE works when NO_COLOR is unset
+    os::remove_env("NO_COLOR")
+    os::remove_env("FORCE_COLOR")
+    os::set_env("CLICOLOR_FORCE", "1")
+    t_eq_int("CLICOLOR_FORCE=1 => TRUECOLOR", os::stdout_color_level(), os::ColorLevel.TRUECOLOR)
+
+    // TERM=dumb disables color when not forced
+    os::remove_env("CLICOLOR_FORCE")
+    os::set_env("TERM", "dumb")
+    t_eq_int("TERM=dumb => NONE", os::stdout_color_level(), os::ColorLevel.NONE)
+
+    // CLICOLOR=0 disables color when not forced
+    os::remove_env("TERM")
+    os::set_env("CLICOLOR", "0")
+    t_eq_int("CLICOLOR=0 => NONE", os::stdout_color_level(), os::ColorLevel.NONE)
+
+    // Restore original environment cleanly
+    restore_env("NO_COLOR", has_no, val_no)
+    restore_env("FORCE_COLOR", has_fc, val_fc)
+    restore_env("CLICOLOR_FORCE", has_cf, val_cf)
+    restore_env("CLICOLOR", has_cl, val_cl)
+    restore_env("TERM", has_tm, val_tm)
+    console::reset_color_auto()
+    t_end_module("color_detection")
+}
+
+func test_styles_and_ansi()
+{
+    t_begin_module()
+
+    // Explicit color override ON
+    console::set_color_enabled(true)
+    t_true("override on", console::supports_color())
+    t_eq_str("red helper", console::red("err"), esc_str("?[31merr?[0m"))
+    t_eq_str("green helper", console::green("ok"), esc_str("?[32mok?[0m"))
+    t_eq_str("cyan helper", console::cyan("web"), esc_str("?[36mweb?[0m"))
+    t_eq_str("gray helper", console::gray("dim"), esc_str("?[90mdim?[0m"))
+    t_eq_str("bold helper", console::bold("hi"), esc_str("?[1mhi?[0m"))
+    t_eq_str("empty string untouched", console::red(""), "")
+    t_eq_str("256 color", console::color256(208, "orange"), esc_str("?[38;5;208morange?[0m"))
+    t_eq_str("rgb color", console::rgb(137, 180, 250, "blue"), esc_str("?[38;2;137;180;250mblue?[0m"))
+    t_eq_str("rgb clamping", console::rgb(0 - 5, 300, 128, "x"), esc_str("?[38;2;0;255;128mx?[0m"))
+
+    let st: console::Style = console::style()->bold()->underline()->fg(console::Color.CYAN)->bg(console::Color.BLACK)
+    t_eq_str("fluent style sgr", st->sgr_codes(), "1;4;36;40")
+    t_eq_str("fluent style paint", st->paint("ProLang"), esc_str("?[1;4;36;40mProLang?[0m"))
+
+    let cloned: console::Style = st->clone()->italic()->fg_rgb(10, 20, 30)
+    t_eq_str("clone independent original", st->sgr_codes(), "1;4;36;40")
+    t_eq_str("clone updated", cloned->sgr_codes(), "1;3;4;38;2;10;20;30;40")
+
+    let bb: ByteBuffer = ByteBuffer->new()
+    st->append(bb, "buf", true)
+    t_eq_int("append styled len", bb->len(), 19)
+
+    // Explicit color override OFF
+    console::set_color_enabled(false)
+    t_false("override off", console::supports_color())
+    t_eq_str("red disabled", console::red("err"), "err")
+    t_eq_str("style paint disabled", st->paint("ProLang"), "ProLang")
+    t_eq_str("paint_always ignores disabled", st->paint_always("ProLang"), esc_str("?[1;4;36;40mProLang?[0m"))
+    t_eq_str("reset disabled", console::reset(), "")
+
+    // ANSI stripping & visible width
+    console::set_color_enabled(true)
+    let styled: string = $"{console::bold(console::green("✓"))} {console::cyan("Build")} {console::rgb(255, 100, 50, "größer")}"
+    t_eq_str("strip_ansi nested", console::strip_ansi(styled), "✓ Build größer")
+    t_eq_int("visible_len utf8+ansi", console::visible_len(styled), 14)
+
+    // OSC sequence stripping (hyperlink with BEL)
+    let bel: [char; 1] = [7 as uint8 as char]
+    let bel_s: string = string_from_chars(bel[0..1])
+    let link: string = esc_str("?]8;;https://example.com") + bel_s + "Click" + esc_str("?]8;;") + bel_s
+    t_eq_str("strip_ansi OSC", console::strip_ansi(link), "Click")
+    t_eq_int("visible_len OSC", console::visible_len(link), 5)
+
+    console::reset_color_auto()
+    t_end_module("styles_and_ansi")
+}
+
+func test_widgets()
+{
+    t_begin_module()
+    console::set_color_enabled(false)
+
+    // Rule
+    let r1: string = console::format_rule("Server", 20)
+    t_eq_int("rule visible length", console::visible_len(r1), 20)
+    t_true("rule contains title", r1.indexOf(" Server ") >= 0)
+
+    // Panel (multi-line + ANSI width preservation)
+    console::set_color_enabled(true)
+    let body: string = $"{console::green("GET")} /app\n{console::yellow("POST")} /api/tasks"
+    let box: string = console::format_panel("Routes", body, console::BorderStyle.ASCII)
+    let plain_box: string = console::strip_ansi(box)
+    t_true("panel top ascii", plain_box.indexOf("+- Routes ") == 0)
+    t_true("panel has body lines", plain_box.indexOf("| GET /app        |") > 0 && plain_box.indexOf("| POST /api/tasks |") > 0)
+
+    // Table with ANSI cells and right alignment
+    let headers: List<string> = List<string>->new()
+    headers->push("Method")
+    headers->push("Path")
+    headers->push("Status")
+    let tbl: console::Table = console::Table->new(headers)->set_border(console::BorderStyle.ASCII)->align_right(2)
+    let row1: List<string> = List<string>->new()
+    row1->push(console::green("GET"))
+    row1->push("/app")
+    row1->push(console::cyan("200"))
+    let row2: List<string> = List<string>->new()
+    row2->push(console::yellow("POST"))
+    row2->push("/api/tasks")
+    row2->push(console::green("201"))
+    tbl->add_row(row1)->add_row(row2)
+    let rendered: string = console::strip_ansi(tbl->render())
+    t_true("table header aligned", rendered.indexOf("| Method | Path       | Status |") > 0)
+    t_true("table row1 right aligned", rendered.indexOf("| GET    | /app       |    200 |") > 0)
+    t_true("table row2 right aligned", rendered.indexOf("| POST   | /api/tasks |    201 |") > 0)
+
+    // ProgressBar
+    console::set_color_enabled(false)
+    let pb: console::ProgressBar = console::ProgressBar->new(100, "Bundling")->set_width(10)
+    pb->set(50)
+    t_eq_str("progress 50%", pb->format(), "[█████░░░░░]  50% (50/100)  Bundling")
+    pb->inc(60)
+    t_eq_str("progress clamped 100%", pb->format(), "[██████████] 100% (100/100)  Bundling")
+    pb->set(0 - 10)
+    t_eq_str("progress clamped 0%", pb->format(), "[░░░░░░░░░░]   0% (0/100)  Bundling")
+
+    // Spinner
+    let sp: console::Spinner = console::Spinner->new("Loading")
+    t_eq_str("spinner frame 0", sp->frame(), "⠋ Loading")
+    sp.step = 1
+    t_eq_str("spinner frame 1", sp->frame(), "⠙ Loading")
+    sp->set_label("Ready")
+    sp.step = 10
+    t_eq_str("spinner wrap 10", sp->frame(), "⠋ Ready")
+
+    // Console size returns valid dimensions even when non-TTY
+    let sz: os::ConsoleSize = console::size()
+    t_true("console size positive", sz.cols > 0 && sz.rows > 0)
+
+    console::reset_color_auto()
+    t_end_module("widgets")
+}
+
+func test_run_attached_and_log_colors()
+{
+    t_begin_module()
+    let exe: string = os::exe_path()
+
+    // 1. os::run_attached returns child exit code cleanly
+    let exit_args: List<string> = List<string>->new()
+    exit_args->push("--child-exit")
+    let code: int = os::run_attached(exe, exit_args, "")
+    t_eq_int("run_attached exit code", code, 7)
+
+    // 2. Child with FORCE_COLOR=1 emits real ANSI colored log lines via log::info
+    let has_fc: bool = os::has_env("FORCE_COLOR")
+    let val_fc: string = os::env("FORCE_COLOR")
+    let has_nc: bool = os::has_env("NO_COLOR")
+    let val_nc: string = os::env("NO_COLOR")
+
+    os::remove_env("NO_COLOR")
+    os::set_env("FORCE_COLOR", "1")
+    let log_args: List<string> = List<string>->new()
+    log_args->push("--child-log")
+    let res: os::ProcessResult = os::run(exe, log_args, "")
+    t_true("child log ok", res.ok && res.exit_code == 0)
+    t_true("child log contains ANSI INFO", res.stdout.indexOf(esc_str("?[1;32mINFO?[0m")) >= 0)
+    t_true("child log contains ANSI [web]", res.stdout.indexOf(esc_str("?[36m[web]?[0m")) >= 0)
+    t_true("child log contains dim key=", res.stdout.indexOf(esc_str("?[90mstatus=?[0m200")) >= 0)
+
+    // 3. Child with NO_COLOR=1 emits plain uncolored log lines
+    os::set_env("NO_COLOR", "1")
+    let res2: os::ProcessResult = os::run(exe, log_args, "")
+    t_true("child no_color ok", res2.ok && res2.exit_code == 0)
+    t_true("child no_color has no ESC", res2.stdout.indexOf(console::esc()) < 0)
+    t_true("child no_color has plain text", res2.stdout.indexOf("INFO  [web] GET / status=200") >= 0)
+
+    restore_env("FORCE_COLOR", has_fc, val_fc)
+    restore_env("NO_COLOR", has_nc, val_nc)
+    t_end_module("run_attached_and_log_colors")
+}
+
+func main(args: [string])
+{
+    if (args.len >= 1 && args[0] == "--child-exit")
+    {
+        os::exit(7)
+        return
+    }
+    if (args.len >= 1 && args[0] == "--child-log")
+    {
+        log::named("web")->with("status", 200)->info("GET /")
+        return
+    }
+
+    t_reset()
+    test_env()
+    test_color_detection()
+    test_styles_and_ansi()
+    test_widgets()
+    test_run_attached_and_log_colors()
+    t_report()
+}

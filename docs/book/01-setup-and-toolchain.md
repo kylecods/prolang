@@ -57,7 +57,7 @@ Why Stage-A and Stage-B are bit-for-bit identical:
 
 ## 1.3 Complete `prolangc` Command-Line Reference
 
-Defined in `compiler/cli.prl`, `prolangc` reports version `0.3.0` (`prolangc 0.3.0 (targets: mipsel-allegrex, x86_64-windows-pe)`) and provides seven top-level commands:
+Defined in `compiler/cli.prl`, `prolangc` reports version `0.4.0` (`prolangc 0.4.0 (targets: mipsel-allegrex, x86_64-windows-pe, wasm32)`) and provides eight top-level commands:
 
 | Command | Synopsis |
 | --- | --- |
@@ -117,12 +117,12 @@ For example, the compiler's own manifest (`compiler/prolang.json`):
 ```json
 {
   "name": "prolangc",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "The self-hosted ProLang compiler",
   "entry": "cli.prl",
   "target": "x86_64",
   "dependencies": {
-    "std": { "path": "../std", "version": "^0.4.0" }
+    "std": { "path": "../std", "version": "^0.5.0" }
   }
 }
 ```

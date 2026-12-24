@@ -41,6 +41,9 @@ async func main()
 | [`web/logging`](../../std/web/logging.prl) | what an application writes to the log about itself and each request (`web::Logging`) |
 | [`web/encoding`](../../std/web/encoding.prl) | gzip for replies and files (`web::Compression`), entity tags for replies |
 | [`web/openapi`](../../std/web/openapi.prl) | an OpenAPI 3.1 description made from the routes and the types of their handlers (`web::Route`, `web::OpenApi`, `web::schema<T>`) |
+| [`web/template`](../../std/web/template.prl) | Zero-reflection HTML templates (`web::TemplateEngine`, `ctx->render`) binding any `class`/`struct` via `fields<T>()`, with auto-escaping `{{ }}`, raw `{{{ }}}`, `{% if %}`/`{% elif %}`/`{% else %}`, `{% for %}`, `{% include %}`, and `{% extends %}`/`{% block %}` |
+| [`web/site`](../../std/web/site.prl) | Automatic web bundle discovery (`prolang-web.json`), responsive HTML5 + WebGL shell generation (`web::wasm_shell_html`), `web::App->site()`, `app->wasm_app()`, and `app->serve_site()` |
+| [`web/client`](../../std/web/client.web.prl) | Platform-versioned browser HTTP/JSON `fetch` client (`web::fetch`, `web::fetch_get`, `web::fetch_post_json`, `web::decode_json`) bridged through `web/prolang-web.js`, with mockable Windows/headless parity for tests |
 | [`compress/gzip`](../../std/compress/gzip.prl) | the compressor and decompressor themselves; no I/O |
 
 ## Zero-Reflection Handler Inference
@@ -207,10 +210,40 @@ requests in flight at the same time none of this can be seen on this machine: se
 | Memory after load, one process | 15.2 / 15.7 MB | 91.7 / 65.8 MB |
 | To deploy | one 320 KB `.exe` | 101 KB and the ASP.NET Core runtime |
 
+## Full-Stack Web Projects (`"type": "web"`) & Bundling
+
+Setting `"type": "web"` in `prolang.json` enables automatic detection and bundling of client-only WebAssembly apps, server-rendered/API sites, and full-stack apps (shared models + native x86-64 server + WebAssembly WebGL client):
+
+```json
+{
+  "name": "fullstack-taskboard",
+  "version": "0.1.0",
+  "type": "web",
+  "web": {
+    "title": "ProLang Full-Stack Taskboard",
+    "client": "client/main.prl",
+    "server": "server/main.prl",
+    "public": "public",
+    "templates": "templates",
+    "wasm_mount": "/app",
+    "out": "dist",
+    "port": 8080
+  },
+  "dependencies": {
+    "std": { "path": "../../std", "version": "^0.5.0" }
+  }
+}
+```
+
+- **`prolangc new <dir> [--template fullstack|wasm|ssr|api]`** scaffolds a ready-to-build project with `"type": "web"` and relative `std` wiring.
+- **`prolangc build <pkg>`** automatically detects the mode (`client`, `server`, or `fullstack`), compiles `client` (`--target wasm --platform web`) to `_prolang/<wasm_file>`, copies `web/prolang-web.js`, `public/`, and `templates/`, generates a default `index.html` when needed, emits `prolang-web.json`, and compiles `server` to `dist/<name>.exe`.
+- **`prolangc run <pkg>`** builds and launches the server (or compiles a cached static `web::App->site()` dev server for client-only WASM apps) and opens the browser (`--no-open` to stay headless, `--self-test` for automated loopback checks).
+- **`prolangc build <file|pkg> --target wasm -o app.wasm`** remains completely unchanged and emits only the raw `.wasm` binary.
+- See [examples/47-fullstack-web-app](../../examples/47-fullstack-web-app/prolang.json) for a complete runnable full-stack application.
+
 ## Limits
 
 - **One thread per process:** a handler that computes for long stalls the other connections of its process. `run_workers` spreads connections over processes, not requests over threads.
 - **No TLS / HTTP/2 / WebSockets:** put a reverse proxy (Caddy, nginx, Envoy) in front for TLS termination and HTTP/2.
 - **gzip only:** no Brotli or Zstandard, and requests with a compressed body are not unpacked.
-- **No template engine:** HTML is written with `web::Html` (safe escaping, zero runtime parsing).
 - **Static files are read from disk each time;** only their compressed form is kept in memory.

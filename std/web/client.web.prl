@@ -1,0 +1,168 @@
+/*
+ * Browser HTTP / JSON client bridge for WebAssembly (`web/client`)
+ *
+ * Platform module for `--platform web` (`--target wasm`). Bridges `fetch(...)` through
+ * `web/prolang-web.js` so ProLang WebAssembly apps can call ProLang `std/web` JSON APIs
+ * directly using shared model classes and `json/convert`.
+ */
+
+import "collections/list"
+import "json/convert"
+
+namespace web
+
+@[extern(lib = "web", symbol = "http_request")]
+extern func web_http_request(req_id: int, method_ptr: *uint8, method_len: int,
+    url_ptr: *uint8, url_len: int, body_ptr: *uint8, body_len: int,
+    ct_ptr: *uint8, ct_len: int)
+
+class FetchResponse
+{
+    ok: bool;
+    status: int;
+    body: string;
+    error: string;
+}
+
+class FetchPending
+{
+    id: int;
+    on_done: func(FetchResponse);
+}
+
+global web_http_next_id: int = 1
+global web_http_pending: List<FetchPending> = null
+global web_http_buf: mut [uint8] = [0; 1]
+global web_http_ready: bool = false
+
+func web_str_ptr(s: string) : *uint8
+{
+    if (s.length() == 0) { return 0 as *uint8 }
+    return s as *uint8
+}
+
+// Sends an asynchronous browser HTTP request and invokes `on_done` when the response arrives.
+func fetch(method: string, url: string, body: string, content_type: string, on_done: func(FetchResponse))
+{
+    if (web_http_pending == null)
+    {
+        web_http_pending = List<FetchPending>->new()
+    }
+    let id: int = web_http_next_id
+    web_http_next_id = web_http_next_id + 1
+    if (on_done != null)
+    {
+        web_http_pending->push(FetchPending { id: id, on_done: on_done })
+    }
+    web_http_request(
+        id,
+        web_str_ptr(method), method.length(),
+        web_str_ptr(url), url.length(),
+        web_str_ptr(body), body.length(),
+        web_str_ptr(content_type), content_type.length()
+    )
+}
+
+func fetch_get(url: string, on_done: func(FetchResponse))
+{
+    fetch("GET", url, "", "", on_done)
+}
+
+func fetch_delete(url: string, on_done: func(FetchResponse))
+{
+    fetch("DELETE", url, "", "", on_done)
+}
+
+func fetch_post_json<B>(url: string, body: B, on_done: func(FetchResponse))
+{
+    fetch("POST", url, json::text(body), "application/json", on_done)
+}
+
+func fetch_put_json<B>(url: string, body: B, on_done: func(FetchResponse))
+{
+    fetch("PUT", url, json::text(body), "application/json", on_done)
+}
+
+// Decodes a JSON response body into type `T` via `json/convert`.
+func decode_json<T>(resp: FetchResponse) : json::Result<T>
+{
+    if (!resp.ok)
+    {
+        let err: string = resp.error
+        if (err == "") { err = $"HTTP {resp.status}" }
+        return json::Result<T> { ok: false, error: err }
+    }
+    return json::read<T>(resp.body)
+}
+
+// No-op hook on the real browser platform (exists for source parity with headless/windows tests).
+func client_set_handler(handler: func(string, string, string, string) : FetchResponse)
+{
+}
+
+// Invoked by `web/prolang-web.js` to allocate linear memory for incoming response bytes.
+@[export("prolang_http_prepare")]
+func web_http_prepare(len: int) : *mut uint8
+{
+    let n: int = len
+    if (n <= 0) { n = 1 }
+    web_http_buf = [0; n]
+    web_http_ready = true
+    return &mut web_http_buf[0]
+}
+
+// Invoked by `web/prolang-web.js` once response bytes have been copied into `web_http_buf`.
+@[export("prolang_http_complete")]
+func web_http_complete(req_id: int, status: int, len: int, ok_flag: int)
+{
+    let payload: string = ""
+    if (len > 0 && web_http_ready)
+    {
+        let n: int = len
+        if (n > web_http_buf.len) { n = web_http_buf.len }
+        let chars: mut [char] = ['\0'; n]
+        let i: int = 0
+        while (i < n)
+        {
+            chars[i] = web_http_buf[i] as char
+            i = i + 1
+        }
+        payload = string_from_chars(chars)
+    }
+    web_http_buf = [0; 1]
+    web_http_ready = false
+
+    let is_ok: bool = ok_flag != 0 && status >= 200 && status < 300
+    let body_text: string = ""
+    let err_text: string = ""
+    if (ok_flag != 0)
+    {
+        body_text = payload
+        if (!is_ok) { err_text = $"HTTP {status}" }
+    }
+    else
+    {
+        err_text = payload
+        if (err_text == "") { err_text = "network error" }
+    }
+
+    if (web_http_pending == null) { return }
+    let idx: int = 0
+    while (idx < web_http_pending->len())
+    {
+        let item: FetchPending = web_http_pending->get(idx)
+        if (item.id == req_id)
+        {
+            let last: int = web_http_pending->len() - 1
+            if (idx < last) { web_http_pending->set(idx, web_http_pending->get(last)) }
+            web_http_pending->pop()
+            if (item.on_done != null)
+            {
+                let cb: func(FetchResponse) = item.on_done
+                cb(FetchResponse { ok: is_ok, status: status, body: body_text, error: err_text })
+            }
+            return
+        }
+        idx = idx + 1
+    }
+}

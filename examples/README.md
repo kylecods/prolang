@@ -11,6 +11,12 @@ artifacts\prolangc\prolangc-native.exe build examples\01-syntax-types\01_syntax_
 artifacts\prolangc\prolangc-native.exe build examples\32-packages\app -o pkg_demo.exe
 .\pkg_demo.exe
 
+# Build & launch the native WebAssembly + WebGL widget showcase with its ProLang web server
+pwsh -NoProfile -File examples/46-web-widget-showcase/start.ps1
+# Or build the ProLang server directly (rebuilds showcase.wasm, serves :8080, opens browser)
+artifacts\prolangc\prolangc-native.exe build examples\46-web-widget-showcase\server.prl -o showcase_server.exe
+.\showcase_server.exe
+
 # Run the entire native verification suite (including all examples below)
 pwsh -NoProfile -File compiler/verify.ps1
 ```
@@ -56,5 +62,7 @@ pwsh -NoProfile -File compiler/verify.ps1
 | 43 | [43-web-workers/web_workers.prl](43-web-workers/web_workers.prl) | A web server in several processes on one port (`run_workers`), which replaces those that crash, with a folder of static files (`--self-test` runs two workers and asks them a few times) |
 | 44 | [44-switch-and-namespaces/main.prl](44-switch-and-namespaces/main.prl) | Pattern matching with `switch` as a statement and a value (ranges, alternatives, struct and class patterns, guards, types), `namespace` for files and blocks, `using` |
 | 45 | [45-logging-and-time/logging_and_time.prl](45-logging-and-time/logging_and_time.prl) | Dates and lengths of time (`std/time` `time::DateTime`, `time::Duration`), measuring with `time::Stopwatch`, timers (`time::every`, `time::after`, `time::Timer`), and logging (`std/log`): levels, fields, named loggers, JSON lines in a file, a function as an output |
+| 46 | [46-web-widget-showcase/main.prl](46-web-widget-showcase/main.prl) | Interactive browser widget component showcase compiled natively to WebAssembly + WebGL (`--target wasm`, `web/prolang-web.js`, [index.html](46-web-widget-showcase/index.html)) and served by its own native ProLang `web::App` server ([server.prl](46-web-widget-showcase/server.prl) + [start.ps1](46-web-widget-showcase/start.ps1)): all 13 `std/gui` widget kinds, scrollable editor tabs, custom GPU canvas chart, and live switching across all 6 themes (also runs natively on Windows and `--platform headless --self-test`) |
+| 47 | [47-fullstack-web-app/prolang.json](47-fullstack-web-app/prolang.json) | Full-stack ProLang web framework showcase (`"type": "web"`): shared models ([shared/models.prl](47-fullstack-web-app/shared/models.prl)), native `web::App->site()` API + zero-reflection HTML templates ([server/main.prl](47-fullstack-web-app/server/main.prl)), and WebGL WASM client calling live `/api/tasks` CRUD endpoints via `web/client` ([client/main.prl](47-fullstack-web-app/client/main.prl)) — built and served with `prolangc build` / `prolangc run` |
 
 > **Legacy Stage-0 Examples:** Historical `.NET`, WinForms, `GLHelper`, and Stage-0 `--emit-psp` examples have been moved to [legacy-stage0/](legacy-stage0/README.md).

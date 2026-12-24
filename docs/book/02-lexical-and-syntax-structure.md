@@ -64,8 +64,9 @@ A numeric token becomes a float literal when digits are followed by either `.` +
 - Suffixes: `f`, `F`, `f32`, `F32` → `FLOAT32_LIT`; `f64`, `F64` → `FLOAT64_LIT`.
 - **Deterministic conversion:** The parser converts decimal float text to exact IEEE-754 binary32/binary64 bit patterns via `sc_parse_f32_bits` / `sc_parse_f64_bits` in `compiler/token.prl`, implemented using **pure-integer base-$2^{30}$ arbitrary-precision arithmetic** (exact tie-to-even rounding, subnormals, overflow to infinity, zero underflow). The resulting `uint64` bit pattern is appended to `Program.float_consts`, and `EX_FLOAT` stores its index in `u32_val` and width flag in `op` (`1` = `f32`, `2` = `f64`).
 
-#### String Literals (`TokKind.STR_LIT`)
+#### String Literals (`TokKind.STR_LIT`, `INTERP_START` / `INTERP_MID` / `INTERP_END`)
 - **Single-line `"..."`:** Cannot span an unescaped newline. Escape sequences remain undecoded in `Token.text` until codegen or constant evaluation, where `push_literal_bytes` decodes `\n`, `\r`, `\t`, `\0`, and `\<any other char>` → `<char>`.
+- **Interpolated strings (`$"..."`):** Single-line string literals containing balanced `{expr}` expression holes (variables, arithmetic, calls, indexing, struct literals, `switch` expressions, or nested `$"..."`). `{{` and `}}` emit literal `{` and `}`, and standard string escapes (`\n`, `\t`, `\"`, `\\`, `\0`) work in literal segments. When an interpolated string has no `{...}` holes (`$""`, `$"plain"`, `$"{{ok}}"`), the lexer emits a plain `TokKind.STR_LIT` with zero runtime overhead; otherwise it emits `INTERP_START` / `INTERP_MID` / `INTERP_END` around the normal token stream of each embedded expression, which the parser lowers to `EX_INTERP_STR`.
 - **Multi-line raw strings (`"""`):** Triggered when `"""` is followed only by spaces/tabs up to a line break. Closed by a line containing optional indentation + `"""`. The closing delimiter's leading indentation is stripped from every content line (de-indenting the block cleanly), and literal backslashes/quotes are preserved.
 
 #### Character Literals (`TokKind.CHAR_LIT`)
@@ -150,7 +151,7 @@ Instead of heap-allocating recursive AST objects with virtual dispatch, `Program
 | Arena Field in `Program` | Element Type | Purpose |
 | --- | --- | --- |
 | `types` | `TypeNode` | All parsed and synthesized type nodes (19 `TypeKind`s) |
-| `exprs` | `ExprNode` | All 30 expression kinds (`EX_INT = 1` .. `EX_SWITCH = 30`) |
+| `exprs` | `ExprNode` | All 31 expression kinds (`EX_INT = 1` .. `EX_INTERP_STR = 31`) |
 | `stmts` | `StmtNode` | All 11 statement kinds (`ST_BLOCK = 1` .. `ST_SWITCH = 11`) |
 | `pats` | `PatNode` | The 6 pattern kinds of `switch` (`PT_ANY = 1` .. `PT_EITHER = 6`) |
 | `arms` | `ArmNode` | One arm of a `switch`: pattern, guard, and result or block |

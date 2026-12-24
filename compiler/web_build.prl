@@ -1,0 +1,590 @@
+/*
+ * Self-hosted ProLang Compiler — Web Application Bundler & Runner (`compiler/web_build.prl`).
+ *
+ * Orchestrates `"type": "web"` packages defined in `prolang.json`:
+ *   - FULLSTACK (client + server): compiles `client` -> `dist/public/_prolang/<wasm_file>`
+ *     (--target wasm --platform web), copies `web/prolang-web.js`, `public/`, `templates/`,
+ *     generates default `index.html` when `wasm_mount == "/"` and none is provided, writes
+ *     `dist/prolang-web.json`, and compiles `server` -> `dist/<name>.exe` (x86-64 PE).
+ *   - CLIENT (client only): emits a pure static deployable site directly into `dist/`
+ *     (`index.html`, `_prolang/prolang-web.js`, `_prolang/<wasm_file>`, `public/` assets,
+ *     `prolang-web.json`). `prolangc run` compiles a tiny cached `web::App->site()` static
+ *     runner outside `dist/` so `prolangc` stays lean and portable.
+ *   - SERVER (server only): compiles `server` -> `dist/<name>.exe` and stages `templates/`,
+ *     `public/`, and `prolang-web.json`.
+ *
+ * Raw `--target wasm` builds (`prolangc build <file|pkg> --target wasm -o out.wasm`) bypass
+ * this bundler completely and emit only the single `.wasm` binary.
+ */
+
+import "io"
+import "os/fs"
+import "os/process"
+import "path"
+import "collections/list"
+import "collections/bytebuf"
+import "pkg/manifest"
+import "pkg/graph"
+import "x64"
+import "ast.prl"
+import "loader.prl"
+import "wasm_backend.prl"
+import "x64_backend.prl"
+import "pe_writer.prl"
+import "debug_writer.prl"
+
+namespace prolangc::cli
+
+class WebBuildInfo
+{
+    mode: int;
+    out_dir: string;
+    static_dir: string;
+    wasm_path: string;
+    server_exe: string;
+    wasm_file: string;
+    wasm_mount: string;
+    port: int;
+}
+
+func web_write_text(file_path: string, text: string)
+{
+    os::write_file_bytes(file_path, raw_string_to_bytes(text, false))
+}
+
+func web_html_escape(text: string) : string
+{
+    let out: string = ""
+    let seg: int = 0
+    let n: int = text.length()
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = text.charCode(i)
+        let esc: string = switch (c)
+        {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#39;"
+            _ => ""
+        }
+        if (esc != "")
+        {
+            if (i > seg) { out = out + text.substring(seg, i) }
+            out = out + esc
+            seg = i + 1
+        }
+        i = i + 1
+    }
+    if (seg < n) { out = out + text.substring(seg, n) }
+    return out
+}
+
+func web_json_escape(text: string) : string
+{
+    let out: string = ""
+    let seg: int = 0
+    let n: int = text.length()
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = text.charCode(i)
+        let esc: string = switch (c)
+        {
+            '\\' => "\\\\"
+            '"' => "\\\""
+            '\n' => "\\n"
+            '\r' => "\\r"
+            '\t' => "\\t"
+            _ => ""
+        }
+        if (esc != "")
+        {
+            if (i > seg) { out = out + text.substring(seg, i) }
+            out = out + esc
+            seg = i + 1
+        }
+        i = i + 1
+    }
+    if (seg < n) { out = out + text.substring(seg, n) }
+    return out
+}
+
+func web_default_index_html(title: string, wasm_url: string, runtime_url: string) : string
+{
+    let safe_title: string = web_html_escape(title)
+    let safe_wasm: string = web_html_escape(wasm_url)
+    let safe_rt: string = web_html_escape(runtime_url)
+    return "<!DOCTYPE html>\n"
+        + "<html lang=\"en\">\n"
+        + "<head>\n"
+        + "  <meta charset=\"utf-8\" />\n"
+        + "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n"
+        + $"  <title>{safe_title}</title>\n"
+        + "  <link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%2389b4fa'/%3E%3Ctext x='12' y='17' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='15' fill='%231e1e2e'%3EP%3C/text%3E%3C/svg%3E\" />\n"
+        + "  <style>\n"
+        + "    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #181825; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; }\n"
+        + "    #prolang-canvas { display: block; width: 100vw; height: 100vh; }\n"
+        + "    #prolang-error { display: none; position: fixed; inset: 24px; margin: auto; max-width: 640px; height: fit-content; padding: 20px 24px; border-radius: 10px; background: #1e1e2e; color: #cdd6f4; border: 1px solid #f38ba8; box-shadow: 0 12px 40px rgba(0,0,0,0.45); line-height: 1.5; }\n"
+        + "    #prolang-error h2 { margin: 0 0 8px 0; color: #f38ba8; font-size: 16px; }\n"
+        + "  </style>\n"
+        + "</head>\n"
+        + "<body>\n"
+        + $"  <canvas id=\"prolang-canvas\" aria-label=\"{safe_title}\"></canvas>\n"
+        + "  <div id=\"prolang-error\">\n"
+        + $"    <h2>Unable to launch {safe_title}</h2>\n"
+        + "    <div id=\"prolang-error-msg\"></div>\n"
+        + "  </div>\n"
+        + $"  <script src=\"{safe_rt}\"></script>\n"
+        + "  <script>\n"
+        + "    (async function () {\n"
+        + "      const canvas = document.getElementById('prolang-canvas');\n"
+        + "      const errBox = document.getElementById('prolang-error');\n"
+        + "      const errMsg = document.getElementById('prolang-error-msg');\n"
+        + "      function showError(err) { errBox.style.display = 'block'; errMsg.textContent = (err && err.message) ? err.message : String(err); console.error(err); }\n"
+        + "      if (!window.ProLangWeb) { showError('Could not load ProLang Web runtime.'); return; }\n"
+        + $"      try {{ window.__prolangApp = await window.ProLangWeb.mount(canvas, '{safe_wasm}', {{ fillContainer: true, onError: showError }}); }} catch (err) {{ showError(err); }}\n"
+        + "    })();\n"
+        + "  </script>\n"
+        + "</body>\n"
+        + "</html>\n"
+}
+
+func find_web_runtime_js(std_dir: string) : string
+{
+    if (std_dir != "")
+    {
+        let parent: string = path::dir_of(path::normalize(std_dir))
+        let cand: string = path::join(parent, "web/prolang-web.js")
+        if (os::exists(cand)) { return cand }
+    }
+    let exe_dir: string = loader_exe_dir()
+    if (exe_dir != "")
+    {
+        let c1: string = path::join(exe_dir, "web/prolang-web.js")
+        if (os::exists(c1)) { return c1 }
+        let c2: string = path::join(exe_dir, "../web/prolang-web.js")
+        if (os::exists(c2)) { return c2 }
+        let c3: string = path::join(exe_dir, "../../web/prolang-web.js")
+        if (os::exists(c3)) { return c3 }
+    }
+    if (os::exists("web/prolang-web.js")) { return "web/prolang-web.js" }
+    return ""
+}
+
+func web_copy_dir(src_dir: string, dst_dir: string)
+{
+    if (!os::is_dir(src_dir)) { return }
+    os::create_dirs(dst_dir)
+    let entries: List<os::DirEntry> = os::list_dir(src_dir)
+    let i: int = 0
+    while (i < entries->len())
+    {
+        let e: os::DirEntry = entries->get(i)
+        if (e.name == "." || e.name == "..")
+        {
+            i = i + 1
+            continue
+        }
+        let target: string = path::join(dst_dir, e.name)
+        if (e.is_dir)
+        {
+            web_copy_dir(e.path, target)
+        }
+        else
+        {
+            os::write_file_bytes(target, os::read_file_bytes(e.path))
+        }
+        i = i + 1
+    }
+}
+
+func web_mode_name(mode: int) : string
+{
+    return switch (mode)
+    {
+        pkg::WebMode.CLIENT => "client"
+        pkg::WebMode.SERVER => "server"
+        pkg::WebMode.FULLSTACK => "fullstack"
+        _ => "none"
+    }
+}
+
+func build_web_package(graph: pkg::Graph, package_std: string, out_override: string, debug: bool, listing: bool) : WebBuildInfo
+{
+    let root: pkg::Manifest = graph.packages->get(0)
+    let mode: int = root->web_mode()
+    if (mode == pkg::WebMode.NONE)
+    {
+        assert(false, $"prolangc build: web package '{root.name}' has neither a client nor a server entry; add client/main.prl, server/main.prl, or configure \"web\": {{ \"client\": ..., \"server\": ... }} in {root.file}")
+    }
+
+    let out_dir: string = root->effective_web_out()
+    if (out_override != "") { out_dir = path::normalize(out_override) }
+    os::create_dirs(out_dir)
+
+    let client_file: string = root->effective_web_client()
+    let server_file: string = root->effective_web_server()
+    let pub_src: string = root->effective_web_public()
+    let tpl_src: string = root->effective_web_templates()
+    let title: string = root->effective_web_title()
+    let wasm_file: string = root->effective_web_wasm_file()
+    let wasm_mount: string = root->effective_web_wasm_mount()
+    let port: int = root.web.port
+
+    let has_client: bool = (mode == pkg::WebMode.CLIENT || mode == pkg::WebMode.FULLSTACK)
+    let has_server: bool = (mode == pkg::WebMode.SERVER || mode == pkg::WebMode.FULLSTACK)
+
+    // Client-only web apps emit directly into `out_dir` as a ready-to-host static site;
+    // full-stack and server web apps place public files in `out_dir/public` so the server
+    // binary is never inside the static web root.
+    let static_dir: string = out_dir
+    let public_rel: string = "."
+    if (has_server)
+    {
+        static_dir = path::join(out_dir, "public")
+        public_rel = "public"
+    }
+
+    let wasm_path: string = ""
+    let server_exe: string = ""
+
+    if (has_client)
+    {
+        if (!os::exists(client_file))
+        {
+            assert(false, $"prolangc build: web client entry not found: {client_file}")
+        }
+        let prog_c: Program = load_package_entry(graph, client_file, package_std, "web", true, true, false, true)
+        if (prog_c.errors->len() > 0)
+        {
+            let ei: int = 0
+            while (ei < prog_c.errors->len())
+            {
+                print($"parse error (client): {prog_c.errors->get(ei)}")
+                ei = ei + 1
+            }
+            assert(false, $"prolangc build: web client parsing failed with {prog_c.errors->len()} error(s)")
+        }
+        prog_c.debug = debug
+        prog_c.listing = listing
+        let wasm_out: WasmOutput = compile_to_wasm(prog_c)
+        if (wasm_out.errors->len() > 0)
+        {
+            let wi: int = 0
+            while (wi < wasm_out.errors->len())
+            {
+                print($"codegen error (client): {wasm_out.errors->get(wi)}")
+                wi = wi + 1
+            }
+            assert(false, $"prolangc build: web client wasm32 codegen failed with {wasm_out.errors->len()} error(s)")
+        }
+
+        let runtime_dir: string = path::join(static_dir, "_prolang")
+        os::create_dirs(runtime_dir)
+        wasm_path = path::join(runtime_dir, wasm_file)
+        os::write_file_bytes(wasm_path, wasm_out.binary->as_slice())
+        if (debug || listing)
+        {
+            os::write_file_bytes($"{wasm_path}.prldbg", wasm_out.dbg_text->as_slice())
+        }
+        if (listing)
+        {
+            os::write_file_bytes($"{wasm_path}.prlir", wasm_out.ir_text->as_slice())
+        }
+        print($"  client : {wasm_path} ({wasm_out.binary->len()} bytes, {wasm_out.func_count} wasm funcs)")
+
+        // Copy web/prolang-web.js runtime beside the WASM module
+        let rt_js: string = find_web_runtime_js(package_std)
+        if (rt_js == "")
+        {
+            assert(false, "prolangc build: could not locate web/prolang-web.js runtime")
+        }
+        let rt_dst: string = path::join(runtime_dir, "prolang-web.js")
+        os::write_file_bytes(rt_dst, os::read_file_bytes(rt_js))
+    }
+
+    // Copy package public/ static assets
+    if (pub_src != "")
+    {
+        web_copy_dir(pub_src, static_dir)
+    }
+
+    // Generate default index.html for client-only apps or full-stack apps mounted at "/"
+    if (has_client)
+    {
+        let idx_path: string = path::join(static_dir, "index.html")
+        if (!os::exists(idx_path) && (mode == pkg::WebMode.CLIENT || wasm_mount == "/"))
+        {
+            let html: string = web_default_index_html(title, $"/_prolang/{wasm_file}", "/_prolang/prolang-web.js")
+            web_write_text(idx_path, html)
+        }
+    }
+
+    // Copy templates/ directory if present
+    let tpl_rel: string = ""
+    if (tpl_src != "")
+    {
+        web_copy_dir(tpl_src, path::join(out_dir, "templates"))
+        tpl_rel = "templates"
+    }
+
+    // Write bundle metadata descriptor for `web::App->site()` and `prolangc run`
+    let has_pub_out: bool = os::is_dir(static_dir)
+    let pub_meta: string = ""
+    if (has_pub_out) { pub_meta = public_rel }
+    let meta_json: string = "{\n"
+        + $"  \"name\": \"{web_json_escape(root.name)}\",\n"
+        + $"  \"version\": \"{web_json_escape(root.version)}\",\n"
+        + $"  \"mode\": \"{web_mode_name(mode)}\",\n"
+        + $"  \"title\": \"{web_json_escape(title)}\",\n"
+        + $"  \"wasm_file\": \"{web_json_escape(wasm_file)}\",\n"
+        + $"  \"wasm_mount\": \"{web_json_escape(wasm_mount)}\",\n"
+        + $"  \"public_dir\": \"{web_json_escape(pub_meta)}\",\n"
+        + $"  \"templates_dir\": \"{web_json_escape(tpl_rel)}\",\n"
+        + $"  \"port\": {port}\n"
+        + "}\n"
+    web_write_text(path::join(out_dir, "prolang-web.json"), meta_json)
+
+    if (has_server)
+    {
+        if (!os::exists(server_file))
+        {
+            assert(false, $"prolangc build: web server entry not found: {server_file}")
+        }
+        let prog_s: Program = load_package_entry(graph, server_file, package_std, "windows", true, true, true, false)
+        if (prog_s.errors->len() > 0)
+        {
+            let ei: int = 0
+            while (ei < prog_s.errors->len())
+            {
+                print($"parse error (server): {prog_s.errors->get(ei)}")
+                ei = ei + 1
+            }
+            assert(false, $"prolangc build: web server parsing failed with {prog_s.errors->len()} error(s)")
+        }
+        prog_s.debug = debug
+        prog_s.listing = listing
+        let x64_out: X64Output = compile_to_x64(prog_s, X64Abi.ABI_WIN64, X64EmitMode.MODE_PE_EXE)
+        if (x64_out.errors->len() > 0)
+        {
+            let ci: int = 0
+            while (ci < x64_out.errors->len())
+            {
+                print($"codegen error (server): {x64_out.errors->get(ci)}")
+                ci = ci + 1
+            }
+            assert(false, $"prolangc build: web server x86_64 codegen failed with {x64_out.errors->len()} error(s)")
+        }
+        let container: ByteBuffer = emit_pe64_exe(x64_out)
+        let x64_insts: List<x64::Inst> = x64::disasm_bytes(x64_out.code->as_slice(), 0x1000)
+        let x64_errs: List<string> = x64::validate_stream(x64_insts->as_slice())
+        if (x64_errs->len() > 0)
+        {
+            let vi: int = 0
+            while (vi < x64_errs->len())
+            {
+                print($"validate error (server): {x64_errs->get(vi)}")
+                vi = vi + 1
+            }
+            assert(false, $"prolangc build: web server x86_64 validation failed with {x64_errs->len()} error(s)")
+        }
+        server_exe = path::join(out_dir, $"{root.name}.exe")
+        os::write_file_bytes(server_exe, container->as_slice())
+        if (debug || listing)
+        {
+            let sidecar: ByteBuffer = dbg_render(prog_s, x64_out)
+            os::write_file_bytes($"{server_exe}.prldbg", sidecar->as_slice())
+        }
+        if (listing)
+        {
+            os::write_file_bytes($"{server_exe}.prlir", x64_out.ir_text->as_slice())
+        }
+        ship_natives(graph, server_exe)
+        print($"  server : {server_exe} ({container->len()} bytes, {x64_insts->len()} x86_64 insts, 0 validation errors)")
+    }
+
+    print($"web bundle ({web_mode_name(mode)}) ready -> {out_dir}")
+    return WebBuildInfo {
+        mode: mode, out_dir: out_dir, static_dir: static_dir, wasm_path: wasm_path,
+        server_exe: server_exe, wasm_file: wasm_file, wasm_mount: wasm_mount, port: port
+    }
+}
+
+// Runs a child executable attached directly to the caller's console so TTY detection, ANSI
+// colors, terminal width, interactive input, and Ctrl+C work natively.
+func run_streaming_child(exe_path: string, child_args: List<string>, work_dir: string) : int
+{
+    let abs_exe: string = os::full_path(exe_path)
+    let abs_cwd: string = os::full_path(work_dir)
+    let code: int = os::run_attached(abs_exe, child_args, abs_cwd)
+    if (code < 0 && (code as uint32) != 0xC000013A)
+    {
+        assert(false, $"prolangc run: failed to launch '{exe_path}'")
+    }
+    return code
+}
+
+// Builds a lightweight cached static file server for `prolangc run` on client-only WASM web apps,
+// keeping `prolangc` itself free of networking dependencies.
+func ensure_client_dev_server(root_dir: string, std_dir: string) : string
+{
+    let cache_dir: string = path::join(root_dir, ".prolang-cache")
+    os::create_dirs(cache_dir)
+    let src_path: string = path::join(cache_dir, "dev_server.prl")
+    let exe_path: string = path::join(cache_dir, "dev_server.exe")
+    let src: string = """
+        import "io"
+        import "async"
+        import "web/app"
+        import "net/tcp"
+        import "http/message"
+        import "http/transfer"
+        import "collections/bytebuf"
+
+        global g_app: web::App = null
+
+        async func self_check(wasm_file: string)
+        {
+            while (g_app->port() == 0) { await yield_now() }
+            let port: int = g_app->port()
+            let targets: [string; 3] = ["/", "/_prolang/prolang-web.js", $"/_prolang/{wasm_file}"]
+            for (let ti = 0 to 2)
+            {
+                let conn: net::TcpStream = await net::tcp_connect("127.0.0.1", port, 5000)
+                assert(conn.ok, $"cannot connect on port {port}")
+                await conn->write(http::bytes($"GET {targets[ti]} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+                let buf: mut [uint8] = [0; 4096]
+                let n: int = await conn->read(buf)
+                conn->close()
+                assert(n > 12, $"empty reply for {targets[ti]}")
+                let head: string = http::text(buf, 0, n)
+                assert(head.indexOf("200 OK") >= 0, $"expected 200 OK for {targets[ti]}")
+            }
+            print($"client-only web bundle self-test OK (port {port})")
+            g_app->stop()
+        }
+
+        async func main(args: [string])
+        {
+            let app: web::App = web::App->site()
+            g_app = app
+            let self_test: bool = false
+            let i: int = 0
+            while (i < args.len)
+            {
+                if (args[i] == "--self-test") { self_test = true }
+                i = i + 1
+            }
+            if (self_test)
+            {
+                let wf: string = "app.wasm"
+                if (app.site_config != null && app.site_config.wasm_file != "") { wf = app.site_config.wasm_file }
+                spawn(self_check(wf))
+                await app->run("127.0.0.1", 0)
+                return
+            }
+            await app->serve_site(args, 8080)
+        }
+        """
+    web_write_text(src_path, src)
+    let prog: Program = load_program_ex(src_path, std_dir, "windows", true, true, false)
+    if (prog.errors->len() > 0)
+    {
+        assert(false, $"prolangc run: failed to parse static dev server: {prog.errors->get(0)}")
+    }
+    let x64_out: X64Output = compile_to_x64(prog, X64Abi.ABI_WIN64, X64EmitMode.MODE_PE_EXE)
+    if (x64_out.errors->len() > 0)
+    {
+        assert(false, $"prolangc run: failed to compile static dev server: {x64_out.errors->get(0)}")
+    }
+    let container: ByteBuffer = emit_pe64_exe(x64_out)
+    os::write_file_bytes(exe_path, container->as_slice())
+    return exe_path
+}
+
+func run_web_package(args: [string], manifest_file: string)
+{
+    let no_build: bool = false
+    let std_dir: string = ""
+    let forward: List<string> = List<string>->new()
+    let has_open_flag: bool = false
+    let is_self_test: bool = false
+
+    let i: int = 1
+    let skipped_input: bool = false
+    while (i < args.len)
+    {
+        let a: string = args[i]
+        if (a == "--no-build") { no_build = true }
+        else if (a == "--std" && i + 1 < args.len)
+        {
+            i = i + 1
+            std_dir = args[i]
+        }
+        else if (a == "--open" || a == "--no-open")
+        {
+            has_open_flag = true
+            forward->push(a)
+        }
+        else if (a == "--self-test")
+        {
+            is_self_test = true
+            forward->push(a)
+        }
+        else if (!skipped_input && a.length() > 0 && a.charCode(0) != '-')
+        {
+            skipped_input = true
+        }
+        else
+        {
+            forward->push(a)
+        }
+        i = i + 1
+    }
+    if (!has_open_flag && !is_self_test)
+    {
+        forward->push("--open")
+    }
+
+    let std_dir_out: List<string> = List<string>->new()
+    let graph: pkg::Graph = resolve_package(manifest_file, std_dir, "run", std_dir_out)
+    let package_std: string = std_dir_out->get(0)
+    let root: pkg::Manifest = graph.packages->get(0)
+    let info: WebBuildInfo = null
+    if (!no_build)
+    {
+        info = build_web_package(graph, package_std, "", false, false)
+    }
+    else
+    {
+        let out_d: string = root->effective_web_out()
+        info = WebBuildInfo {
+            mode: root->web_mode(), out_dir: out_d, static_dir: out_d,
+            wasm_path: "", server_exe: path::join(out_d, $"{root.name}.exe"),
+            wasm_file: root->effective_web_wasm_file(), wasm_mount: root->effective_web_wasm_mount(),
+            port: root.web.port
+        }
+    }
+
+    let exit_code: int = 0
+    if (info.mode == pkg::WebMode.CLIENT)
+    {
+        let dev_exe: string = ensure_client_dev_server(root.dir, package_std)
+        exit_code = run_streaming_child(dev_exe, forward, info.out_dir)
+    }
+    else
+    {
+        if (!os::exists(info.server_exe))
+        {
+            assert(false, $"prolangc run: server binary not found: {info.server_exe} (build without --no-build first)")
+        }
+        exit_code = run_streaming_child(info.server_exe, forward, info.out_dir)
+    }
+    if (exit_code != 0 && (exit_code as uint32) != 0xC000013A)
+    {
+        assert(false, $"prolangc run: web server exited with code {exit_code}")
+    }
+}

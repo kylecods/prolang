@@ -1,0 +1,300 @@
+/*
+ * Example 47 Server: Full-Stack ProLang Web Server (`server/main.prl`)
+ *
+ * Built automatically alongside `client/main.prl` via:
+ *   prolangc build examples/47-fullstack-web-app
+ *   prolangc run examples/47-fullstack-web-app
+ *
+ * Serves:
+ *   GET  /                      Server-rendered HTML overview via `templates/home.html`
+ *   GET  /app                   Interactive WebGL WebAssembly client (`app->wasm_app`)
+ *   GET  /api/tasks             List all tasks (JSON)
+ *   POST /api/tasks             Create a task (validated JSON via shared `models::CreateTask`)
+ *   POST /api/tasks/{id}/toggle Toggle done state
+ *   DELETE /api/tasks/{id}      Remove a task
+ *   GET  /api/stats             Aggregate counts (`models::BoardStats`)
+ *   GET  /openapi.json          Auto-generated OpenAPI 3.1 schema
+ */
+
+import "io"
+import "test"
+import "async"
+import "collections/list"
+import "collections/bytebuf"
+import "json/convert"
+import "net/tcp"
+import "http/message"
+import "http/transfer"
+import "web/app"
+import "../shared/models.prl"
+
+class HomeModel
+{
+    title: string;
+    stats: models::BoardStats;
+    tasks: List<models::Task>;
+}
+
+class HttpReply
+{
+    status: int;
+    headers: string;
+    body: ByteBuffer;
+}
+
+global g_tasks: List<models::Task> = List<models::Task>->new()
+global g_next_id: int = 1
+global g_app: web::App = null
+
+func seed_tasks()
+{
+    g_tasks->clear()
+    g_next_id = 1
+    g_tasks->push(models::Task { id: 1, title: "Compile WASM client with prolangc build", tag: "compiler", done: true })
+    g_tasks->push(models::Task { id: 2, title: "Render SSR overview via web::template", tag: "server", done: true })
+    g_tasks->push(models::Task { id: 3, title: "Fetch /api/tasks live from WebGL UI", tag: "fullstack", done: false })
+    g_next_id = 4
+}
+
+func compute_stats() : models::BoardStats
+{
+    let done: int = 0
+    let i: int = 0
+    while (i < g_tasks->len())
+    {
+        if (g_tasks->get(i).done) { done = done + 1 }
+        i = i + 1
+    }
+    return models::BoardStats { total: g_tasks->len(), done: done, pending: g_tasks->len() - done }
+}
+
+func find_task_index(id: int) : int
+{
+    let i: int = 0
+    while (i < g_tasks->len())
+    {
+        if (g_tasks->get(i).id == id) { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// ── Route Handlers ────────────────────────────────────────────────────────────
+
+func handle_home(ctx: web::Context)
+{
+    ctx->render("home.html", HomeModel {
+        title: "ProLang Full-Stack Taskboard",
+        stats: compute_stats(),
+        tasks: g_tasks
+    })
+}
+
+func handle_list_tasks(ctx: web::Context) : List<models::Task>
+{
+    return g_tasks
+}
+
+func handle_stats(ctx: web::Context) : models::BoardStats
+{
+    return compute_stats()
+}
+
+func handle_create_task(ctx: web::Context, body: models::CreateTask) : models::Task
+{
+    let tag: string = body.tag
+    if (tag == "") { tag = "general" }
+    let t: models::Task = models::Task {
+        id: g_next_id,
+        title: body.title,
+        tag: tag,
+        done: false
+    }
+    g_next_id = g_next_id + 1
+    g_tasks->push(t)
+    ctx->status(201)
+    return t
+}
+
+func handle_toggle_task(ctx: web::Context) : models::Task
+{
+    let id: int = ctx->param_int("id")
+    let idx: int = find_task_index(id)
+    if (idx < 0)
+    {
+        ctx->not_found($"task #{id} not found")
+        return null
+    }
+    let t: models::Task = g_tasks->get(idx)
+    t.done = !t.done
+    return t
+}
+
+func handle_delete_task(ctx: web::Context) : models::BoardStats
+{
+    let id: int = ctx->param_int("id")
+    let idx: int = find_task_index(id)
+    if (idx < 0)
+    {
+        ctx->not_found($"task #{id} not found")
+        return compute_stats()
+    }
+    // Preserve order by shifting left
+    let j: int = idx
+    while (j + 1 < g_tasks->len())
+    {
+        g_tasks->set(j, g_tasks->get(j + 1))
+        j = j + 1
+    }
+    g_tasks->pop()
+    return compute_stats()
+}
+
+// ── Automated Loopback Self-Test (`--self-test`) ──────────────────────────────
+
+async func raw_req(port: int, method: string, target: string, json_body: string) : Task<HttpReply>
+{
+    let conn: net::TcpStream = await net::tcp_connect("127.0.0.1", port, 5000)
+    assert(conn.ok, $"cannot connect on port {port}")
+    let hdrs: string = $"{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+    if (json_body.length() > 0)
+    {
+        hdrs = $"{hdrs}Content-Type: application/json\r\nContent-Length: {json_body.length()}\r\n\r\n{json_body}"
+    }
+    else
+    {
+        hdrs = $"{hdrs}\r\n"
+    }
+    await conn->write(http::bytes(hdrs))
+
+    let all: ByteBuffer = ByteBuffer->new()
+    let buf: mut [uint8] = [0; 8192]
+    let n: int = await conn->read(buf)
+    while (n > 0)
+    {
+        http::append_bytes(all, buf[0..n])
+        n = await conn->read(buf)
+    }
+    conn->close()
+
+    let raw: [uint8] = all->as_slice()
+    let sep: int = 0 - 1
+    let i: int = 0
+    while (i + 3 < raw.len)
+    {
+        if (raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10)
+        {
+            sep = i
+            break
+        }
+        i = i + 1
+    }
+    assert(sep > 0, $"malformed HTTP response for {method} {target}")
+    let hdr_text: string = http::text(raw, 0, sep)
+    let sp1: int = hdr_text.indexOf(" ")
+    let status: int = 0
+    web::parse_int(hdr_text.substring(sp1 + 1, sp1 + 4), &mut status)
+    let body: ByteBuffer = ByteBuffer->with_capacity(raw.len - (sep + 4))
+    let bi: int = sep + 4
+    while (bi < raw.len)
+    {
+        body->push_u8(raw[bi])
+        bi = bi + 1
+    }
+    return HttpReply { status: status, headers: hdr_text, body: body }
+}
+
+async func run_self_test()
+{
+    while (g_app->port() == 0) { await yield_now() }
+    let port: int = g_app->port()
+
+    // 1. SSR home page rendered from layout.html + home.html
+    let home: HttpReply = await raw_req(port, "GET", "/", "")
+    assert(home.status == 200, $"GET / expected 200, got {home.status}")
+    let home_html: string = http::text(home.body->as_slice(), 0, home.body->len())
+    assert(home_html.indexOf("ProLang Full-Stack Taskboard") >= 0, "GET / missing title")
+    assert(home_html.indexOf("Current Tasks (3)") >= 0, "GET / missing seeded task count")
+    assert(home_html.indexOf("href=\"/app\"") >= 0, "GET / missing /app link")
+
+    // 2. Static CSS asset staged from public/
+    let css: HttpReply = await raw_req(port, "GET", "/style.css", "")
+    assert(css.status == 200 && css.headers.indexOf("text/css") >= 0, "GET /style.css failed")
+
+    // 3. Mounted WASM app shell at /app
+    let app_page: HttpReply = await raw_req(port, "GET", "/app", "")
+    assert(app_page.status == 200, $"GET /app expected 200, got {app_page.status}")
+    let app_html: string = http::text(app_page.body->as_slice(), 0, app_page.body->len())
+    assert(app_html.indexOf("/_prolang/prolang-web.js") >= 0, "GET /app missing runtime script")
+    assert(app_html.indexOf("/_prolang/app.wasm") >= 0, "GET /app missing app.wasm mount")
+
+    // 4. Bundled prolang-web.js (with http_request fetch bridge) & compiled app.wasm
+    let rt_js: HttpReply = await raw_req(port, "GET", "/_prolang/prolang-web.js", "")
+    assert(rt_js.status == 200, "GET /_prolang/prolang-web.js failed")
+    let js_txt: string = http::text(rt_js.body->as_slice(), 0, rt_js.body->len())
+    assert(js_txt.indexOf("http_request") >= 0, "prolang-web.js missing http_request bridge")
+
+    let wasm: HttpReply = await raw_req(port, "GET", "/_prolang/app.wasm", "")
+    assert(wasm.status == 200 && wasm.headers.indexOf("application/wasm") >= 0, "GET /_prolang/app.wasm failed")
+    let wb: [uint8] = wasm.body->as_slice()
+    assert(wb.len > 4096 && wb[0] == 0x00 && wb[1] == 0x61 && wb[2] == 0x73 && wb[3] == 0x6D, "invalid app.wasm magic")
+
+    // 5. Full CRUD JSON API round-trip using shared models
+    let created: HttpReply = await raw_req(port, "POST", "/api/tasks", json::text(models::CreateTask { title: "Ship <web> v1", tag: "release" }))
+    assert(created.status == 201, $"POST /api/tasks expected 201, got {created.status}")
+    let created_res: json::Result<models::Task> = json::read<models::Task>(http::text(created.body->as_slice(), 0, created.body->len()))
+    assert(created_res.ok && created_res.value.id == 4 && !created_res.value.done, "created task decode failed")
+
+    // Verify HTML escaping of `<web>` on the SSR page!
+    let home2: HttpReply = await raw_req(port, "GET", "/", "")
+    let home2_html: string = http::text(home2.body->as_slice(), 0, home2.body->len())
+    assert(home2_html.indexOf("Ship &lt;web&gt; v1") >= 0, "SSR template failed to HTML-escape task title")
+
+    let toggled: HttpReply = await raw_req(port, "POST", "/api/tasks/4/toggle", "")
+    assert(toggled.status == 200, "POST /api/tasks/4/toggle failed")
+    let tog_res: json::Result<models::Task> = json::read<models::Task>(http::text(toggled.body->as_slice(), 0, toggled.body->len()))
+    assert(tog_res.ok && tog_res.value.done, "toggle did not mark task done")
+
+    let deleted: HttpReply = await raw_req(port, "DELETE", "/api/tasks/4", "")
+    assert(deleted.status == 200, "DELETE /api/tasks/4 failed")
+    let stats_res: json::Result<models::BoardStats> = json::read<models::BoardStats>(http::text(deleted.body->as_slice(), 0, deleted.body->len()))
+    assert(stats_res.ok && stats_res.value.total == 3 && stats_res.value.done == 2, "delete stats mismatch")
+
+    print($"fullstack-taskboard self-test OK: ssr=ok wasm={wb.len}B crud=ok escaping=ok")
+    g_app->stop()
+}
+
+async func main(args: [string])
+{
+    seed_tasks()
+
+    let app: web::App = web::App->site()
+    g_app = app
+
+    app->get("/", handle_home)
+    app->wasm_app("/app", "ProLang Full-Stack Taskboard")
+
+    let api: web::Group = app->group("/api")
+    api->get("/tasks", handle_list_tasks)
+    api->post_json("/tasks", handle_create_task)
+    api->post("/tasks/{id:int}/toggle", handle_toggle_task)
+    api->delete("/tasks/{id:int}", handle_delete_task)
+    api->get("/stats", handle_stats)
+    app->use_openapi("/openapi.json", "ProLang Taskboard API", "0.1.0")
+
+    let self_test: bool = false
+    let i: int = 0
+    while (i < args.len)
+    {
+        if (args[i] == "--self-test") { self_test = true }
+        i = i + 1
+    }
+    if (self_test)
+    {
+        spawn(run_self_test())
+        await app->run("127.0.0.1", 0)
+        return
+    }
+
+    await app->serve_site(args, 8080)
+}

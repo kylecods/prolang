@@ -558,21 +558,21 @@ imp IrLower
                     let pi: int = 0
                     while (pi < ptypes->len())
                     {
-                        sig = sig + "_" + self->type_mangle(ptypes->get(pi))
+                        sig = $"{sig}_{self->type_mangle(ptypes->get(pi))}"
                         pi = pi + 1
                     }
                 }
-                return sig + "_to_" + self->type_mangle(tn.elem_type)
+                return $"{sig}_to_{self->type_mangle(tn.elem_type)}"
             }
             TypeKind.TY_VOID => return "void"
-            TypeKind.TY_FIXED_ARRAY => return "arr" + string(tn.fixed_len) + "_" + self->type_mangle(tn.elem_type)
-            TypeKind.TY_POINTER => return "ptr_" + self->type_mangle(tn.elem_type)
-            TypeKind.TY_SLICE => return "slice_" + self->type_mangle(tn.elem_type)
+            TypeKind.TY_FIXED_ARRAY => return $"arr{tn.fixed_len}_{self->type_mangle(tn.elem_type)}"
+            TypeKind.TY_POINTER => return $"ptr_{self->type_mangle(tn.elem_type)}"
+            TypeKind.TY_SLICE => return $"slice_{self->type_mangle(tn.elem_type)}"
             TypeKind.TY_NAMED =>
             {
                 let res: string = tn.name
-                if (tn.type_arg >= 0) { res = res + "_" + self->type_mangle(tn.type_arg) }
-                if (tn.type_arg2 >= 0) { res = res + "_" + self->type_mangle(tn.type_arg2) }
+                if (tn.type_arg >= 0) { res = $"{res}_{self->type_mangle(tn.type_arg)}" }
+                if (tn.type_arg2 >= 0) { res = $"{res}_{self->type_mangle(tn.type_arg2)}" }
                 return res
             }
         }
@@ -770,8 +770,34 @@ imp IrLower
             }
             ExprKind.EX_BOOL => return self.ty_bool
             ExprKind.EX_CHAR => return self.ty_char
-            ExprKind.EX_STR => return self.ty_str
+            ExprKind.EX_STR | ExprKind.EX_INTERP_STR => return self.ty_str
             ExprKind.EX_NULL => return self.ty_i64
+            ExprKind.EX_ARRAY_LIT =>
+            {
+                let elems: List<int> = self.prog->get_expr_list(e.list_idx)
+                let et: int = 0 - 1
+                let ei: int = 0
+                while (ei < elems->len())
+                {
+                    let el: int = elems->get(ei)
+                    if (!self->is_untyped(el))
+                    {
+                        et = self->join_types(et, self->resolve_type(self->infer_expr_type(el)))
+                    }
+                    ei = ei + 1
+                }
+                if (et < 0) { et = self.ty_int }
+                return self.prog->add_type(TypeNode {
+                    kind: TypeKind.TY_SLICE, name: "", elem_type: et, fixed_len: 0, is_mut: true, type_arg: 0 - 1, type_arg2: 0 - 1
+                })
+            }
+            ExprKind.EX_ARRAY_REPEAT =>
+            {
+                let et: int = self->resolve_type(self->infer_expr_type(e.lhs))
+                return self.prog->add_type(TypeNode {
+                    kind: TypeKind.TY_SLICE, name: "", elem_type: et, fixed_len: 0, is_mut: true, type_arg: 0 - 1, type_arg2: 0 - 1
+                })
+            }
             ExprKind.EX_CAST => return self->resolve_type(e.type_idx)
             ExprKind.EX_SWITCH => return self->infer_switch_type(expr_idx)
             ExprKind.EX_AWAIT =>
@@ -783,17 +809,37 @@ imp IrLower
                 }
                 return self.ty_void
             }
-            ExprKind.EX_IDENT =>
+            ExprKind.EX_IDENT | ExprKind.EX_ASSIGN =>
             {
                 let li: int = self->find_local(e.text)
                 if (li >= 0) { return self->resolve_type(self.locals->get(li).type_idx) }
                 let gi: int = self->find_global_slot(e.text)
                 if (gi >= 0) { return self->resolve_type(self.globals->get(gi).type_idx) }
-                let fi: int = self.prog->find_func(e.text)
-                if (fi >= 0)
+                if (e.kind == ExprKind.EX_IDENT)
                 {
-                    if (e.type_idx >= 0) { return self->generic_func_type(fi, e) }
-                    return self->func_type_for_decl(fi)
+                    let fi: int = self.prog->find_func(e.text)
+                    if (fi >= 0)
+                    {
+                        if (e.type_idx >= 0) { return self->generic_func_type(fi, e) }
+                        return self->func_type_for_decl(fi)
+                    }
+                }
+                return self.ty_int
+            }
+            ExprKind.EX_DEREF | ExprKind.EX_DEREF_ASSIGN =>
+            {
+                let pt: int = self->infer_expr_type(e.lhs)
+                let ptn: TypeNode = self.prog.types->get(pt)
+                if (ptn.kind == TypeKind.TY_POINTER) { return self->resolve_type(ptn.elem_type) }
+                return self.ty_int
+            }
+            ExprKind.EX_INDEX | ExprKind.EX_INDEX_ASSIGN =>
+            {
+                let ct: int = self->infer_expr_type(e.lhs)
+                let ctn: TypeNode = self.prog.types->get(ct)
+                if (ctn.kind == TypeKind.TY_SLICE || ctn.kind == TypeKind.TY_FIXED_ARRAY || ctn.kind == TypeKind.TY_POINTER)
+                {
+                    return self->resolve_type(ctn.elem_type)
                 }
                 return self.ty_int
             }
@@ -805,23 +851,6 @@ imp IrLower
                     kind: TypeKind.TY_POINTER, name: "", elem_type: inner, fixed_len: 0, is_mut: e.is_mut, type_arg: 0 - 1, type_arg2: 0 - 1
                 })
             }
-            ExprKind.EX_DEREF =>
-            {
-                let pt: int = self->infer_expr_type(e.lhs)
-                let ptn: TypeNode = self.prog.types->get(pt)
-                if (ptn.kind == TypeKind.TY_POINTER) { return self->resolve_type(ptn.elem_type) }
-                return self.ty_int
-            }
-            ExprKind.EX_INDEX =>
-            {
-                let ct: int = self->infer_expr_type(e.lhs)
-                let ctn: TypeNode = self.prog.types->get(ct)
-                if (ctn.kind == TypeKind.TY_SLICE || ctn.kind == TypeKind.TY_FIXED_ARRAY || ctn.kind == TypeKind.TY_POINTER)
-                {
-                    return self->resolve_type(ctn.elem_type)
-                }
-                return self.ty_int
-            }
             ExprKind.EX_SLICE =>
             {
                 let ct: int = self->infer_expr_type(e.lhs)
@@ -832,10 +861,10 @@ imp IrLower
                     et = self->resolve_type(ctn.elem_type)
                 }
                 return self.prog->add_type(TypeNode {
-                    kind: TypeKind.TY_SLICE, name: "", elem_type: et, fixed_len: 0, is_mut: ctn.is_mut, type_arg: 0 - 1, type_arg2: 0 - 1
+                    kind: TypeKind.TY_SLICE, name: "", elem_type: et, fixed_len: 0, is_mut: ctn.is_mut || ctn.kind == TypeKind.TY_FIXED_ARRAY, type_arg: 0 - 1, type_arg2: 0 - 1
                 })
             }
-            ExprKind.EX_FIELD | ExprKind.EX_LEN =>
+            ExprKind.EX_FIELD | ExprKind.EX_FIELD_ASSIGN | ExprKind.EX_LEN =>
             {
                 let lhs_node: ExprNode = self.prog.exprs->get(e.lhs)
                 if (lhs_node.kind == ExprKind.EX_IDENT && self->find_local(lhs_node.text) < 0 && self.prog->find_enum(lhs_node.text) >= 0)
@@ -932,7 +961,7 @@ imp IrLower
             {
                 let rtid: int = self->resolve_type(e.type_idx)
                 let rtn: TypeNode = self.prog.types->get(rtid)
-                let fidx: int = self.prog->find_func(rtn.name + "__" + e.text)
+                let fidx: int = self.prog->find_func($"{rtn.name}__{e.text}")
                 if (fidx >= 0)
                 {
                     let fn: FuncDecl = self.prog.funcs->get(fidx)
@@ -954,7 +983,7 @@ imp IrLower
                 let rtn: TypeNode = self.prog.types->get(rtid)
                 if (rtn.kind == TypeKind.TY_NAMED)
                 {
-                    let fidx: int = self.prog->find_func(rtn.name + "__" + e.text)
+                    let fidx: int = self.prog->find_func($"{rtn.name}__{e.text}")
                     if (fidx >= 0)
                     {
                         let fn: FuncDecl = self.prog.funcs->get(fidx)
@@ -1778,7 +1807,7 @@ imp IrLower
             }
             if (self->is_slice_type(gv.type_idx))
             {
-                let pair: IrPair = self->lower_slice_pair(gd.init_expr)
+                let pair: IrPair = self->lower_slice_pair_for(gd.init_expr, gv.type_idx)
                 self->store_slice(self->global_addr(gv), pair)
             }
             else if (self->is_aggregate_type(gv.type_idx))
@@ -1935,7 +1964,7 @@ imp IrLower
 
         if (self.func_seen->contains(emit_name))
         {
-            self->report("duplicate function '" + emit_name + "'")
+            self->report($"duplicate function '{emit_name}'")
             return
         }
         self.func_seen->set(emit_name, 1)
@@ -2192,7 +2221,7 @@ imp IrLower
                     if (ins == "nop") { self.fn->emit(IrOp.IR_ASM, 0 - 1, 0 - 1, 0 - 1, 0, IrAsm.ASM_NOP, 0) }
                     else if (ins == "sync" || (ins == "mfence" && !self.tgt.is_mips)) { self.fn->emit(IrOp.IR_ASM, 0 - 1, 0 - 1, 0 - 1, 0, IrAsm.ASM_SYNC, 0) }
                     else if ((ins == "int3" && !self.tgt.is_mips) || (ins == "break" && self.tgt.is_mips)) { self.fn->emit(IrOp.IR_ASM, 0 - 1, 0 - 1, 0 - 1, 0, IrAsm.ASM_INT3, 0) }
-                    else { self->report("unsupported inline asm instruction '" + ins + "'") }
+                    else { self->report($"unsupported inline asm instruction '{ins}'") }
                     i = i + 1
                 }
                 return
@@ -2230,7 +2259,7 @@ imp IrLower
                     let rdest: IrAddr = self->addr_vreg(self.async_frame_vreg, self->async_result_off())
                     if (self->is_slice_type(self.cur_ret_type))
                     {
-                        self->store_slice(rdest, self->lower_slice_pair(st.expr1))
+                        self->store_slice(rdest, self->lower_slice_pair_for(st.expr1, self.cur_ret_type))
                     }
                     else if (self->is_aggregate_type(self.cur_ret_type))
                     {
@@ -2263,7 +2292,7 @@ imp IrLower
         }
         if (self->is_slice_type(self.cur_ret_type))
         {
-            let pair: IrPair = self->lower_slice_pair(st.expr1)
+            let pair: IrPair = self->lower_slice_pair_for(st.expr1, self.cur_ret_type)
             self.fn->emit(IrOp.IR_RET, 0 - 1, pair.a, pair.b, 0, 0, 0)
             return
         }
@@ -2377,12 +2406,21 @@ imp IrLower
     func lower_let(self: IrLower, st: StmtNode)
     {
         let tid: int = self->resolve_type(st.type_idx)
-        if (tid < 0) { tid = self->infer_expr_type(st.expr1) }
+        if (tid < 0)
+        {
+            let init_node: ExprNode = self.prog.exprs->get(st.expr1)
+            if (init_node.kind == ExprKind.EX_ARRAY_LIT && self.prog->get_expr_list(init_node.list_idx)->len() == 0)
+            {
+                self->report("cannot infer element type of empty slice literal '[]'; add an explicit type annotation")
+                return
+            }
+            tid = self->infer_expr_type(st.expr1)
+        }
         else { self->check_kind_compatible(tid, st.expr1, "initializer") }
         let tn: TypeNode = self.prog.types->get(tid)
         if (tn.kind == TypeKind.TY_VOID)
         {
-            self->report("cannot bind 'void' value to local variable '" + st.text + "'")
+            self->report($"cannot bind 'void' value to local variable '{st.text}'")
             return
         }
         let dbg_tid: int = self->dbg_declared_type(st.type_idx, st.expr1, tid)
@@ -2403,7 +2441,7 @@ imp IrLower
             }
             else if (tn.kind == TypeKind.TY_SLICE)
             {
-                self->store_slice(adest, self->lower_slice_pair(st.expr1))
+                self->store_slice(adest, self->lower_slice_pair_for(st.expr1, tid))
             }
             else
             {
@@ -2433,7 +2471,7 @@ imp IrLower
         // 2. Slice [T] / mut [T]: two registers (pointer, length)
         if (tn.kind == TypeKind.TY_SLICE)
         {
-            let pair: IrPair = self->lower_slice_pair(st.expr1)
+            let pair: IrPair = self->lower_slice_pair_for(st.expr1, tid)
             if (self->in_memory(st.text))
             {
                 let obj: int = self.fn->new_frame_object(self.tgt.ptr_size * 2)

@@ -3,7 +3,7 @@
  *
  * Recursively resolves ProLang `import "..."` directives:
  *   - Built-in modules ("io", "test", "math", "time", "console", "memory", "string") -> handled natively;
- *     for x86-64 "time" is `<std_dir>/time.prl` as well
+ *     for x86-64 "time" and "console" load `<std_dir>/time.prl` and `<std_dir>/console.prl` as well
  *   - Extensioned ("token.prl", "ast.prl") -> relative to the importing file's directory
  *   - Extensionless ("collections/list", "mips", "x64") -> `<std_dir>/<mod>.prl`
  * Deduplicates files so every `.prl` file is parsed once into a single `Program`.
@@ -101,7 +101,7 @@ func loader_is_runtime_mod(name: string) : bool
 func loader_is_memory_mod(path: string) : bool
 {
     let name: string = path.substring(path::name_start(path), path.length())
-    return name == "gc.prl" || name == "string.prl" || name == "arena.prl"
+    return name == "gc.prl" || name == "gc_wasm.prl" || name == "string.prl" || name == "arena.prl"
 }
 
 // The name of the standard library as a package.
@@ -114,7 +114,7 @@ func loader_std_name() : string
 // "gfx/window.windows.prl".
 func loader_platform_file(path: string, platform: string) : string
 {
-    return path.substring(0, path.length() - 4) + "." + platform + ".prl"
+    return $"{path.substring(0, path.length() - 4)}.{platform}.prl"
 }
 
 // What an extern function without a `lib` binds to, as `normalize_dll_name` in the x86-64
@@ -141,6 +141,7 @@ class Loader
     found_pkg: int;                 //   the package that file belongs to,
     found_runtime: bool;            //   and whether it is a `runtime/` module
     is_x64: bool;                   // the program is for x86-64
+    is_wasm: bool;                  // the program is for WebAssembly (wasm32)
 }
 
 imp Loader
@@ -151,7 +152,7 @@ imp Loader
             prog: Program->new(), graph: graph, std_dir: std_dir, platform: platform, std_pkg: graph->find(loader_std_name()),
             visited: HashMap<string, int>->new(), deferred: List<string>->new(), deferred_pkg: List<int>->new(),
             func_pkg: List<int>->new(), memory_mods: List<int>->new(), found_path: "", found_pkg: 0 - 1, found_runtime: false,
-            is_x64: false
+            is_x64: false, is_wasm: false
         }
     }
 
@@ -179,7 +180,7 @@ imp Loader
                 let owner: pkg::Manifest = self.graph.packages->get(pkg)
                 if (!path::is_within(self.found_path, owner->source_dir()))
                 {
-                    self.prog.errors->push(cur_file + ": import '" + imp_name + "' leaves package '" + owner.name + "' (" + owner->source_dir() + "); a file of another package is reached through a dependency")
+                    self.prog.errors->push($"{cur_file}: import '{imp_name}' leaves package '{owner.name}' ({owner->source_dir()}); a file of another package is reached through a dependency")
                     return false
                 }
             }
@@ -212,20 +213,20 @@ imp Loader
             {
                 if (target.entry == "")
                 {
-                    self.prog.errors->push(cur_file + ": import '" + imp_name + "': package '" + target.name + "' has no entry module; import one of its modules as '" + target.name + "/<module>'")
+                    self.prog.errors->push($"{cur_file}: import '{imp_name}': package '{target.name}' has no entry module; import one of its modules as '{target.name}/<module>'")
                     return false
                 }
                 self.found_path = self->for_platform(target->entry_file())
             }
             else
             {
-                self.found_path = self->for_platform(path::join(target->source_dir(), rest + ".prl"))
+                self.found_path = self->for_platform(path::join(target->source_dir(), $"{rest}.prl"))
             }
             if (dep != self.std_pkg)
             {
-                if (os::exists(self->for_platform(path::join(self.std_dir, imp_name + ".prl"))))
+                if (os::exists(self->for_platform(path::join(self.std_dir, $"{imp_name}.prl"))))
                 {
-                    self.prog.errors->push(cur_file + ": import '" + imp_name + "' is ambiguous: the dependency '" + head + "' and the standard library both provide it")
+                    self.prog.errors->push($"{cur_file}: import '{imp_name}' is ambiguous: the dependency '{head}' and the standard library both provide it")
                     return false
                 }
             }
@@ -237,7 +238,15 @@ imp Loader
             return true
         }
 
-        self.found_path = self->for_platform(path::join(self.std_dir, imp_name + ".prl"))
+        if (self.is_wasm && imp_name == "runtime/gc")
+        {
+            self.found_path = path::join(self.std_dir, "runtime/gc_wasm.prl")
+            self.found_pkg = self.std_pkg
+            self.found_runtime = true
+            return true
+        }
+
+        self.found_path = self->for_platform(path::join(self.std_dir, $"{imp_name}.prl"))
         self.found_pkg = self.std_pkg
         self.found_runtime = loader_is_runtime_mod(imp_name)
         if (pkg >= 0)
@@ -250,7 +259,7 @@ imp Loader
                 if (other >= 0 && other != self.std_pkg)
                 {
                     let owner: pkg::Manifest = self.graph.packages->get(pkg)
-                    self.prog.errors->push(cur_file + ": import '" + imp_name + "': package '" + owner.name + "' does not declare a dependency on '" + head + "' (" + owner.file + ")")
+                    self.prog.errors->push($"{cur_file}: import '{imp_name}': package '{owner.name}' does not declare a dependency on '{head}' ({owner.file})")
                     return false
                 }
             }
@@ -275,7 +284,7 @@ imp Loader
         if (!os::exists(norm))
         {
             let own: string = loader_platform_file(norm, self.platform)
-            prog.errors->push("import file not found: " + norm + " (nor " + own.substring(path::name_start(own), own.length()) + ", for the platform '" + self.platform + "')")
+            prog.errors->push($"import file not found: {norm} (nor {own.substring(path::name_start(own), own.length())}, for the platform '{self.platform}')")
             return
         }
 
@@ -285,7 +294,7 @@ imp Loader
         {
             if (raw[bi] == 0)
             {
-                prog.errors->push("source file contains NUL byte: " + norm)
+                prog.errors->push($"source file contains NUL byte: {norm}")
                 return
             }
             bi = bi + 1
@@ -305,7 +314,7 @@ imp Loader
         parse_into(prog, source)
         while (ei < prog.errors->len())
         {
-            prog.errors->set(ei, norm + ": " + prog.errors->get(ei))
+            prog.errors->set(ei, $"{norm}: {prog.errors->get(ei)}")
             ei = ei + 1
         }
         let new_imp_count: int = prog.imports->len()
@@ -324,9 +333,9 @@ imp Loader
         while (i < new_imp_count)
         {
             let imp_name: string = prog.imports->get(i)
-            // The dates and timers of "time" need the 64-bit numbers of x86-64. Elsewhere it is only the
-            // name of `thread_sleep` and the like
-            if (!loader_is_builtin_mod(imp_name) || (imp_name == "time" && self.is_x64))
+            // The dates/timers of "time" and rich terminal helpers of "console" live in std/ on x86-64.
+            // Elsewhere they remain built-in module names only.
+            if (!loader_is_builtin_mod(imp_name) || ((imp_name == "time" || imp_name == "console") && self.is_x64))
             {
                 if (self->resolve(imp_name, norm, cur_dir, pkg))
                 {
@@ -365,16 +374,18 @@ imp Loader
     func load(self: Loader, entry_path: string, pkg: int, with_runtime: bool, with_async: bool)
     {
         let prog: Program = self.prog
-        self.is_x64 = with_async
+        self.is_x64 = with_async && !self.is_wasm
         self->visit(entry_path, pkg, false)
 
         if (with_runtime)
         {
-            let gc_path: string = path::join(self.std_dir, "runtime/gc.prl")
+            let gc_file: string = "runtime/gc.prl"
+            if (self.is_wasm) { gc_file = "runtime/gc_wasm.prl" }
+            let gc_path: string = path::join(self.std_dir, gc_file)
             let str_path: string = path::join(self.std_dir, "runtime/string.prl")
             if (!os::exists(gc_path) || !os::exists(str_path))
             {
-                prog.errors->push("standard library not found: the runtime modules 'runtime/gc' and 'runtime/string' are not in '" + self.std_dir + "' (pass --std <dir>)")
+                prog.errors->push($"standard library not found: the runtime modules '{gc_file}' and 'runtime/string' are not in '{self.std_dir}' (pass --std <dir>)")
                 return
             }
             self.deferred->push(gc_path)
@@ -388,7 +399,7 @@ imp Loader
             let async_path: string = path::join(self.std_dir, "runtime/async.prl")
             if (!os::exists(async_path))
             {
-                prog.errors->push("standard library not found: the runtime module 'runtime/async', which async functions need, is not in '" + self.std_dir + "' (pass --std <dir>)")
+                prog.errors->push($"standard library not found: the runtime module 'runtime/async', which async functions need, is not in '{self.std_dir}' (pass --std <dir>)")
                 return
             }
             self.deferred->push(async_path)
@@ -454,7 +465,7 @@ imp Loader
         }
         if (found < 0)
         {
-            self.prog.errors->push("package '" + owner.name + "': extern func '" + fn.name + "' binds the native library '" + shown + "', which " + owner.file + " does not declare as a dependency")
+            self.prog.errors->push($"package '{owner.name}': extern func '{fn.name}' binds the native library '{shown}', which {owner.file} does not declare as a dependency")
             return
         }
 
@@ -494,8 +505,14 @@ imp Loader
 // consulted: every extensionless import is the standard library's.
 func load_program(entry_path: string, explicit_std: string, platform: string, with_runtime: bool, with_async: bool) : Program
 {
+    return load_program_ex(entry_path, explicit_std, platform, with_runtime, with_async, false)
+}
+
+func load_program_ex(entry_path: string, explicit_std: string, platform: string, with_runtime: bool, with_async: bool, is_wasm: bool) : Program
+{
     let std_dir: string = loader_find_std_dir(entry_path, explicit_std)
     let ld: Loader = Loader->new(pkg::Graph->new(""), std_dir, platform)
+    ld.is_wasm = is_wasm
     ld->load(entry_path, 0 - 1, with_runtime, with_async)
     return ld.prog
 }
@@ -526,9 +543,20 @@ func loader_attach_std(graph: pkg::Graph, explicit_std: string) : string
 // their packages' native dependencies.
 func load_package(graph: pkg::Graph, std_dir: string, platform: string, with_runtime: bool, with_async: bool, bind_natives: bool) : Program
 {
-    let ld: Loader = Loader->new(graph, std_dir, platform)
+    return load_package_ex(graph, std_dir, platform, with_runtime, with_async, bind_natives, false)
+}
+
+func load_package_ex(graph: pkg::Graph, std_dir: string, platform: string, with_runtime: bool, with_async: bool, bind_natives: bool, is_wasm: bool) : Program
+{
     let root: pkg::Manifest = graph.packages->get(0)
-    ld->load(root->entry_file(), 0, with_runtime, with_async)
+    return load_package_entry(graph, root->entry_file(), std_dir, platform, with_runtime, with_async, bind_natives, is_wasm)
+}
+
+func load_package_entry(graph: pkg::Graph, entry_path: string, std_dir: string, platform: string, with_runtime: bool, with_async: bool, bind_natives: bool, is_wasm: bool) : Program
+{
+    let ld: Loader = Loader->new(graph, std_dir, platform)
+    ld.is_wasm = is_wasm
+    ld->load(entry_path, 0, with_runtime, with_async)
     if (bind_natives && ld.prog.errors->len() == 0)
     {
         ld->bind_natives()

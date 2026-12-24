@@ -27,7 +27,7 @@ class Context
 
 func context_new() : Context
 {
-    let buf: mut [uint8] = slice_alloc<uint8>(context_size() + 16)
+    let buf: mut [uint8] = [0; context_size() + 16]
     let start: uint64 = (&buf[0]) as uint64
     let off: int = ((16 - (start & 15)) & 15) as int
     return Context { buf: buf, off: off }
@@ -131,6 +131,8 @@ class Target
     patches: List<Patch>;
     word_buf: mut [uint8];
     done_buf: mut [uint64];
+    wasm_mem: mut [uint8];          // non-empty when inspecting a WebAssembly debug VM
+    wasm_mem_len: int;
 }
 
 func target_new(info: Info) : Target
@@ -138,7 +140,8 @@ func target_new(info: Info) : Target
     return Target {
         info: info, process: 0, base: 0, main_tid: 0,
         threads: List<Thread>->new(), modules: List<Module>->new(), patches: List<Patch>->new(),
-        word_buf: slice_alloc<uint8>(8), done_buf: slice_alloc<uint64>(1)
+        word_buf: [0; 8], done_buf: [0; 1],
+        wasm_mem: [], wasm_mem_len: 0
     }
 }
 
@@ -166,10 +169,28 @@ imp Target
 
     // ── Memory ───────────────────────────────────────────────────────────────
 
+    func set_wasm_mem(self: Target, mem: mut [uint8], len: int)
+    {
+        self.wasm_mem = mem
+        self.wasm_mem_len = len
+    }
+
     // Reads `count` bytes at `addr` into the start of `buf` exactly as they are in memory.
     func read_raw(self: Target, addr: uint64, buf: mut [uint8], count: int) : bool
     {
         if (count == 0) { return true }
+        if (self.wasm_mem_len > 0)
+        {
+            let off: int = addr as int
+            if (count < 0 || count > buf.len || off < 0 || off + count > self.wasm_mem_len) { return false }
+            let i: int = 0
+            while (i < count)
+            {
+                buf[i] = self.wasm_mem[off + i]
+                i = i + 1
+            }
+            return true
+        }
         if (count < 0 || count > buf.len || self.process == 0) { return false }
         let done: mut [uint64] = self.done_buf
         done[0] = 0
@@ -350,7 +371,7 @@ imp Target
     // headers. A module whose headers cannot be read is not recorded.
     func add_module(self: Target, base: uint64)
     {
-        let head: mut [uint8] = slice_alloc<uint8>(264)
+        let head: mut [uint8] = [0; 264]
         if (!self->read_raw(base, head, 64)) { return }
         let pe: uint64 = base + (win32::read_u32(head, 60) as uint64)
         if (!self->read_raw(pe, head, 264)) { return }

@@ -1,0 +1,1086 @@
+/*
+ * Example 46: Interactive Browser Widget Component Showcase (Native WebAssembly + WebGL)
+ *
+ * Demonstrates every `std/gui` widget component drawn entirely by ProLang itself through
+ * `gfx::Canvas` — zero DOM widgets, zero external toolchains, zero .NET:
+ *   MENUBAR, PANEL, LABEL, BUTTON (default, primary, ghost, pill, icon, disabled), CHECKBOX,
+ *   TEXTBOX (placeholder + invalid state + submit), SCROLLBAR, LISTBOX (icons + accent marks),
+ *   TREE (expandable hierarchy + right-click context menu), TABS (panel style with badges +
+ *   scrollable editor strip with `<` `>` overflow controls), SPLITTER (vertical + horizontal),
+ *   CODE (syntax highlighting, clickable gutter breakpoints, execution arrow, indent guides,
+ *   hover card), CUSTOM (interactive GPU canvas chart + icons + theme swatches), and live
+ *   switching across all 6 built-in themes.
+ *
+ * Build & launch the ProLang web server + WebGL showcase together (zero external toolchains):
+ *   pwsh -NoProfile -File examples/46-web-widget-showcase/start.ps1
+ *
+ * Or build and run the ProLang server directly (automatically builds showcase.wasm & opens browser):
+ *   prolangc build examples/46-web-widget-showcase/server.prl -o showcase_server.exe
+ *   .\showcase_server.exe
+ *
+ * Build only the WebGL `.wasm` module:
+ *   prolangc build examples/46-web-widget-showcase --target wasm -o examples/46-web-widget-showcase/showcase.wasm
+ *
+ * Also builds and runs natively on Windows desktop or headless:
+ *   prolangc build examples/46-web-widget-showcase -o showcase.exe
+ *   .\showcase.exe --self-test
+ */
+
+import "io"
+import "test"
+import "collections/list"
+import "edit/editor"
+import "edit/marks"
+import "gfx/event"
+import "gfx/canvas"
+import "gui/theme"
+import "gui/lucide"
+import "gui/icons"
+import "gui/menu"
+import "gui/widget"
+import "gui/form"
+
+enum Cmd
+{
+    NEW_TAB = 101,
+    RESET_ALL = 102,
+    TOGGLE_SIDEBAR = 103,
+    TOGGLE_BOTTOM = 104,
+    CYCLE_THEME = 105,
+    THEME_BASE = 200,       // 200..205 -> theme_by_index(0..5)
+    TOGGLE_BP = 301,
+    TOGGLE_INVALID = 302,
+    SHOW_HOVER = 303,
+    EXPAND_TREE = 304,
+    COLLAPSE_TREE = 305,
+    ABOUT = 401
+}
+
+class Showcase
+{
+    theme_idx: int;
+    clicks: int;
+    interactions: int;
+    next_tab_num: int;
+    slider_val: int;
+    custom_hover_bar: int;
+    custom_selected_bar: int;
+    custom_hover_x: int;
+    custom_hover_y: int;
+    custom_inside: bool;
+    ctx_menu: int;
+
+    // Layout containers
+    sidebar: gui::Widget;
+    vsplit: gui::Widget;
+    bottom: gui::Widget;
+    hsplit: gui::Widget;
+
+    // Toolbar controls
+    btn_run: gui::Widget;
+    btn_count: gui::Widget;
+    btn_new_tab: gui::Widget;
+    btn_theme: gui::Widget;
+    btn_disabled: gui::Widget;
+
+    // Sidebar widgets
+    side_tabs: gui::Widget;
+    tree: gui::Widget;
+    listbox: gui::Widget;
+
+    // Editor area
+    editor_tabs: gui::Widget;
+    code: gui::Widget;
+    tab_bodies: List<string>;
+
+    // Bottom interactive controls
+    chk_gutter: gui::Widget;
+    chk_guides: gui::Widget;
+    chk_invalid: gui::Widget;
+    chk_enable_btn: gui::Widget;
+    textbox: gui::Widget;
+    btn_submit: gui::Widget;
+    scrollbar: gui::Widget;
+    lbl_slider: gui::Widget;
+    lbl_input_echo: gui::Widget;
+    custom_view: gui::Widget;
+
+    // Status bar
+    lbl_status: gui::Widget;
+    lbl_meta: gui::Widget;
+}
+
+func sample_code(which: int) : string
+{
+    return switch (which)
+    {
+        0 => "/* ProLang Native WebAssembly + WebGL Showcase */\nimport \"gui/form\"\nimport \"gui/theme\"\n\nclass AppState\n{\n    clicks: int;\n    theme_idx: int;\n}\n\nfunc on_turn(form: gui::Form, ptr: uint64)\n{\n    let state: AppState = ptr as AppState\n    while (form->has_event())\n    {\n        let ev: gui::Event = form->take_event()\n        switch (ev.kind)\n        {\n            gui::EventKind.CLICK => state.clicks = state.clicks + 1\n            gui::EventKind.CLOSE => form->close()\n        }\n    }\n    if (form->begin_paint()) { form->end_paint() }\n}\n\nfunc main()\n{\n    let form: gui::Form = gui::Form->create(\"WebGL Showcase\", 1280, 800)\n    let state: AppState = AppState { clicks: 0, theme_idx: 0 }\n    form->run(on_turn, state as uint64)\n}\n"
+        1 => "/* std/gfx/device.web.prl — WebGL batched quad + coverage atlas */\nnamespace gfx\n\n@[extern(lib = \"web\", symbol = \"gl_draw\")]\nextern func web_gl_draw(count: int, aw: int, ah: int, v: *int, t: *int, c: *uint8)\n\nimp Device\n{\n    func draw(self: Device, count: int, verts: mut [int], uv: mut [int], col: mut [uint8])\n    {\n        if (count <= 0) { return }\n        web_gl_draw(count, self.atlas_w, self.atlas_h, &verts[0], &uv[0], &col[0])\n    }\n}\n"
+        2 => "/* std/gfx/platform.web.prl — Browser event loop + safe-point GC */\nnamespace gfx\n\n@[export(\"prolang_tick\")]\nfunc web_tick() : int\n{\n    if (!web_loop_active) { return loop_end() }\n    let wait: int = web_loop_turn(web_loop_state)\n    __prl_gc_maybe_collect()\n    return wait\n}\n"
+        3 => "/* compiler/wasm_backend.prl — Pure ProLang WebAssembly 1.0 encoder */\nnamespace prolangc\n\nfunc wasm_sleb32(buf: ByteBuffer, val: int)\n{\n    let v: uint32 = val as uint32\n    let neg: bool = (v & 0x80000000) != 0\n    while (true)\n    {\n        let b: uint32 = v & 0x7F\n        v = v >> 7\n        if (neg) { v = v | 0xFE000000 }\n        if ((!neg && v == 0 && (b & 0x40) == 0) || (neg && v == 0xFFFFFFFF && (b & 0x40) != 0))\n        {\n            buf->push_u8(b as uint8)\n            return\n        }\n        buf->push_u8((b | 0x80) as uint8)\n    }\n}\n"
+        4 => "{\n  \"name\": \"web-widget-showcase\",\n  \"version\": \"0.1.0\",\n  \"entry\": \"main.prl\",\n  \"dependencies\": {\n    \"std\": { \"path\": \"../../std\", \"version\": \"^0.4.0\" }\n  }\n}\n"
+        _ => "// Scrollable editor tab #" + string(which + 1) + "\n// Try clicking the `<` and `>` overflow buttons or scrolling the mouse wheel\n// over the tab strip above!\n\nfunc fibonacci(n: int) : int\n{\n    if (n <= 1) { return n }\n    let a: int = 0\n    let b: int = 1\n    for (let i = 2 to n)\n    {\n        let next: int = a + b\n        a = b\n        b = next\n    }\n    return b\n}\n"
+    }
+}
+
+func showcase_note(form: gui::Form, app: Showcase, msg: string)
+{
+    app.interactions = app.interactions + 1
+    form->set_text(app.lbl_status, msg)
+    let tname: string = gui::theme_name(app.theme_idx)
+    let rname: string = form->window()->renderer()
+    if (rname.length() > 16) { rname = $"{rname.substring(0, 16)}..." }
+    form->set_text(app.lbl_meta, $"{rname}  |  {tname}  |  Events: {app.interactions}")
+}
+
+func showcase_apply_theme(form: gui::Form, app: Showcase, idx: int)
+{
+    let n: int = gui::theme_count()
+    let next: int = idx % n
+    if (next < 0) { next = next + n }
+    app.theme_idx = next
+    let dpi: int = form->window()->dpi()
+    let t: gui::Theme = gui::theme_by_index(next, dpi)
+    form->set_theme(t)
+    form->set_text(app.btn_theme, $"Theme: {t.name}")
+
+    let bar: gui::MenuBar = form->menubar()
+    if (bar != null)
+    {
+        for (let i = 0 to n - 1)
+        {
+            bar->set_checked(Cmd.THEME_BASE + i, i == next)
+        }
+    }
+    showcase_note(form, app, $"Switched theme to {t.name} (all widgets & WebGL canvas updated)")
+}
+
+func showcase_load_tab(form: gui::Form, app: Showcase, idx: int)
+{
+    if (idx < 0 || idx >= app.tab_bodies->len()) { return }
+    app.editor_tabs.selected_index = idx
+    form->tabs_ensure_visible(app.editor_tabs, idx)
+    let body: string = app.tab_bodies->get(idx)
+    let name: string = app.editor_tabs.items->get(idx)
+    app.code.editor->set_text(body)
+    app.code.scroll_x = 0
+    app.code.scroll_y = 0
+    app.code.plain_text = name == "README.md"
+    if (idx == 0)
+    {
+        edit::mark_toggle(app.code.editor.marks, 14)
+        edit::mark_toggle(app.code.editor.marks, 21)
+        app.code.exec_line = 18
+        app.code.exec_kind = gui::ExecKind.STOPPED
+    }
+    else
+    {
+        app.code.exec_line = 0 - 1
+    }
+    form->invalidate()
+    showcase_note(form, app, $"Viewing tab: {name} ({app.editor_tabs.items->len()} open tabs)")
+}
+
+func showcase_add_tab(form: gui::Form, app: Showcase)
+{
+    let num: int = app.next_tab_num
+    app.next_tab_num = num + 1
+    let title: string = $"module_{num}.prl"
+    let idx: int = app.editor_tabs->tabs_add_icon(title, true, gui::Icon.FILE_PROLANG)
+    app.editor_tabs->tabs_set_modified(idx, (num % 2) == 0)
+    app.tab_bodies->push(sample_code(5 + num))
+    showcase_load_tab(form, app, idx)
+}
+
+func showcase_set_tree_expanded(form: gui::Form, app: Showcase, expanded: bool)
+{
+    let i: int = 0
+    while (i < app.tree.tree_nodes->len())
+    {
+        let node: gui::TreeNode = app.tree.tree_nodes->get(i)
+        if (node.is_dir) { node.expanded = expanded }
+        i = i + 1
+    }
+    form->invalidate()
+}
+
+func showcase_handle_cmd(form: gui::Form, app: Showcase, cmd: int)
+{
+    if (cmd >= Cmd.THEME_BASE && cmd < Cmd.THEME_BASE + gui::theme_count())
+    {
+        showcase_apply_theme(form, app, cmd - Cmd.THEME_BASE)
+        return
+    }
+    switch (cmd)
+    {
+        Cmd.NEW_TAB => showcase_add_tab(form, app)
+        Cmd.CYCLE_THEME => showcase_apply_theme(form, app, app.theme_idx + 1)
+        Cmd.TOGGLE_SIDEBAR =>
+        {
+            let vis: bool = !app.sidebar.visible
+            form->set_visible(app.sidebar, vis)
+            form->set_visible(app.vsplit, vis)
+            showcase_note(form, app, "Toggled sidebar panel")
+        }
+        Cmd.TOGGLE_BOTTOM =>
+        {
+            let vis: bool = !app.bottom.visible
+            form->set_visible(app.bottom, vis)
+            form->set_visible(app.hsplit, vis)
+            showcase_note(form, app, "Toggled bottom controls & canvas panel")
+        }
+        Cmd.TOGGLE_BP =>
+        {
+            let line: int = app.code.editor.caret.line
+            edit::mark_toggle(app.code.editor.marks, line)
+            form->invalidate()
+            showcase_note(form, app, $"Toggled breakpoint on line {line + 1}")
+        }
+        Cmd.TOGGLE_INVALID =>
+        {
+            let inv: bool = !app.textbox.invalid
+            app.textbox.invalid = inv
+            form->set_checked(app.chk_invalid, inv)
+            form->invalidate()
+            showcase_note(form, app, "TextBox invalid outline toggled")
+        }
+        Cmd.SHOW_HOVER =>
+        {
+            let lines: List<gui::CardLine> = List<gui::CardLine>->new()
+            lines->push(gui::CardLine { kind: gui::CardKind.CODE, text: "func on_turn(form: gui::Form, ptr: uint64)" })
+            lines->push(gui::CardLine { kind: gui::CardKind.RULE, text: "" })
+            lines->push(gui::CardLine { kind: gui::CardKind.PROSE, text: "Browser-driven animation & input callback rendered on WebGL." })
+            lines->push(gui::CardLine { kind: gui::CardKind.FOOTER, text: "Native WebAssembly 1.0  •  zero external toolchain" })
+            app.code.hover_line = 10
+            app.code.hover_c0 = 5
+            app.code.hover_c1 = 12
+            form->show_hover_card(app.code, lines)
+            showcase_note(form, app, "Displayed hover card over Code widget")
+        }
+        Cmd.EXPAND_TREE =>
+        {
+            showcase_set_tree_expanded(form, app, true)
+            showcase_note(form, app, "Expanded all component groups")
+        }
+        Cmd.COLLAPSE_TREE =>
+        {
+            showcase_set_tree_expanded(form, app, false)
+            showcase_note(form, app, "Collapsed all component groups")
+        }
+        Cmd.RESET_ALL =>
+        {
+            app.clicks = 0
+            app.slider_val = 64
+            app.custom_selected_bar = 3
+            form->set_text(app.btn_count, "Counter: 0")
+            form->set_scroll(app.scrollbar, 64)
+            form->set_text(app.lbl_slider, "Chart Scale: 64%")
+            form->set_checked(app.chk_gutter, true)
+            form->set_checked(app.chk_guides, true)
+            form->set_checked(app.chk_invalid, false)
+            form->set_checked(app.chk_enable_btn, false)
+            app.code.gutter_marks = true
+            app.code.indent_guides = true
+            app.textbox.invalid = false
+            form->set_enabled(app.btn_disabled, false)
+            form->set_text(app.lbl_input_echo, "Submitted: (press Enter in TextBox or click Submit)")
+            showcase_apply_theme(form, app, 0)
+            showcase_note(form, app, "Reset all controls to defaults")
+        }
+        Cmd.ABOUT =>
+            showcase_note(form, app, "ProLang std/gui Showcase — 13 widget kinds rendered via native WASM + WebGL")
+    }
+}
+
+func paint_custom_showcase(canvas: gfx::Canvas, theme: gui::Theme, w: gui::Widget, app: Showcase)
+{
+    let dpi: int = theme.dpi
+    let pad: int = gfx::scale(10, dpi)
+    let x0: int = w.abs_x + pad
+    let y0: int = w.abs_y + pad
+    let cw: int = w.abs_w - pad * 2
+    let ch: int = w.abs_h - pad * 2
+    if (cw < 40 || ch < 40) { return }
+
+    // Elevated card with soft shadow
+    canvas->draw_shadow(x0, y0, cw, ch, theme.radius, gfx::scale(8, dpi), theme.shadow)
+    canvas->fill_round_rect(x0, y0, cw, ch, theme.radius, theme.bg_editor)
+    canvas->stroke_round_rect(x0, y0, cw, ch, theme.radius, theme.border_width, theme.border)
+
+    // Header row: ProLang logo + title + theme color swatches
+    let ix: int = x0 + gfx::scale(10, dpi)
+    let iy: int = y0 + gfx::scale(8, dpi)
+    let logo_sz: int = gfx::scale(20, dpi)
+    gui::draw_icon_tinted(canvas, gui::Icon.LOGO, ix, iy, logo_sz, theme.accent)
+    let tx: int = ix + logo_sz + gfx::scale(8, dpi)
+    let next_x: int = canvas->draw_text(theme.ui_bold, tx, iy + gfx::scale(1, dpi), "Custom WebGL Canvas", theme.text)
+    let badge_text: string = $"Scale {app.slider_val}%  •  Bar #{app.custom_selected_bar + 1}"
+    canvas->draw_text(theme.ui_font, next_x + gfx::scale(12, dpi), iy + gfx::scale(1, dpi), badge_text, theme.text_dim)
+
+    // Theme palette swatches on the right
+    let sw: int = gfx::scale(12, dpi)
+    let sg: int = gfx::scale(5, dpi)
+    let sx: int = x0 + cw - gfx::scale(10, dpi) - (sw + sg) * 6 + sg
+    let sy: int = iy + gfx::scale(4, dpi)
+    let sw_colors: [uint32; 6] = [
+        theme.accent, theme.syn_keyword, theme.syn_type,
+        theme.syn_string, theme.syn_number, theme.syn_error
+    ]
+    for (let si = 0 to 5)
+    {
+        canvas->fill_round_rect(sx + si * (sw + sg), sy, sw, sw, gfx::scale(3, dpi), sw_colors[si])
+    }
+
+    // Divider hairline
+    let div_y: int = iy + logo_sz + gfx::scale(8, dpi)
+    canvas->fill_rect(x0 + gfx::scale(8, dpi), div_y, cw - gfx::scale(16, dpi), 1, theme.separator)
+
+    // Interactive 8-bar GPU chart scaled by the horizontal scrollbar
+    let chart_x: int = x0 + gfx::scale(12, dpi)
+    let chart_y: int = div_y + gfx::scale(10, dpi)
+    let chart_w: int = cw - gfx::scale(24, dpi)
+    let chart_h: int = ch - (chart_y - y0) - gfx::scale(26, dpi)
+    if (chart_h < 24) { return }
+
+    let weights: [int; 8] = [45, 72, 58, 94, 66, 83, 51, 88]
+    let labels: [string; 8] = ["Btn", "Tab", "Tree", "Code", "Menu", "Edit", "List", "GL"]
+
+    let gap: int = gfx::scale(8, dpi)
+    let bar_w: int = (chart_w - gap * 7) / 8
+    if (bar_w < 8) { bar_w = 8 }
+    let rad: int = gfx::scale(4, dpi)
+
+    // Subtle horizontal grid lines
+    canvas->fill_rect(chart_x, chart_y + chart_h / 2, chart_w, 1, theme.separator)
+    canvas->fill_rect(chart_x, chart_y + chart_h, chart_w, 1, theme.border)
+
+    let scale_pct: int = app.slider_val
+    if (scale_pct < 12) { scale_pct = 12 }
+
+    for (let bi = 0 to 7)
+    {
+        let bx: int = chart_x + bi * (bar_w + gap)
+        let pct: int = (weights[bi] * scale_pct) / 100
+        if (pct > 100) { pct = 100 }
+        let bh: int = (chart_h * pct) / 100
+        if (bh < gfx::scale(6, dpi)) { bh = gfx::scale(6, dpi) }
+        let by: int = chart_y + chart_h - bh
+
+        let col: uint32 = switch (bi)
+        {
+            0 => theme.accent
+            1 => theme.syn_keyword
+            2 => theme.syn_type
+            3 => theme.syn_string
+            4 => theme.syn_number
+            5 => theme.icon_run
+            6 => theme.syn_attr
+            _ => theme.icon_build
+        }
+        if (bi != app.custom_selected_bar && bi != app.custom_hover_bar)
+        {
+            col = gfx::with_alpha(col, 195)
+        }
+        canvas->fill_round_rect(bx, by, bar_w, bh, rad, col)
+        if (bi == app.custom_selected_bar || bi == app.custom_hover_bar)
+        {
+            canvas->stroke_round_rect(bx, by, bar_w, bh, rad, gfx::scale(2, dpi), theme.text)
+        }
+        let lw: int = theme.ui_font->measure(labels[bi])
+        let lx: int = bx + (bar_w - lw) / 2
+        canvas->draw_text(theme.ui_font, lx, chart_y + chart_h + gfx::scale(4, dpi), labels[bi], theme.text_dim)
+    }
+}
+
+func custom_bar_at(w: gui::Widget, theme: gui::Theme, rel_x: int, rel_y: int) : int
+{
+    let dpi: int = theme.dpi
+    let pad: int = gfx::scale(10, dpi)
+    let cw: int = w.abs_w - pad * 2
+    let chart_x: int = pad + gfx::scale(12, dpi)
+    let chart_w: int = cw - gfx::scale(24, dpi)
+    if (rel_x < chart_x || rel_x >= chart_x + chart_w) { return 0 - 1 }
+    let gap: int = gfx::scale(8, dpi)
+    let bar_w: int = (chart_w - gap * 7) / 8
+    if (bar_w < 8) { return 0 - 1 }
+    let idx: int = (rel_x - chart_x) / (bar_w + gap)
+    if (idx < 0 || idx > 7) { return 0 - 1 }
+    return idx
+}
+
+func turn(form: gui::Form, state: uint64)
+{
+    let app: Showcase = state as Showcase
+
+    while (form->has_event())
+    {
+        let ev: gui::Event = form->take_event()
+        switch (ev.kind)
+        {
+            gui::EventKind.CLOSE =>
+            {
+                form->close()
+                return
+            }
+            gui::EventKind.MENU => showcase_handle_cmd(form, app, ev.value)
+            gui::EventKind.KEY =>
+            {
+                if (ev.key == gfx::Key.F2)
+                {
+                    showcase_apply_theme(form, app, app.theme_idx + 1)
+                }
+            }
+            gui::EventKind.CLICK =>
+            {
+                switch (ev.widget)
+                {
+                    id if (id == app.btn_run.id) =>
+                    {
+                        app.clicks = app.clicks + 1
+                        form->set_text(app.btn_count, $"Counter: {app.clicks}")
+                        showcase_note(form, app, $"Primary action executed (counter={app.clicks})")
+                    }
+                    id if (id == app.btn_count.id) =>
+                    {
+                        app.clicks = app.clicks + 1
+                        form->set_text(app.btn_count, $"Counter: {app.clicks}")
+                        showcase_note(form, app, $"Counter incremented to {app.clicks}")
+                    }
+                    id if (id == app.btn_new_tab.id) => showcase_add_tab(form, app)
+                    id if (id == app.btn_theme.id) => showcase_apply_theme(form, app, app.theme_idx + 1)
+                    id if (id == app.btn_disabled.id) =>
+                        showcase_note(form, app, "Secondary button clicked (enabled via CheckBox!)")
+                    id if (id == app.btn_submit.id) =>
+                    {
+                        let txt: string = app.textbox.editor.buf->to_text()
+                        if (txt.length() == 0)
+                        {
+                            app.textbox.invalid = true
+                            form->set_checked(app.chk_invalid, true)
+                            form->set_text(app.lbl_input_echo, "Submitted: (empty — marked invalid!)")
+                            showcase_note(form, app, "Empty submit flagged TextBox as invalid")
+                        }
+                        else
+                        {
+                            app.textbox.invalid = false
+                            form->set_checked(app.chk_invalid, false)
+                            form->set_text(app.lbl_input_echo, $"Submitted: \"{txt}\"")
+                            showcase_note(form, app, $"TextBox submitted: {txt}")
+                        }
+                        form->invalidate()
+                    }
+                }
+            }
+            gui::EventKind.TOGGLE =>
+            {
+                let on: bool = ev.value != 0
+                switch (ev.widget)
+                {
+                    id if (id == app.chk_gutter.id) =>
+                    {
+                        app.code.gutter_marks = on
+                        form->invalidate()
+                        showcase_note(form, app, $"Code gutter breakpoints: {on}")
+                    }
+                    id if (id == app.chk_guides.id) =>
+                    {
+                        app.code.indent_guides = on
+                        form->invalidate()
+                        showcase_note(form, app, $"Code indent guides: {on}")
+                    }
+                    id if (id == app.chk_invalid.id) =>
+                    {
+                        app.textbox.invalid = on
+                        form->invalidate()
+                        showcase_note(form, app, $"TextBox invalid state: {on}")
+                    }
+                    id if (id == app.chk_enable_btn.id) =>
+                    {
+                        form->set_enabled(app.btn_disabled, on)
+                        if (on) { form->set_text(app.btn_disabled, "Enabled!") }
+                        else { form->set_text(app.btn_disabled, "Disabled") }
+                        showcase_note(form, app, $"Toolbar button enabled: {on}")
+                    }
+                    id if (id == app.tree.id) =>
+                        showcase_note(form, app, "Toggled tree folder")
+                }
+            }
+            gui::EventKind.SUBMIT =>
+            {
+                if (ev.widget == app.textbox.id)
+                {
+                    let txt: string = app.textbox.editor.buf->to_text()
+                    app.textbox.invalid = txt.length() == 0
+                    form->set_checked(app.chk_invalid, app.textbox.invalid)
+                    if (txt.length() == 0)
+                    {
+                        form->set_text(app.lbl_input_echo, "Submitted: (empty — marked invalid!)")
+                    }
+                    else
+                    {
+                        form->set_text(app.lbl_input_echo, $"Submitted: \"{txt}\"")
+                    }
+                    showcase_note(form, app, $"TextBox submitted via Enter: {txt}")
+                    form->invalidate()
+                }
+            }
+            gui::EventKind.SCROLL =>
+            {
+                if (ev.widget == app.scrollbar.id)
+                {
+                    app.slider_val = ev.value
+                    form->set_text(app.lbl_slider, $"Chart Scale: {app.slider_val}%")
+                    form->invalidate()
+                    showcase_note(form, app, $"ScrollBar value: {app.slider_val}%")
+                }
+            }
+            gui::EventKind.SELECT =>
+            {
+                switch (ev.widget)
+                {
+                    id if (id == app.side_tabs.id) =>
+                    {
+                        let show_tree: bool = ev.value == 0
+                        form->set_visible(app.tree, show_tree)
+                        form->set_visible(app.listbox, !show_tree)
+                        if (show_tree) { showcase_note(form, app, "Sidebar tab: Component Tree") }
+                        else { showcase_note(form, app, "Sidebar tab: Lucide Icon ListBox") }
+                    }
+                    id if (id == app.editor_tabs.id) => showcase_load_tab(form, app, ev.value)
+                    id if (id == app.tree.id) =>
+                    {
+                        if (ev.value >= 0 && ev.value < app.tree.tree_nodes->len())
+                        {
+                            let nd: gui::TreeNode = app.tree.tree_nodes->get(ev.value)
+                            showcase_note(form, app, $"Tree item selected: {nd.label}")
+                            if (nd.tag >= 0 && nd.tag < app.editor_tabs.items->len())
+                            {
+                                showcase_load_tab(form, app, nd.tag)
+                            }
+                        }
+                    }
+                    id if (id == app.listbox.id) =>
+                    {
+                        if (ev.value >= 0 && ev.value < app.listbox.items->len())
+                        {
+                            showcase_note(form, app, $"ListBox icon selected: {app.listbox.items->get(ev.value)}")
+                        }
+                    }
+                }
+            }
+            gui::EventKind.TAB_CLOSE =>
+            {
+                if (ev.widget == app.editor_tabs.id && app.editor_tabs.items->len() > 1)
+                {
+                    let ci: int = ev.value
+                    if (ci >= 0 && ci < app.editor_tabs.items->len())
+                    {
+                        let closed: string = app.editor_tabs.items->get(ci)
+                        app.editor_tabs->tabs_remove(ci)
+                        let ri: int = ci
+                        while (ri + 1 < app.tab_bodies->len())
+                        {
+                            app.tab_bodies->set(ri, app.tab_bodies->get(ri + 1))
+                            ri = ri + 1
+                        }
+                        app.tab_bodies->pop()
+                        let next_sel: int = app.editor_tabs.selected_index
+                        if (next_sel < 0 || next_sel >= app.tab_bodies->len()) { next_sel = 0 }
+                        showcase_load_tab(form, app, next_sel)
+                        showcase_note(form, app, $"Closed tab: {closed}")
+                    }
+                }
+            }
+            gui::EventKind.GUTTER =>
+            {
+                if (ev.widget == app.code.id)
+                {
+                    edit::mark_toggle(app.code.editor.marks, ev.value)
+                    form->invalidate()
+                    showcase_note(form, app, $"Breakpoint toggled on line {ev.value + 1}")
+                }
+            }
+            gui::EventKind.CARET =>
+            {
+                if (ev.widget == app.code.id)
+                {
+                    showcase_note(form, app, $"Code caret: Ln {ev.y + 1}, Col {ev.x + 1}")
+                }
+            }
+            gui::EventKind.HOVER =>
+            {
+                if (ev.widget == app.code.id)
+                {
+                    let lines: List<gui::CardLine> = List<gui::CardLine>->new()
+                    lines->push(gui::CardLine { kind: gui::CardKind.CODE, text: $"line {ev.y + 1}, col {ev.x + 1}" })
+                    lines->push(gui::CardLine { kind: gui::CardKind.PROSE, text: "Interactive hover card drawn over WebGL." })
+                    form->show_hover_card(app.code, lines)
+                }
+            }
+            gui::EventKind.CONTEXT =>
+            {
+                if (ev.widget == app.tree.id)
+                {
+                    form->show_context_menu(app.tree, app.ctx_menu, ev.x, ev.y, false)
+                }
+            }
+            gui::EventKind.SPLIT =>
+            {
+                if (ev.widget == app.vsplit.id)
+                {
+                    app.sidebar.w = ev.value
+                    form->invalidate_layout()
+                    showcase_note(form, app, $"Sidebar resized to {ev.value}px")
+                }
+                else if (ev.widget == app.hsplit.id)
+                {
+                    app.bottom.h = ev.value
+                    form->invalidate_layout()
+                    showcase_note(form, app, $"Bottom panel resized to {ev.value}px")
+                }
+            }
+            gui::EventKind.MOUSE =>
+            {
+                if (ev.widget == app.custom_view.id)
+                {
+                    if (ev.value == gui::MouseAction.LEAVE)
+                    {
+                        app.custom_inside = false
+                        app.custom_hover_bar = 0 - 1
+                        form->invalidate()
+                    }
+                    else if (ev.value == gui::MouseAction.MOVE)
+                    {
+                        app.custom_inside = true
+                        app.custom_hover_x = ev.x
+                        app.custom_hover_y = ev.y
+                        let hb: int = custom_bar_at(app.custom_view, form->theme(), ev.x, ev.y)
+                        if (hb != app.custom_hover_bar)
+                        {
+                            app.custom_hover_bar = hb
+                            form->invalidate()
+                        }
+                    }
+                    else if (ev.value == gui::MouseAction.DOWN && ev.key == gfx::MOUSE_LEFT)
+                    {
+                        let hb: int = custom_bar_at(app.custom_view, form->theme(), ev.x, ev.y)
+                        if (hb >= 0)
+                        {
+                            app.custom_selected_bar = hb
+                            form->invalidate()
+                            showcase_note(form, app, $"Selected Custom WebGL Canvas bar #{hb + 1}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (form->begin_paint())
+    {
+        while (form->next_custom())
+        {
+            let cw: gui::Widget = form->custom_widget()
+            if (cw != null && cw.id == app.custom_view.id)
+            {
+                paint_custom_showcase(form->canvas(), form->theme(), cw, app)
+            }
+        }
+        form->end_paint()
+    }
+}
+
+func build_showcase(form: gui::Form) : Showcase
+{
+    let dpi: int = form->window()->dpi()
+    let root: gui::Widget = form->root()
+
+    // 1. MENUBAR
+    let mbw: gui::Widget = form->add_menubar(root)
+    let bar: gui::MenuBar = mbw.menubar
+    let m_show: int = bar->add_menu("&Showcase")
+    bar->add_item(m_show, "&New Editor Tab", "Ctrl+N", Cmd.NEW_TAB, gui::Icon.FILE_NEW)
+    bar->add_item(m_show, "&Reset Controls", "", Cmd.RESET_ALL, gui::Icon.REFRESH)
+    bar->add_separator(m_show)
+    bar->add_item(m_show, "Toggle &Sidebar", "", Cmd.TOGGLE_SIDEBAR, gui::Icon.PANEL_LEFT)
+    bar->add_item(m_show, "Toggle &Bottom Panel", "", Cmd.TOGGLE_BOTTOM, gui::Icon.PANEL_BOTTOM)
+
+    let m_theme: int = bar->add_menu("&Theme")
+    for (let ti = 0 to gui::theme_count() - 1)
+    {
+        bar->add_item(m_theme, gui::theme_name(ti), "", Cmd.THEME_BASE + ti, gui::Icon.THEME)
+        bar->set_checked(Cmd.THEME_BASE + ti, ti == 0)
+    }
+    bar->add_separator(m_theme)
+    bar->add_item(m_theme, "&Cycle Theme", "F2", Cmd.CYCLE_THEME, gui::Icon.REFRESH)
+
+    let m_wid: int = bar->add_menu("&Widgets")
+    bar->add_item(m_wid, "Toggle &Breakpoint", "", Cmd.TOGGLE_BP, gui::Icon.CIRCLE_DOT)
+    bar->add_item(m_wid, "Toggle TextBox &Invalid", "", Cmd.TOGGLE_INVALID, gui::Icon.DIAG_ERR)
+    bar->add_item(m_wid, "Show &Hover Card", "", Cmd.SHOW_HOVER, gui::Icon.DIAG_INFO)
+    bar->add_separator(m_wid)
+    bar->add_item(m_wid, "&Expand All Tree", "", Cmd.EXPAND_TREE, gui::Icon.FOLDER_OPEN)
+    bar->add_item(m_wid, "&Collapse All Tree", "", Cmd.COLLAPSE_TREE, gui::Icon.FOLDER_CLOSED)
+
+    let m_help: int = bar->add_menu("&Help")
+    bar->add_item(m_help, "&About ProLang WebGL", "", Cmd.ABOUT, gui::Icon.ABOUT)
+
+    let ctx_menu: int = bar->add_context_menu()
+    bar->add_item(ctx_menu, "Expand All", "", Cmd.EXPAND_TREE, gui::Icon.FOLDER_OPEN)
+    bar->add_item(ctx_menu, "Collapse All", "", Cmd.COLLAPSE_TREE, gui::Icon.FOLDER_CLOSED)
+    bar->add_separator(ctx_menu)
+    bar->add_item(ctx_menu, "Cycle Theme", "F2", Cmd.CYCLE_THEME, gui::Icon.THEME)
+
+    // 2. TOOLBAR PANEL + BUTTON VARIANTS
+    let toolbar: gui::Widget = form->add_panel(root, gui::Dock.TOP)
+    toolbar.h = gfx::scale(42, dpi)
+    toolbar.surface = gui::Surface.CHROME
+    toolbar.separators = gui::Sep.BOTTOM
+    toolbar.pad_left = gfx::scale(10, dpi)
+    toolbar.pad_right = gfx::scale(10, dpi)
+    toolbar.pad_top = gfx::scale(7, dpi)
+    toolbar.pad_bottom = gfx::scale(7, dpi)
+    toolbar.gap = gfx::scale(8, dpi)
+
+    let brand: gui::Widget = form->add_label(toolbar, "ProLang std/gui", gui::Dock.LEFT)
+    brand.bold = true
+    brand.icon = gui::Icon.LOGO
+    brand.w = gfx::scale(152, dpi)
+
+    let btn_run: gui::Widget = form->add_button(toolbar, "Run Action", gui::Dock.LEFT)
+    btn_run.primary = true
+    btn_run.icon = gui::Icon.RUN
+    btn_run.w = gfx::scale(118, dpi)
+    btn_run.tooltip = "Primary CTA button (increments counter)"
+
+    let btn_count: gui::Widget = form->add_button(toolbar, "Counter: 0", gui::Dock.LEFT)
+    btn_count.icon = gui::Icon.BUILD
+    btn_count.w = gfx::scale(116, dpi)
+    btn_count.tooltip = "Standard bordered button with icon"
+
+    let btn_new_tab: gui::Widget = form->add_button(toolbar, "New Tab", gui::Dock.LEFT)
+    btn_new_tab.ghost = true
+    btn_new_tab.icon = gui::Icon.FILE_NEW
+    btn_new_tab.w = gfx::scale(104, dpi)
+    btn_new_tab.tooltip = "Ghost button — adds a new scrollable editor tab"
+
+    let btn_disabled: gui::Widget = form->add_button(toolbar, "Disabled", gui::Dock.LEFT)
+    btn_disabled.icon = gui::Icon.STOP
+    btn_disabled.enabled = false
+    btn_disabled.w = gfx::scale(104, dpi)
+    btn_disabled.tooltip = "Toggle enabled state with the checkbox below"
+
+    let btn_theme: gui::Widget = form->add_button(toolbar, "Theme: Catppuccin Mocha", gui::Dock.RIGHT)
+    btn_theme.pill = true
+    btn_theme.icon = gui::Icon.THEME
+    btn_theme.w = gfx::scale(224, dpi)
+    btn_theme.tooltip = "Pill button — click or press F2 to cycle all 6 themes"
+
+    // 3. STATUS BAR
+    let status: gui::Widget = form->add_panel(root, gui::Dock.BOTTOM)
+    status.h = gfx::scale(26, dpi)
+    status.surface = gui::Surface.CHROME
+    status.separators = gui::Sep.TOP
+    status.pad_left = gfx::scale(10, dpi)
+    status.pad_right = gfx::scale(10, dpi)
+    status.pad_top = gfx::scale(3, dpi)
+    status.pad_bottom = gfx::scale(3, dpi)
+
+    let lbl_meta: gui::Widget = form->add_label(status, "", gui::Dock.RIGHT)
+    lbl_meta.dim = true
+    lbl_meta.w = gfx::scale(450, dpi)
+
+    let lbl_status: gui::Widget = form->add_label(status, "Ready — all 13 widget kinds rendered natively via ProLang + WebGL", gui::Dock.FILL)
+
+    // 4. LEFT SIDEBAR (PANEL TABS + TREE + LISTBOX) + VERTICAL SPLITTER
+    let sidebar: gui::Widget = form->add_panel(root, gui::Dock.LEFT)
+    sidebar.w = gfx::scale(256, dpi)
+    sidebar.min_w = gfx::scale(180, dpi)
+    sidebar.surface = gui::Surface.PANEL
+    sidebar.separators = gui::Sep.RIGHT
+
+    let side_tabs: gui::Widget = form->add_tabs(sidebar, gui::Dock.TOP)
+    side_tabs.tab_style = gui::TabStyle.PANEL
+    let t_comp: int = side_tabs->tabs_add("Components", false)
+    side_tabs->tabs_set_badge(t_comp, 13)
+    let t_icons: int = side_tabs->tabs_add("Icons", false)
+    side_tabs->tabs_set_badge(t_icons, 18)
+    side_tabs.selected_index = 0
+
+    let tree: gui::Widget = form->add_tree(sidebar, gui::Dock.FILL)
+    tree.tree_nodes->push(gui::TreeNode { label: "Layout & Chrome", parent: 0 - 1, is_dir: true, expanded: true, tag: 0 - 1, icon: gui::Icon.FOLDER_OPEN, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "MenuBar (4 menus)", parent: 0, is_dir: false, expanded: false, tag: 0, icon: gui::Icon.SETTINGS, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "Panel & Surfaces", parent: 0, is_dir: false, expanded: false, tag: 0, icon: gui::Icon.PANEL_LEFT, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "Splitter (H + V)", parent: 0, is_dir: false, expanded: false, tag: 1, icon: gui::Icon.PANEL_BOTTOM, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "Scrollable Tabs", parent: 0, is_dir: false, expanded: false, tag: 2, icon: gui::Icon.FILE_PROLANG, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "Interactive Controls", parent: 0 - 1, is_dir: true, expanded: true, tag: 0 - 1, icon: gui::Icon.FOLDER_OPEN, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "Button (5 styles)", parent: 5, is_dir: false, expanded: false, tag: 0, icon: gui::Icon.RUN, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "CheckBox (4 live)", parent: 5, is_dir: false, expanded: false, tag: 1, icon: gui::Icon.CHECK, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "TextBox & Validation", parent: 5, is_dir: false, expanded: false, tag: 2, icon: gui::Icon.SEARCH, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "ScrollBar Slider", parent: 5, is_dir: false, expanded: false, tag: 3, icon: gui::Icon.CONTINUE, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "Label (Bold / Dim)", parent: 5, is_dir: false, expanded: false, tag: 4, icon: gui::Icon.FILE_TEXT, dim: true })
+    tree.tree_nodes->push(gui::TreeNode { label: "Data & GPU Views", parent: 0 - 1, is_dir: true, expanded: true, tag: 0 - 1, icon: gui::Icon.FOLDER_OPEN, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "Tree & Context Menu", parent: 11, is_dir: false, expanded: false, tag: 0, icon: gui::Icon.FOLDER_CLOSED, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "ListBox (Icons + Marks)", parent: 11, is_dir: false, expanded: false, tag: 1, icon: gui::Icon.PROBLEMS, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "Code Editor + Gutter", parent: 11, is_dir: false, expanded: false, tag: 0, icon: gui::Icon.DEBUG, dim: false })
+    tree.tree_nodes->push(gui::TreeNode { label: "Custom WebGL Canvas", parent: 11, is_dir: false, expanded: false, tag: 1, icon: gui::Icon.THEME, dim: false })
+    tree.selected_index = 1
+
+    let listbox: gui::Widget = form->add_listbox(sidebar, gui::Dock.FILL)
+    listbox.visible = false
+    let icon_names: [string] = [
+        "ProLang Logo", "Build Hammer", "Run Play", "Debug Bug",
+        "ProLang Source", "Manifest JSON", "Theme Palette", "Function Symbol",
+        "Class Symbol", "Struct Symbol", "Enum Symbol", "Diagnostic Error",
+        "Diagnostic Warning", "Success Check", "Terminal", "Step Over",
+        "Search", "Settings"
+    ]
+    let icon_ids: [int] = [
+        gui::Icon.LOGO, gui::Icon.BUILD, gui::Icon.RUN, gui::Icon.DEBUG,
+        gui::Icon.FILE_PROLANG, gui::Icon.FILE_MANIFEST, gui::Icon.THEME, gui::Icon.SYM_FUNC,
+        gui::Icon.SYM_CLASS, gui::Icon.SYM_STRUCT, gui::Icon.SYM_ENUM, gui::Icon.DIAG_ERR,
+        gui::Icon.DIAG_WARN, gui::Icon.SUCCESS, gui::Icon.TERMINAL, gui::Icon.STEP_OVER,
+        gui::Icon.SEARCH, gui::Icon.SETTINGS
+    ]
+    for (let li = 0 to 17)
+    {
+        listbox.items->push(icon_names[li])
+        listbox.item_icons->push(icon_ids[li])
+    }
+    listbox.item_marked->push(0)
+    listbox.item_marked->push(4)
+    listbox.item_marked->push(6)
+    listbox.selected_index = 0
+
+    let vsplit: gui::Widget = form->add_splitter(root, gui::Dock.LEFT)
+    vsplit.horizontal = false
+
+    // 5. MAIN AREA = BOTTOM PANEL (CONTROLS + CUSTOM CANVAS) + HORIZONTAL SPLITTER + EDITOR
+    let workspace: gui::Widget = form->add_panel(root, gui::Dock.FILL)
+    workspace.surface = gui::Surface.NONE
+
+    let bottom: gui::Widget = form->add_panel(workspace, gui::Dock.BOTTOM)
+    bottom.h = gfx::scale(226, dpi)
+    bottom.min_h = gfx::scale(160, dpi)
+    bottom.surface = gui::Surface.PANEL
+    bottom.separators = gui::Sep.TOP
+
+    let hsplit: gui::Widget = form->add_splitter(workspace, gui::Dock.BOTTOM)
+    hsplit.horizontal = true
+
+    // Bottom-Left: Interactive Controls
+    let ctrl_pane: gui::Widget = form->add_panel(bottom, gui::Dock.LEFT)
+    ctrl_pane.w = gfx::scale(450, dpi)
+    ctrl_pane.surface = gui::Surface.PANEL
+    ctrl_pane.separators = gui::Sep.RIGHT
+    ctrl_pane.pad_left = gfx::scale(14, dpi)
+    ctrl_pane.pad_right = gfx::scale(14, dpi)
+    ctrl_pane.pad_top = gfx::scale(10, dpi)
+    ctrl_pane.pad_bottom = gfx::scale(10, dpi)
+    ctrl_pane.gap = gfx::scale(8, dpi)
+
+    let lbl_ctrl: gui::Widget = form->add_label(ctrl_pane, "Interactive Controls (CheckBox, TextBox, ScrollBar)", gui::Dock.TOP)
+    lbl_ctrl.bold = true
+
+    let chk_row1: gui::Widget = form->add_panel(ctrl_pane, gui::Dock.TOP)
+    chk_row1.h = gfx::scale(24, dpi)
+    chk_row1.surface = gui::Surface.NONE
+    chk_row1.gap = gfx::scale(12, dpi)
+
+    let chk_gutter: gui::Widget = form->add_checkbox(chk_row1, "Gutter Breakpoints", gui::Dock.LEFT)
+    chk_gutter.checked = true
+    chk_gutter.w = gfx::scale(190, dpi)
+
+    let chk_guides: gui::Widget = form->add_checkbox(chk_row1, "Indent Guides", gui::Dock.LEFT)
+    chk_guides.checked = true
+    chk_guides.w = gfx::scale(160, dpi)
+
+    let chk_row2: gui::Widget = form->add_panel(ctrl_pane, gui::Dock.TOP)
+    chk_row2.h = gfx::scale(24, dpi)
+    chk_row2.surface = gui::Surface.NONE
+    chk_row2.gap = gfx::scale(12, dpi)
+
+    let chk_invalid: gui::Widget = form->add_checkbox(chk_row2, "Mark TextBox Invalid", gui::Dock.LEFT)
+    chk_invalid.checked = false
+    chk_invalid.w = gfx::scale(190, dpi)
+
+    let chk_enable_btn: gui::Widget = form->add_checkbox(chk_row2, "Enable Disabled Button", gui::Dock.LEFT)
+    chk_enable_btn.checked = false
+    chk_enable_btn.w = gfx::scale(200, dpi)
+
+    let input_row: gui::Widget = form->add_panel(ctrl_pane, gui::Dock.TOP)
+    input_row.h = gfx::scale(30, dpi)
+    input_row.surface = gui::Surface.NONE
+    input_row.gap = gfx::scale(8, dpi)
+
+    let btn_submit: gui::Widget = form->add_button(input_row, "Submit", gui::Dock.RIGHT)
+    btn_submit.primary = true
+    btn_submit.w = gfx::scale(82, dpi)
+
+    let textbox: gui::Widget = form->add_textbox(input_row, "Type text & press Enter (Ctrl+C / Ctrl+V works)...", gui::Dock.FILL)
+
+    let lbl_input_echo: gui::Widget = form->add_label(ctrl_pane, "Submitted: (press Enter in TextBox or click Submit)", gui::Dock.TOP)
+    lbl_input_echo.dim = true
+
+    let slider_row: gui::Widget = form->add_panel(ctrl_pane, gui::Dock.TOP)
+    slider_row.h = gfx::scale(24, dpi)
+    slider_row.surface = gui::Surface.NONE
+    slider_row.gap = gfx::scale(10, dpi)
+
+    let lbl_slider: gui::Widget = form->add_label(slider_row, "Chart Scale: 64%", gui::Dock.LEFT)
+    lbl_slider.w = gfx::scale(138, dpi)
+
+    let scrollbar: gui::Widget = form->add_scrollbar(slider_row, true, gui::Dock.FILL)
+    form->set_scroll_range(scrollbar, 0, 100, 16)
+    form->set_scroll(scrollbar, 64)
+
+    // Bottom-Right: Custom WebGL Canvas widget
+    let custom_view: gui::Widget = form->add_custom(bottom, gui::Dock.FILL)
+    custom_view.tooltip = "Custom gfx::Canvas widget — click any bar or drag the slider"
+
+    // 6. SCROLLABLE EDITOR TABS (10 pre-populated tabs to show `<` `>` scroll buttons) + CODE EDITOR
+    let editor_tabs: gui::Widget = form->add_tabs(workspace, gui::Dock.TOP)
+    editor_tabs.tab_style = gui::TabStyle.EDITOR
+
+    let tab_bodies: List<string> = List<string>->new()
+    let tab_titles: [string] = [
+        "showcase.prl", "device.web.prl", "platform.web.prl", "wasm_backend.prl", "prolang.json",
+        "window.web.prl", "typeface.web.prl", "gc_wasm.prl", "gui_theme.prl", "README.md"
+    ]
+
+    for (let ti = 0 to 9)
+    {
+        let nm: string = tab_titles[ti]
+        let ic: int = gui::icon_for_file(nm)
+        let idx: int = editor_tabs->tabs_add_icon(nm, true, ic)
+        if (ti == 0 || ti == 3) { editor_tabs->tabs_set_modified(idx, true) }
+        tab_bodies->push(sample_code(ti))
+    }
+    editor_tabs.selected_index = 0
+
+    let code: gui::Widget = form->add_code(workspace, tab_bodies->get(0), gui::Dock.FILL)
+    code.gutter_marks = true
+    code.indent_guides = true
+    edit::mark_toggle(code.editor.marks, 14)
+    edit::mark_toggle(code.editor.marks, 21)
+    code.exec_line = 18
+    code.exec_kind = gui::ExecKind.STOPPED
+
+    let app: Showcase = Showcase {
+        theme_idx: 0,
+        clicks: 0,
+        interactions: 0,
+        next_tab_num: 1,
+        slider_val: 64,
+        custom_hover_bar: 0 - 1,
+        custom_selected_bar: 3,
+        custom_hover_x: 0,
+        custom_hover_y: 0,
+        custom_inside: false,
+        ctx_menu: ctx_menu,
+        sidebar: sidebar,
+        vsplit: vsplit,
+        bottom: bottom,
+        hsplit: hsplit,
+        btn_run: btn_run,
+        btn_count: btn_count,
+        btn_new_tab: btn_new_tab,
+        btn_theme: btn_theme,
+        btn_disabled: btn_disabled,
+        side_tabs: side_tabs,
+        tree: tree,
+        listbox: listbox,
+        editor_tabs: editor_tabs,
+        code: code,
+        tab_bodies: tab_bodies,
+        chk_gutter: chk_gutter,
+        chk_guides: chk_guides,
+        chk_invalid: chk_invalid,
+        chk_enable_btn: chk_enable_btn,
+        textbox: textbox,
+        btn_submit: btn_submit,
+        scrollbar: scrollbar,
+        lbl_slider: lbl_slider,
+        lbl_input_echo: lbl_input_echo,
+        custom_view: custom_view,
+        lbl_status: lbl_status,
+        lbl_meta: lbl_meta
+    }
+
+    form->run_layout()
+    showcase_note(form, app, "Ready — all 13 widget kinds rendered natively via ProLang + WebGL")
+    return app
+}
+
+func send_mouse(kind: int, x: int, y: int, button: int) : gfx::Event
+{
+    return gfx::Event { kind: kind, x: x, y: y, key: button, mods: 0, delta: 0 }
+}
+
+func click_widget(form: gui::Form, w: gui::Widget)
+{
+    let cx: int = w.abs_x + w.abs_w / 2
+    let cy: int = w.abs_y + w.abs_h / 2
+    form->inject(send_mouse(gfx::EventKind.MOUSE_MOVE, cx, cy, 0))
+    form->inject(send_mouse(gfx::EventKind.MOUSE_DOWN, cx, cy, gfx::MOUSE_LEFT))
+    form->inject(send_mouse(gfx::EventKind.MOUSE_UP, cx, cy, gfx::MOUSE_LEFT))
+}
+
+func main(args: [string])
+{
+    let self_test: bool = args.len > 0 && args[0] == "--self-test"
+    let form: gui::Form = null
+    if (self_test)
+    {
+        form = gui::Form->create_hidden("ProLang WebGL Widget Showcase", 1280, 800)
+    }
+    else
+    {
+        form = gui::Form->create("ProLang WebGL Widget Showcase", 1280, 800)
+    }
+    assert(form->is_open(), $"failed to create window: {form->error()}")
+
+    let app: Showcase = build_showcase(form)
+
+    if (self_test)
+    {
+        // Paint initial frame (all 13 widget kinds + custom canvas)
+        turn(form, app as uint64)
+
+        // Click Primary & Counter buttons
+        click_widget(form, app.btn_run)
+        click_widget(form, app.btn_count)
+        turn(form, app as uint64)
+        assert(app.clicks == 2, "expected clicks == 2")
+
+        // Cycle theme via Pill button
+        click_widget(form, app.btn_theme)
+        turn(form, app as uint64)
+        assert(app.theme_idx == 1, "expected theme_idx == 1 (Light)")
+
+        // Toggle CheckBox to enable the disabled button, then click it
+        click_widget(form, app.chk_enable_btn)
+        turn(form, app as uint64)
+        assert(app.btn_disabled.enabled, "expected btn_disabled enabled")
+
+        // Add a new editor tab
+        let before_tabs: int = app.editor_tabs.items->len()
+        click_widget(form, app.btn_new_tab)
+        turn(form, app as uint64)
+        assert(app.editor_tabs.items->len() == before_tabs + 1, "expected new tab added")
+
+        // Switch sidebar tab to Icons ListBox
+        form->push_event(gui::EventKind.SELECT, app.side_tabs.id, 0, 0, 0, 0, 1)
+        turn(form, app as uint64)
+        assert(app.listbox.visible && !app.tree.visible, "expected listbox visible")
+
+        // Verify close ends run_loop
+        form->push_event(gui::EventKind.CLOSE, 0, 0, 0, 0, 0, 0)
+        form->run(turn, app as uint64)
+        assert(!form->is_open(), "expected window closed")
+        print($"web-widget-showcase self-test OK: clicks={app.clicks} tabs={app.editor_tabs.items->len()} theme={gui::theme_name(app.theme_idx)}")
+        return
+    }
+
+    form->run(turn, app as uint64)
+}

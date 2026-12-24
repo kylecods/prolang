@@ -1,0 +1,343 @@
+/*
+ * Example 46 Server: Native ProLang Web Server for the WebGL Widget Showcase
+ *
+ * Pure ProLang (`std/web` `web::App` + `std/os/process`) — zero Python, zero Node, zero .NET:
+ *   1. Locates the showcase package and `web/prolang-web.js`.
+ *   2. Compiles `examples/46-web-widget-showcase` -> `showcase.wasm` with `prolangc` (unless
+ *      `--no-build` is passed or `prolangc` is not beside the workspace).
+ *   3. Serves `/` (`index.html`), `/showcase.wasm` (`application/wasm`), `/web/prolang-web.js`
+ *      (`text/javascript`), and `/api/info` (JSON) with logging and gzip/deflate compression.
+ *   4. Opens the default browser to `http://127.0.0.1:<port>/` as soon as the server is listening
+ *      (pass `--no-open` to stay headless, or `--self-test` to verify over loopback and exit).
+ *
+ * Build & start server + showcase together:
+ *   prolangc build examples/46-web-widget-showcase/server.prl -o showcase_server.exe
+ *   .\showcase_server.exe                  (rebuilds showcase.wasm, serves :8080, opens browser)
+ *   .\showcase_server.exe 9090 --no-open   (custom port, do not launch browser)
+ *   .\showcase_server.exe --self-test      (verifies HTML, JS, WASM & JSON over loopback)
+ */
+
+import "io"
+import "test"
+import "async"
+import "path"
+import "collections/list"
+import "collections/bytebuf"
+import "os/fs"
+import "os/process"
+import "net/tcp"
+import "http/message"
+import "http/transfer"
+import "web/app"
+
+class ServerInfo
+{
+    app: string;
+    server: string;
+    wasm_file: string;
+    wasm_bytes: int;
+    port: int;
+}
+
+class HttpReply
+{
+    status: int;
+    headers: string;
+    body: ByteBuffer;
+}
+
+global g_server: web::App = null
+global g_wasm_bytes: int = 0
+global g_showcase_dir: string = ""
+global g_web_dir: string = ""
+global g_open_browser: bool = true
+
+func handle_info(ctx: web::Context) : ServerInfo
+{
+    return ServerInfo {
+        app: "ProLang WebGL Widget Showcase",
+        server: "ProLang std/web",
+        wasm_file: "/showcase.wasm",
+        wasm_bytes: g_wasm_bytes,
+        port: g_server->port()
+    }
+}
+
+func first_existing_dir(candidates: List<string>, marker: string) : string
+{
+    let i: int = 0
+    while (i < candidates->len())
+    {
+        let dir: string = candidates->get(i)
+        if (os::exists(path::join(dir, marker)))
+        {
+            return path::normalize(dir)
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+func find_repo_root() : string
+{
+    let starts: List<string> = List<string>->new()
+    starts->push(os::current_dir())
+    let exe: string = os::exe_path()
+    if (exe.length() > 0) { starts->push(path::dir_of(exe)) }
+
+    let si: int = 0
+    while (si < starts->len())
+    {
+        let cur: string = path::normalize(starts->get(si))
+        let depth: int = 0
+        while (depth < 6 && cur.length() > 0)
+        {
+            let marker: string = path::join(cur, "examples/46-web-widget-showcase/index.html")
+            if (os::exists(marker) && os::exists(path::join(cur, "web/prolang-web.js")))
+            {
+                return cur
+            }
+            let parent: string = path::dir_of(cur)
+            if (parent == cur || parent.length() == 0) { break }
+            cur = parent
+            depth = depth + 1
+        }
+        si = si + 1
+    }
+    return ""
+}
+
+func find_prolangc(repo_root: string) : string
+{
+    if (repo_root.length() > 0)
+    {
+        let p: string = path::join(repo_root, "artifacts/prolangc/prolangc-native.exe")
+        if (os::exists(p)) { return p }
+    }
+    let exe_dir: string = path::dir_of(os::exe_path())
+    let sibling: string = path::join(exe_dir, "prolangc-native.exe")
+    if (os::exists(sibling)) { return sibling }
+    return ""
+}
+
+func build_showcase_wasm(prolangc: string, showcase_dir: string, wasm_path: string) : bool
+{
+    let args: List<string> = List<string>->new()
+    args->push("build")
+    args->push(showcase_dir)
+    args->push("--target")
+    args->push("wasm")
+    args->push("-o")
+    args->push(wasm_path)
+    print("Building WebGL showcase with native prolangc...")
+    let res: os::ProcessResult = os::run(prolangc, args, "")
+    if (!res.ok || res.exit_code != 0)
+    {
+        print($"prolangc build failed: {res.error}")
+        if (res.stdout.length() > 0) { print(res.stdout) }
+        if (res.stderr.length() > 0) { print(res.stderr) }
+        return false
+    }
+    if (res.stdout.length() > 0) { console_write(res.stdout) }
+    return true
+}
+
+func file_byte_len(file_path: string) : int
+{
+    let f: os::File = os::File->open_read(file_path)
+    if (!f->is_open()) { return 0 }
+    let sz: int64 = f->size()
+    f->close()
+    return sz as int
+}
+
+func open_url(url: string)
+{
+    let args: List<string> = List<string>->new()
+    args->push("/c")
+    args->push("start")
+    args->push("")
+    args->push(url)
+    os::run("cmd.exe", args, "")
+}
+
+async func launch_browser_when_ready()
+{
+    while (g_server->port() == 0) { await yield_now() }
+    let url: string = $"http://127.0.0.1:{g_server->port()}/"
+    print($"ProLang WebGL Widget Showcase ready at {url}")
+    if (g_open_browser)
+    {
+        open_url(url)
+    }
+}
+
+async func raw_get(port: int, target: string) : Task<HttpReply>
+{
+    let conn: net::TcpStream = await net::tcp_connect("127.0.0.1", port, 5000)
+    assert(conn.ok, $"cannot connect to showcase server on port {port}")
+    let req: string = $"GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    await conn->write(http::bytes(req))
+
+    let all: ByteBuffer = ByteBuffer->new()
+    let buf: mut [uint8] = [0; 8192]
+    let n: int = await conn->read(buf)
+    while (n > 0)
+    {
+        http::append_bytes(all, buf[0..n])
+        n = await conn->read(buf)
+    }
+    conn->close()
+
+    // Find "\r\n\r\n" separating headers and binary body
+    let raw: [uint8] = all->as_slice()
+    let sep: int = 0 - 1
+    let i: int = 0
+    while (i + 3 < raw.len)
+    {
+        if (raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10)
+        {
+            sep = i
+            break
+        }
+        i = i + 1
+    }
+    assert(sep > 0, $"malformed HTTP response for {target}")
+    let hdr_text: string = http::text(raw, 0, sep)
+    let sp1: int = hdr_text.indexOf(" ")
+    assert(sp1 > 0, $"missing status code in response for {target}")
+    let code_str: string = hdr_text.substring(sp1 + 1, sp1 + 4)
+    let status: int = 0
+    web::parse_int(code_str, &mut status)
+
+    let body: ByteBuffer = ByteBuffer->with_capacity(raw.len - (sep + 4))
+    let bi: int = sep + 4
+    while (bi < raw.len)
+    {
+        body->push_u8(raw[bi])
+        bi = bi + 1
+    }
+    return HttpReply { status: status, headers: hdr_text, body: body }
+}
+
+async func run_self_test()
+{
+    while (g_server->port() == 0) { await yield_now() }
+    let port: int = g_server->port()
+
+    // 1. HTML entry page
+    let html: HttpReply = await raw_get(port, "/")
+    assert(html.status == 200, $"GET / expected 200, got {html.status}")
+    assert(html.headers.indexOf("text/html") >= 0, "GET / missing text/html")
+    let html_str: string = http::text(html.body->as_slice(), 0, html.body->len())
+    assert(html_str.indexOf("prolang-canvas") >= 0, "GET / missing canvas element")
+    assert(html_str.indexOf("/web/prolang-web.js") >= 0, "GET / missing /web/prolang-web.js")
+
+    // 2. WebGL JS host runtime
+    let js: HttpReply = await raw_get(port, "/web/prolang-web.js")
+    assert(js.status == 200, $"GET /web/prolang-web.js expected 200, got {js.status}")
+    assert(js.headers.indexOf("text/javascript") >= 0, "GET /web/prolang-web.js missing text/javascript")
+    let js_str: string = http::text(js.body->as_slice(), 0, js.body->len())
+    assert(js_str.indexOf("ProLangWeb") >= 0, "prolang-web.js missing ProLangWeb")
+
+    // 3. Native WebAssembly showcase module (binary magic \0asm\x01\x00\x00\x00)
+    let wasm: HttpReply = await raw_get(port, "/showcase.wasm")
+    assert(wasm.status == 200, $"GET /showcase.wasm expected 200, got {wasm.status}")
+    assert(wasm.headers.indexOf("application/wasm") >= 0, "GET /showcase.wasm missing application/wasm")
+    let wb: [uint8] = wasm.body->as_slice()
+    assert(wb.len == g_wasm_bytes && wb.len > 1024, $"unexpected showcase.wasm size: {wb.len}")
+    assert(wb[0] == 0x00 && wb[1] == 0x61 && wb[2] == 0x73 && wb[3] == 0x6D, "invalid WASM magic bytes")
+    assert(wb[4] == 0x01 && wb[5] == 0x00 && wb[6] == 0x00 && wb[7] == 0x00, "invalid WASM version")
+
+    // 4. Server metadata API
+    let info: HttpReply = await raw_get(port, "/api/info")
+    assert(info.status == 200, $"GET /api/info expected 200, got {info.status}")
+    assert(info.headers.indexOf("application/json") >= 0, "GET /api/info missing application/json")
+    let info_str: string = http::text(info.body->as_slice(), 0, info.body->len())
+    assert(info_str.indexOf("ProLang std/web") >= 0, "GET /api/info missing server name")
+
+    print($"showcase-server self-test OK: HTML={html.body->len()}B JS={js.body->len()}B WASM={wb.len}B")
+    g_server->stop()
+}
+
+async func main(args: [string])
+{
+    let port: int = 8080
+    let self_test: bool = false
+    let no_build: bool = false
+    let i: int = 0
+    while (i < args.len)
+    {
+        let a: string = args[i]
+        if (a == "--self-test")
+        {
+            self_test = true
+            g_open_browser = false
+            port = 0
+        }
+        elif (a == "--no-open")
+        {
+            g_open_browser = false
+        }
+        elif (a == "--no-build")
+        {
+            no_build = true
+        }
+        elif (a == "--port" && i + 1 < args.len)
+        {
+            i = i + 1
+            web::parse_int(args[i], &mut port)
+        }
+        else
+        {
+            let p: int = 0
+            if (web::parse_int(a, &mut p) && p >= 0) { port = p }
+        }
+        i = i + 1
+    }
+
+    let repo_root: string = find_repo_root()
+    let show_cands: List<string> = List<string>->new()
+    if (repo_root.length() > 0) { show_cands->push(path::join(repo_root, "examples/46-web-widget-showcase")) }
+    show_cands->push(os::current_dir())
+    show_cands->push("examples/46-web-widget-showcase")
+    g_showcase_dir = first_existing_dir(show_cands, "index.html")
+    assert(g_showcase_dir.length() > 0, "could not find examples/46-web-widget-showcase/index.html")
+
+    let web_cands: List<string> = List<string>->new()
+    if (repo_root.length() > 0) { web_cands->push(path::join(repo_root, "web")) }
+    web_cands->push("web")
+    web_cands->push(path::join(g_showcase_dir, "../../web"))
+    g_web_dir = first_existing_dir(web_cands, "prolang-web.js")
+    assert(g_web_dir.length() > 0, "could not find web/prolang-web.js")
+
+    let wasm_path: string = path::join(g_showcase_dir, "showcase.wasm")
+    let should_build: bool = !no_build && (!self_test || !os::exists(wasm_path))
+    if (should_build)
+    {
+        let prolangc: string = find_prolangc(repo_root)
+        if (prolangc.length() > 0)
+        {
+            assert(build_showcase_wasm(prolangc, g_showcase_dir, wasm_path), "failed to build showcase.wasm")
+        }
+    }
+    assert(os::exists(wasm_path), $"showcase.wasm not found at {wasm_path}")
+    g_wasm_bytes = file_byte_len(wasm_path)
+
+    let app: web::App = web::App->new()
+    app->use_logging()
+    app->use_compression()
+    app->get("/api/info", handle_info)
+
+    let m_web: web::StaticMount = app->static_files("/web", g_web_dir)
+    m_web.cache_control = "no-cache"
+    let m_root: web::StaticMount = app->static_files("/", g_showcase_dir)
+    m_root.cache_control = "no-cache"
+
+    g_server = app
+    if (self_test) { spawn(run_self_test()) }
+    else { spawn(launch_browser_when_ready()) }
+
+    let ok: bool = await app->run("127.0.0.1", port)
+    assert(ok, $"showcase web server failed to listen on port {port}")
+}

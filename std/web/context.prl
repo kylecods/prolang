@@ -19,6 +19,7 @@ import "web/router"
 import "web/html"
 import "web/static"
 import "web/encoding"
+import "web/template"
 import "http/conditional"
 
 namespace web
@@ -113,7 +114,7 @@ func parse_int64(text: string, out: *mut int64) : bool
 
 func empty_int_slice() : mut [int]
 {
-    return slice_alloc<int>(0)
+    return []
 }
 
 class Context
@@ -132,6 +133,7 @@ class Context
     param_count: int;
     items: HashMap<string, string>;     // allocated lazily on first `set_item`
     compression: Compression;           // of the app, null when it does not compress
+    templates: TemplateEngine;          // of the app, null when templates are not configured
 }
 
 imp Context
@@ -147,7 +149,8 @@ imp Context
             extra_ends: empty_int_slice(),
             param_count: 0,
             items: null,
-            compression: null
+            compression: null,
+            templates: null
         }
     }
 
@@ -164,7 +167,8 @@ imp Context
             extra_ends: empty_int_slice(),
             param_count: 0,
             items: null,
-            compression: null
+            compression: null,
+            templates: null
         }
         if (m != null && m.status == 200)
         {
@@ -185,8 +189,8 @@ imp Context
                 }
                 if (pcount > 8)
                 {
-                    ctx.extra_starts = slice_alloc<int>(pcount - 8)
-                    ctx.extra_ends = slice_alloc<int>(pcount - 8)
+                    ctx.extra_starts = [0; pcount - 8]
+                    ctx.extra_ends = [0; pcount - 8]
                     while (i < pcount)
                     {
                         ctx.extra_starts[i - 8] = m.param_starts[i]
@@ -527,13 +531,13 @@ imp Context
     {
         if (!is_cookie_name(c.name) || !is_cookie_text(c.value)) { return false }
         if (!is_cookie_attribute(c.path) || !is_cookie_attribute(c.domain) || !is_cookie_attribute(c.same_site)) { return false }
-        let val: string = c.name + "=" + c.value
-        if (c.path != "") { val = val + "; Path=" + c.path }
-        if (c.domain != "") { val = val + "; Domain=" + c.domain }
-        if (c.max_age >= 0) { val = val + "; Max-Age=" + string(c.max_age) }
-        if (c.http_only) { val = val + "; HttpOnly" }
-        if (c.secure) { val = val + "; Secure" }
-        if (c.same_site != "") { val = val + "; SameSite=" + c.same_site }
+        let val: string = $"{c.name}={c.value}"
+        if (c.path != "") { val = $"{val}; Path={c.path}" }
+        if (c.domain != "") { val = $"{val}; Domain={c.domain}" }
+        if (c.max_age >= 0) { val = $"{val}; Max-Age={c.max_age}" }
+        if (c.http_only) { val = $"{val}; HttpOnly" }
+        if (c.secure) { val = $"{val}; Secure" }
+        if (c.same_site != "") { val = $"{val}; SameSite={c.same_site}" }
         return self.res->header("Set-Cookie", val)
     }
 
@@ -611,8 +615,8 @@ imp Context
     //     if (!ctx->check_version(string(doc.revision))) { return null }
     func check_version(self: Context, tag: string) : bool
     {
-        let quoted: string = "\"" + tag + "\""
-        assert(http::is_tag(quoted), "check_version: a version cannot be called " + quoted)
+        let quoted: string = $"\"{tag}\""
+        assert(http::is_tag(quoted), $"check_version: a version cannot be called {quoted}")
         let reads: bool = self.req.method == "GET" || self.req.method == "HEAD"
         if (reads) { self.res->header("ETag", quoted) }
         let verdict: int = http::precondition(self.req, quoted, 0 - 1)
@@ -705,5 +709,31 @@ imp Context
         let ok: bool = await send_file(self.req, self.res, disk_path, "", self.compression)
         if (ok) { self.handled = true }
         return ok
+    }
+
+    // Renders HTML template `name` with typed `model` (bound at compile time via `fields<T>()`)
+    // directly into the response body as `text/html; charset=utf-8`.
+    func render<T>(self: Context, name: string, model: T)
+    {
+        if (self.templates == null)
+        {
+            self->internal_error("templates are not configured (call app->use_templates(...) or web::App->site())")
+            return
+        }
+        self.res.body->clear()
+        if (!self.templates->render_into(self.res.body, name, model))
+        {
+            self->internal_error(self.templates.error)
+            return
+        }
+        self.res.status = 200
+        self.res.content_type = "text/html; charset=utf-8"
+        self.handled = true
+    }
+
+    // Renders HTML template `name` with an empty model.
+    func render_empty(self: Context, name: string)
+    {
+        self->render(name, tpl_null())
     }
 }

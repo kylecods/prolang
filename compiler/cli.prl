@@ -26,6 +26,8 @@ import "format"
 import "pkg/graph"
 import "mips"
 import "x64"
+import "wasm/module"
+import "wasm/disasm"
 import "main.prl"
 import "loader.prl"
 import "target.prl"
@@ -35,6 +37,9 @@ import "debug_writer.prl"
 import "coff_writer.prl"
 import "elf64_writer.prl"
 import "c_backend.prl"
+import "wasm_backend.prl"
+import "web_build.prl"
+import "web_templates.prl"
 
 namespace prolangc::cli
 
@@ -82,21 +87,22 @@ func ends_with(text: string, suffix: string) : bool
 }
 
 // The version in `compiler/prolang.json`.
-func version() : string { return "0.3.0" }
+func version() : string { return "0.4.0" }
 
 func print_help()
 {
-    print("prolangc " + version() + " - Self-Hosted ProLang Compiler (MIPS/Allegrex & x86-64 PE/COFF/ELF64)")
+    print($"prolangc {version()} - Self-Hosted ProLang Compiler (MIPS/Allegrex, x86-64 PE/COFF/ELF64 & WebAssembly)")
     print("")
     print("Usage:")
-    print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]")
+    print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux|wasm]")
     print("                 [--format elf|pe|coff|obj|bin|c] [--abi win64|sysv] [--base <HEX>] [--disasm] [--run]")
     print("                 [--emit-ir] [--std <dir>] [--platform <name>] [--debug] [--listing]")
     print("  prolangc build [<package-dir>|<manifest.json>] [the same options]")
+    print("  prolangc new <dir> [--template fullstack|wasm|ssr|api] [--name <pkg>] [--std <dir>]")
     print("  prolangc deps [<package-dir>|<manifest.json>] [--std <dir>]")
     print("  prolangc format <file-or-dir...> [--check] [--stdout] [--indent <N>] [--tabs]")
-    print("  prolangc disasm <file.exe|file.obj|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
-    print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
+    print("  prolangc disasm <file.exe|file.wasm|file.obj|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
+    print("  prolangc run <input.prl|file.o|file.bin|web-package> [--base <HEX>] [--port <N>] [--no-open]")
     print("  prolangc version")
     print("  prolangc help")
     print("")
@@ -104,10 +110,10 @@ func print_help()
     print("importing gfx/window means on the platform windows. It is windows, linux, mips or psp by the")
     print("target unless given, and can be any name.")
     print("")
-    print("--debug builds an x86-64 .exe for the debugger and writes its metadata to <output>.prldbg;")
-    print("a single .prl file then targets x86_64 unless --target says otherwise. --listing leaves the")
-    print("code of the .exe exactly as it is without it, and writes the same kind of metadata and the")
-    print("IR, as text, to <output>.prlir; the two options can be combined.")
+    print("--debug builds an x86-64 .exe or wasm32 .wasm for the debugger and writes its metadata to")
+    print("<output>.prldbg; a single .prl file targets x86_64 unless --target says otherwise. --listing")
+    print("leaves the code as it is without it, and writes the same kind of metadata and the IR, as text,")
+    print("to <output>.prlir; the two options can be combined.")
     print("")
     print("A package is a directory with a prolang.json naming it, its version, its entry module and")
     print("its dependencies (ProLang packages and native libraries). With no input, build and deps")
@@ -143,9 +149,10 @@ func x64_is_object(fmt: string) : bool
 }
 
 // The platform of a build that names none: what programs for its target run on.
-func default_platform(target_str: string, is_x64: bool, x64_format: string) : string
+func default_platform(target_str: string, target: int, x64_format: string) : string
 {
-    if (is_x64)
+    if (target == TargetArch.TARGET_WASM32) { return "web" }
+    if (target == TargetArch.TARGET_X86_64)
     {
         if (x64_format == "elf" || x64_format == "elf64") { return "linux" }
         return "windows"
@@ -203,18 +210,19 @@ func resolve_package(manifest_file: string, std_dir: string, command: string, st
         let ei: int = 0
         while (ei < graph.errors->len())
         {
-            print("manifest error: " + graph.errors->get(ei))
+            print($"manifest error: {graph.errors->get(ei)}")
             ei = ei + 1
         }
-        assert(false, "prolangc " + command + ": the package could not be resolved (" + string(graph.errors->len()) + " error(s))")
+        assert(false, $"prolangc {command}: the package could not be resolved ({graph.errors->len()} error(s))")
     }
     return graph
 }
 
 // The file extension a build result has when the manifest names no output.
-func default_extension(is_x64: bool, x64_format: string, mips_format: string) : string
+func default_extension(target: int, x64_format: string, mips_format: string) : string
 {
-    if (is_x64)
+    if (target == TargetArch.TARGET_WASM32) { return ".wasm" }
+    if (target == TargetArch.TARGET_X86_64)
     {
         return switch (x64_format)
         {
@@ -319,7 +327,7 @@ func raw_string_to_bytes(text: string, with_bom: bool) : mut [uint8]
     let extra: int = 0
     if (with_bom) { extra = 3 }
     let n: int = text.length()
-    let out: mut [uint8] = slice_alloc<uint8>(n + extra)
+    let out: mut [uint8] = [0; n + extra]
     if (with_bom)
     {
         out[0] = 0xEF
@@ -382,27 +390,27 @@ func cmd_format(args: [string])
         {
             let v: string = arg.substring(9, arg.length())
             let parsed: int = parse_positive_int(v)
-            if (parsed < 1) { assert(false, "prolangc format: invalid indent size '" + v + "' (expected a positive integer)") }
+            if (parsed < 1) { assert(false, $"prolangc format: invalid indent size '{v}' (expected a positive integer)") }
             indent_size = parsed
         }
         elif (starts_with(arg, "--indent-size="))
         {
             let v: string = arg.substring(14, arg.length())
             let parsed: int = parse_positive_int(v)
-            if (parsed < 1) { assert(false, "prolangc format: invalid indent size '" + v + "' (expected a positive integer)") }
+            if (parsed < 1) { assert(false, $"prolangc format: invalid indent size '{v}' (expected a positive integer)") }
             indent_size = parsed
         }
         elif (arg == "--indent" || arg == "--indent-size")
         {
-            if (i + 1 >= args.len) { assert(false, "prolangc format: missing value for '" + arg + "'") }
+            if (i + 1 >= args.len) { assert(false, $"prolangc format: missing value for '{arg}'") }
             i = i + 1
             let parsed: int = parse_positive_int(args[i])
-            if (parsed < 1) { assert(false, "prolangc format: invalid indent size '" + args[i] + "' (expected a positive integer)") }
+            if (parsed < 1) { assert(false, $"prolangc format: invalid indent size '{args[i]}' (expected a positive integer)") }
             indent_size = parsed
         }
         elif (starts_with(arg, "-"))
         {
-            assert(false, "prolangc format: unknown option '" + arg + "' (run 'prolangc format --help')")
+            assert(false, $"prolangc format: unknown option '{arg}' (run 'prolangc format --help')")
         }
         else
         {
@@ -424,7 +432,7 @@ func cmd_format(args: [string])
         let target: string = targets->get(ti)
         if (!os::exists(target))
         {
-            assert(false, "prolangc format: path not found: " + target)
+            assert(false, $"prolangc format: path not found: {target}")
         }
         if (os::is_dir(target))
         {
@@ -443,7 +451,7 @@ func cmd_format(args: [string])
     {
         if (files->len() != 1)
         {
-            assert(false, "prolangc format: --stdout requires exactly one file (found " + string(files->len()) + ")")
+            assert(false, $"prolangc format: --stdout requires exactly one file (found {files->len()})")
         }
         let fp: string = files->get(0)
         let raw: [uint8] = os::read_file_bytes(fp)
@@ -456,7 +464,7 @@ func cmd_format(args: [string])
         {
             if (formatted != src)
             {
-                print("needs formatting: " + fp)
+                print($"needs formatting: {fp}")
                 assert(false, "prolangc format: 1 file(s) need formatting")
             }
             return
@@ -481,12 +489,12 @@ func cmd_format(args: [string])
             unformatted = unformatted + 1
             if (check_only)
             {
-                print("needs formatting: " + fp)
+                print($"needs formatting: {fp}")
             }
             else
             {
                 os::write_file_bytes(fp, raw_string_to_bytes(formatted, has_bom))
-                print("formatted " + fp)
+                print($"formatted {fp}")
             }
         }
         fi = fi + 1
@@ -494,7 +502,7 @@ func cmd_format(args: [string])
 
     if (check_only && unformatted > 0)
     {
-        assert(false, "prolangc format: " + string(unformatted) + " file(s) need formatting")
+        assert(false, $"prolangc format: {unformatted} file(s) need formatting")
     }
 }
 
@@ -522,7 +530,7 @@ func ship_natives(graph: pkg::Graph, output_path: string)
                 {
                     shipped->push(dest_key)
                     os::write_file_bytes(dest, os::read_file_bytes(source))
-                    print("copied " + dep.library + " -> " + dest)
+                    print($"copied {dep.library} -> {dest}")
                 }
             }
             di = di + 1
@@ -558,7 +566,7 @@ func cmd_deps(args: [string])
         {
             assert(false, "prolangc deps: no prolang.json in the current directory")
         }
-        assert(false, "prolangc deps: no package at '" + input_path + "' (expected a directory with a prolang.json, or a manifest file)")
+        assert(false, $"prolangc deps: no package at '{input_path}' (expected a directory with a prolang.json, or a manifest file)")
     }
 
     let std_dir_out: List<string> = List<string>->new()
@@ -667,18 +675,46 @@ func cmd_build(args: [string])
     let graph: pkg::Graph = pkg::Graph->new("")
     let package_std: string = ""
     let built_name: string = input_path
+    let web_entry_override: string = ""
     if (is_package)
     {
         let std_dir_out: List<string> = List<string>->new()
         graph = resolve_package(manifest_file, std_dir, "build", std_dir_out)
         package_std = std_dir_out->get(0)
         let root: pkg::Manifest = graph.packages->get(0)
-        if (root.entry == "")
+        if (root->is_web())
         {
-            assert(false, "prolangc build: package '" + root.name + "' has no 'entry' module to build (" + root.file + ")")
+            if (!target_explicit && !emit_ir && !show_disasm && !run_vm)
+            {
+                build_web_package(graph, package_std, output_path, debug, listing)
+                return
+            }
+            // Explicit `--target wasm` or `--target x86_64` bypasses bundling and emits only the raw binary
+            if (parse_target(target_str) == TargetArch.TARGET_WASM32)
+            {
+                web_entry_override = root->effective_web_client()
+                if (web_entry_override == "") { web_entry_override = root->entry_file() }
+            }
+            else
+            {
+                web_entry_override = root->effective_web_server()
+                if (web_entry_override == "") { web_entry_override = root->entry_file() }
+            }
+            if (web_entry_override == "")
+            {
+                assert(false, $"prolangc build: web package '{root.name}' has no matching entry for --target {target_str} ({root.file})")
+            }
+            input_path = web_entry_override
         }
-        input_path = root->entry_file()
-        built_name = root.name + " " + root.version
+        else
+        {
+            if (root.entry == "")
+            {
+                assert(false, $"prolangc build: package '{root.name}' has no 'entry' module to build ({root.file})")
+            }
+            input_path = root->entry_file()
+        }
+        built_name = $"{root.name} {root.version}"
         if (!target_explicit)
         {
             target_str = "x86_64"
@@ -697,8 +733,8 @@ func cmd_build(args: [string])
             }
             else
             {
-                let is_x64: bool = parse_target(target_str) == TargetArch.TARGET_X86_64
-                let ext: string = default_extension(is_x64, x64_format(format_explicit, format_str, target_str, ""), format_str)
+                let t_arch: int = parse_target(target_str)
+                let ext: string = default_extension(t_arch, x64_format(format_explicit, format_str, target_str, ""), format_str)
                 output_path = path::join(root.dir, root.name + ext)
             }
         }
@@ -712,71 +748,132 @@ func cmd_build(args: [string])
     // Only an x86-64 executable can be debugged, so that is what `--debug` builds by default; the same
     // goes for `--listing`
     if ((debug || listing) && !is_package && !target_explicit) { target_str = "x86_64" }
+    if (!target_explicit && ends_with(output_path, ".wasm")) { target_str = "wasm" }
 
     let target: int = parse_target(target_str)
-    if (target != TargetArch.TARGET_MIPS_ALLEGREX && target != TargetArch.TARGET_X86_64)
+    if (target != TargetArch.TARGET_MIPS_ALLEGREX && target != TargetArch.TARGET_X86_64 && target != TargetArch.TARGET_WASM32)
     {
-        assert(false, "prolangc build: unknown target '" + target_str + "' (expected mips, psp, allegrex, or x86_64)")
+        assert(false, $"prolangc build: unknown target '{target_str}' (expected mips, psp, allegrex, x86_64, or wasm)")
     }
 
     if (debug || listing)
     {
         let option: string = "--listing"
         if (debug) { option = "--debug" }
-        if (target != TargetArch.TARGET_X86_64 || x64_format(format_explicit, format_str, target_str, output_path) != "pe")
+        let ok_dbg_target: bool = (target == TargetArch.TARGET_X86_64 && x64_format(format_explicit, format_str, target_str, output_path) == "pe") || target == TargetArch.TARGET_WASM32
+        if (!ok_dbg_target)
         {
-            assert(false, "prolangc build: " + option + " supports only x86_64 executables (--target x86_64 --format pe)")
+            assert(false, $"prolangc build: {option} supports x86_64 PE executables and wasm32 modules")
         }
         if (output_path == "")
         {
-            assert(false, "prolangc build: " + option + " needs an output file (-o <out.exe>)")
+            assert(false, $"prolangc build: {option} needs an output file (-o <out.exe|out.wasm>)")
         }
     }
 
     if (!os::exists(input_path))
     {
-        assert(false, "prolangc build: input file not found: " + input_path)
+        assert(false, $"prolangc build: input file not found: {input_path}")
     }
 
     if (!platform_explicit)
     {
-        let is_x64: bool = target == TargetArch.TARGET_X86_64
-        platform = default_platform(target_str, is_x64, x64_format(format_explicit, format_str, target_str, output_path))
+        platform = default_platform(target_str, target, x64_format(format_explicit, format_str, target_str, output_path))
     }
     if (!is_platform_name(platform))
     {
-        assert(false, "prolangc build: '" + platform + "' cannot be the name of a platform (letters, digits, '-' and '_' only)")
+        assert(false, $"prolangc build: '{platform}' cannot be the name of a platform (letters, digits, '-' and '_' only)")
     }
 
-    // An x86-64 executable carries the allocator, GC and string runtime from std/runtime;
-    // objects and MIPS output do not. Both x86-64 forms carry the async scheduler when used.
+    // Executables (x86-64 PE/C and WebAssembly) carry the allocator, GC and string runtime from
+    // std/runtime; objects and MIPS output do not. Both x86-64 and WASM carry the async scheduler when used.
+    let is_wasm: bool = target == TargetArch.TARGET_WASM32
     let with_runtime: bool = false
     if (target == TargetArch.TARGET_X86_64)
     {
         with_runtime = !x64_is_object(x64_format(format_explicit, format_str, target_str, output_path))
     }
+    else if (is_wasm)
+    {
+        with_runtime = true
+    }
+    let with_async: bool = target == TargetArch.TARGET_X86_64 || is_wasm
     let prog: Program = Program->new()
     if (is_package)
     {
-        // Native libraries are bound where they are linked: in an executable's import table.
-        prog = load_package(graph, package_std, platform, with_runtime, target == TargetArch.TARGET_X86_64, with_runtime)
+        // Native DLL bindings apply to Windows x86-64 executables, not WASM host imports.
+        let bind_dlls: bool = target == TargetArch.TARGET_X86_64 && with_runtime
+        if (web_entry_override != "")
+        {
+            prog = load_package_entry(graph, web_entry_override, package_std, platform, with_runtime, with_async, bind_dlls, is_wasm)
+        }
+        else
+        {
+            prog = load_package_ex(graph, package_std, platform, with_runtime, with_async, bind_dlls, is_wasm)
+        }
     }
     else
     {
-        prog = load_program(input_path, std_dir, platform, with_runtime, target == TargetArch.TARGET_X86_64)
+        prog = load_program_ex(input_path, std_dir, platform, with_runtime, with_async, is_wasm)
     }
     if (prog.errors->len() > 0)
     {
         let ei: int = 0
         while (ei < prog.errors->len())
         {
-            print("parse error: " + prog.errors->get(ei))
+            print($"parse error: {prog.errors->get(ei)}")
             ei = ei + 1
         }
-        assert(false, "prolangc build: parsing failed with " + string(prog.errors->len()) + " error(s)")
+        assert(false, $"prolangc build: parsing failed with {prog.errors->len()} error(s)")
     }
     prog.debug = debug
     prog.listing = listing
+
+    if (target == TargetArch.TARGET_WASM32)
+    {
+        if (emit_ir)
+        {
+            let wir: List<string> = wasm_ir_dump(prog)
+            let wli: int = 0
+            while (wli < wir->len())
+            {
+                print(wir->get(wli))
+                wli = wli + 1
+            }
+            return
+        }
+
+        let wasm_out: WasmOutput = compile_to_wasm(prog)
+        if (wasm_out.errors->len() > 0)
+        {
+            let wi: int = 0
+            while (wi < wasm_out.errors->len())
+            {
+                print($"codegen error: {wasm_out.errors->get(wi)}")
+                wi = wi + 1
+            }
+            assert(false, $"prolangc build: wasm32 codegen failed with {wasm_out.errors->len()} error(s)")
+        }
+
+        if (output_path != "")
+        {
+            if (is_package) { os::create_dirs(path::dir_of(path::normalize(output_path))) }
+            os::write_file_bytes(output_path, wasm_out.binary->as_slice())
+            print($"wrote {wasm_out.binary->len()} bytes (WebAssembly 1.0 wasm32) -> {output_path}")
+            if (debug || listing)
+            {
+                os::write_file_bytes($"{output_path}.prldbg", wasm_out.dbg_text->as_slice())
+                print($"wrote {wasm_out.dbg_text->len()} bytes (debug info) -> {output_path}.prldbg")
+            }
+            if (listing)
+            {
+                os::write_file_bytes($"{output_path}.prlir", wasm_out.ir_text->as_slice())
+                print($"wrote {wasm_out.ir_text->len()} bytes (IR listing) -> {output_path}.prlir")
+            }
+        }
+        print($"compiled {built_name}: {wasm_out.func_count} wasm functions, {wasm_out.import_count} imports, {wasm_out.export_count} exports, {wasm_out.string_count} strings")
+        return
+    }
 
     if (target == TargetArch.TARGET_X86_64)
     {
@@ -791,18 +888,18 @@ func cmd_build(args: [string])
                 let ci: int = 0
                 while (ci < c_out.errors->len())
                 {
-                    print("codegen error: " + c_out.errors->get(ci))
+                    print($"codegen error: {c_out.errors->get(ci)}")
                     ci = ci + 1
                 }
-                assert(false, "prolangc build: C99 codegen failed with " + string(c_out.errors->len()) + " error(s)")
+                assert(false, $"prolangc build: C99 codegen failed with {c_out.errors->len()} error(s)")
             }
             if (output_path != "")
             {
                 if (is_package) { os::create_dirs(path::dir_of(path::normalize(output_path))) }
                 os::write_file_bytes(output_path, c_out.source->as_slice())
-                print("wrote " + string(c_out.source->len()) + " bytes (portable C99) -> " + output_path)
+                print($"wrote {c_out.source->len()} bytes (portable C99) -> {output_path}")
             }
-            print("compiled " + built_name + ": " + string(c_out.func_count) + " C99 functions, " + string(c_out.string_count) + " strings, " + string(c_out.extern_count) + " externs")
+            print($"compiled {built_name}: {c_out.func_count} C99 functions, {c_out.string_count} strings, {c_out.extern_count} externs")
             return
         }
 
@@ -839,10 +936,10 @@ func cmd_build(args: [string])
             let ci: int = 0
             while (ci < x64_out.errors->len())
             {
-                print("codegen error: " + x64_out.errors->get(ci))
+                print($"codegen error: {x64_out.errors->get(ci)}")
                 ci = ci + 1
             }
-            assert(false, "prolangc build: x86_64 codegen failed with " + string(x64_out.errors->len()) + " error(s)")
+            assert(false, $"prolangc build: x86_64 codegen failed with {x64_out.errors->len()} error(s)")
         }
 
         let container: ByteBuffer = ByteBuffer->new()
@@ -874,10 +971,10 @@ func cmd_build(args: [string])
             let vi: int = 0
             while (vi < x64_errs->len())
             {
-                print("validate error: " + x64_errs->get(vi))
+                print($"validate error: {x64_errs->get(vi)}")
                 vi = vi + 1
             }
-            assert(false, "prolangc build: x86_64 validation failed with " + string(x64_errs->len()) + " error(s)")
+            assert(false, $"prolangc build: x86_64 validation failed with {x64_errs->len()} error(s)")
         }
 
         if (show_disasm)
@@ -900,22 +997,22 @@ func cmd_build(args: [string])
             if (eff_fmt == "bin")
             {
                 os::write_file_bytes(output_path, x64_out.code->as_slice())
-                print("wrote " + string(x64_out.code->len()) + " bytes (flat bin, x86_64) -> " + output_path)
+                print($"wrote {x64_out.code->len()} bytes (flat bin, x86_64) -> {output_path}")
             }
             else
             {
                 os::write_file_bytes(output_path, container->as_slice())
-                print("wrote " + string(container->len()) + " bytes (" + kind_label + ") -> " + output_path)
+                print($"wrote {container->len()} bytes ({kind_label}) -> {output_path}")
                 if (debug || listing)
                 {
                     let sidecar: ByteBuffer = dbg_render(prog, x64_out)
-                    os::write_file_bytes(output_path + ".prldbg", sidecar->as_slice())
-                    print("wrote " + string(sidecar->len()) + " bytes (debug info) -> " + output_path + ".prldbg")
+                    os::write_file_bytes($"{output_path}.prldbg", sidecar->as_slice())
+                    print($"wrote {sidecar->len()} bytes (debug info) -> {output_path}.prldbg")
                 }
                 if (listing)
                 {
-                    os::write_file_bytes(output_path + ".prlir", x64_out.ir_text->as_slice())
-                    print("wrote " + string(x64_out.ir_text->len()) + " bytes (IR) -> " + output_path + ".prlir")
+                    os::write_file_bytes($"{output_path}.prlir", x64_out.ir_text->as_slice())
+                    print($"wrote {x64_out.ir_text->len()} bytes (IR) -> {output_path}.prlir")
                 }
             }
             if (is_package && with_runtime)
@@ -924,7 +1021,7 @@ func cmd_build(args: [string])
             }
         }
 
-        print("compiled " + built_name + ": " + string(x64_insts->len()) + " x86_64 instructions (" + string(x64_out.code->len()) + " bytes), " + string(x64_out.defined_funcs->len()) + " symbols, " + string(x64_out.imports->len()) + " imports, 0 validation errors")
+        print($"compiled {built_name}: {x64_insts->len()} x86_64 instructions ({x64_out.code->len()} bytes), {x64_out.defined_funcs->len()} symbols, {x64_out.imports->len()} imports, 0 validation errors")
         return
     }
 
@@ -946,10 +1043,10 @@ func cmd_build(args: [string])
         let ci: int = 0
         while (ci < mips_out.errors->len())
         {
-            print("codegen error: " + mips_out.errors->get(ci))
+            print($"codegen error: {mips_out.errors->get(ci)}")
             ci = ci + 1
         }
-        assert(false, "prolangc build: codegen failed with " + string(mips_out.errors->len()) + " error(s)")
+        assert(false, $"prolangc build: codegen failed with {mips_out.errors->len()} error(s)")
     }
 
     // Disassemble & structurally validate every emitted instruction before writing output!
@@ -960,10 +1057,10 @@ func cmd_build(args: [string])
         let vi: int = 0
         while (vi < val_errs->len())
         {
-            print("validate error: " + val_errs->get(vi))
+            print($"validate error: {val_errs->get(vi)}")
             vi = vi + 1
         }
-        assert(false, "prolangc build: MIPS validation failed with " + string(val_errs->len()) + " error(s)")
+        assert(false, $"prolangc build: MIPS validation failed with {val_errs->len()} error(s)")
     }
 
     let allegrex_count: int = 0
@@ -988,26 +1085,26 @@ func cmd_build(args: [string])
         if (format_str == "bin")
         {
             os::write_file_bytes(output_path, mips_out.code->as_slice())
-            print("wrote " + string(mips_out.code->len()) + " bytes (flat bin, " + target_name(target) + ") -> " + output_path)
+            print($"wrote {mips_out.code->len()} bytes (flat bin, {target_name(target)}) -> {output_path}")
         }
         else
         {
             let elf: ByteBuffer = emit_elf32_mips(mips_out)
             os::write_file_bytes(output_path, elf->as_slice())
-            print("wrote " + string(elf->len()) + " bytes (ELF32-LE MIPS, " + target_name(target) + ") -> " + output_path)
+            print($"wrote {elf->len()} bytes (ELF32-LE MIPS, {target_name(target)}) -> {output_path}")
         }
     }
 
-    print("compiled " + built_name + ": " + string(insts->len()) + " instructions (" + string(allegrex_count) + " allegrex), " + string(mips_out.symbols->len()) + " symbols, " + string(mips_out.relocs->len()) + " relocs, 0 validation errors")
+    print($"compiled {built_name}: {insts->len()} instructions ({allegrex_count} allegrex), {mips_out.symbols->len()} symbols, {mips_out.relocs->len()} relocs, 0 validation errors")
 
     if (run_vm)
     {
         let res: VmResult = vm_run(mips_out, 200000)
         if (res.error != "")
         {
-            assert(false, "prolangc run: VM error: " + res.error)
+            assert(false, $"prolangc run: VM error: {res.error}")
         }
-        print("vm result: $v0=" + string(res.v0) + " (" + string(res.steps) + " steps)")
+        print($"vm result: $v0={res.v0} ({res.steps} steps)")
     }
 }
 
@@ -1055,6 +1152,57 @@ func cmd_disasm(args: [string])
     if (file_path != "")
     {
         let raw: [uint8] = os::read_file_bytes(file_path)
+        if (wasm::is_wasm_magic(raw))
+        {
+            let mod: wasm::Module = wasm::decode_module(raw)
+            if (mod.error != "")
+            {
+                assert(false, $"prolangc disasm: {mod.error}")
+            }
+            let empty_names: List<string> = List<string>->new()
+            let total_insts: int = 0
+            print($"; wasm32 module: {mod.sigs->len()} types, {mod.imports->len()} imports, {mod.bodies->len()} functions, {mod.exports->len()} exports")
+            let bi: int = 0
+            while (bi < mod.bodies->len())
+            {
+                let body: wasm::FuncBody = mod.bodies->get(bi)
+                let fn_label: string = $"func[{body.func_idx}]"
+                let ei: int = 0
+                while (ei < mod.exports->len())
+                {
+                    let ex: wasm::Export = mod.exports->get(ei)
+                    if (ex.kind == 0 && ex.idx == body.func_idx)
+                    {
+                        fn_label = $"{ex.name} ({fn_label})"
+                        break
+                    }
+                    ei = ei + 1
+                }
+                print($"{fn_label}:")
+                let ii: int = 0
+                while (ii < body.insts->len())
+                {
+                    let ins: wasm::Inst = body.insts->get(ii)
+                    let hx: string = wasm::hex_bytes_col(raw, ins.file_off, ins.size, 8)
+                    let pad: string = ""
+                    let p: int = 26 - hx.length()
+                    while (p > 0)
+                    {
+                        pad = $"{pad} "
+                        p = p - 1
+                    }
+                    print($"  {wasm::hex_u32(ins.file_off)}  {hx}{pad}{wasm::format_inst(mod, body, ins, empty_names)}")
+                    total_insts = total_insts + 1
+                    ii = ii + 1
+                }
+                bi = bi + 1
+            }
+            if (validate)
+            {
+                print($"OK: 0 validation errors ({total_insts} instructions)")
+            }
+            return
+        }
         let pe: PeExtract = extract_pe64_text(raw)
         if (!pe.is_pe)
         {
@@ -1072,7 +1220,7 @@ func cmd_disasm(args: [string])
             {
                 if (!pe.ok)
                 {
-                    assert(false, "prolangc disasm: " + pe.error)
+                    assert(false, $"prolangc disasm: {pe.error}")
                 }
                 text_slice = raw[pe.text_offset..pe.text_offset + pe.text_size]
                 if (!base_explicit) { rva = pe.text_rva }
@@ -1094,17 +1242,17 @@ func cmd_disasm(args: [string])
                 let errs: List<string> = x64::validate_stream(x64_insts->as_slice())
                 if (errs->len() == 0)
                 {
-                    print("OK: 0 validation errors (" + string(x64_insts->len()) + " instructions)")
+                    print($"OK: 0 validation errors ({x64_insts->len()} instructions)")
                 }
                 else
                 {
                     let k: int = 0
                     while (k < errs->len())
                     {
-                        print("ERROR: " + errs->get(k))
+                        print($"ERROR: {errs->get(k)}")
                         k = k + 1
                     }
-                    assert(false, "prolangc disasm: x86_64 validation failed with " + string(errs->len()) + " error(s)")
+                    assert(false, $"prolangc disasm: x86_64 validation failed with {errs->len()} error(s)")
                 }
             }
             return
@@ -1120,7 +1268,7 @@ func cmd_disasm(args: [string])
         {
             if (!elf.ok)
             {
-                assert(false, "prolangc disasm: " + elf.error)
+                assert(false, $"prolangc disasm: {elf.error}")
             }
             let text_slice: [uint8] = raw[elf.text_offset..elf.text_offset + elf.text_size]
             insts = mips::disasm_bytes(text_slice, base_pc)
@@ -1147,17 +1295,17 @@ func cmd_disasm(args: [string])
         let errs: List<string> = mips::validate_stream(insts->as_slice())
         if (errs->len() == 0)
         {
-            print("OK: 0 validation errors (" + string(insts->len()) + " instructions)")
+            print($"OK: 0 validation errors ({insts->len()} instructions)")
         }
         else
         {
             let k: int = 0
             while (k < errs->len())
             {
-                print("ERROR: " + errs->get(k))
+                print($"ERROR: {errs->get(k)}")
                 k = k + 1
             }
-            assert(false, "prolangc disasm: validation failed with " + string(errs->len()) + " error(s)")
+            assert(false, $"prolangc disasm: validation failed with {errs->len()} error(s)")
         }
     }
 }
@@ -1176,6 +1324,13 @@ func cmd_run(args: [string])
             i = i + 1
             base_pc = parse_hex_u32(args[i])
         }
+        else if ((arg == "--port" || arg == "--host" || arg == "--std") && i + 1 < args.len)
+        {
+            i = i + 1
+        }
+        else if (arg == "--no-build" || arg == "--open" || arg == "--no-open" || arg == "--self-test")
+        {
+        }
         else if (input_path == "")
         {
             input_path = arg
@@ -1183,13 +1338,25 @@ func cmd_run(args: [string])
         i = i + 1
     }
 
+    // If the argument (or current directory when omitted) is a `"type": "web"` package, build and serve it!
+    let web_manifest: string = package_manifest(input_path)
+    if (web_manifest != "")
+    {
+        let probe: pkg::Manifest = pkg::manifest_load(web_manifest)
+        if (probe->ok() && probe->is_web())
+        {
+            run_web_package(args, web_manifest)
+            return
+        }
+    }
+
     if (input_path == "")
     {
-        assert(false, "prolangc run: missing input file (.prl, .o, or .bin)")
+        assert(false, "prolangc run: missing input file (.prl, .o, .bin, or web package directory)")
     }
     if (!os::exists(input_path))
     {
-        assert(false, "prolangc run: file not found: " + input_path)
+        assert(false, $"prolangc run: file not found: {input_path}")
     }
 
     if (ends_with(input_path, ".prl"))
@@ -1200,17 +1367,17 @@ func cmd_run(args: [string])
         {
             if (raw_src[bi] == 0)
             {
-                assert(false, "prolangc run: source file contains NUL byte: " + input_path)
+                assert(false, $"prolangc run: source file contains NUL byte: {input_path}")
             }
             bi = bi + 1
         }
         let source: string = os::read_file(input_path)
         let report: PipelineReport = run_pipeline(source, base_pc, true, false)
         assert(report.parse_errors == 0 && report.codegen_errors == 0 && report.validate_errors == 0 && report.vm_error == "",
-        "prolangc run: compilation/execution failed (parse=" + string(report.parse_errors)
+        $"prolangc run: compilation/execution failed (parse={report.parse_errors}"
         + " codegen=" + string(report.codegen_errors) + " validate=" + string(report.validate_errors)
         + " vm_err=" + report.vm_error + ")")
-        print("vm result: $v0=" + string(report.vm_v0) + " (" + string(report.vm_steps) + " steps)")
+        print($"vm result: $v0={report.vm_v0} ({report.vm_steps} steps)")
         return
     }
 
@@ -1222,7 +1389,7 @@ func cmd_run(args: [string])
     {
         if (!elf.ok)
         {
-            assert(false, "prolangc run: " + elf.error)
+            assert(false, $"prolangc run: {elf.error}")
         }
         code_slice = raw[elf.text_offset..elf.text_offset + elf.text_size]
         entry_off = elf.main_offset
@@ -1235,8 +1402,8 @@ func cmd_run(args: [string])
     let entry_pc: uint32 = base_pc + entry_off
     let vm: MipsVm = MipsVm->new(code_slice, base_pc, entry_pc)
     let res: VmResult = vm->run(200000)
-    assert(res.error == "", "prolangc run: VM error: " + res.error)
-    print("vm result: $v0=" + string(res.v0) + " (" + string(res.steps) + " steps)")
+    assert(res.error == "", $"prolangc run: VM error: {res.error}")
+    print($"vm result: $v0={res.v0} ({res.steps} steps)")
 }
 
 func main(args: [string])
@@ -1257,12 +1424,17 @@ func main(args: [string])
         }
         "version" | "--version" =>
         {
-            print("prolangc " + version() + " (targets: mipsel-allegrex, x86_64-windows-pe)")
+            print($"prolangc {version()} (targets: mipsel-allegrex, x86_64-windows-pe, wasm32)")
             return
         }
         "build" =>
         {
             cmd_build(args)
+            return
+        }
+        "new" =>
+        {
+            cmd_new(args)
             return
         }
         "deps" =>
@@ -1287,5 +1459,5 @@ func main(args: [string])
         }
     }
 
-    assert(false, "prolangc: unknown command '" + cmd + "' (run 'prolangc help')")
+    assert(false, $"prolangc: unknown command '{cmd}' (run 'prolangc help')")
 }

@@ -3,13 +3,15 @@
 `prolangc build --debug` writes a description of an x86-64 executable beside it, and the `std/debug` library uses that file and the Win32 debug API to stop a program, step it by source line, IR instruction or machine instruction, and look at its variables and registers. `prolangc build --listing` writes the same kind of description of a normal build, from which the library makes IR and assembly listings. Both halves are ProLang source. The library has no user interface of its own: a caller drives it by calling `poll` in a loop.
 
 ```text
-prolangc build app.prl -o app.exe --debug     writes app.exe and app.exe.prldbg
-prolangc build app.prl -o app.exe --listing   writes app.exe, app.exe.prldbg and app.exe.prlir
+prolangc build app.prl -o app.exe --debug                writes app.exe and app.exe.prldbg
+prolangc build app.prl -o app.exe --listing              writes app.exe, app.exe.prldbg and app.exe.prlir
+prolangc build app.prl --target wasm -o app.wasm --debug --listing
+                                                         writes app.wasm, app.wasm.prldbg and app.wasm.prlir
 ```
 
 The options can be combined, for the IR of a debug build. `--listing` never changes a byte of the executable.
 
-Both accept only x86-64 PE executables (`--target x86_64 --format pe`, which a single `.prl` file defaults to with either) and need an output file. Any other combination is refused with one line and exit code 1. Without `--debug` the executable is byte for byte what it is without this feature.
+Both work on x86-64 PE executables (`--target x86_64 --format pe`, which a single `.prl` file defaults to with either) and WebAssembly 1.0 modules (`--target wasm`), and need an output file. Any other combination is refused with one line and exit code 1. Without `--debug` the output is byte for byte what it is without this feature.
 
 ## What `--debug` changes in the code
 
@@ -138,7 +140,7 @@ The records, in the order they appear:
 : In address order: the slots of the import table, through which calls to other modules go.
 
 `funcs <count>`, then `func <start> <end> <body> <frame> <file> <line> <variables> <name>`
-: In address order. `end` is the first address after the function and `body` the first after its prologue, where the parameters are in their slots. `frame` is `rbp`, `leaf` or `entry`. `line` is where the function is declared; file and line are 0 for functions of the runtime. `__prl_init_globals`, which runs the initialisers of the globals of every file, is also file 0 but does have line records. A generic function has one record per instance.
+: In address order. `end` is the first address after the function and `body` the first after its prologue, where the parameters are in their slots. `frame` is `rbp`, `leaf`, `entry`, or `wasm` (for WebAssembly modules, where addresses are file byte offsets inside the Code section and `var` displacements are offsets inside the function's shadow-stack frame). `line` is where the function is declared; file and line are 0 for functions of the runtime. `__prl_init_globals`, which runs the initialisers of the globals of every file, is also file 0 but does have line records. A generic function has one record per instance.
 
 `var <role> <offset> <from> <to> <type> <name>`
 : Follows a `func`, once per variable, in order of declaration. `role` is `param` or `local` for stack variables at `rbp + offset`. For an `async func`'s poll function, `aframe` gives the `rbp + offset` slot holding the heap `Task` frame pointer, and `aparam` / `alocal` give positive byte offsets inside that heap frame. A variable is in scope from address `from` up to but not including `to`; a local's scope starts after its initialiser. An inner variable that hides an outer one of the same name comes after it.
@@ -171,12 +173,13 @@ The records, in the order they appear:
 |---|---|
 | `debug/engine` | `debug::Session`: starting and ending, `poll`, breakpoints, stepping, and the way to everything below |
 | `debug/machine` | the part of `debug::Session` below the source: steps and breakpoints by instruction, registers, IR registers |
-| `debug/listing` | IR and assembly listings of an executable; needs no session |
+| `debug/listing` | IR, assembly (x86-64 or WebAssembly) and binary (headers, sections and hex/ASCII dump) listings; needs no session |
 | `debug/inspect` | variables as text, and their children |
 | `debug/stack` | the call stack |
-| `debug/target` | the process: checked memory access, patches, thread registers, modules |
+| `debug/target` | the process or WASM linear memory: checked memory access, patches, thread registers, modules |
 | `debug/info` | reads and searches the `.prldbg` file |
 | `debug/win32` | the parts of the Win32 debug API used |
+| `wasm/module`, `wasm/disasm`, `wasm/vm`, `wasm/web_host` | pure-ProLang WebAssembly 1.0 decoder, disassembler, Binary formatter, debug VM, and `std/gfx` host bridge for `--platform web` modules |
 
 ```prolang
 let s: debug::Session = debug::session_new("app.exe")
@@ -274,6 +277,16 @@ with_tax:  ; main.prl:28
 
 Every line knows its address, IR instruction and source line, so the same object finds the line of an address, of an IR instruction or of a source line. `include` adds a function that is outside the chosen scope.
 
+`debug::ListingKind.BINARY` formats structured binary metadata (WebAssembly 1.0 magic/version/sections/imports/exports/memory or PE32+ headers/sections) followed by an incremental 16-byte hex + ASCII dump, mapping RVAs and WASM file offsets bidirectionally (`line_of_rva` / `code_at`). On the CLI, `prolangc disasm <file.wasm> [--validate]` also disassembles WebAssembly 1.0 modules directly.
+
+### WebAssembly debugging
+
+When `debug::session_new("app.wasm")` loads a `.prldbg` whose functions use `frame = "wasm"`, `debug::Session` runs the module inside the built-in pure-ProLang WebAssembly 1.0 debug VM (`std/wasm/vm.prl`) instead of Win32 `DebugActiveProcess`:
+
+* Source breakpoints, address breakpoints, Step Over / Into / Out (by source line, IR instruction, or WASM instruction), Pause, Continue, Stop, Call Stack, and live Locals/Globals/Structs/Classes/Strings/Slices all work identically — `debug::Target.read_raw` reads straight from the VM's linear memory so `debug/inspect` requires zero target-specific code.
+* Modules compiled with `--platform web` (such as `examples/46-web-widget-showcase`) automatically bind all `web.*` imports through `std/wasm/web_host.prl` to `std/gfx`, opening an interactive desktop GPU preview window while debugging (or running in memory when `session.wasm_headless = true`).
+* `registers()` exposes the WASM program counter (file byte offset), operand stack depth, runtime globals (`$sp`, `$ret_b`, data bounds, init flag), linear memory pages/bytes, step count, and the top operand stack values.
+
 ### The call stack
 
 Frames are found through the `rbp` chain, from the innermost to `main` or `__prl_init_globals`, at most 1000 of them. When the thread is inside a system library, the library's own unwind tables lead back to the program, and all of it shows as one frame named `[external code]`. The walk ends at a return address outside the program, so in a callback the stack begins at the callback.
@@ -314,8 +327,9 @@ Frames are found through the `rbp` chain, from the innermost to `main` or `__prl
 * The loop calls `poll` once per pass and waits for window messages in between: 1 ms while a step or a pause is on its way, 15 ms while the program runs, 250 ms while it is stopped. A step has 150 ms before the panels are cleared as for a running program, so stepping does not flicker.
 * Breakpoints are marks in the editor (`std/edit/marks`) and move with the text. The session keeps using the lines of the source it was built from. `ide::line_map` compares that text with the edited one, and gives the line to show for a stop and the line to set for a new breakpoint. A breakpoint on a line that is not in the program is drawn hollow. Breakpoints last as long as the IDE does; they are not saved.
 * The Locals panel reads a value's children when it is opened, 100 at a time. What was open stays open after a step. The hover card reads one value and at most five children.
-* View > IR and View > Assembly (`ide/listing.prl`, with `ide/listing_model.prl` for what needs no window) show listings in read-only tabs. A listing belongs to one build: the project's normal one, or during a session the debug build, which the IDE always makes with `--debug --listing`. An edit in one of its files marks it as out of date, and the next build replaces it, at the same place of the same function.
-* The active tab decides what a step is: a source line in a file, a machine instruction in Assembly, an IR instruction in IR. The status bar says so. `F9` or a click in the gutter of a listing sets an address breakpoint. In IR an address breakpoint in the middle of an instruction is drawn hollow. These breakpoints last as long as the session, because addresses belong to one build.
+* View > IR (`Ctrl+Shift+I`), View > Assembly (`Ctrl+Shift+A`, x86-64 or WebAssembly 1.0) and View > Binary (`Ctrl+Shift+B`, structured headers/sections + hex/ASCII dump) (`ide/listing.prl`, with `ide/listing_model.prl` for what needs no window) show listings in read-only tabs. Clicking a `.wasm`, `.exe`, `.dll`, `.obj` or `.o` file in Explorer also opens it in a read-only Binary Inspector tab. A listing belongs to one build: the project's normal one, or during a session the debug build, which the IDE always makes with `--debug --listing`. An edit in one of its files marks it as out of date, and the next build replaces it, at the same place of the same function.
+* Build > Switch Target (or the `x86-64` / `WASM` toolbar button) switches the active project between native x86-64 and WebAssembly; projects with `index.html` (such as `examples/46-web-widget-showcase`) or `"target": "wasm"` default to `WASM`. In `WASM` mode, `F5` debugs inside the built-in WebAssembly VM (with a live GPU preview window for `--platform web` apps), and `Ctrl+F5` launches `server.prl` when present or opens the Binary view of the built `.wasm`.
+* The active tab decides what a step is: a source line in a file, a machine/WASM instruction in Assembly or Binary, an IR instruction in IR. The status bar says so. `F9` or a click in the gutter of a listing sets an address breakpoint. In IR an address breakpoint in the middle of an instruction is drawn hollow. These breakpoints last as long as the session, because addresses belong to one build.
 * Call Stack starts at the function the program is really in, also in the runtime. The source tab shows the innermost function with source.
 * Registers marks the values that have changed since the last stop. While the IR tab is active, Locals begins with the IR registers of the innermost function.
 * While a modal dialog is open the loop does not run, so a program that causes a debug event then waits until the dialog is closed.

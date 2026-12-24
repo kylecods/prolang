@@ -1,0 +1,464 @@
+/*
+ * Native Host Bridge for WebAssembly `--platform web` Apps (`wasm/web_host`)
+ *
+ * Implements all 26 `web.*` imports (`win_*`, `gl_*`, `font_*`, `now_ms`, `schedule`,
+ * `clipboard_write`) using ProLang's own `std/gfx` modules (`Window`, `Device`, `Typeface`,
+ * `platform`). On Windows desktop inside the IDE this opens a real GPU-accelerated preview window
+ * driven by the WASM binary under debug; on `--platform headless` it runs cleanly in memory for
+ * deterministic automated debugger tests.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "gfx/event"
+import "gfx/image"
+import "gfx/window"
+import "gfx/device"
+import "gfx/typeface"
+import "gfx/platform"
+
+namespace wasm
+
+class WebHost
+{
+    win: gfx::Window;
+    device: gfx::Device;
+    fonts: HashMap<int, gfx::Typeface>;
+    next_font: int;
+    verts_buf: mut [int];
+    uv_buf: mut [int];
+    col_buf: mut [uint8];
+    atlas_buf: mut [uint8];
+    schedule_ms: int;       // last value passed to web.schedule (-2 = stopped, -1 = idle, >= 0 = delay)
+    next_wake_ms: uint64;
+    headless_mode: bool;    // true when running under hidden/headless tests
+    has_window: bool;
+    events: List<gfx::Event>;
+}
+
+func web_host_new(headless_mode: bool) : WebHost
+{
+    return WebHost {
+        win: null,
+        device: gfx::Device->new(),
+        fonts: HashMap<int, gfx::Typeface>->new(),
+        next_font: 1,
+        verts_buf: [0; 256],
+        uv_buf: [0; 256],
+        col_buf: [0; 512],
+        atlas_buf: [0; 1024],
+        schedule_ms: 0 - 1,
+        next_wake_ms: 0,
+        headless_mode: headless_mode,
+        has_window: false,
+        events: List<gfx::Event>->new()
+    }
+}
+
+func read_mem_str(mem: mut [uint8], mem_len: int, ptr: int, len: int) : string
+{
+    if (len <= 0 || ptr < 0 || ptr + len > mem_len) { return "" }
+    let chars: mut [char] = ['\0'; len]
+    let i: int = 0
+    while (i < len)
+    {
+        chars[i] = mem[ptr + i] as char
+        i = i + 1
+    }
+    return string_from_chars(chars)
+}
+
+func read_mem_i32(mem: mut [uint8], off: int) : int
+{
+    let b0: uint32 = mem[off] as uint32
+    let b1: uint32 = mem[off + 1] as uint32
+    let b2: uint32 = mem[off + 2] as uint32
+    let b3: uint32 = mem[off + 3] as uint32
+    return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) as int
+}
+
+func write_mem_i32(mem: mut [uint8], off: int, val: int)
+{
+    let u: uint32 = val as uint32
+    mem[off] = (u & 0xFF) as uint8
+    mem[off + 1] = ((u >> 8) & 0xFF) as uint8
+    mem[off + 2] = ((u >> 16) & 0xFF) as uint8
+    mem[off + 3] = ((u >> 24) & 0xFF) as uint8
+}
+
+// Fast word-wide copy between raw addresses (caller guarantees bounds and non-overlap).
+func copy_bytes_fast(dst_base: uint64, src_base: uint64, len: int)
+{
+    let i: int = 0
+    while (i + 8 <= len)
+    {
+        let sp: *uint64 = (src_base + (i as uint64)) as *uint64
+        let dp: *mut uint64 = (dst_base + (i as uint64)) as *mut uint64
+        dp.* = sp.*
+        i = i + 8
+    }
+    while (i < len)
+    {
+        let sp: *uint8 = (src_base + (i as uint64)) as *uint8
+        let dp: *mut uint8 = (dst_base + (i as uint64)) as *mut uint8
+        dp.* = sp.*
+        i = i + 1
+    }
+}
+
+imp WebHost
+{
+    func close(self: WebHost)
+    {
+        if (self.win != null && self.win->is_open())
+        {
+            self.win->close()
+        }
+        self.win = null
+        self.has_window = false
+        self.schedule_ms = 0 - 2
+    }
+
+    func is_alive(self: WebHost) : bool
+    {
+        return self.has_window && self.win != null && self.win->is_open() && self.schedule_ms != (0 - 2)
+    }
+
+    func poll_events(self: WebHost) : List<gfx::Event>
+    {
+        self.events->clear()
+        if (self.win != null && self.win->is_open())
+        {
+            self.win->poll(self.events)
+        }
+        return self.events
+    }
+
+    func timer_due(self: WebHost) : bool
+    {
+        if (self.schedule_ms < 0) { return false }
+        if (self.schedule_ms == 0) { return true }
+        return gfx::now_ms() >= self.next_wake_ms
+    }
+
+    func set_schedule(self: WebHost, delay_ms: int)
+    {
+        self.schedule_ms = delay_ms
+        if (delay_ms > 0) { self.next_wake_ms = gfx::now_ms() + (delay_ms as uint64) }
+        else { self.next_wake_ms = 0 }
+    }
+
+    // Dispatches one `web.<field>` host import call. Returns the raw 64-bit result (if any).
+    func call(self: WebHost, field: string, args: mut [uint64], mem: mut [uint8], mem_len: int) : uint64
+    {
+        switch (field)
+        {
+            "win_create" =>
+            {
+                let title: string = read_mem_str(mem, mem_len, args[0] as int, args[1] as int)
+                let w: int = args[2] as int
+                let h: int = args[3] as int
+                if (w <= 0) { w = 1024 }
+                if (h <= 0) { h = 680 }
+                if (title == "") { title = "ProLang WASM Debug Preview" }
+                else { title = $"{title} [WASM Debug]" }
+                self.win = gfx::Window->create(title, w, h, !self.headless_mode)
+                if (!self.win->is_open()) { return 0 }
+                self.win->make_current()
+                self.has_window = true
+                return 1
+            }
+            "win_width" =>
+            {
+                if (self.win == null) { return 0 }
+                return (self.win->client_width() as uint32) as uint64
+            }
+            "win_height" =>
+            {
+                if (self.win == null) { return 0 }
+                return (self.win->client_height() as uint32) as uint64
+            }
+            "win_dpi" =>
+            {
+                if (self.win == null) { return 96 }
+                return (self.win->dpi() as uint32) as uint64
+            }
+            "win_renderer" =>
+            {
+                let dst: int = args[0] as int
+                let cap: int = args[1] as int
+                let label: string = "WebGL (WASM Debug VM)"
+                if (self.win != null) { label = $"WASM VM / {self.win->renderer()}" }
+                let n: int = label.length()
+                if (n > cap) { n = cap }
+                if (dst >= 0 && dst + n <= mem_len)
+                {
+                    let i: int = 0
+                    while (i < n)
+                    {
+                        mem[dst + i] = label.charCode(i) as uint8
+                        i = i + 1
+                    }
+                }
+                return (n as uint32) as uint64
+            }
+            "win_set_title" =>
+            {
+                if (self.win != null)
+                {
+                    let t: string = read_mem_str(mem, mem_len, args[0] as int, args[1] as int)
+                    self.win->set_title($"{t} [WASM Debug]")
+                }
+                return 0
+            }
+            "win_set_cursor" =>
+            {
+                if (self.win != null) { self.win->set_cursor(args[0] as int) }
+                return 0
+            }
+            "win_capture_mouse" =>
+            {
+                if (self.win != null)
+                {
+                    if ((args[0] as int) != 0) { self.win->capture_mouse() }
+                    else { self.win->release_mouse() }
+                }
+                return 0
+            }
+            "win_present" =>
+            {
+                if (self.win != null && self.win->is_open())
+                {
+                    self.win->make_current()
+                    self.win->present()
+                }
+                return 0
+            }
+            "win_close" =>
+            {
+                self->close()
+                return 0
+            }
+            "gl_max_atlas" =>
+            {
+                if (self.win != null) { self.win->make_current() }
+                return (self.device->max_atlas() as uint32) as uint64
+            }
+            "gl_set_atlas" =>
+            {
+                let w: int = args[0] as int
+                let h: int = args[1] as int
+                let ptr: int = args[2] as int
+                let total: int = w * h
+                if (total > 0 && ptr >= 0 && ptr + total <= mem_len)
+                {
+                    if (self.atlas_buf.len < total) { self.atlas_buf = [0; total] }
+                    copy_bytes_fast((&mut self.atlas_buf[0]) as uint64, ((&mut mem[0]) as uint64) + (ptr as uint64), total)
+                    if (self.win != null) { self.win->make_current() }
+                    self.device->set_atlas(w, h, self.atlas_buf)
+                }
+                return 0
+            }
+            "gl_update_atlas" =>
+            {
+                let x: int = args[0] as int
+                let y: int = args[1] as int
+                let w: int = args[2] as int
+                let h: int = args[3] as int
+                let ptr: int = args[4] as int
+                let total: int = w * h
+                if (total > 0 && ptr >= 0 && ptr + total <= mem_len)
+                {
+                    if (self.atlas_buf.len < total) { self.atlas_buf = [0; total] }
+                    copy_bytes_fast((&mut self.atlas_buf[0]) as uint64, ((&mut mem[0]) as uint64) + (ptr as uint64), total)
+                    if (self.win != null) { self.win->make_current() }
+                    self.device->update_atlas(x, y, w, h, self.atlas_buf)
+                }
+                return 0
+            }
+            "gl_begin" =>
+            {
+                if (self.win != null) { self.win->make_current() }
+                self.device->begin(args[0] as int, args[1] as int)
+                return 0
+            }
+            "gl_clear" =>
+            {
+                let r: int = (f32_from_bits(args[0] as uint32) * 255.0f + 0.5f) as int
+                let g: int = (f32_from_bits(args[1] as uint32) * 255.0f + 0.5f) as int
+                let b: int = (f32_from_bits(args[2] as uint32) * 255.0f + 0.5f) as int
+                let a: int = (f32_from_bits(args[3] as uint32) * 255.0f + 0.5f) as int
+                let col: uint32 = (((a & 255) as uint32) << 24) | (((r & 255) as uint32) << 16) | (((g & 255) as uint32) << 8) | ((b & 255) as uint32)
+                if (self.win != null) { self.win->make_current() }
+                self.device->clear(col)
+                return 0
+            }
+            "gl_set_clip" =>
+            {
+                let x: int = args[0] as int
+                let y_gl: int = args[1] as int
+                let w: int = args[2] as int
+                let h: int = args[3] as int
+                let dh: int = 0
+                if (self.win != null) { dh = self.win->client_height() }
+                let y0: int = dh - (y_gl + h)
+                let y1: int = dh - y_gl
+                if (self.win != null) { self.win->make_current() }
+                self.device->set_clip(x, y0, x + w, y1)
+                return 0
+            }
+            "gl_no_clip" =>
+            {
+                if (self.win != null) { self.win->make_current() }
+                self.device->no_clip()
+                return 0
+            }
+            "gl_draw" =>
+            {
+                let count: int = args[0] as int
+                let vptr: int = args[3] as int
+                let tptr: int = args[4] as int
+                let cptr: int = args[5] as int
+                let n2: int = count * 2
+                let n4: int = count * 4
+                if (count <= 0 || vptr < 0 || tptr < 0 || cptr < 0 || vptr + n2 * 4 > mem_len || tptr + n2 * 4 > mem_len || cptr + n4 > mem_len)
+                {
+                    return 0
+                }
+                if (self.verts_buf.len < n2)
+                {
+                    self.verts_buf = [0; n2]
+                    self.uv_buf = [0; n2]
+                }
+                if (self.col_buf.len < n4) { self.col_buf = [0; n4] }
+                let mbase: uint64 = (&mut mem[0]) as uint64
+                copy_bytes_fast((&mut self.verts_buf[0]) as uint64, mbase + (vptr as uint64), n2 * 4)
+                copy_bytes_fast((&mut self.uv_buf[0]) as uint64, mbase + (tptr as uint64), n2 * 4)
+                copy_bytes_fast((&mut self.col_buf[0]) as uint64, mbase + (cptr as uint64), n4)
+                if (self.win != null) { self.win->make_current() }
+                self.device->draw(count, self.verts_buf, self.uv_buf, self.col_buf)
+                return 0
+            }
+            "gl_read_pixel" =>
+            {
+                let x: int = args[0] as int
+                let y_gl: int = args[1] as int
+                let dh: int = 0
+                if (self.win != null) { dh = self.win->client_height() }
+                if (self.win != null) { self.win->make_current() }
+                return self.device->read_pixel(x, dh - 1 - y_gl) as uint64
+            }
+            "font_create" =>
+            {
+                let face: string = read_mem_str(mem, mem_len, args[0] as int, args[1] as int)
+                let ph: int = args[2] as int
+                let bold: bool = (args[3] as int) != 0
+                let ital: bool = (args[4] as int) != 0
+                let out_ptr: int = args[5] as int
+                // Map CSS stacks cleanly to native platform faces
+                let native_face: string = gfx::ui_face()
+                if (face.indexOf("mono") >= 0 || face.indexOf("Mono") >= 0 || face.indexOf("Code") >= 0 || face.indexOf("Consolas") >= 0)
+                {
+                    native_face = gfx::code_face()
+                }
+                let tf: gfx::Typeface = gfx::Typeface->create(native_face, ph, bold, ital)
+                if (!tf.ok) { return 0 }
+                let id: int = self.next_font
+                self.next_font = id + 1
+                self.fonts->set(id, tf)
+                if (out_ptr >= 0 && out_ptr + 16 <= mem_len)
+                {
+                    write_mem_i32(mem, out_ptr + 0, tf.ascent)
+                    write_mem_i32(mem, out_ptr + 4, tf.descent)
+                    write_mem_i32(mem, out_ptr + 8, tf.line_height)
+                    let fx: int = 0
+                    if (tf.fixed_pitch) { fx = 1 }
+                    write_mem_i32(mem, out_ptr + 12, fx)
+                }
+                return (id as uint32) as uint64
+            }
+            "font_advance" =>
+            {
+                let id: int = args[0] as int
+                let cp: int = args[1] as int
+                if (!self.fonts->contains(id)) { return 0 }
+                let tf: gfx::Typeface = self.fonts->get_or(id, gfx::Typeface->none())
+                return (tf->advance(cp) as uint32) as uint64
+            }
+            "font_rasterize" =>
+            {
+                let id: int = args[0] as int
+                let cp: int = args[1] as int
+                let adv: int = args[2] as int
+                let box_ptr: int = args[3] as int
+                let px_ptr: int = args[4] as int
+                let cap: int = args[5] as int
+                if (!self.fonts->contains(id)) { return 0 }
+                let tf: gfx::Typeface = self.fonts->get_or(id, gfx::Typeface->none())
+                let bmp: gfx::GlyphBitmap = tf->rasterize(cp, adv)
+                let total: int = bmp.w * bmp.h
+                if (total <= 0)
+                {
+                    if (box_ptr >= 0 && box_ptr + 16 <= mem_len)
+                    {
+                        write_mem_i32(mem, box_ptr + 0, 0)
+                        write_mem_i32(mem, box_ptr + 4, 0)
+                        write_mem_i32(mem, box_ptr + 8, 0)
+                        write_mem_i32(mem, box_ptr + 12, 0)
+                    }
+                    return 0
+                }
+                if (total > cap) { return ((0 - total) as uint32) as uint64 }
+                if (box_ptr >= 0 && box_ptr + 16 <= mem_len)
+                {
+                    write_mem_i32(mem, box_ptr + 0, bmp.x_off)
+                    write_mem_i32(mem, box_ptr + 4, bmp.y_off)
+                    write_mem_i32(mem, box_ptr + 8, bmp.w)
+                    write_mem_i32(mem, box_ptr + 12, bmp.h)
+                }
+                if (px_ptr >= 0 && px_ptr + total <= mem_len)
+                {
+                    let i: int = 0
+                    while (i < total)
+                    {
+                        mem[px_ptr + i] = bmp.pixels[i]
+                        i = i + 1
+                    }
+                }
+                return (total as uint32) as uint64
+            }
+            "font_destroy" =>
+            {
+                let id: int = args[0] as int
+                if (self.fonts->contains(id))
+                {
+                    let tf: gfx::Typeface = self.fonts->get_or(id, gfx::Typeface->none())
+                    tf->destroy()
+                }
+                return 0
+            }
+            "now_ms" =>
+            {
+                let t: uint64 = gfx::now_ms()
+                if (t == 0) { return 1 }
+                return t
+            }
+            "schedule" =>
+            {
+                self->set_schedule(args[0] as int)
+                return 0
+            }
+            "clipboard_write" =>
+            {
+                let txt: string = read_mem_str(mem, mem_len, args[0] as int, args[1] as int)
+                gfx::set_clipboard_text(txt)
+                return 0
+            }
+            "http_request" =>
+            {
+                return 0
+            }
+        }
+        return 0
+    }
+}
