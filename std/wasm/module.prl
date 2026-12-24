@@ -22,6 +22,13 @@ enum ValType
     F64 = 0x7C
 }
 
+enum IntrinsicKind
+{
+    NONE = 0,
+    MEMCPY = 1,
+    MEMSET = 2
+}
+
 enum SectionId
 {
     CUSTOM = 0,
@@ -140,6 +147,10 @@ class FuncBody
     local_types: List<int>;
     fp_local: int;      // shadow-stack frame pointer local index, or -1
     insts: List<Inst>;
+    code: mut [Inst];   // flat instruction array mirror of `insts` for fast VM dispatch
+    code_len: int;
+    has_bp: bool;       // true when at least one active VM breakpoint falls in this body
+    intrinsic: int;     // IntrinsicKind (fast-path byte loop detection)
     br_tables: List<List<int>>;     // resolved target PCs per br_table
     br_depths: List<List<int>>;     // original depths per br_table (for disasm)
 }
@@ -513,12 +524,70 @@ func decode_body(bytes: [uint8], body_off: int, body_end: int, def_idx: int, fun
         }
     }
 
+    // Materialize flat instruction slice for O(1) unchecked-method VM dispatch
+    let clen: int = insts->len()
+    let code: mut [Inst] = slice_alloc<Inst>(clen)
+    let ci: int = 0
+    while (ci < clen)
+    {
+        code[ci] = insts->get(ci)
+        ci = ci + 1
+    }
+
+    // Detect canonical byte-copy / byte-fill loops (`__prl_rt_memcpy` / `__prl_rt_memset`)
+    let intrinsic: int = IntrinsicKind.NONE
+    if (sig.params->len() == 3 && sig.results->len() == 0 && local_types->len() == 4)
+    {
+        if (clen == 22
+            && code[0].op == 0x02 && code[1].op == 0x03
+            && code[2].op == 0x20 && code[2].imm == 3
+            && code[3].op == 0x20 && code[3].imm == 2
+            && code[4].op == 0x4F && code[5].op == 0x0D && code[5].aux2 == 1
+            && code[6].op == 0x20 && code[6].imm == 0
+            && code[7].op == 0x20 && code[7].imm == 3
+            && code[8].op == 0x6A
+            && code[9].op == 0x20 && code[9].imm == 1
+            && code[10].op == 0x20 && code[10].imm == 3
+            && code[11].op == 0x6A
+            && code[12].op == 0x2D && code[12].imm == 0
+            && code[13].op == 0x3A && code[13].imm == 0
+            && code[14].op == 0x20 && code[14].imm == 3
+            && code[15].op == 0x41 && code[15].imm == 1
+            && code[16].op == 0x6A
+            && code[17].op == 0x21 && code[17].imm == 3
+            && code[18].op == 0x0C && code[18].aux2 == 0
+            && code[19].op == 0x0B && code[20].op == 0x0B && code[21].op == 0x0B)
+        {
+            intrinsic = IntrinsicKind.MEMCPY
+        }
+        elif (clen == 19
+            && code[0].op == 0x02 && code[1].op == 0x03
+            && code[2].op == 0x20 && code[2].imm == 3
+            && code[3].op == 0x20 && code[3].imm == 2
+            && code[4].op == 0x4F && code[5].op == 0x0D && code[5].aux2 == 1
+            && code[6].op == 0x20 && code[6].imm == 0
+            && code[7].op == 0x20 && code[7].imm == 3
+            && code[8].op == 0x6A
+            && code[9].op == 0x20 && code[9].imm == 1
+            && code[10].op == 0x3A && code[10].imm == 0
+            && code[11].op == 0x20 && code[11].imm == 3
+            && code[12].op == 0x41 && code[12].imm == 1
+            && code[13].op == 0x6A
+            && code[14].op == 0x21 && code[14].imm == 3
+            && code[15].op == 0x0C && code[15].aux2 == 0
+            && code[16].op == 0x0B && code[17].op == 0x0B && code[18].op == 0x0B)
+        {
+            intrinsic = IntrinsicKind.MEMSET
+        }
+    }
+
     return FuncBody {
         def_idx: def_idx, func_idx: func_idx, type_idx: type_idx,
         body_off: body_off, code_off: code_off, end_off: body_end,
         param_count: sig.params->len(), local_count: local_types->len(),
         local_types: local_types, fp_local: fp_local,
-        insts: insts, br_tables: br_tables, br_depths: br_depths
+        insts: insts, code: code, code_len: clen, has_bp: false, intrinsic: intrinsic,
+        br_tables: br_tables, br_depths: br_depths
     }
 }
 

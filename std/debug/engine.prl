@@ -1509,6 +1509,9 @@ imp Session
             self.state = State.EXITED
             return false
         }
+        // Always pump preview-window OS messages (even while paused at a breakpoint) so Windows
+        // never marks the preview window unresponsive.
+        vm->poll_host_window()
         if (self.state != State.RUNNING)
         {
             self->wasm_drain_output()
@@ -1517,7 +1520,98 @@ imp Session
 
         let begun: uint64 = self->micros()
         let stepping: bool = self.step_kind != StepKind.NO_STEP
-        let budget: int = 80000
+        let slice_us: uint64 = 12000
+        if (!stepping)
+        {
+            let chunks: int = 0
+            while (chunks < 40)
+            {
+                if (self.pausing && vm.frames->len() > 0)
+                {
+                    self.pausing = false
+                    self.step_kind = StepKind.NO_STEP
+                    self.target->set_wasm_mem(vm.mem, vm.mem_len)
+                    self->wasm_drain_output()
+                    self.state = State.STOPPED
+                    self.reason = Reason.PAUSE
+                    return true
+                }
+
+                let cont: bool = vm->run_steps(200000, true, true)
+                chunks = chunks + 1
+                self.poll_events = chunks
+
+                if (!cont)
+                {
+                    self.target->set_wasm_mem(vm.mem, vm.mem_len)
+                    self->wasm_drain_output()
+                    switch (vm.stop_kind)
+                    {
+                        wasm::VmStop.BREAKPOINT =>
+                        {
+                            self.step_kind = StepKind.NO_STEP
+                            self->wasm_record_hit(vm->current_file_off())
+                            self.state = State.STOPPED
+                            self.reason = Reason.BREAKPOINT
+                            return true
+                        }
+                        wasm::VmStop.EXITED =>
+                        {
+                            self.step_kind = StepKind.NO_STEP
+                            self.exit_code = vm.exit_code
+                            self.state = State.EXITED
+                            self.reason = Reason.NONE
+                            return false
+                        }
+                        wasm::VmStop.ABORTED =>
+                        {
+                            self.step_kind = StepKind.NO_STEP
+                            self.state = State.FAILED
+                            self.reason = Reason.FAILURE
+                            self.failure = Failure.ASSERTION
+                            self.failure_text = "assertion failed: " + vm.stop_msg
+                            return true
+                        }
+                        wasm::VmStop.TRAPPED =>
+                        {
+                            self.step_kind = StepKind.NO_STEP
+                            self.state = State.FAILED
+                            self.reason = Reason.FAILURE
+                            self.failure = Failure.RUNTIME
+                            self.failure_text = vm.stop_msg
+                            return true
+                        }
+                        wasm::VmStop.IDLE_WEB =>
+                        {
+                            if (!vm->pump_web_events())
+                            {
+                                if (vm.stop_kind == wasm::VmStop.EXITED)
+                                {
+                                    self.exit_code = vm.exit_code
+                                    self.state = State.EXITED
+                                    self.reason = Reason.NONE
+                                    return false
+                                }
+                                return true
+                            }
+                        }
+                        _ => return true
+                    }
+                }
+                else
+                {
+                    vm->poll_host_window()
+                }
+
+                if (self->micros() - begun >= slice_us) { break }
+            }
+            self.target->set_wasm_mem(vm.mem, vm.mem_len)
+            self->wasm_drain_output()
+            return true
+        }
+
+        let allow_intr: bool = self.step_unit != StepUnit.INSTRUCTION
+        let budget: int = 400000
         let count: int = 0
         while (count < budget)
         {
@@ -1532,7 +1626,7 @@ imp Session
                 return true
             }
 
-            let cont: bool = vm->step_one(true)
+            let cont: bool = vm->run_steps(1, true, allow_intr)
             count = count + 1
             self.poll_events = count
 
@@ -1594,7 +1688,7 @@ imp Session
                 }
             }
 
-            if (stepping && self->wasm_step_reached())
+            if (self->wasm_step_reached())
             {
                 self.step_kind = StepKind.NO_STEP
                 self.target->set_wasm_mem(vm.mem, vm.mem_len)
@@ -1604,7 +1698,7 @@ imp Session
                 return true
             }
 
-            if ((count & 1023) == 0 && self->micros() - begun >= (poll_max_micros() as uint64))
+            if ((count & 4095) == 0 && self->micros() - begun >= slice_us)
             {
                 break
             }
