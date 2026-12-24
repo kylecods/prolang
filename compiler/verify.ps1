@@ -172,7 +172,7 @@ try {
             if ($pkg -eq "tests\debug") {
                 $dbgTargetsDir = Join-Path $workDir "debug_targets"
                 New-Item -ItemType Directory -Path $dbgTargetsDir -Force | Out-Null
-                $dbgTargetNames = @("flow", "values", "split", "crash", "exit_code", "spin", "failures", "arms")
+                $dbgTargetNames = @("flow", "values", "split", "crash", "exit_code", "spin", "failures", "arms", "async_flow", "async_main")
                 $targetFail = $false
                 foreach ($tn in $dbgTargetNames) {
                     $tsrc = Join-Path $repoRoot "tests\debug\targets\$tn.prl"

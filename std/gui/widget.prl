@@ -120,6 +120,15 @@ enum TabStyle
     PANEL = 1
 }
 
+// Part of a `TABS` widget returned in `out_hit[1]` by `tabs_hit`.
+enum TabHit
+{
+    TAB = 0,
+    CLOSE = 1,
+    SCROLL_LEFT = 2,
+    SCROLL_RIGHT = 3
+}
+
 // How a CODE widget shows the line a program is stopped at (`exec_line`).
 enum ExecKind
 {
@@ -241,6 +250,7 @@ class Widget
     tab_icons: List<int>;
     tab_hover_idx: int;
     tab_hover_close: bool;
+    tab_hover_scroll: int;      // 0 = none, 1 = scroll left `<`, 2 = scroll right `>`
     tree_nodes: List<TreeNode>;
     diag_lines: List<int>;
     gutter_marks: bool;         // CODE: a clickable column for `editor.marks`, left of the numbers
@@ -353,6 +363,7 @@ imp Widget
             tab_icons: List<int>->new(),
             tab_hover_idx: 0 - 1,
             tab_hover_close: false,
+            tab_hover_scroll: 0,
             tree_nodes: List<TreeNode>->new(),
             diag_lines: List<int>->new(),
             gutter_marks: false,
@@ -505,6 +516,7 @@ imp Widget
         self.scroll_x = 0
         self.tab_hover_idx = 0 - 1
         self.tab_hover_close = false
+        self.tab_hover_scroll = 0
     }
 
     func add(self: Widget, child: Widget)
@@ -871,17 +883,99 @@ func tabs_total_width(w: Widget, theme: Theme) : int
     return total
 }
 
+func tabs_scroll_btn_width(theme: Theme) : int
+{
+    return gfx::scale(24, theme.dpi)
+}
+
+func tabs_has_overflow(w: Widget, theme: Theme) : bool
+{
+    if (w.abs_w <= 0) { return false }
+    return tabs_total_width(w, theme) > w.abs_w
+}
+
+// Width of the clipped tab viewport (reserving the right-hand `<` `>` buttons when overflowing).
+func tabs_view_width(w: Widget, theme: Theme) : int
+{
+    if (!tabs_has_overflow(w, theme)) { return w.abs_w }
+    let btns_w: int = tabs_scroll_btn_width(theme) * 2
+    if (w.abs_w <= btns_w + gfx::scale(24, theme.dpi))
+    {
+        return w.abs_w
+    }
+    return w.abs_w - btns_w
+}
+
+func tabs_max_scroll(w: Widget, theme: Theme) : int
+{
+    let vw: int = tabs_view_width(w, theme)
+    let max_sx: int = tabs_total_width(w, theme) - vw
+    if (max_sx < 0) { return 0 }
+    return max_sx
+}
+
+func tabs_tab_x(w: Widget, theme: Theme, idx: int) : int
+{
+    let x: int = 0
+    let i: int = 0
+    while (i < idx && i < w.items->len())
+    {
+        x = x + tabs_tab_width(w, theme, i)
+        i = i + 1
+    }
+    return x
+}
+
+// Adjusts `w.scroll_x` minimally so tab `idx` fits inside the viewport, clamping to valid bounds.
+// Returns true if `w.scroll_x` changed.
+func tabs_ensure_visible(w: Widget, theme: Theme, idx: int) : bool
+{
+    let old_sx: int = w.scroll_x
+    let max_sx: int = tabs_max_scroll(w, theme)
+    let vw: int = tabs_view_width(w, theme)
+    if (vw > 0 && idx >= 0 && idx < w.items->len())
+    {
+        let tx: int = tabs_tab_x(w, theme, idx)
+        let tw: int = tabs_tab_width(w, theme, idx)
+        if (tx + tw > w.scroll_x + vw)
+        {
+            w.scroll_x = tx + tw - vw
+        }
+        if (tx < w.scroll_x)
+        {
+            w.scroll_x = tx
+        }
+    }
+    w.scroll_x = clamp_int(w.scroll_x, 0, max_sx)
+    return w.scroll_x != old_sx
+}
+
 // Hit-tests a `TABS` widget at `(px, py)`.
-// Writes `out_hit[0] = tab index (or -1)` and `out_hit[1] = 1 if on close button else 0`.
+// Writes `out_hit[0] = tab index (or -1)` and `out_hit[1] = a TabHit`.
 func tabs_hit(w: Widget, theme: Theme, px: int, py: int, out_hit: mut [int])
 {
     out_hit[0] = 0 - 1
-    out_hit[1] = 0
+    out_hit[1] = TabHit.TAB
     if (py < w.abs_y || py >= w.abs_y + w.abs_h || px < w.abs_x || px >= w.abs_x + w.abs_w)
     {
         return
     }
-    let tx: int = w.abs_x - w.scroll_x
+    let vw: int = tabs_view_width(w, theme)
+    if (vw < w.abs_w && px >= w.abs_x + vw)
+    {
+        let btn_w: int = tabs_scroll_btn_width(theme)
+        if (px < w.abs_x + vw + btn_w)
+        {
+            out_hit[1] = TabHit.SCROLL_LEFT
+        }
+        else
+        {
+            out_hit[1] = TabHit.SCROLL_RIGHT
+        }
+        return
+    }
+    let sx: int = clamp_int(w.scroll_x, 0, tabs_max_scroll(w, theme))
+    let tx: int = w.abs_x - sx
     let close_w: int = tabs_close_width(theme)
     let i: int = 0
     while (i < w.items->len())
@@ -892,7 +986,7 @@ func tabs_hit(w: Widget, theme: Theme, px: int, py: int, out_hit: mut [int])
             out_hit[0] = i
             if (w.tab_style == TabStyle.EDITOR && i < w.tab_closable->len() && w.tab_closable->get(i) && px >= tx + tw - close_w - gfx::scale(4, theme.dpi))
             {
-                out_hit[1] = 1
+                out_hit[1] = TabHit.CLOSE
             }
             return
         }

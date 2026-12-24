@@ -145,6 +145,13 @@ imp IrLower
         return prefix + string(id)
     }
 
+    func async_add_stmt(self: IrLower, st: StmtNode) : int
+    {
+        let idx: int = self.prog->add_stmt(st)
+        self.prog.stmt_lines->set(idx, self.async_hoist_line)
+        return idx
+    }
+
     func async_spill_expr(self: IrLower, expr_idx: int, out_stmts: List<int>) : int
     {
         if (self->async_is_trivial_expr(expr_idx))
@@ -152,7 +159,7 @@ imp IrLower
             return expr_idx
         }
         let nm: string = self->async_next_temp("__at_")
-        let let_s: int = self.prog->add_stmt(StmtNode {
+        let let_s: int = self->async_add_stmt(StmtNode {
             kind: StmtKind.ST_LET, text: nm, type_idx: 0 - 1,
             expr1: expr_idx, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
         })
@@ -166,7 +173,7 @@ imp IrLower
     func async_make_block(self: IrLower, stmts: List<int>) : int
     {
         let lid: int = self.prog->add_stmt_list(stmts)
-        return self.prog->add_stmt(StmtNode {
+        return self->async_add_stmt(StmtNode {
             kind: StmtKind.ST_BLOCK, text: "", type_idx: 0 - 1,
             expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: lid
         })
@@ -228,7 +235,7 @@ imp IrLower
                     lhs: inner, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
                 })
                 let nm: string = self->async_next_temp("__aw_")
-                let let_s: int = self.prog->add_stmt(StmtNode {
+                let let_s: int = self->async_add_stmt(StmtNode {
                     kind: StmtKind.ST_LET, text: nm, type_idx: 0 - 1,
                     expr1: aw_node, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
                 })
@@ -251,7 +258,7 @@ imp IrLower
                         kind: ExprKind.EX_BOOL, op: 0, u32_val: init_bv, text: "",
                         lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
                     })
-                    out_stmts->push(self.prog->add_stmt(StmtNode {
+                    out_stmts->push(self->async_add_stmt(StmtNode {
                         kind: StmtKind.ST_LET, text: nm, type_idx: self.ty_bool,
                         expr1: init_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
                     }))
@@ -274,11 +281,11 @@ imp IrLower
                         kind: ExprKind.EX_ASSIGN, op: TokKind.EQ, u32_val: 0, text: nm,
                         lhs: id_lhs, rhs: rhs_h, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
                     })
-                    then_stmts->push(self.prog->add_stmt(StmtNode {
+                    then_stmts->push(self->async_add_stmt(StmtNode {
                         kind: StmtKind.ST_EXPR, text: "", type_idx: 0 - 1,
                         expr1: asgn, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
                     }))
-                    out_stmts->push(self.prog->add_stmt(StmtNode {
+                    out_stmts->push(self->async_add_stmt(StmtNode {
                         kind: StmtKind.ST_IF, text: "", type_idx: 0 - 1,
                         expr1: cond_e, expr2: 0 - 1, body1: self->async_make_block(then_stmts), body2: 0 - 1, list_idx: 0 - 1
                     }))
@@ -436,8 +443,15 @@ imp IrLower
         {
             return
         }
+        let prev_line: int = self.async_hoist_line
+        self.async_hoist_line = self.prog.stmt_lines->get(stmt_idx)
+        self->async_hoist_stmt_body(stmt_idx, out)
+        self.async_hoist_line = prev_line
+    }
+
+    func async_hoist_stmt_body(self: IrLower, stmt_idx: int, out: List<int>)
+    {
         let st: StmtNode = self.prog.stmts->get(stmt_idx)
-        let sline: int = self.prog.stmt_lines->get(stmt_idx)
 
         switch (st.kind)
         {
@@ -451,9 +465,7 @@ imp IrLower
                     self->async_hoist_stmt_into(items->get(i), nitems)
                     i = i + 1
                 }
-                let nb: int = self->async_make_block(nitems)
-                self.prog.stmt_lines->set(nb, sline)
-                out->push(nb)
+                out->push(self->async_make_block(nitems))
                 return
             }
             StmtKind.ST_LET =>
@@ -472,12 +484,10 @@ imp IrLower
                 {
                     new_e = self->async_hoist_root(st.expr1, out)
                 }
-                let ns: int = self.prog->add_stmt(StmtNode {
+                out->push(self->async_add_stmt(StmtNode {
                     kind: StmtKind.ST_LET, text: st.text, type_idx: st.type_idx,
                     expr1: new_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
-                })
-                self.prog.stmt_lines->set(ns, sline)
-                out->push(ns)
+                }))
                 return
             }
             StmtKind.ST_EXPR =>
@@ -496,12 +506,10 @@ imp IrLower
                 {
                     new_e = self->async_hoist_root(st.expr1, out)
                 }
-                let ns: int = self.prog->add_stmt(StmtNode {
+                out->push(self->async_add_stmt(StmtNode {
                     kind: StmtKind.ST_EXPR, text: "", type_idx: 0 - 1,
                     expr1: new_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
-                })
-                self.prog.stmt_lines->set(ns, sline)
-                out->push(ns)
+                }))
                 return
             }
             StmtKind.ST_RETURN =>
@@ -511,12 +519,10 @@ imp IrLower
                 {
                     new_e = self->async_hoist_root(new_e, out)
                 }
-                let ns: int = self.prog->add_stmt(StmtNode {
+                out->push(self->async_add_stmt(StmtNode {
                     kind: StmtKind.ST_RETURN, text: "", type_idx: 0 - 1,
                     expr1: new_e, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
-                })
-                self.prog.stmt_lines->set(ns, sline)
-                out->push(ns)
+                }))
                 return
             }
             StmtKind.ST_IF =>
@@ -528,12 +534,10 @@ imp IrLower
                 {
                     b2 = self->async_hoist_stmt(st.body2)
                 }
-                let ns: int = self.prog->add_stmt(StmtNode {
+                out->push(self->async_add_stmt(StmtNode {
                     kind: StmtKind.ST_IF, text: "", type_idx: 0 - 1,
                     expr1: cond_h, expr2: 0 - 1, body1: b1, body2: b2, list_idx: 0 - 1
-                })
-                self.prog.stmt_lines->set(ns, sline)
-                out->push(ns)
+                }))
                 return
             }
             StmtKind.ST_WHILE =>
@@ -548,13 +552,13 @@ imp IrLower
                         kind: ExprKind.EX_UNARY, op: TokKind.BANG, u32_val: 0, text: "",
                         lhs: cond_h, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
                     })
-                    let brk: int = self.prog->add_stmt(StmtNode {
+                    let brk: int = self->async_add_stmt(StmtNode {
                         kind: StmtKind.ST_BREAK, text: "", type_idx: 0 - 1,
                         expr1: 0 - 1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: 0 - 1
                     })
                     let brk_list: List<int> = List<int>->new()
                     brk_list->push(brk)
-                    wstmts->push(self.prog->add_stmt(StmtNode {
+                    wstmts->push(self->async_add_stmt(StmtNode {
                         kind: StmtKind.ST_IF, text: "", type_idx: 0 - 1,
                         expr1: not_c, expr2: 0 - 1, body1: self->async_make_block(brk_list), body2: 0 - 1, list_idx: 0 - 1
                     }))
@@ -563,20 +567,16 @@ imp IrLower
                         kind: ExprKind.EX_BOOL, op: 0, u32_val: 1, text: "true",
                         lhs: 0 - 1, rhs: 0 - 1, extra: 0 - 1, type_idx: 0 - 1, is_mut: false, list_idx: 0 - 1
                     })
-                    let nw: int = self.prog->add_stmt(StmtNode {
+                    out->push(self->async_add_stmt(StmtNode {
                         kind: StmtKind.ST_WHILE, text: "", type_idx: 0 - 1,
                         expr1: true_e, expr2: 0 - 1, body1: self->async_make_block(wstmts), body2: 0 - 1, list_idx: 0 - 1
-                    })
-                    self.prog.stmt_lines->set(nw, sline)
-                    out->push(nw)
+                    }))
                     return
                 }
-                let ns: int = self.prog->add_stmt(StmtNode {
+                out->push(self->async_add_stmt(StmtNode {
                     kind: StmtKind.ST_WHILE, text: "", type_idx: 0 - 1,
                     expr1: st.expr1, expr2: 0 - 1, body1: b1, body2: 0 - 1, list_idx: 0 - 1
-                })
-                self.prog.stmt_lines->set(ns, sline)
-                out->push(ns)
+                }))
                 return
             }
             StmtKind.ST_FOR if (st.expr2 < 0) =>
@@ -590,12 +590,10 @@ imp IrLower
                     hoisted->push(self->async_hoist_stmt(bodies->get(bi)))
                     bi = bi + 1
                 }
-                let fs: int = self.prog->add_stmt(StmtNode {
+                out->push(self->async_add_stmt(StmtNode {
                     kind: StmtKind.ST_FOR, text: st.text, type_idx: st.type_idx,
                     expr1: st.expr1, expr2: 0 - 1, body1: 0 - 1, body2: 0 - 1, list_idx: self.prog->add_stmt_list(hoisted)
-                })
-                self.prog.stmt_lines->set(fs, sline)
-                out->push(fs)
+                }))
                 return
             }
             StmtKind.ST_FOR =>
@@ -607,21 +605,17 @@ imp IrLower
                 }
                 let e2: int = self->async_hoist_expr(st.expr2, out)
                 let b1: int = self->async_hoist_stmt(st.body1)
-                let ns: int = self.prog->add_stmt(StmtNode {
+                out->push(self->async_add_stmt(StmtNode {
                     kind: StmtKind.ST_FOR, text: st.text, type_idx: st.type_idx,
                     expr1: e1, expr2: e2, body1: b1, body2: 0 - 1, list_idx: 0 - 1
-                })
-                self.prog.stmt_lines->set(ns, sline)
-                out->push(ns)
+                }))
                 return
             }
             StmtKind.ST_SWITCH =>
             {
                 st.expr1 = self->async_hoist_expr(st.expr1, out)
                 st.list_idx = self->async_hoist_arms(st.list_idx)
-                let ns: int = self.prog->add_stmt(st)
-                self.prog.stmt_lines->set(ns, sline)
-                out->push(ns)
+                out->push(self->async_add_stmt(st))
                 return
             }
         }
@@ -700,6 +694,7 @@ imp IrLower
 
         // 2. Lower `<ctor_name>$poll(frame: uint64) : int`
         self->begin_function(poll_name, false)
+        self->dbg_begin(fn, poll_name)
         self.in_async = true
         self.async_resume_labels->clear()
         self.async_tmp_counter = 0
@@ -709,6 +704,18 @@ imp IrLower
         self.fn.param_kinds->push(0)
         self.fn.param_slots = 1
         self.fn->emit(IrOp.IR_PARAM, frame_v, 0 - 1, 0 - 1, 0, 0, 0)
+
+        if (self.dbg_on)
+        {
+            let frame_slot: int = self.fn->new_frame_object(self.tgt.ptr_size)
+            self->store_sized(self->addr_frame(frame_slot, 0), frame_v, self.tgt.ptr_size)
+            let af_id: int = self.dbg_fn.vars->len()
+            self.dbg_fn.vars->push(DbgVar {
+                name: "__async_frame", type_id: self->dbg_type(self.ty_u64), is_param: false,
+                kind: DbgVarKind.AFRAME, disp: 0, from_off: 0, to_off: 0 - 1
+            })
+            self->dbg_mark(IrDbg.DBG_VAR_ON, frame_slot, af_id)
+        }
 
         // Bind parameter locals to their heap-frame offsets
         pi = 0
@@ -720,6 +727,8 @@ imp IrLower
             self->push_local(IrLocal { name: p.name, type_idx: ptid, vreg: 0 - 1, vreg2: 0 - 1, slot: 0 - 1, async_off: poff }, ptid, true)
             pi = pi + 1
         }
+        self->dbg_mark(IrDbg.DBG_BODY, 0, 0)
+        let pre_disp_end: int = self.fn.insts->len()
 
         let lbl_s0: int = self.fn->new_label()
         self->e_label(lbl_s0)
@@ -737,9 +746,10 @@ imp IrLower
         // Fallthrough completion: frame.__state = -1; return 1 (READY)
         self->store_sized(self->addr_vreg(frame_v, self->async_state_off()), self->e_const(0 - 1), 4)
         self.fn->emit(IrOp.IR_RET, 0 - 1, self->e_const(1), 0 - 1, 0, 0, 0)
+        if (!self.dbg_on) { self.fn->set_position(0, 0) }
         self->emit_traps()
 
-        // Splice forward-only state dispatcher right after `IR_PARAM 0` so every dispatch branch is forward!
+        // Splice forward-only state dispatcher right after parameter receipt (and debug frame save) so every dispatch branch is forward!
         let disp_insts: List<IrInst> = List<IrInst>->new()
         let v_st: int = self->nv()
         disp_insts->push(IrInst { op: IrOp.IR_LOAD, dst: v_st, a: frame_v, b: 0 - 1, imm: self->async_state_off(), aux: 4, aux2: 1 })
@@ -757,10 +767,14 @@ imp IrLower
         let new_insts: List<IrInst> = List<IrInst>->new()
         let new_files: List<int> = List<int>->new()
         let new_lines: List<int> = List<int>->new()
-        // Keep instruction 0 (`IR_PARAM 0`)
-        new_insts->push(self.fn.insts->get(0))
-        new_files->push(self.fn.inst_files->get(0))
-        new_lines->push(self.fn.inst_lines->get(0))
+        let keep: int = 0
+        while (keep < pre_disp_end)
+        {
+            new_insts->push(self.fn.insts->get(keep))
+            new_files->push(self.fn.inst_files->get(keep))
+            new_lines->push(self.fn.inst_lines->get(keep))
+            keep = keep + 1
+        }
         let di: int = 0
         while (di < disp_insts->len())
         {
@@ -769,7 +783,7 @@ imp IrLower
             new_lines->push(0)
             di = di + 1
         }
-        let oi: int = 1
+        let oi: int = pre_disp_end
         while (oi < self.fn.insts->len())
         {
             new_insts->push(self.fn.insts->get(oi))

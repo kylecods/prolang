@@ -22,6 +22,13 @@ import "ir_lower.prl"
 
 namespace prolangc
 
+func is_async_temp(name: string) : bool
+{
+    if (name.length() < 5) { return false }
+    let p: string = name.substring(0, 5)
+    return p == "__aw_" || p == "__at_" || p == "__sc_"
+}
+
 imp IrLower
 {
     // True when the local `name` must live in memory rather than in a virtual register.
@@ -152,12 +159,29 @@ imp IrLower
         {
             return
         }
+        if (self.in_async && is_async_temp(local.name))
+        {
+            self.dbg_open->push(0 - 1)
+            return
+        }
+        let kind: int = DbgVarKind.LOCAL
+        let loc_imm: int = local.slot
+        if (local.async_off >= 0)
+        {
+            kind = DbgVarKind.ALOCAL
+            if (is_param) { kind = DbgVarKind.APARAM }
+            loc_imm = local.async_off
+        }
+        else if (is_param)
+        {
+            kind = DbgVarKind.PARAM
+        }
         let var_id: int = self.dbg_fn.vars->len()
         self.dbg_fn.vars->push(DbgVar {
-            name: local.name, type_id: self->dbg_type(dbg_tid), is_param: is_param, disp: 0, from_off: 0, to_off: 0 - 1
+            name: local.name, type_id: self->dbg_type(dbg_tid), is_param: is_param, kind: kind, disp: 0, from_off: 0, to_off: 0 - 1
         })
         self.dbg_open->push(var_id)
-        self->dbg_mark(IrDbg.DBG_VAR_ON, local.slot, var_id)
+        self->dbg_mark(IrDbg.DBG_VAR_ON, loc_imm, var_id)
     }
 
     // Leaves a scope: drops the locals after the first `saved`.
@@ -166,7 +190,11 @@ imp IrLower
         while (self.locals->len() > saved)
         {
             self.locals->pop()
-            if (self.dbg_on) { self->dbg_mark(IrDbg.DBG_VAR_OFF, 0, self.dbg_open->pop()) }
+            if (self.dbg_on)
+            {
+                let vid: int = self.dbg_open->pop()
+                if (vid >= 0) { self->dbg_mark(IrDbg.DBG_VAR_OFF, 0, vid) }
+            }
         }
     }
 
@@ -263,6 +291,19 @@ imp IrLower
         }
         if (tn.kind == TypeKind.TY_NAMED)
         {
+            if (tn.name == "Task")
+            {
+                let id: int = self->dbg_new_type("task", size, name)
+                let inner: int = self->task_inner_type(rid)
+                if (self->type_kind(inner) != TypeKind.TY_VOID)
+                {
+                    let elem: int = self->dbg_type(inner)
+                    let ty: DbgType = dbg.types->get(id)
+                    ty.elem = elem
+                    dbg.types->set(id, ty)
+                }
+                return id
+            }
             let sidx: int = self.prog->find_struct(tn.name)
             if (sidx >= 0) { return self->dbg_struct_type(sidx, tn, name) }
         }

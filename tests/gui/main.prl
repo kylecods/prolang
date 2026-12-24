@@ -1210,6 +1210,91 @@ func test_tabs()
     t_eq_int("tabs count after remove", tabs.items->len(), 2)
     t_eq_int("tabs selected clamped after remove", tabs.selected_index, 1)
 
+    // Scrollable overflow behaviour when many tabs exceed the strip width
+    t_false("tabs no overflow with 2 tabs", gui::tabs_has_overflow(tabs, theme))
+    t_eq_int("tabs view_width equals abs_w without overflow", gui::tabs_view_width(tabs, theme), tabs.abs_w)
+    let ti: int = 0
+    while (ti < 12)
+    {
+        tabs->tabs_add("document_" + string(ti) + ".prl", true)
+        ti = ti + 1
+    }
+    t_true("tabs overflow with 14 tabs", gui::tabs_has_overflow(tabs, theme))
+    let btn_w: int = gui::tabs_scroll_btn_width(theme)
+    let vw: int = gui::tabs_view_width(tabs, theme)
+    let max_sx: int = gui::tabs_max_scroll(tabs, theme)
+    t_eq_int("tabs view_width reserves scroll buttons", vw, tabs.abs_w - btn_w * 2)
+    t_true("tabs max_scroll positive", max_sx > 0)
+
+    // Paint with overflow: scroll buttons and indicator render cleanly
+    form->invalidate()
+    t_true("tabs overflow paint begin", form->begin_paint())
+    form->flush_paint()
+    form->end_paint()
+
+    // Hover and click the right (`>`) and left (`<`) scroll buttons
+    let left_btn_x: int = tabs.abs_x + vw + btn_w / 2
+    let right_btn_x: int = tabs.abs_x + vw + btn_w + btn_w / 2
+    form->inject(event_of(gfx::EventKind.MOUSE_MOVE, right_btn_x, tab1_mid_y, 0, 0, 0))
+    t_eq_int("tabs hover right scroll btn", tabs.tab_hover_scroll, 2)
+    t_eq_int("tabs hover idx cleared on scroll btn", tabs.tab_hover_idx, 0 - 1)
+    drain_events(form)
+    form->inject(event_of(gfx::EventKind.MOUSE_DOWN, right_btn_x, tab1_mid_y, gfx::MOUSE_LEFT, 0, 0))
+    t_true("tabs click > scrolls right", tabs.scroll_x > 0)
+    t_false("tabs click > emits no tab event", form->has_event())
+    let sx_after_right: int = tabs.scroll_x
+
+    // Middle-click on scroll button is ignored
+    form->inject(event_of(gfx::EventKind.MOUSE_DOWN, right_btn_x, tab1_mid_y, gfx::MOUSE_MIDDLE, 0, 0))
+    t_eq_int("tabs middle-click on > no-op", tabs.scroll_x, sx_after_right)
+    t_false("tabs middle-click on > no event", form->has_event())
+
+    // Hover and click left (`<`) button scrolls back to 0
+    form->inject(event_of(gfx::EventKind.MOUSE_MOVE, left_btn_x, tab1_mid_y, 0, 0, 0))
+    t_eq_int("tabs hover left scroll btn", tabs.tab_hover_scroll, 1)
+    form->inject(event_of(gfx::EventKind.MOUSE_DOWN, left_btn_x, tab1_mid_y, gfx::MOUSE_LEFT, 0, 0))
+    t_eq_int("tabs click < scrolls back to 0", tabs.scroll_x, 0)
+
+    // Mouse wheel scrolls horizontally and clamps to [0, max_sx]
+    form->inject(event_of(gfx::EventKind.WHEEL, tabs.abs_x + 20, tab1_mid_y, 0, 0, 0 - 120))
+    t_true("tabs wheel down scrolls right", tabs.scroll_x > 0)
+    form->inject(event_of(gfx::EventKind.WHEEL, tabs.abs_x + 20, tab1_mid_y, 0, 0, 12000))
+    t_eq_int("tabs wheel up clamps to 0", tabs.scroll_x, 0)
+    form->inject(event_of(gfx::EventKind.WHEEL, tabs.abs_x + 20, tab1_mid_y, 0, 0, 0 - 12000))
+    t_eq_int("tabs wheel down clamps to max_sx", tabs.scroll_x, max_sx)
+
+    // tabs_ensure_visible scrolls left to reveal tab 0 and right to reveal last tab
+    form->tabs_ensure_visible(tabs, 0)
+    t_eq_int("tabs ensure_visible 0 -> scroll 0", tabs.scroll_x, 0)
+    let last_idx: int = tabs.items->len() - 1
+    form->tabs_ensure_visible(tabs, last_idx)
+    t_eq_int("tabs ensure_visible last -> max_sx", tabs.scroll_x, max_sx)
+
+    // Clicking the last tab while scrolled right selects it cleanly
+    let last_x: int = tabs.abs_x + gui::tabs_tab_x(tabs, theme, last_idx) - tabs.scroll_x
+    drain_events(form)
+    form->inject(event_of(gfx::EventKind.MOUSE_DOWN, last_x + 12, tab1_mid_y, gfx::MOUSE_LEFT, 0, 0))
+    t_eq_int("tabs click scrolled last selects it", tabs.selected_index, last_idx)
+    let ev_last: gui::Event = form->take_event()
+    t_eq_int("tabs scrolled SELECT value", ev_last.value, last_idx)
+
+    // Keyboard Right wraps from last tab to tab 0 and auto-scrolls back to 0; Left wraps to last and scrolls to max_sx
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.RIGHT, 0, 0))
+    t_eq_int("tabs key Right wrap -> 0", tabs.selected_index, 0)
+    t_eq_int("tabs key Right wrap scrolls to 0", tabs.scroll_x, 0)
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.LEFT, 0, 0))
+    t_eq_int("tabs key Left wrap -> last", tabs.selected_index, last_idx)
+    t_eq_int("tabs key Left wrap scrolls to max_sx", tabs.scroll_x, max_sx)
+
+    // Removing tabs until overflow disappears clamps scroll_x back to 0
+    while (tabs.items->len() > 2)
+    {
+        tabs->tabs_remove(tabs.items->len() - 1)
+    }
+    form->tabs_ensure_visible(tabs, tabs.selected_index)
+    t_false("tabs no overflow after closing back to 2", gui::tabs_has_overflow(tabs, theme))
+    t_eq_int("tabs scroll_x reset to 0 after closing", tabs.scroll_x, 0)
+
     form->close()
 }
 

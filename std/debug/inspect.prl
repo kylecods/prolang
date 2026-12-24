@@ -216,6 +216,31 @@ imp Inspector
         self->format_reference(v, ptr, 1, "[" + string(len as int) + "]", len as int)
     }
 
+    // A Task<T> lives on the heap: state at +8 (-1 = ready, >= 0 = pending), result at +24.
+    func format_task(self: Inspector, v: Value, ptr: uint64, elem: int)
+    {
+        if (ptr == 0)
+        {
+            v.text = "null"
+            return
+        }
+        if (!self.target->read(ptr + 8, self.buf, 4))
+        {
+            self->unreadable(v, ptr)
+            return
+        }
+        let st: int = win32::read_i32(self.buf, 0)
+        if (st < 0)
+        {
+            v.text = "ready"
+            if (elem >= 0) { v.child_count = 1 }
+        }
+        else
+        {
+            v.text = "pending"
+        }
+    }
+
     // The value of type `type_id` stored at `addr`.
     func value(self: Inspector, name: string, type_id: int, addr: uint64) : Value
     {
@@ -283,6 +308,7 @@ imp Inspector
                     "class" => self->format_reference(v, ptr, ty.size, "{...}", ty.count)
                     "slice" => self->format_slice(v, ptr, win32::read_u64(self.buf, 8))
                     "pointer" => self->format_reference(v, ptr, self->stored_size(ty.elem), hex(ptr), 1)
+                    "task" => self->format_task(v, ptr, ty.elem)
                     _ => self->unreadable(v, addr)
                 }
             }
@@ -323,6 +349,7 @@ imp Inspector
                 res->push(self->value(m.name, m.type_id, base + (m.offset as uint64)))
             }
             else if (ty.kind == "pointer") { res->push(self->value("*", ty.elem, base)) }
+            else if (ty.kind == "task") { res->push(self->value("result", ty.elem, base + 24)) }
             else
             {
                 let at: uint64 = base + (i as uint64) * (self->stored_size(ty.elem) as uint64)
@@ -340,13 +367,40 @@ imp Inspector
         let res: List<Value> = List<Value>->new()
         if (frame.func_idx < 0 || frame.base == 0) { return res }
         let vars: List<Var> = self.target.info.funcs->get(frame.func_idx).vars
+        let async_base: uint64 = 0
+        let has_async_base: bool = false
         let i: int = 0
         while (i < vars->len())
         {
             let v: Var = vars->get(i)
-            if (self->in_scope(v, frame.lookup_rva) && !self->is_hidden(vars, i, frame.lookup_rva))
+            if (v.kind == VarKind.AFRAME)
             {
-                res->push(self->value(v.name, v.type_id, offset(frame.base, v.disp)))
+                if (self->in_scope(v, frame.lookup_rva) && self.target->read_word(offset(frame.base, v.disp)))
+                {
+                    async_base = self.target->word()
+                    has_async_base = async_base != 0
+                }
+                break
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < vars->len())
+        {
+            let v: Var = vars->get(i)
+            if (v.kind != VarKind.AFRAME && self->in_scope(v, frame.lookup_rva) && !self->is_hidden(vars, i, frame.lookup_rva))
+            {
+                if (v.kind == VarKind.APARAM || v.kind == VarKind.ALOCAL)
+                {
+                    if (has_async_base)
+                    {
+                        res->push(self->value(v.name, v.type_id, offset(async_base, v.disp)))
+                    }
+                }
+                else
+                {
+                    res->push(self->value(v.name, v.type_id, offset(frame.base, v.disp)))
+                }
             }
             i = i + 1
         }
@@ -363,7 +417,8 @@ imp Inspector
         let i: int = idx + 1
         while (i < vars->len())
         {
-            if (vars->get(i).name == vars->get(idx).name && self->in_scope(vars->get(i), rva)) { return true }
+            let other: Var = vars->get(i)
+            if (other.kind != VarKind.AFRAME && other.name == vars->get(idx).name && self->in_scope(other, rva)) { return true }
             i = i + 1
         }
         return false

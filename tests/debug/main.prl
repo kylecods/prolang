@@ -343,8 +343,14 @@ func render(info: debug::Info) : string
         while (vi < fn.vars->len())
         {
             let v: debug::Var = fn.vars->get(vi)
-            let role: string = "local"
-            if (v.is_param) { role = "param" }
+            let role: string = switch (v.kind)
+            {
+                debug::VarKind.PARAM => "param"
+                debug::VarKind.AFRAME => "aframe"
+                debug::VarKind.APARAM => "aparam"
+                debug::VarKind.ALOCAL => "alocal"
+                _ => "local"
+            }
             sb->append("var " + role + " " + string(v.disp) + " " + hex(v.from_rva) + " " + hex(v.to_rva) + " " + string(v.type_id) + " " + v.name + "\n")
             vi = vi + 1
         }
@@ -1262,6 +1268,170 @@ func test_debug_stop()
     check_stop(s, "stop printing")
 }
 
+// First frame in `frames` named `name`, or null.
+func frame_named(frames: List<debug::Frame>, name: string) : debug::Frame
+{
+    let i: int = 0
+    while (i < frames->len())
+    {
+        if (frames->get(i).name == name) { return frames->get(i) }
+        i = i + 1
+    }
+    return null
+}
+
+func test_debug_async()
+{
+    // Metadata round-trip with async functions (`aframe`, `aparam`, `alocal`, `task`)
+    let raw: string = os::read_file(debug::info_path(exe("async_flow")))
+    let parsed: debug::Info = debug::info_parse(bytes(raw))
+    t_eq_str("async metadata error", parsed.error, "")
+    t_eq_str("async metadata round trip", render(parsed), raw)
+
+    // 1. Stepping into `block_on`, Task<T> inspection, `step_over` across suspending `await`,
+    //    `step_into` into nested `async func`, inspecting caller async frame, `step_out` before
+    //    and after suspension, concurrent workers, hoisted expression, and `step_out` to `main`.
+    let s: debug::Session = open("async_flow")
+    break_at(s, "async_flow.prl", 91)
+    if (!start(s, "")) { return }
+    t_eq_str("at block_on", wait(s), "breakpoint async_flow.prl:91")
+    t_eq_str("step into block_on", into(s), "step async_flow.prl:47")
+    t_eq_str("over ready_t", over(s), "step async_flow.prl:48")
+    t_eq_str("over pending_t", over(s), "step async_flow.prl:49")
+
+    // Inspect Task<int> locals before awaiting `pending_t`
+    let run_vars: List<debug::Value> = s->locals(s->location())
+    let v_ready: debug::Value = find(run_vars, "ready_t")
+    let v_pending: debug::Value = find(run_vars, "pending_t")
+    t_eq_str("ready task text", v_ready.text, "ready")
+    t_eq_str("ready task type", v_ready.type_name, "Task<int>")
+    t_eq_str("ready task result", children(s, v_ready), "result: int = 77")
+    t_eq_str("pending task text", v_pending.text, "pending")
+    t_eq_int("pending task children", v_pending.child_count, 0)
+
+    // Step over `await pending_t` (which suspends via yield_now())
+    t_eq_str("over suspending await", over(s), "step async_flow.prl:50")
+    run_vars = s->locals(s->location())
+    t_eq_str("first after await", value(find(run_vars, "first")), "first: int = 6")
+    v_pending = find(run_vars, "pending_t")
+    t_eq_str("pending now ready", v_pending.text, "ready")
+    t_eq_str("pending now has result", children(s, v_pending), "result: int = 6")
+
+    // Step into `nested(5)`, then into `add_later(p.a, p.b)`
+    t_eq_str("into nested", into(s), "step async_flow.prl:23")
+    t_eq_str("over pair init", over(s), "step async_flow.prl:24")
+    t_eq_str("into add_later", into(s), "step async_flow.prl:16")
+    t_eq_str("add_later params", locals(s, 0), "x: int = 5; y: int = 6")
+    t_eq_str("over sum", over(s), "step async_flow.prl:17")
+    t_eq_str("add_later before yield", locals(s, 0), "x: int = 5; y: int = 6; sum: int = 11")
+
+    // Inspect outer async caller `nested` on the stack while stopped inside `add_later`
+    let frames: List<debug::Frame> = s->stack()
+    let f_nested: debug::Frame = frame_named(frames, "nested")
+    t_true("nested on stack", f_nested != null)
+    if (f_nested != null)
+    {
+        t_eq_int("nested line", f_nested.line, 24)
+        let n_vars: List<debug::Value> = s->locals(f_nested)
+        t_eq_str("nested seed", value(find(n_vars, "seed")), "seed: int = 5")
+        t_eq_str("nested pair", children(s, find(n_vars, "p")), "a: int = 5; b: int = 6")
+    }
+
+    // Step over `yield_now()` inside `add_later` and verify locals survive suspension
+    t_eq_str("over yield_now", over(s), "step async_flow.prl:18")
+    t_eq_str("add_later after yield", locals(s, 0), "x: int = 5; y: int = 6; sum: int = 11")
+    // Step over `return sum * 2` returns to `nested` at line 24, then over to line 25
+    t_eq_str("return from add_later", over(s), "step async_flow.prl:24")
+    t_eq_str("to nested return", over(s), "step async_flow.prl:25")
+    t_eq_str("nested locals after await", locals(s, 0), "seed: int = 5; p: Pair = {...}; r: int = 22")
+    t_eq_str("step out of nested", out(s), "step async_flow.prl:50")
+    t_eq_str("over nested await line", over(s), "step async_flow.prl:51")
+    t_eq_str("nval in run_all", value(find(s->locals(s->location()), "nval")), "nval: int = 27")
+
+    // Concurrent spawned tasks running the same async function `worker`:
+    // step_over across `yield_now()` in worker "A" must NOT be stolen by worker "B".
+    s->clear_breakpoint(file(s, "async_flow.prl"), 91)
+    break_at(s, "async_flow.prl", 34)
+    t_eq_str("hit worker A yield", go(s), "breakpoint async_flow.prl:34")
+    t_eq_str("worker A iter 1", locals(s, 0), "tag: string = \"A\"; steps: int = 3; acc: int = 1; i: int = 1")
+    s->clear_breakpoint(file(s, "async_flow.prl"), 34)
+    t_eq_str("over worker A yield", over(s), "step async_flow.prl:31")
+    t_eq_str("still worker A iter 1", locals(s, 0), "tag: string = \"A\"; steps: int = 3; acc: int = 1; i: int = 1")
+    t_eq_str("worker A iter 2 body", over(s), "step async_flow.prl:33")
+    t_eq_str("still worker A iter 2", locals(s, 0), "tag: string = \"A\"; steps: int = 3; acc: int = 1; i: int = 2")
+
+    // Step out of spawned worker A returns to its waiter (`run_all`)
+    t_eq_str("step out of spawned worker A", out(s), "step async_flow.prl:54")
+    t_eq_str("ra in run_all", value(find(s->locals(s->location()), "ra")), "ra: int = 6")
+
+    // Step over `await tb`, then step into `hoisted_expr(4)` and step over dual-await line
+    t_eq_str("over await tb", over(s), "step async_flow.prl:55")
+    t_eq_str("into hoisted_expr", into(s), "step async_flow.prl:41")
+    t_eq_str("over dual await expr", over(s), "step async_flow.prl:42")
+    t_eq_str("hoisted_expr locals clean", locals(s, 0), "n: int = 4; both: int = 22")
+
+    // Step out of `hoisted_expr`, then step out of `run_all` back to sync `main`
+    t_eq_str("out of hoisted_expr", out(s), "step async_flow.prl:55")
+    t_eq_str("out of run_all to main", out(s), "step async_flow.prl:91")
+    t_eq_str("over block_on line", over(s), "step async_flow.prl:92")
+    t_eq_str("total in main", locals(s, 0), "args: [string] = [0]; total: int = 144")
+    t_eq_str("async_flow exits", go(s), "exited 0")
+    t_eq_str("async_flow output", join(s.out_lines), "total 144")
+
+    // 2. Step out BEFORE suspension inside an inline-awaited async function:
+    //    must wait until `add_later` finishes instead of stopping on the suspend return.
+    let s2: debug::Session = open("async_flow")
+    break_at(s2, "async_flow.prl", 16)
+    if (!start(s2, "")) { return }
+    t_eq_str("hit add_later first", wait(s2), "breakpoint async_flow.prl:16")
+    s2->clear_breakpoint(file(s2, "async_flow.prl"), 16)
+    t_eq_str("step out across yield", out(s2), "step async_flow.prl:49")
+    t_eq_str("next line in run_all", over(s2), "step async_flow.prl:50")
+    t_eq_str("first computed after step out", value(find(s2->locals(s2->location()), "first")), "first: int = 6")
+    t_eq_str("s2 exits", go(s2), "exited 0")
+
+    // 3. `async func main()`: breakpoints, stepping, locals, and clean completion
+    let s3: debug::Session = open("async_main")
+    break_at(s3, "async_main.prl", 15)
+    if (!start(s3, "")) { return }
+    t_eq_str("hit async main", wait(s3), "breakpoint async_main.prl:15")
+    t_eq_str("over base", over(s3), "step async_main.prl:16")
+    t_eq_str("base local", locals(s3, 0), "base: int = 32")
+    t_eq_str("into compute", into(s3), "step async_main.prl:9")
+    t_eq_str("compute param", locals(s3, 0), "v: int = 32")
+    t_eq_str("over yield in compute", over(s3), "step async_main.prl:10")
+    t_eq_str("step out of compute", out(s3), "step async_main.prl:16")
+    t_eq_str("over await compute", over(s3), "step async_main.prl:17")
+    t_eq_str("async main locals", locals(s3, 0), "base: int = 32; ans: int = 42")
+    t_eq_str("async main exits", over(s3), "exited 0")
+    t_eq_str("async main output", join(s3.out_lines), "ans 42")
+
+    // 4. Recursive async function: step_into, step_out across suspension, and step_over
+    let s4: debug::Session = open("async_flow")
+    break_at(s4, "async_flow.prl", 66)
+    if (!start(s4, "rec")) { return }
+    t_eq_str("hit rec_async n=2", wait(s4), "breakpoint async_flow.prl:66")
+    t_eq_str("rec n=2 local", locals(s4, 0), "n: int = 2")
+    s4->clear_breakpoint(file(s4, "async_flow.prl"), 66)
+    t_eq_str("step into rec_async n=1", into(s4), "step async_flow.prl:61")
+    t_eq_str("rec n=1 local", locals(s4, 0), "n: int = 1")
+    t_eq_str("step out of rec_async n=1 to n=2", out(s4), "step async_flow.prl:66")
+    t_eq_str("back in rec n=2", locals(s4, 0), "n: int = 2")
+    t_eq_str("over recursive await in n=2", over(s4), "step async_flow.prl:67")
+    t_eq_str("rec n=2 below", locals(s4, 0), "n: int = 2; below: int = 1")
+    t_eq_str("rec exits", go(s4), "exited 0")
+    t_eq_str("rec output", join(s4.out_lines), "rec 3")
+
+    // 5. Assertion failure inside an async function after suspension
+    let s5: debug::Session = open("async_flow")
+    if (!start(s5, "fail")) { return }
+    t_eq_str("async assert stops", wait(s5), "failed async_flow.prl:74")
+    t_eq_int("async assert kind", s5.failure, debug::Failure.ASSERTION)
+    t_eq_str("async assert text", s5.failure_text, "assertion failed: async boom")
+    t_eq_str("async assert locals", locals(s5, 0), "x: int = 7; doubled: int = 14")
+    t_eq_str("async assert ends", go(s5), "exited 1")
+}
+
 func main(args: [string])
 {
     if (args.len != 1)
@@ -1312,6 +1482,10 @@ func main(args: [string])
     test_debug_pause()
     test_debug_stop()
     t_end_module("debug/pause-stop")
+
+    t_begin_module()
+    test_debug_async()
+    t_end_module("debug/async")
 
     t_begin_module()
     machine_tests::test_info()
