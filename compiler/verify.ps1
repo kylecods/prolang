@@ -382,6 +382,29 @@ try {
         Record-Fail "MIPS32/Allegrex --run" ($mipsOut -join " | ")
     }
 
+    # Full-stack "type": "web" app (Example 47) + `prolangc new` scaffolding + `--target wasm` bypass
+    $ex47Dir = Join-Path $repoRoot "examples\47-fullstack-web-app"
+    $ex47Out = & $prolangc run $ex47Dir --self-test 2>&1
+    if ($LASTEXITCODE -eq 0 -and (($ex47Out -join "`n") -match "fullstack-taskboard self-test OK")) {
+        Write-Host "  [PASS] examples\47-fullstack-web-app (prolangc run --self-test)" -ForegroundColor Green
+        $executedPassed++
+    } else {
+        Record-Fail "examples\47-fullstack-web-app" (($ex47Out | Select-Object -Last 6) -join " | ")
+    }
+
+    $scaffDir = Join-Path $workDir "scaffold_wasm"
+    $newOut = & $prolangc new $scaffDir --template wasm --std (Join-Path $repoRoot "std") 2>&1
+    $newOk = ($LASTEXITCODE -eq 0)
+    if ($newOk) { $runOut = & $prolangc run $scaffDir --self-test 2>&1; $newOk = ($LASTEXITCODE -eq 0 -and (($runOut -join "`n") -match "client-only web bundle self-test OK")) }
+    $rawWasm = Join-Path $workDir "ex47_raw_only.wasm"
+    if ($newOk) { $rawOut = & $prolangc build $ex47Dir --target wasm -o $rawWasm 2>&1; $newOk = ($LASTEXITCODE -eq 0 -and (Test-Path $rawWasm)) }
+    if ($newOk) {
+        Write-Host "  [PASS] prolangc new/build/run (type=web client-only + --target wasm raw bypass)" -ForegroundColor Green
+        $executedPassed++
+    } else {
+        Record-Fail "prolangc new/build/run web" "new=$($newOut -join ' | ') run=$($runOut -join ' | ') raw=$($rawOut -join ' | ')"
+    }
+
     # Native WebAssembly 1.0 backend + WebGL showcase module validation & Node.js execution
     $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
     $wasmShowcase = Join-Path $workDir "showcase_web.wasm"

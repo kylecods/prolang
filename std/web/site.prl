@@ -1,0 +1,199 @@
+/*
+ * Web application site helpers & WASM host shell (`web/site`)
+ *
+ * Native x86-64 only. Reads the `prolang-web.json` bundle descriptor emitted by `prolangc build`
+ * for `"type": "web"` projects, generates the responsive HTML5 + WebGL shell page for mounted
+ * WebAssembly applications, and wires static files, templates, logging, compression, and browser
+ * launch with a single `web::App->site()` call.
+ */
+
+import "path"
+import "json"
+import "os/fs"
+import "os/process"
+import "collections/list"
+import "collections/bytebuf"
+import "web/html"
+
+namespace web
+
+// Metadata emitted by `prolangc build` into `dist/prolang-web.json` so a compiled server binary
+// automatically locates its bundled static assets, templates, and WebAssembly client.
+class SiteConfig
+{
+    name: string;
+    title: string;
+    mode: string;          // "fullstack", "client", "server", or ""
+    root_dir: string;      // directory holding the bundle (dist/ or cwd)
+    public_dir: string;    // resolved disk path to static files, or ""
+    templates_dir: string; // resolved disk path to HTML templates, or ""
+    wasm_file: string;     // filename under `/_prolang/`, e.g. "app.wasm"
+    wasm_mount: string;    // default URL mount path, e.g. "/" or "/app"
+    port: int;             // configured default port
+}
+
+imp SiteConfig
+{
+    func discover() : SiteConfig
+    {
+        let cfg: SiteConfig = SiteConfig {
+            name: "app", title: "ProLang Web App", mode: "", root_dir: "",
+            public_dir: "", templates_dir: "", wasm_file: "app.wasm", wasm_mount: "/", port: 8080
+        }
+
+        // Prefer the directory beside the running executable (dist/), then current working directory
+        let candidates: List<string> = List<string>->new()
+        let exe: string = os::exe_path()
+        if (exe.length() > 0) { candidates->push(path::dir_of(path::normalize(exe))) }
+        let cwd: string = os::current_dir()
+        if (cwd.length() > 0) { candidates->push(path::normalize(cwd)) }
+
+        let ci: int = 0
+        while (ci < candidates->len())
+        {
+            let dir: string = candidates->get(ci)
+            let meta_path: string = path::join(dir, "prolang-web.json")
+            if (os::exists(meta_path))
+            {
+                cfg.root_dir = dir
+                site_load_meta(cfg, meta_path)
+                break
+            }
+            ci = ci + 1
+        }
+
+        if (cfg.root_dir == "" && candidates->len() > 0)
+        {
+            // Fallback when running directly from a source folder before bundling
+            ci = 0
+            while (ci < candidates->len())
+            {
+                let dir: string = candidates->get(ci)
+                if (os::is_dir(path::join(dir, "public")) || os::is_dir(path::join(dir, "templates")))
+                {
+                    cfg.root_dir = dir
+                    break
+                }
+                ci = ci + 1
+            }
+            if (cfg.root_dir == "") { cfg.root_dir = candidates->get(0) }
+        }
+
+        if (cfg.public_dir == "" && cfg.root_dir != "")
+        {
+            let pub_d: string = path::join(cfg.root_dir, "public")
+            if (os::is_dir(pub_d)) { cfg.public_dir = pub_d }
+        }
+        if (cfg.templates_dir == "" && cfg.root_dir != "")
+        {
+            let tpl_d: string = path::join(cfg.root_dir, "templates")
+            if (os::is_dir(tpl_d)) { cfg.templates_dir = tpl_d }
+        }
+        return cfg
+    }
+}
+
+func site_meta_str(doc: json::Doc, root: int, key: string, fallback: string) : string
+{
+    let n: int = doc->member(root, key)
+    if (n >= 0 && doc->kind(n) == json::Kind.JSON_STRING && doc->text(n) != "")
+    {
+        return doc->text(n)
+    }
+    return fallback
+}
+
+func site_load_meta(cfg: SiteConfig, meta_path: string)
+{
+    let doc: json::Doc = json::parse(os::read_file(meta_path))
+    if (!doc->ok() || doc->kind(doc.root) != json::Kind.JSON_OBJECT) { return }
+    let r: int = doc.root
+    cfg.name = site_meta_str(doc, r, "name", cfg.name)
+    cfg.title = site_meta_str(doc, r, "title", cfg.title)
+    cfg.mode = site_meta_str(doc, r, "mode", cfg.mode)
+    cfg.wasm_file = site_meta_str(doc, r, "wasm_file", cfg.wasm_file)
+    cfg.wasm_mount = site_meta_str(doc, r, "wasm_mount", cfg.wasm_mount)
+
+    let pub_rel: string = site_meta_str(doc, r, "public_dir", "")
+    if (pub_rel != "")
+    {
+        let p: string = path::join(cfg.root_dir, pub_rel)
+        if (os::is_dir(p)) { cfg.public_dir = p }
+    }
+    let tpl_rel: string = site_meta_str(doc, r, "templates_dir", "")
+    if (tpl_rel != "")
+    {
+        let t: string = path::join(cfg.root_dir, tpl_rel)
+        if (os::is_dir(t)) { cfg.templates_dir = t }
+    }
+
+    let pnode: int = doc->member(r, "port")
+    if (pnode >= 0 && doc->kind(pnode) == json::Kind.JSON_NUMBER)
+    {
+        let ptxt: string = doc->text(pnode)
+        let pv: int = 0
+        let i: int = 0
+        let ok: bool = ptxt.length() > 0
+        while (ok && i < ptxt.length())
+        {
+            let c: int = ptxt.charCode(i)
+            if (c < '0' || c > '9') { ok = false }
+            else { pv = pv * 10 + (c - '0') }
+            i = i + 1
+        }
+        if (ok && pv >= 0 && pv <= 65535) { cfg.port = pv }
+    }
+}
+
+// Generates a self-contained HTML5 + WebGL host page that mounts `wasm_url` via `runtime_url`
+// (`prolang-web.js`). All user-supplied values are HTML/JS-escaped cleanly.
+func wasm_shell_html(title: string, wasm_url: string, runtime_url: string) : string
+{
+    let safe_title: string = html_escape(title)
+    let safe_wasm: string = html_escape(wasm_url)
+    let safe_rt: string = html_escape(runtime_url)
+    return "<!DOCTYPE html>\n"
+        + "<html lang=\"en\">\n"
+        + "<head>\n"
+        + "  <meta charset=\"utf-8\" />\n"
+        + "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n"
+        + $"  <title>{safe_title}</title>\n"
+        + "  <link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%2389b4fa'/%3E%3Ctext x='12' y='17' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='15' fill='%231e1e2e'%3EP%3C/text%3E%3C/svg%3E\" />\n"
+        + "  <style>\n"
+        + "    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #181825; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; }\n"
+        + "    #prolang-canvas { display: block; width: 100vw; height: 100vh; }\n"
+        + "    #prolang-error { display: none; position: fixed; inset: 24px; margin: auto; max-width: 640px; height: fit-content; padding: 20px 24px; border-radius: 10px; background: #1e1e2e; color: #cdd6f4; border: 1px solid #f38ba8; box-shadow: 0 12px 40px rgba(0,0,0,0.45); line-height: 1.5; }\n"
+        + "    #prolang-error h2 { margin: 0 0 8px 0; color: #f38ba8; font-size: 16px; }\n"
+        + "  </style>\n"
+        + "</head>\n"
+        + "<body>\n"
+        + $"  <canvas id=\"prolang-canvas\" aria-label=\"{safe_title}\"></canvas>\n"
+        + "  <div id=\"prolang-error\">\n"
+        + $"    <h2>Unable to launch {safe_title}</h2>\n"
+        + "    <div id=\"prolang-error-msg\"></div>\n"
+        + "  </div>\n"
+        + $"  <script src=\"{safe_rt}\"></script>\n"
+        + "  <script>\n"
+        + "    (async function () {\n"
+        + "      const canvas = document.getElementById('prolang-canvas');\n"
+        + "      const errBox = document.getElementById('prolang-error');\n"
+        + "      const errMsg = document.getElementById('prolang-error-msg');\n"
+        + "      function showError(err) { errBox.style.display = 'block'; errMsg.textContent = (err && err.message) ? err.message : String(err); console.error(err); }\n"
+        + "      if (!window.ProLangWeb) { showError('Could not load ProLang Web runtime.'); return; }\n"
+        + $"      try {{ window.__prolangApp = await window.ProLangWeb.mount(canvas, '{safe_wasm}', {{ fillContainer: true, onError: showError }}); }} catch (err) {{ showError(err); }}\n"
+        + "    })();\n"
+        + "  </script>\n"
+        + "</body>\n"
+        + "</html>\n"
+}
+
+// Opens `url` in the system's default web browser on Windows.
+func open_browser(url: string)
+{
+    let args: List<string> = List<string>->new()
+    args->push("/c")
+    args->push("start")
+    args->push("")
+    args->push(url)
+    os::run("cmd.exe", args, "")
+}

@@ -52,6 +52,8 @@ import "web/logging"
 import "web/middleware"
 import "web/html"
 import "web/openapi"
+import "web/template"
+import "web/site"
 
 namespace web
 
@@ -259,6 +261,8 @@ class App
     compression: Compression;       // null: replies are sent as they are
     tags_replies: bool;             // see `use_etags`
     logging: Logging;               // null: nothing is logged
+    templates: TemplateEngine;      // null: templates not configured
+    site_config: SiteConfig;        // populated by `App->site()`, null otherwise
     error: string;
     sync_match: Match;   // reusable scratch match for the single-threaded sync fast path
 }
@@ -317,6 +321,17 @@ func serve_openapi(ctx: Context, raw_api: uint64)
     let api: OpenApi = raw_api as OpenApi
     ctx.res->json(api->json())
     ctx.handled = true
+}
+
+class WasmPage
+{
+    html: string;
+}
+
+func serve_wasm_page(ctx: Context, raw_page: uint64)
+{
+    let page: WasmPage = raw_page as WasmPage
+    ctx->html(page.html)
 }
 
 func reply_unmatched(ctx: Context, m: Match)
@@ -379,6 +394,7 @@ func run_sync(app: App, m: Match, h: Handler, req: http::Request, res: http::Res
 {
     let ctx: Context = Context->from_match(req, res, m)
     ctx.compression = app.compression
+    ctx.templates = app.templates
     if (app.cors != null)
     {
         if (!apply_cors(ctx, app.cors)) { return }
@@ -503,6 +519,8 @@ imp App
             compression: null,
             tags_replies: false,
             logging: null,
+            templates: null,
+            site_config: null,
             error: "",
             sync_match: Match->new()
         }
@@ -511,6 +529,63 @@ imp App
         app.server.raw_finish = finish_later
         app.server.raw_ctx = app as uint64
         return app
+    }
+
+    // Creates a batteries-included web application configured from the bundle created by
+    // `prolangc build` (`prolang-web.json`, `public/`, `templates/`), with logging, compression,
+    // and ETags enabled by default.
+    func site() : App
+    {
+        let app: App = App->new()
+        app->use_logging()
+        app->use_compression()
+        app->use_etags()
+        let cfg: SiteConfig = SiteConfig->discover()
+        app.site_config = cfg
+        if (cfg.public_dir != "")
+        {
+            app->static_files("/", cfg.public_dir)
+        }
+        if (cfg.templates_dir != "")
+        {
+            app->use_templates(cfg.templates_dir)
+        }
+        return app
+    }
+
+    // Configures HTML templates loaded from `root_dir` (`ctx->render("page.html", model)`).
+    func use_templates(self: App, root_dir: string) : TemplateEngine
+    {
+        self.templates = TemplateEngine->new(root_dir)
+        return self.templates
+    }
+
+    // Mounts a compiled WebAssembly + WebGL application shell at `mount_path` (for example "/"
+    // or "/app"), serving the HTML5 canvas host page pointing at `/_prolang/<wasm_file>` and
+    // `/_prolang/prolang-web.js`.
+    func wasm_app(self: App, mount_path: string, title: string)
+    {
+        let wasm_file: string = "app.wasm"
+        let page_title: string = title
+        if (self.site_config != null)
+        {
+            if (self.site_config.wasm_file != "") { wasm_file = self.site_config.wasm_file }
+            if (page_title == "") { page_title = self.site_config.title }
+        }
+        if (page_title == "") { page_title = "ProLang Web App" }
+        self->wasm_app_with(mount_path, page_title, $"/_prolang/{wasm_file}", "/_prolang/prolang-web.js")
+    }
+
+    func wasm_app_with(self: App, mount_path: string, title: string, wasm_url: string, runtime_url: string)
+    {
+        let page: WasmPage = WasmPage { html: wasm_shell_html(title, wasm_url, runtime_url) }
+        let p: string = mount_path
+        if (p == "") { p = "/" }
+        if (p.charCode(0) != '/') { p = $"/{p}" }
+        self->register_handler("GET", p, Handler {
+            sync_fn: serve_wasm_page, async_fn: null, raw_fn: page as uint64,
+            reads_body: true, group_mws: null, has_async_group_mw: false
+        })->hide()
     }
 
     func register_handler(self: App, method: string, pattern: string, h: Handler) : Route
@@ -672,6 +747,7 @@ imp App
         }
         let ctx: Context = Context->from_match(req, res, m)
         ctx.compression = self.compression
+        ctx.templates = self.templates
         if (self.cors != null)
         {
             if (!apply_cors(ctx, self.cors)) { return }
@@ -707,6 +783,55 @@ imp App
     async func run(self: App, host: string, port: int) : Task<bool>
     {
         if (!self->listen(host, port)) { return false }
+        await self->serve()
+        return true
+    }
+
+    // Convenience runner for `web::App->site()` apps: uses the configured port (overridable via
+    // `--port N` or a positional port argument, plus `--host H` and `--open`), listens, logs
+    // the URL, optionally launches the default browser, and serves until stopped.
+    async func serve_site(self: App, args: [string], fallback_port: int) : Task<bool>
+    {
+        let host: string = "127.0.0.1"
+        let port: int = fallback_port
+        if (self.site_config != null && self.site_config.port > 0 && fallback_port <= 0)
+        {
+            port = self.site_config.port
+        }
+        if (port <= 0) { port = 8080 }
+        let auto_open: bool = false
+        let i: int = 0
+        while (i < args.len)
+        {
+            let a: string = args[i]
+            if (a == "--open") { auto_open = true }
+            else if (a == "--no-open") { auto_open = false }
+            else if (a == "--host" && i + 1 < args.len)
+            {
+                i = i + 1
+                host = args[i]
+            }
+            else if (a == "--port" && i + 1 < args.len)
+            {
+                i = i + 1
+                let pval: int = 0
+                if (parse_int(args[i], &mut pval) && pval >= 0 && pval <= 65535) { port = pval }
+            }
+            else
+            {
+                let pval: int = 0
+                if (parse_int(a, &mut pval) && pval >= 0 && pval <= 65535) { port = pval }
+            }
+            i = i + 1
+        }
+        if (!self->listen(host, port)) { return false }
+        let actual: int = self->port()
+        let mount: string = "/"
+        if (self.site_config != null && self.site_config.wasm_mount != "") { mount = self.site_config.wasm_mount }
+        if (auto_open)
+        {
+            open_browser($"http://{host}:{actual}{mount}")
+        }
         await self->serve()
         return true
     }

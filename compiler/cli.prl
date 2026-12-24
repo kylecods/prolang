@@ -38,6 +38,8 @@ import "coff_writer.prl"
 import "elf64_writer.prl"
 import "c_backend.prl"
 import "wasm_backend.prl"
+import "web_build.prl"
+import "web_templates.prl"
 
 namespace prolangc::cli
 
@@ -96,10 +98,11 @@ func print_help()
     print("                 [--format elf|pe|coff|obj|bin|c] [--abi win64|sysv] [--base <HEX>] [--disasm] [--run]")
     print("                 [--emit-ir] [--std <dir>] [--platform <name>] [--debug] [--listing]")
     print("  prolangc build [<package-dir>|<manifest.json>] [the same options]")
+    print("  prolangc new <dir> [--template fullstack|wasm|ssr|api] [--name <pkg>] [--std <dir>]")
     print("  prolangc deps [<package-dir>|<manifest.json>] [--std <dir>]")
     print("  prolangc format <file-or-dir...> [--check] [--stdout] [--indent <N>] [--tabs]")
     print("  prolangc disasm <file.exe|file.wasm|file.obj|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
-    print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
+    print("  prolangc run <input.prl|file.o|file.bin|web-package> [--base <HEX>] [--port <N>] [--no-open]")
     print("  prolangc version")
     print("  prolangc help")
     print("")
@@ -672,17 +675,45 @@ func cmd_build(args: [string])
     let graph: pkg::Graph = pkg::Graph->new("")
     let package_std: string = ""
     let built_name: string = input_path
+    let web_entry_override: string = ""
     if (is_package)
     {
         let std_dir_out: List<string> = List<string>->new()
         graph = resolve_package(manifest_file, std_dir, "build", std_dir_out)
         package_std = std_dir_out->get(0)
         let root: pkg::Manifest = graph.packages->get(0)
-        if (root.entry == "")
+        if (root->is_web())
         {
-            assert(false, $"prolangc build: package '{root.name}' has no 'entry' module to build ({root.file})")
+            if (!target_explicit && !emit_ir && !show_disasm && !run_vm)
+            {
+                build_web_package(graph, package_std, output_path, debug, listing)
+                return
+            }
+            // Explicit `--target wasm` or `--target x86_64` bypasses bundling and emits only the raw binary
+            if (parse_target(target_str) == TargetArch.TARGET_WASM32)
+            {
+                web_entry_override = root->effective_web_client()
+                if (web_entry_override == "") { web_entry_override = root->entry_file() }
+            }
+            else
+            {
+                web_entry_override = root->effective_web_server()
+                if (web_entry_override == "") { web_entry_override = root->entry_file() }
+            }
+            if (web_entry_override == "")
+            {
+                assert(false, $"prolangc build: web package '{root.name}' has no matching entry for --target {target_str} ({root.file})")
+            }
+            input_path = web_entry_override
         }
-        input_path = root->entry_file()
+        else
+        {
+            if (root.entry == "")
+            {
+                assert(false, $"prolangc build: package '{root.name}' has no 'entry' module to build ({root.file})")
+            }
+            input_path = root->entry_file()
+        }
         built_name = $"{root.name} {root.version}"
         if (!target_explicit)
         {
@@ -772,7 +803,14 @@ func cmd_build(args: [string])
     {
         // Native DLL bindings apply to Windows x86-64 executables, not WASM host imports.
         let bind_dlls: bool = target == TargetArch.TARGET_X86_64 && with_runtime
-        prog = load_package_ex(graph, package_std, platform, with_runtime, with_async, bind_dlls, is_wasm)
+        if (web_entry_override != "")
+        {
+            prog = load_package_entry(graph, web_entry_override, package_std, platform, with_runtime, with_async, bind_dlls, is_wasm)
+        }
+        else
+        {
+            prog = load_package_ex(graph, package_std, platform, with_runtime, with_async, bind_dlls, is_wasm)
+        }
     }
     else
     {
@@ -1286,6 +1324,13 @@ func cmd_run(args: [string])
             i = i + 1
             base_pc = parse_hex_u32(args[i])
         }
+        else if ((arg == "--port" || arg == "--host" || arg == "--std") && i + 1 < args.len)
+        {
+            i = i + 1
+        }
+        else if (arg == "--no-build" || arg == "--open" || arg == "--no-open" || arg == "--self-test")
+        {
+        }
         else if (input_path == "")
         {
             input_path = arg
@@ -1293,9 +1338,21 @@ func cmd_run(args: [string])
         i = i + 1
     }
 
+    // If the argument (or current directory when omitted) is a `"type": "web"` package, build and serve it!
+    let web_manifest: string = package_manifest(input_path)
+    if (web_manifest != "")
+    {
+        let probe: pkg::Manifest = pkg::manifest_load(web_manifest)
+        if (probe->ok() && probe->is_web())
+        {
+            run_web_package(args, web_manifest)
+            return
+        }
+    }
+
     if (input_path == "")
     {
-        assert(false, "prolangc run: missing input file (.prl, .o, or .bin)")
+        assert(false, "prolangc run: missing input file (.prl, .o, .bin, or web package directory)")
     }
     if (!os::exists(input_path))
     {
@@ -1373,6 +1430,11 @@ func main(args: [string])
         "build" =>
         {
             cmd_build(args)
+            return
+        }
+        "new" =>
+        {
+            cmd_new(args)
             return
         }
         "deps" =>

@@ -604,6 +604,38 @@
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(text).catch(() => {});
           }
+        },
+        http_request(reqId, methodPtr, methodLen, urlPtr, urlLen, bodyPtr, bodyLen, ctPtr, ctLen) {
+          const method = readStr(methodPtr, methodLen) || "GET";
+          const url = readStr(urlPtr, urlLen);
+          const body = bodyLen > 0 ? readStr(bodyPtr, bodyLen) : "";
+          const ct = ctLen > 0 ? readStr(ctPtr, ctLen) : "";
+          const init = { method, headers: {} };
+          if (ct) init.headers["Content-Type"] = ct;
+          if (bodyLen > 0 && method !== "GET" && method !== "HEAD") init.body = body;
+          const deliver = (status, bytes, okFlag) => {
+            if (destroyed || !exportsObj || !exportsObj.prolang_http_prepare || !exportsObj.prolang_http_complete) return;
+            try {
+              const n = bytes ? bytes.length : 0;
+              const dstPtr = exportsObj.prolang_http_prepare(n) >>> 0;
+              if (n > 0) {
+                new Uint8Array(memory.buffer, dstPtr, n).set(bytes);
+              }
+              exportsObj.prolang_http_complete(reqId | 0, status | 0, n | 0, okFlag | 0);
+              scheduleNext(0);
+            } catch (err) {
+              onError(err);
+            }
+          };
+          fetch(url, init)
+            .then(async (resp) => {
+              const buf = new Uint8Array(await resp.arrayBuffer());
+              deliver(resp.status, buf, 1);
+            })
+            .catch((err) => {
+              const msg = new TextEncoder().encode((err && err.message) ? err.message : String(err));
+              deliver(0, msg, 0);
+            });
         }
       }
     };

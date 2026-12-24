@@ -1,0 +1,272 @@
+/*
+ * Example 47 Client: Interactive WebGL WebAssembly Taskboard (`client/main.prl`)
+ *
+ * Compiled automatically to WebAssembly 1.0 (`dist/public/_prolang/app.wasm`) by:
+ *   prolangc build examples/47-fullstack-web-app
+ *
+ * Uses `std/gui` (GPUI-style WebGL widgets) + `web/client` (browser `fetch` bridge) +
+ * shared `shared/models.prl` (`models::Task`, `models::CreateTask`) via `json/convert`.
+ */
+
+import "io"
+import "collections/list"
+import "json/convert"
+import "gfx/event"
+import "gfx/window"
+import "gui/theme"
+import "gui/icons"
+import "gui/widget"
+import "gui/form"
+import "web/client"
+import "../shared/models.prl"
+
+class TaskboardUi
+{
+    form: gui::Form;
+    theme_idx: int;
+    tasks: List<models::Task>;
+    textbox: gui::Widget;
+    btn_add: gui::Widget;
+    btn_toggle: gui::Widget;
+    btn_delete: gui::Widget;
+    btn_refresh: gui::Widget;
+    btn_theme: gui::Widget;
+    listbox: gui::Widget;
+    lbl_status: gui::Widget;
+    lbl_stats: gui::Widget;
+}
+
+global g_ui: TaskboardUi = null
+
+func sync_list(ui: TaskboardUi)
+{
+    ui.listbox.items->clear()
+    ui.listbox.item_icons->clear()
+    ui.listbox.item_marked->clear()
+    let done: int = 0
+    let i: int = 0
+    while (i < ui.tasks->len())
+    {
+        let t: models::Task = ui.tasks->get(i)
+        let prefix: string = "[ ]"
+        let icon: int = gui::Icon.CIRCLE_DOT
+        if (t.done)
+        {
+            prefix = "[x]"
+            icon = gui::Icon.CHECK
+            done = done + 1
+            ui.listbox.item_marked->push(i)
+        }
+        ui.listbox.items->push($"{prefix}  #{t.id}  {t.title}   [{t.tag}]")
+        ui.listbox.item_icons->push(icon)
+        i = i + 1
+    }
+    if (ui.listbox.selected_index >= ui.tasks->len())
+    {
+        ui.listbox.selected_index = ui.tasks->len() - 1
+    }
+    if (ui.listbox.selected_index < 0 && ui.tasks->len() > 0)
+    {
+        ui.listbox.selected_index = 0
+    }
+    let pending: int = ui.tasks->len() - done
+    ui.form->set_text(ui.lbl_stats, $"Total: {ui.tasks->len()}  |  Done: {done}  |  Pending: {pending}")
+    ui.form->invalidate()
+}
+
+func on_tasks_loaded(resp: web::FetchResponse)
+{
+    let ui: TaskboardUi = g_ui
+    if (ui == null) { return }
+    let parsed: json::Result<List<models::Task>> = web::decode_json<List<models::Task>>(resp)
+    if (!parsed.ok)
+    {
+        ui.form->set_text(ui.lbl_status, $"Failed to load /api/tasks: {parsed.error}")
+        return
+    }
+    ui.tasks = parsed.value
+    sync_list(ui)
+    ui.form->set_text(ui.lbl_status, $"Synced {ui.tasks->len()} task(s) from ProLang server")
+}
+
+func on_mutation_done(resp: web::FetchResponse)
+{
+    let ui: TaskboardUi = g_ui
+    if (ui == null) { return }
+    if (!resp.ok)
+    {
+        ui.form->set_text(ui.lbl_status, $"API error ({resp.status}): {resp.error}")
+        return
+    }
+    web::fetch_get("/api/tasks", on_tasks_loaded)
+}
+
+func submit_new_task(ui: TaskboardUi)
+{
+    let title: string = ui.textbox.editor.buf->to_text()
+    if (title.length() == 0)
+    {
+        ui.textbox.invalid = true
+        ui.form->set_text(ui.lbl_status, "Enter a task title first")
+        ui.form->invalidate()
+        return
+    }
+    ui.textbox.invalid = false
+    ui.textbox.editor->set_text("")
+    ui.form->set_text(ui.lbl_status, $"Creating \"{title}\"...")
+    web::fetch_post_json("/api/tasks", models::CreateTask { title: title, tag: "wasm" }, on_mutation_done)
+}
+
+func on_turn(form: gui::Form, raw: uint64)
+{
+    let ui: TaskboardUi = raw as TaskboardUi
+    while (form->has_event())
+    {
+        let ev: gui::Event = form->take_event()
+        switch (ev.kind)
+        {
+            gui::EventKind.CLOSE =>
+            {
+                form->close()
+                return
+            }
+            gui::EventKind.SUBMIT =>
+            {
+                if (ev.widget == ui.textbox.id) { submit_new_task(ui) }
+            }
+            gui::EventKind.CLICK =>
+            {
+                if (ev.widget == ui.btn_add.id)
+                {
+                    submit_new_task(ui)
+                }
+                else if (ev.widget == ui.btn_toggle.id)
+                {
+                    let idx: int = ui.listbox.selected_index
+                    if (idx >= 0 && idx < ui.tasks->len())
+                    {
+                        let id: int = ui.tasks->get(idx).id
+                        web::fetch("POST", $"/api/tasks/{id}/toggle", "", "", on_mutation_done)
+                    }
+                }
+                else if (ev.widget == ui.btn_delete.id)
+                {
+                    let idx: int = ui.listbox.selected_index
+                    if (idx >= 0 && idx < ui.tasks->len())
+                    {
+                        let id: int = ui.tasks->get(idx).id
+                        web::fetch_delete($"/api/tasks/{id}", on_mutation_done)
+                    }
+                }
+                else if (ev.widget == ui.btn_refresh.id)
+                {
+                    ui.form->set_text(ui.lbl_status, "Refreshing /api/tasks...")
+                    web::fetch_get("/api/tasks", on_tasks_loaded)
+                }
+                else if (ev.widget == ui.btn_theme.id)
+                {
+                    ui.theme_idx = (ui.theme_idx + 1) % gui::theme_count()
+                    let t: gui::Theme = gui::theme_by_index(ui.theme_idx, form->window()->dpi())
+                    form->set_theme(t)
+                    form->set_text(ui.btn_theme, $"Theme: {t.name}")
+                }
+            }
+        }
+    }
+    if (form->begin_paint())
+    {
+        form->end_paint()
+    }
+}
+
+func main()
+{
+    let form: gui::Form = gui::Form->create("ProLang Full-Stack Taskboard", 1040, 680)
+    if (!form->is_open()) { return }
+
+    let dpi: int = form->window()->dpi()
+    let root: gui::Widget = form->root()
+
+    // Top chrome toolbar
+    let top: gui::Widget = form->add_panel(root, gui::Dock.TOP)
+    top.h = gfx::scale(46, dpi)
+    top.surface = gui::Surface.CHROME
+    top.separators = gui::Sep.BOTTOM
+    top.pad_left = gfx::scale(14, dpi)
+    top.pad_right = gfx::scale(14, dpi)
+    top.pad_top = gfx::scale(8, dpi)
+    top.pad_bottom = gfx::scale(8, dpi)
+    top.gap = gfx::scale(10, dpi)
+
+    let brand: gui::Widget = form->add_label(top, "ProLang Full-Stack Taskboard", gui::Dock.LEFT)
+    brand.bold = true
+    brand.icon = gui::Icon.LOGO
+    brand.w = gfx::scale(240, dpi)
+
+    let btn_theme: gui::Widget = form->add_button(top, "Theme: Catppuccin Mocha", gui::Dock.RIGHT)
+    btn_theme.pill = true
+    btn_theme.icon = gui::Icon.THEME
+    btn_theme.w = gfx::scale(210, dpi)
+
+    let btn_refresh: gui::Widget = form->add_button(top, "Refresh", gui::Dock.RIGHT)
+    btn_refresh.ghost = true
+    btn_refresh.icon = gui::Icon.REFRESH
+    btn_refresh.w = gfx::scale(96, dpi)
+
+    // Action bar (add / toggle / delete)
+    let bar: gui::Widget = form->add_panel(root, gui::Dock.TOP)
+    bar.h = gfx::scale(48, dpi)
+    bar.surface = gui::Surface.PANEL
+    bar.separators = gui::Sep.BOTTOM
+    bar.pad_left = gfx::scale(14, dpi)
+    bar.pad_right = gfx::scale(14, dpi)
+    bar.pad_top = gfx::scale(8, dpi)
+    bar.pad_bottom = gfx::scale(8, dpi)
+    bar.gap = gfx::scale(8, dpi)
+
+    let btn_delete: gui::Widget = form->add_button(bar, "Delete", gui::Dock.RIGHT)
+    btn_delete.icon = gui::Icon.STOP
+    btn_delete.w = gfx::scale(92, dpi)
+
+    let btn_toggle: gui::Widget = form->add_button(bar, "Toggle Done", gui::Dock.RIGHT)
+    btn_toggle.icon = gui::Icon.CHECK
+    btn_toggle.w = gfx::scale(124, dpi)
+
+    let btn_add: gui::Widget = form->add_button(bar, "Add Task", gui::Dock.RIGHT)
+    btn_add.primary = true
+    btn_add.icon = gui::Icon.RUN
+    btn_add.w = gfx::scale(108, dpi)
+
+    let textbox: gui::Widget = form->add_textbox(bar, "", gui::Dock.FILL)
+    textbox.placeholder = "New task title (press Enter or click Add Task)..."
+
+    // Status bar
+    let status: gui::Widget = form->add_panel(root, gui::Dock.BOTTOM)
+    status.h = gfx::scale(28, dpi)
+    status.surface = gui::Surface.CHROME
+    status.separators = gui::Sep.TOP
+    status.pad_left = gfx::scale(14, dpi)
+    status.pad_right = gfx::scale(14, dpi)
+    status.pad_top = gfx::scale(4, dpi)
+    status.pad_bottom = gfx::scale(4, dpi)
+
+    let lbl_stats: gui::Widget = form->add_label(status, "Total: 0  |  Done: 0  |  Pending: 0", gui::Dock.RIGHT)
+    lbl_stats.dim = true
+    lbl_stats.w = gfx::scale(280, dpi)
+
+    let lbl_status: gui::Widget = form->add_label(status, "Connecting to /api/tasks...", gui::Dock.FILL)
+
+    // Main task list
+    let listbox: gui::Widget = form->add_listbox(root, gui::Dock.FILL)
+
+    let ui: TaskboardUi = TaskboardUi {
+        form: form, theme_idx: 0, tasks: List<models::Task>->new(),
+        textbox: textbox, btn_add: btn_add, btn_toggle: btn_toggle,
+        btn_delete: btn_delete, btn_refresh: btn_refresh, btn_theme: btn_theme,
+        listbox: listbox, lbl_status: lbl_status, lbl_stats: lbl_stats
+    }
+    g_ui = ui
+
+    web::fetch_get("/api/tasks", on_tasks_loaded)
+    form->run(on_turn, ui as uint64)
+}
