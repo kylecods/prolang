@@ -1,0 +1,349 @@
+/*
+ * Tests for Option A (heap slice literals & dynamic repeat literals), Option D (stack-array
+ * slicing & coercion), and string interpolation `$"..."`.
+ */
+
+import "testing"
+
+namespace slices_interp_tests
+
+struct Pt
+{
+    x: int;
+    y: int;
+}
+
+class Boxed
+{
+    val: int;
+    name: string;
+}
+
+class Holder
+{
+    nums: [int];
+    bytes: mut [uint8];
+}
+
+global g_nums: [int] = [3, 6, 9]
+global g_rep: [int] = [5; 4]
+global g_bump_count: int = 0
+
+func bump_once() : int
+{
+    g_bump_count = g_bump_count + 1
+    return 77
+}
+
+func sum_slice(xs: [int]) : int
+{
+    let total: int = 0
+    let i: int = 0
+    while (i < xs.len)
+    {
+        total = total + xs[i]
+        i = i + 1
+    }
+    return total
+}
+
+func fill_slice(xs: mut [int], val: int)
+{
+    let i: int = 0
+    while (i < xs.len)
+    {
+        xs[i] = val + i
+        i = i + 1
+    }
+}
+
+func make_slice(a: int, b: int) : [int]
+{
+    return [a, b, a + b]
+}
+
+func make_empty() : [int]
+{
+    return []
+}
+
+func first_elem<T>(xs: [T]) : T
+{
+    return xs[0]
+}
+
+func call_indirect(fn: func([int]) : int) : int
+{
+    return fn([4, 5, 6])
+}
+
+async func later<T>(v: T) : Task<T>
+{
+    await yield_now()
+    return v
+}
+
+async func async_slice_and_interp(n: int) : Task<string>
+{
+    let xs: [int] = [await later(10), await later(20), await later(30)]
+    let rep: [int] = [await later(7); await later(n)]
+    let s: string = $"xs={xs[0] + xs[1] + xs[2]}, rep={rep.len}x{rep[0]}, msg={await later("ok")}"
+    return s
+}
+
+func format_fields<T>(v: T) : string
+{
+    let out: string = ""
+    for (let f in fields<T>())
+    {
+        if (f.index > 0) { out = $"{out}," }
+        out = $"{out}{f.name}={v[f]}"
+    }
+    return out
+}
+
+func test_slice_literals()
+{
+    t_begin_module()
+
+    // Globals
+    t_eq_int("global slice lit len", g_nums.len, 3)
+    t_eq_int("global slice lit sum", g_nums[0] + g_nums[1] + g_nums[2], 18)
+    t_eq_int("global repeat len", g_rep.len, 4)
+    t_eq_int("global repeat val", g_rep[3], 5)
+
+    // Typed heap slice literals
+    let xs: [int] = [10, 20, 30]
+    t_eq_int("int slice len", xs.len, 3)
+    t_eq_int("int slice elem", xs[0] + xs[1] + xs[2], 60)
+
+    let chars: mut [char] = ['a', 'b', 'c']
+    chars[1] = 'Z'
+    t_eq_str("mut char slice", string_from_chars(chars), "aZc")
+    t_eq_str("char literal arg to string_from_chars", string_from_chars(['H', 'i', '!']), "Hi!")
+    t_eq_str("empty literal arg to string_from_chars", string_from_chars([]), "")
+
+    let bytes: mut [uint8] = [1, 2, 255]
+    t_eq_int("u8 slice len", bytes.len, 3)
+    t_eq_int("u8 slice 0", bytes[0] as int, 1)
+    t_eq_int("u8 slice 2", bytes[2] as int, 255)
+
+    let f32s: [float32] = [1.5f, 2.25f]
+    t_true("f32 slice", (f32s[0] + f32s[1]) == 3.75f)
+    let f64s: [float64] = [10.25, 20.75]
+    t_true("f64 slice", (f64s[0] + f64s[1]) == 31.0)
+
+    // Empty slices
+    let empty: [int] = []
+    t_eq_int("empty slice len", empty.len, 0)
+    t_eq_int("empty return len", make_empty().len, 0)
+    t_eq_int("empty arg sum", sum_slice([]), 0)
+
+    // Type inference without explicit annotation
+    let inf_i = [4, 8, 12]
+    inf_i[0] = 5
+    t_eq_int("inferred int slice", inf_i[0] + inf_i[2], 17)
+    let inf_c = ['o', 'k']
+    t_eq_str("inferred char slice", string_from_chars(inf_c), "ok")
+    let inf_r = [9; 3]
+    t_eq_int("inferred repeat slice", inf_r.len * 10 + inf_r[2], 39)
+
+    // GC-scanned slices of strings & classes
+    let words: [string] = ["alpha", "beta", "gamma"]
+    let items: [Boxed] = [Boxed { val: 11, name: "one" }, Boxed { val: 22, name: "two" }]
+    gc_collect()
+    t_eq_str("string slice after gc", words[1], "beta")
+    t_eq_int("class slice after gc", items[0].val + items[1].val, 33)
+    t_eq_str("class slice field after gc", items[1].name, "two")
+
+    // Slices of value structs
+    let pts: mut [Pt] = [Pt { x: 1, y: 2 }, Pt { x: 3, y: 4 }]
+    pts[0].x = 50
+    t_eq_int("struct slice mutated", pts[0].x + pts[1].y, 54)
+
+    // Nested slices
+    let grid: [[int]] = [[1, 2], [3, 4, 5], []]
+    t_eq_int("nested outer len", grid.len, 3)
+    t_eq_int("nested [0] len", grid[0].len, 2)
+    t_eq_int("nested [1][2]", grid[1][2], 5)
+    t_eq_int("nested [2] empty", grid[2].len, 0)
+
+    // Call args, indirect calls, returns, struct fields, assignments, switch
+    t_eq_int("call arg lit", sum_slice([1, 2, 3, 4]), 10)
+    t_eq_int("indirect call arg lit", call_indirect(sum_slice), 15)
+    let ret: [int] = make_slice(7, 8)
+    t_eq_int("return slice lit", ret[0] + ret[1] + ret[2], 30)
+
+    let h: Holder = Holder { nums: [2, 4, 6], bytes: [0; 5] }
+    t_eq_int("field slice lit", h.nums[2], 6)
+    t_eq_int("field repeat lit len", h.bytes.len, 5)
+    t_eq_int("field repeat lit zero", h.bytes[4] as int, 0)
+    h.nums = [100, 200]
+    t_eq_int("field slice reassign", h.nums[0] + h.nums[1], 300)
+
+    let sw_flag: int = 1
+    let sw_s: [uint8] = switch (sw_flag)
+    {
+        0 => [1, 2]
+        _ => [9, 8, 7]
+    }
+    t_eq_int("switch slice lit len", sw_s.len, 3)
+    t_eq_int("switch slice lit sum", (sw_s[0] as int) + (sw_s[2] as int), 16)
+
+    // Generic type inference
+    t_eq_int("generic first int lit", first_elem([42, 43]), 42)
+    t_eq_str("generic first str lit", first_elem(["hello", "world"]), "hello")
+    t_eq_int("generic first repeat", first_elem([88; 2]), 88)
+
+    t_end_module("slice literals")
+}
+
+func test_dynamic_repeat()
+{
+    t_begin_module()
+
+    let n: int = 6
+    let z_u8: mut [uint8] = [0; n]
+    t_eq_int("zero u8 repeat len", z_u8.len, 6)
+    t_eq_int("zero u8 repeat zeroed", (z_u8[0] as int) + (z_u8[5] as int), 0)
+    z_u8[3] = 99
+    t_eq_int("zero u8 repeat mutable", z_u8[3] as int, 99)
+
+    let z_f64: [float64] = [0.0; n]
+    t_true("zero f64 repeat", z_f64.len == 6 && z_f64[5] == 0.0)
+    let z_bool: [bool] = [false; n]
+    t_true("zero bool repeat", z_bool.len == 6 && !z_bool[4])
+    let z_obj: [Boxed] = [null; n]
+    t_true("zero class repeat", z_obj.len == 6 && z_obj[2] == null)
+
+    let filled: mut [int] = [42; n]
+    t_eq_int("nonzero int repeat len", filled.len, 6)
+    t_eq_int("nonzero int repeat sum", sum_slice(filled), 252)
+
+    let stars: mut [char] = ['*'; 4]
+    t_eq_str("char repeat", string_from_chars(stars), "****")
+
+    let flts: [float64] = [2.5; n]
+    t_true("float repeat", flts[0] == 2.5 && flts[5] == 2.5)
+
+    let zero_n: int = 0
+    let empty_rep: [int] = [99; zero_n]
+    t_eq_int("zero runtime count repeat", empty_rep.len, 0)
+
+    let pt_rep: [Pt] = [Pt { x: 5, y: 6 }; 3]
+    t_eq_int("struct repeat", pt_rep[0].x + pt_rep[2].y, 11)
+
+    let mat: [[int]] = [[1, 2]; 3]
+    t_eq_int("slice of slice repeat", mat.len * 10 + mat[2][1], 32)
+
+    g_bump_count = 0
+    let once: [int] = [bump_once(); 5]
+    t_eq_int("repeat evaluates val once", g_bump_count, 1)
+    t_eq_int("repeat stores val everywhere", once[0] + once[4], 154)
+
+    t_end_module("dynamic repeat")
+}
+
+func test_stack_array_slicing()
+{
+    t_begin_module()
+
+    let arr: [int; 4] = [10, 20, 30, 40]
+    let all: mut [int] = arr[..]
+    t_eq_int("arr[..] len", all.len, 4)
+    all[1] = 200
+    t_eq_int("arr[..] aliases stack array", arr[1], 200)
+
+    let tail: mut [int] = arr[2..]
+    t_eq_int("arr[2..] len", tail.len, 2)
+    tail[0] = 300
+    t_eq_int("arr[2..] aliases stack array", arr[2], 300)
+
+    let head: mut [int] = arr[..2]
+    t_eq_int("arr[..2] len", head.len, 2)
+    t_eq_int("arr[..2] sum", head[0] + head[1], 210)
+
+    let mid: mut [int] = arr[1..3]
+    t_eq_int("arr[1..3] len", mid.len, 2)
+    mid[1] = 305
+    t_eq_int("arr[1..3] aliases stack array", arr[2], 305)
+
+    // Implicit coercion [T; N] -> [T] and mut [T]
+    let coerced: mut [int] = arr
+    fill_slice(coerced, 10)
+    t_eq_int("implicit mut slice write-back", arr[0] + arr[3], 23)
+    t_eq_int("implicit call arg [T; N] -> [T]", sum_slice(arr), 46)
+    fill_slice(arr, 100)
+    t_eq_int("implicit call arg [T; N] -> mut [T]", arr[0] + arr[3], 203)
+
+    // Fixed array literal reassignment (aliasing safe) & const-expr repeat
+    arr = [arr[3], arr[2], arr[1], arr[0]]
+    t_eq_int("fixed array swap reassign", arr[0] * 1000 + arr[3], 103100)
+
+    let c_arr: [int; 6] = [7; 2 + 4]
+    t_eq_int("fixed array const expr repeat", c_arr[0] + c_arr[5], 14)
+
+    t_end_module("stack array slicing")
+}
+
+func test_string_interpolation()
+{
+    t_begin_module()
+
+    // Empty and plain
+    t_eq_str("empty interp", $"", "")
+    t_eq_str("plain interp", $"hello world", "hello world")
+
+    // Escaped braces and standard escapes
+    t_eq_str("escaped braces plain", $"{{hello}}", "{hello}")
+    let x: int = 42
+    t_eq_str("escaped braces around hole", $"{{{x}}}", "{42}")
+    t_eq_str("quotes and escapes", $"say \"{x}\"\tok\n", "say \"42\"\tok\n")
+    t_eq_str("backslash before escaped brace", $"\\{{{x}}}", "\\{42}")
+
+    // All scalar types + string
+    let s: string = "prolang"
+    let i_neg: int = 0 - 17
+    let b_t: bool = true
+    let b_f: bool = false
+    let ch: char = 'K'
+    let u8v: uint8 = 250
+    let u32v: uint32 = 0xB2D05E00
+    let i64v: int64 = ((0 as int64) - 1000000000) * 5
+    let u64v: uint64 = (1000000000 as uint64) * 9
+    let f32v: float32 = 1.5f
+    let f64v: float64 = 2.25
+    t_eq_str("string and int", $"lang={s}, n={i_neg}", "lang=prolang, n=-17")
+    t_eq_str("bools and char", $"{b_t}/{b_f}/{ch}", "True/False/K")
+    t_eq_str("unsigned and 64-bit", $"{u8v},{u32v},{i64v},{u64v}", "250,3000000000,-5000000000,9000000000")
+    t_eq_str("floats", $"{f32v} + {f64v}", "1.5 + 2.25")
+    t_eq_str("single hole", $"{x}", "42")
+
+    // Complex expressions inside holes: arithmetic, calls, struct literal, switch, nested interp
+    let nums: [int] = [3, 4, 5]
+    t_eq_str("expr arithmetic and index", $"res={nums[1] * 10 + nums[2]}", "res=45")
+    t_eq_str("struct lit in hole", $"pt={Pt { x: 8, y: 9 }.y}", "pt=9")
+    t_eq_str("switch in hole", $"kind={switch (nums[0]) { 3 => "tri" _ => "other" }}", "kind=tri")
+    t_eq_str("nested interp", $"outer={$"[inner={x + 1}]"}!", "outer=[inner=43]!")
+
+    // Side-effect safety (`hold`)
+    let cur: string = "A"
+    let seq: string = $"{cur}:{(cur = "B")}:{cur}"
+    t_eq_str("hold across assignment in interp", seq, "A:B:B")
+
+    // Compile-time folding inside fields<T>() loop
+    t_eq_str("interp in fields loop", format_fields(Pt { x: 3, y: 7 }), "x=3,y=7")
+
+    // Async/await with slice literals, dynamic repeat, and interpolation
+    t_eq_str("async slice and interp", block_on(async_slice_and_interp(4)), "xs=60, rep=4x7, msg=ok")
+
+    t_end_module("string interpolation")
+}
+
+func run()
+{
+    test_slice_literals()
+    test_dynamic_repeat()
+    test_stack_array_slicing()
+    test_string_interpolation()
+}

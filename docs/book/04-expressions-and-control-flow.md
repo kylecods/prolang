@@ -310,9 +310,16 @@ L0:
 
 ---
 
-## 4.6 String Operations: Managed PE Mode vs. Object/MIPS Mode
+## 4.6 String Operations & Interpolation (`$"..."`)
 
-ProLang strings support `+` concatenation (with `string`, `int`, `bool`, or `char` on either side), `==` / `!=`, and four built-in dot methods: `.length()`, `.charCode(i)`, `.substring(start, end)`, and `.indexOf(needle)`.
+ProLang strings support `+` concatenation (with `string`, `int`, `bool`, or `char` on either side), `==` / `!=`, string interpolation `$"..."`, and four built-in dot methods: `.length()`, `.charCode(i)`, `.substring(start, end)`, and `.indexOf(needle)`.
+
+### String Interpolation (`$"..."`)
+
+An interpolated string `$"test: {varx}, sum={a + b}"` embeds arbitrary balanced ProLang expressions inside `{...}` holes:
+- Every scalar type supported by `string(x)` (`int`, `int8`/`uint8`/`int16`/`uint16`, `uint32`, `int64`, `uint64`, `bool`, `char`, `f32`/`f64`) is converted automatically (`__prl_int_to_str`, `__prl_u32_to_str`, `__prl_u64_to_str`, `__prl_bool_to_str`, `__prl_char_to_str`, `__prl_f32_to_str`, `__prl_f64_to_str`); `string` expressions pass through directly without conversion; unsupported types (`void`, structs, classes, slices, pointers) are rejected at compile time.
+- Adjacent compile-time string segments (including those produced inside `for (let f in fields<T>())`) are folded into a single literal; `$"plain"` and `$""` emit plain `EX_STR` with no runtime concatenation.
+- `{{` and `}}` produce literal `{` and `}`, and `hold()` preserves the running accumulator across holes that mutate locals. Inside `async func`, `await` expressions inside `{...}` are hoisted cleanly across suspension points.
 
 ### Real IR Comparison: `04_flow_str.prl`
 

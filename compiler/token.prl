@@ -17,6 +17,9 @@ enum TokKind
     CHAR_LIT = 4,
     FLOAT32_LIT = 5,
     FLOAT64_LIT = 6,
+    INTERP_START = 7,       // $"text{
+    INTERP_MID = 8,         // }text{
+    INTERP_END = 9,         // }text"
     // Keywords
     KW_FUNC = 10,
     KW_EXTERN = 11,
@@ -709,7 +712,7 @@ func lex_raw_escape(source: string, start: int, stop: int) : string
     {
         if (source.charCode(i) == '\\')
         {
-            out = out + source.substring(seg, i) + "\\\\"
+            out = $"{out + source.substring(seg, i)}\\\\"
             seg = i + 1
         }
         i = i + 1
@@ -746,7 +749,7 @@ func lex_raw_string(source: string, content_start: int, n: int, open_line: int, 
     }
     if (close_quote < 0)
     {
-        errors->push("line " + string(open_line) + ": unterminated raw string literal: '\"\"\"' has no closing '\"\"\"' at the start of a later line")
+        errors->push($"line {open_line}: unterminated raw string literal: '\"\"\"' has no closing '\"\"\"' at the start of a later line")
         return RawString { text: "", end_pos: n, line_breaks: breaks }
     }
 
@@ -760,7 +763,7 @@ func lex_raw_string(source: string, content_start: int, n: int, open_line: int, 
         let line_end: int = lex_line_end(source, line_start, n)
         if (line_start > content_start)
         {
-            text = text + "\\n"
+            text = $"{text}\\n"
         }
         let first: int = lex_skip_blanks(source, line_start, line_end)
         if (first < line_end)
@@ -776,7 +779,7 @@ func lex_raw_string(source: string, content_start: int, n: int, open_line: int, 
             }
             else
             {
-                errors->push("line " + string(cur_line) + ": raw string line does not start with the whitespace before the closing '\"\"\"'")
+                errors->push($"line {cur_line}: raw string line does not start with the whitespace before the closing '\"\"\"'")
                 text = text + lex_raw_escape(source, first, line_end)
             }
         }
@@ -784,6 +787,98 @@ func lex_raw_string(source: string, content_start: int, n: int, open_line: int, 
         cur_line = cur_line + 1
     }
     return RawString { text: text, end_pos: close_quote + 3, line_breaks: breaks }
+}
+
+// ── Interpolated string literals ──────────────────────────────────────────────
+//
+//     $"hello {name}, total = {a + b}"
+//
+// A chunk runs from the opening `$"` or a closing `}` to the next unescaped `{` (opening an
+// expression hole), the closing `"`, or a line break. `{{` and `}}` emit literal `{` and `}`.
+
+struct InterpChunk
+{
+    text: string;
+    end_pos: int;
+    hit_brace: bool;
+    terminated: bool;
+}
+
+func lex_interp_chunk(source: string, start_pos: int, n: int, str_line: int, errors: List<string>) : InterpChunk
+{
+    let pos: int = start_pos
+    let seg: int = pos
+    let out: string = ""
+    let has_out: bool = false
+    while (pos < n)
+    {
+        let sc: int = source.charCode(pos)
+        if (sc == '"')
+        {
+            let tail: string = source.substring(seg, pos)
+            if (has_out) { out = out + tail }
+            else { out = tail }
+            return InterpChunk { text: out, end_pos: pos + 1, hit_brace: false, terminated: true }
+        }
+        if (sc == '\n' || sc == '\r')
+        {
+            break
+        }
+        if (sc == '\\' && pos + 1 < n)
+        {
+            let esc_ch: int = source.charCode(pos + 1)
+            if (esc_ch == '\n' || esc_ch == '\r')
+            {
+                pos = pos + 1
+                break
+            }
+            pos = pos + 2
+            continue
+        }
+        if (sc == '{')
+        {
+            if (pos + 1 < n && source.charCode(pos + 1) == '{')
+            {
+                if (has_out) { out = out + source.substring(seg, pos + 1) }
+                else
+                {
+                    out = source.substring(seg, pos + 1)
+                    has_out = true
+                }
+                pos = pos + 2
+                seg = pos
+                continue
+            }
+            let tail: string = source.substring(seg, pos)
+            if (has_out) { out = out + tail }
+            else { out = tail }
+            return InterpChunk { text: out, end_pos: pos + 1, hit_brace: true, terminated: true }
+        }
+        if (sc == '}')
+        {
+            if (pos + 1 < n && source.charCode(pos + 1) == '}')
+            {
+                if (has_out) { out = out + source.substring(seg, pos + 1) }
+                else
+                {
+                    out = source.substring(seg, pos + 1)
+                    has_out = true
+                }
+                pos = pos + 2
+                seg = pos
+                continue
+            }
+            errors->push("line " + string(str_line) + ": unescaped '}' in interpolated string (use '}}')")
+            pos = pos + 1
+            continue
+        }
+        pos = pos + 1
+    }
+    let rem: string = source.substring(seg, pos)
+    if (has_out) { out = out + rem }
+    else { out = rem }
+    errors->push($"line {str_line}: unterminated interpolated string literal")
+    return InterpChunk { text: out, end_pos: pos, hit_brace: false, terminated: false }
 }
 
 func lex(source: string) : List<Token>
@@ -795,6 +890,8 @@ func lex(source: string) : List<Token>
 func lex_into(source: string, errors: List<string>) : List<Token>
 {
     let tokens: List<Token> = List<Token>->with_capacity(64)
+    let interp_braces: List<int> = List<int>->new()
+    let interp_lines: List<int> = List<int>->new()
     let n: int = source.length()
     let pos: int = 0
     let line: int = 1
@@ -851,7 +948,7 @@ func lex_into(source: string, errors: List<string>) : List<Token>
                 if (!closed)
                 {
                     pos = n
-                    errors->push("line " + string(comment_line) + ": unterminated block comment")
+                    errors->push($"line {comment_line}: unterminated block comment")
                 }
                 continue
             }
@@ -997,13 +1094,68 @@ func lex_into(source: string, errors: List<string>) : List<Token>
             let raw: string = source.substring(start, pos)
             if (invalid_num)
             {
-                errors->push("line " + string(line) + ": invalid integer literal '" + raw + "'")
+                errors->push($"line {line}: invalid integer literal '{raw}'")
             }
             else if (overflow)
             {
-                errors->push("line " + string(line) + ": integer literal overflow '" + raw + "'")
+                errors->push($"line {line}: integer literal overflow '{raw}'")
             }
             tokens->push(Token { kind: TokKind.INT_LIT, text: raw, int_val: val, line: line })
+            continue
+        }
+
+        // Interpolated string literals $"..."
+        if (ch == '$' && pos + 1 < n && source.charCode(pos + 1) == '"')
+        {
+            let str_line: int = line
+            let chunk: InterpChunk = lex_interp_chunk(source, pos + 2, n, str_line, errors)
+            pos = chunk.end_pos
+            if (chunk.hit_brace)
+            {
+                interp_braces->push(0)
+                interp_lines->push(str_line)
+                tokens->push(Token { kind: TokKind.INTERP_START, text: chunk.text, int_val: 0, line: str_line })
+            }
+            else
+            {
+                tokens->push(Token { kind: TokKind.STR_LIT, text: chunk.text, int_val: 0, line: str_line })
+            }
+            continue
+        }
+
+        // Braces inside interpolated string expression holes
+        if (ch == '{' && interp_braces->len() > 0)
+        {
+            let top_i: int = interp_braces->len() - 1
+            interp_braces->set(top_i, interp_braces->get(top_i) + 1)
+            tokens->push(Token { kind: TokKind.LBRACE, text: "{", int_val: 0, line: line })
+            pos = pos + 1
+            continue
+        }
+        if (ch == '}' && interp_braces->len() > 0)
+        {
+            let top_i: int = interp_braces->len() - 1
+            let depth: int = interp_braces->get(top_i)
+            if (depth > 0)
+            {
+                interp_braces->set(top_i, depth - 1)
+                tokens->push(Token { kind: TokKind.RBRACE, text: "}", int_val: 0, line: line })
+                pos = pos + 1
+                continue
+            }
+            let str_line: int = interp_lines->get(top_i)
+            let chunk: InterpChunk = lex_interp_chunk(source, pos + 1, n, str_line, errors)
+            pos = chunk.end_pos
+            if (chunk.hit_brace)
+            {
+                tokens->push(Token { kind: TokKind.INTERP_MID, text: chunk.text, int_val: 0, line: line })
+            }
+            else
+            {
+                interp_braces->pop()
+                interp_lines->pop()
+                tokens->push(Token { kind: TokKind.INTERP_END, text: chunk.text, int_val: 0, line: line })
+            }
             continue
         }
 
@@ -1062,7 +1214,7 @@ func lex_into(source: string, errors: List<string>) : List<Token>
             }
             else
             {
-                errors->push("line " + string(str_line) + ": unterminated string literal")
+                errors->push($"line {str_line}: unterminated string literal")
             }
             tokens->push(Token { kind: TokKind.STR_LIT, text: s, int_val: 0, line: str_line })
             continue
@@ -1130,11 +1282,11 @@ func lex_into(source: string, errors: List<string>) : List<Token>
             }
             else
             {
-                errors->push("line " + string(char_line) + ": unterminated or invalid character literal")
+                errors->push($"line {char_line}: unterminated or invalid character literal")
             }
             if (char_wide)
             {
-                errors->push("line " + string(char_line) + ": character literal is not a single byte; a char is one UTF-8 code unit, use a string for non-ASCII text")
+                errors->push($"line {char_line}: character literal is not a single byte; a char is one UTF-8 code unit, use a string for non-ASCII text")
             }
             tokens->push(Token { kind: TokKind.CHAR_LIT, text: "", int_val: code, line: char_line })
             continue
@@ -1275,9 +1427,16 @@ func lex_into(source: string, errors: List<string>) : List<Token>
         }
         else
         {
-            errors->push("line " + string(line) + ": unexpected character '" + one + "'")
+            errors->push($"line {line}: unexpected character '{one}'")
         }
         pos = pos + 1
+    }
+
+    while (interp_lines->len() > 0)
+    {
+        let open_line: int = interp_lines->pop()
+        interp_braces->pop()
+        errors->push($"line {open_line}: unterminated interpolated string literal")
     }
 
     tokens->push(Token { kind: TokKind.EOF, text: "", int_val: 0, line: line })

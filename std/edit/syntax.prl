@@ -135,6 +135,44 @@ func only_ws_after(s: string, at: int) : bool
     return true
 }
 
+struct InterpScan
+{
+    end_pos: int;
+    hit_brace: bool;
+    closed: bool;
+}
+
+func scan_interp_chunk(line: string, start: int, n: int) : InterpScan
+{
+    let i: int = start
+    while (i < n)
+    {
+        let sc: int = line.charCode(i)
+        if (sc == '\\' && i + 1 < n)
+        {
+            i = i + 2
+        }
+        elif (sc == '"')
+        {
+            return InterpScan { end_pos: i + 1, hit_brace: false, closed: true }
+        }
+        elif (sc == '{')
+        {
+            if (i + 1 < n && line.charCode(i + 1) == '{') { i = i + 2 }
+            else { return InterpScan { end_pos: i + 1, hit_brace: true, closed: true } }
+        }
+        elif (sc == '}' && i + 1 < n && line.charCode(i + 1) == '}')
+        {
+            i = i + 2
+        }
+        else
+        {
+            i = i + 1
+        }
+    }
+    return InterpScan { end_pos: i, hit_brace: false, closed: false }
+}
+
 // Tokenizes `line` given `start_state`, appending tokens to `out_tokens` (when non-null).
 // Returns the carried end-of-line `LineState`.
 func scan_line(line: string, start_state: int, emit: bool, out_tokens: List<Tok>) : int
@@ -142,6 +180,7 @@ func scan_line(line: string, start_state: int, emit: bool, out_tokens: List<Tok>
     let n: int = line.length()
     let i: int = 0
     let state: int = start_state
+    let interp_braces: List<int> = null
 
     if (state == LineState.IN_RAW_STRING)
     {
@@ -249,6 +288,84 @@ func scan_line(line: string, start_state: int, emit: bool, out_tokens: List<Tok>
                 out_tokens->push(Tok { start: i, len: n - i, kind: TokKind.STRING })
             }
             return LineState.IN_RAW_STRING
+        }
+        elif (ch == '$' && i + 1 < n && line.charCode(i + 1) == '"')
+        {
+            let s_start: int = i
+            let res: InterpScan = scan_interp_chunk(line, i + 2, n)
+            if (res.hit_brace)
+            {
+                if (emit)
+                {
+                    let bpos: int = res.end_pos - 1
+                    out_tokens->push(Tok { start: s_start, len: bpos - s_start, kind: TokKind.STRING })
+                    out_tokens->push(Tok { start: bpos, len: 1, kind: TokKind.PUNCT })
+                }
+                if (interp_braces == null) { interp_braces = List<int>->new() }
+                interp_braces->push(0)
+            }
+            else
+            {
+                if (emit)
+                {
+                    let sk: int = TokKind.STRING
+                    if (!res.closed) { sk = TokKind.ERROR }
+                    out_tokens->push(Tok { start: s_start, len: res.end_pos - s_start, kind: sk })
+                }
+            }
+            i = res.end_pos
+        }
+        elif (ch == '{' && interp_braces != null && interp_braces->len() > 0)
+        {
+            let top_i: int = interp_braces->len() - 1
+            interp_braces->set(top_i, interp_braces->get(top_i) + 1)
+            if (emit)
+            {
+                out_tokens->push(Tok { start: i, len: 1, kind: TokKind.PUNCT })
+            }
+            i = i + 1
+        }
+        elif (ch == '}' && interp_braces != null && interp_braces->len() > 0)
+        {
+            let top_i: int = interp_braces->len() - 1
+            let depth: int = interp_braces->get(top_i)
+            if (emit)
+            {
+                out_tokens->push(Tok { start: i, len: 1, kind: TokKind.PUNCT })
+            }
+            if (depth > 0)
+            {
+                interp_braces->set(top_i, depth - 1)
+                i = i + 1
+            }
+            else
+            {
+                let chunk_start: int = i + 1
+                let res: InterpScan = scan_interp_chunk(line, chunk_start, n)
+                if (res.hit_brace)
+                {
+                    if (emit)
+                    {
+                        let bpos: int = res.end_pos - 1
+                        if (bpos > chunk_start)
+                        {
+                            out_tokens->push(Tok { start: chunk_start, len: bpos - chunk_start, kind: TokKind.STRING })
+                        }
+                        out_tokens->push(Tok { start: bpos, len: 1, kind: TokKind.PUNCT })
+                    }
+                }
+                else
+                {
+                    interp_braces->pop()
+                    if (emit && res.end_pos > chunk_start)
+                    {
+                        let sk: int = TokKind.STRING
+                        if (!res.closed) { sk = TokKind.ERROR }
+                        out_tokens->push(Tok { start: chunk_start, len: res.end_pos - chunk_start, kind: sk })
+                    }
+                }
+                i = res.end_pos
+            }
         }
         elif (ch == '"')
         {

@@ -266,9 +266,10 @@ Trace every layout detail in that dump:
 
 ## 3.5 Fixed Arrays, Slices & Pointers
 
-- **Fixed array `[T; N]`:** Stored inline as `N * sizeof(T)` contiguous bytes in a frame object, struct field, or global. Array literals `[e0, e1, ...]` store each element at `frame + i*stride`; repeat literals `[val; N]` emit a counted store loop (`store`, `add ptr, stride`, `sub cnt, 1`, `br ne #0`) or `IR_ZERO` when `val` is zero.
+- **Fixed array `[T; N]`:** Stored inline as `N * sizeof(T)` contiguous bytes in a frame object, struct field, or global (zero heap allocation). Array literals `[e0, e1, ...]` store each element at `frame + i*stride`; repeat literals `[val; N]` require a constant integer count `N` and emit a counted store loop. Fixed arrays coerce implicitly to `[T]` and `mut [T]` as a stack-backed `(addr, N)` view, and support sub-slicing (`arr[..]`, `arr[lo..]`, `arr[..hi]`, `arr[lo..hi]`) yielding a mutable slice aliasing the underlying array.
 - **Slice `[T]` / `mut [T]`:** Two machine words `(ptr, len)` occupying two vregs when held in locals/params/returns, or `2 * ptr_size` bytes when stored in memory/struct fields.
-  - `slice_alloc<T>(n)` lowers to `__prl_slice_alloc(n, sizeof(T))` when `T` may contain pointers, or `__prl_slice_alloc_atomic(n, sizeof(T))` when `T` is pointer-free (scalars/atomic structs), allowing the GC to skip scanning the backing array!
+  - **Heap slice literals (`[e0, e1, ...]`, `[]`) & dynamic repeat literals (`[val; count_expr]`):** Whenever a slice type `[T]` or `mut [T]` is expected (or when a literal is inferred without a fixed-array annotation), `[e0, e1, ...]` allocates a GC-managed slice via `__prl_slice_alloc_atomic` (for primitive scalars) or `__prl_slice_alloc` (for pointer-bearing/composite types) and initializes each element. `[val; count_expr]` evaluates `count_expr` at runtime; when `val` is a compile-time zero (`0`, `0.0`, `false`, `'\0'`, `null`), the fill loop is elided because the allocator already zeroes the backing memory (identical codegen to `slice_alloc<T>(n)`).
+  - **`slice_alloc<T>(n)`:** Still available as the low-level primitive (notably in generic containers such as `List<T>` / `HashMap<K, V>` where `T` has no concrete zero literal).
   - `s.len` reads the length half directly; `arr.len` on `[T; N]` folds to `const #N`.
 - **Pointers `*T` / `*mut T`:** Single machine word (`ptr_size`). Supports `&x`, `&mut x`, dereference `p.*` (or prefix `*p`), and C-style pointer indexing `p[i]` (unchecked offset `p + i * sizeof(T)`).
 
