@@ -29,6 +29,8 @@ import "collections/bytebuf"
 import "ast.prl"
 import "ir.prl"
 import "ir_lower.prl"
+import "debug_info.prl"
+import "debug_writer.prl"
 import "x64_runtime.prl"
 
 namespace prolangc
@@ -80,11 +82,34 @@ func wasm_data_base() : int
 struct WasmOutput
 {
     binary: ByteBuffer;
+    dbg_text: ByteBuffer;
+    ir_text: ByteBuffer;
     func_count: int;
     import_count: int;
     export_count: int;
     string_count: int;
     errors: List<string>;
+}
+
+struct WasmDbgLine
+{
+    def_idx: int;
+    body_off: int;
+    is_stmt: bool;
+    file: int;
+    line: int;
+}
+
+class WasmDbgFuncRef
+{
+    def_idx: int;
+    dbg_id: int;
+}
+
+class WasmDbgIrRef
+{
+    def_idx: int;
+    map: DbgIrMap;
 }
 
 // One deduplicated function signature `(params) -> results`.
@@ -329,7 +354,14 @@ class WasmBackend
 
     func_indices: HashMap<string, int>; // internal name -> WASM func index
     def_type_idxs: List<int>;           // type index of every defined function (Section 3)
+    def_names: List<string>;            // symbol name of every defined function
     code_bodies: List<ByteBuffer>;      // encoded body of every defined function (Section 10)
+    def_file_offs: List<int>;           // exact file byte offset of each body in final .wasm
+    code_sec_file_off: int;             // file byte offset of Code section payload
+    code_sec_size: int;                 // byte size of Code section payload
+    dbg_lines: List<WasmDbgLine>;       // pending line records (relocated in encode_module)
+    dbg_func_refs: List<WasmDbgFuncRef>;
+    dbg_ir_refs: List<WasmDbgIrRef>;
     exports: List<WasmExportSpec>;
 
     // Data segment (string literals + trap messages)
@@ -363,7 +395,14 @@ imp WasmBackend
             fn_main_wrap: 0 - 1,
             func_indices: HashMap<string, int>->new(),
             def_type_idxs: List<int>->new(),
+            def_names: List<string>->new(),
             code_bodies: List<ByteBuffer>->new(),
+            def_file_offs: List<int>->new(),
+            code_sec_file_off: 0,
+            code_sec_size: 0,
+            dbg_lines: List<WasmDbgLine>->new(),
+            dbg_func_refs: List<WasmDbgFuncRef>->new(),
+            dbg_ir_refs: List<WasmDbgIrRef>->new(),
             exports: List<WasmExportSpec>->new(),
             str_base: 0,
             str_data: ByteBuffer->with_capacity(4096),
@@ -676,6 +715,7 @@ imp WasmBackend
         b_mc->push_u8(0x0B)
         b_mc->push_u8(0x0B)
         self.code_bodies->push(b_mc)
+        self.def_names->push("__prl_rt_memcpy")
 
         // 2. __prl_rt_memset(dst: i32, val: i32, len: i32) -> ()
         self.def_type_idxs->push(sig_3i_v)
@@ -705,6 +745,7 @@ imp WasmBackend
         b_ms->push_u8(0x0B)
         b_ms->push_u8(0x0B)
         self.code_bodies->push(b_ms)
+        self.def_names->push("__prl_rt_memset")
 
         // 3. __prl_rt_mul_high(a: i64, b: i64) -> i64
         let sig_2l_l: int = self->intern_i64_sig(2)
@@ -767,6 +808,7 @@ imp WasmBackend
         b_mh->push_u8(0x7C)
         b_mh->push_u8(0x0B)
         self.code_bodies->push(b_mh)
+        self.def_names->push("__prl_rt_mul_high")
 
         // 4 & 5. __prl_slice_alloc(count, esz) & __prl_slice_alloc_atomic(count, esz)
         self->emit_slice_alloc_helper(sig_2l_l, 0)
@@ -807,6 +849,8 @@ imp WasmBackend
         }
         b->push_u8(0x0B)
         self.code_bodies->push(b)
+        if (flags == 0) { self.def_names->push("__prl_slice_alloc") }
+        else { self.def_names->push("__prl_slice_alloc_atomic") }
     }
 
     // ── Lowering IR functions to WebAssembly bytecode ────────────────────────
@@ -1612,6 +1656,8 @@ imp WasmBackend
     {
         let sig_idx: int = self->intern_i64_sig(fn.param_slots)
         self.def_type_idxs->push(sig_idx)
+        let def_idx: int = self.code_bodies->len()
+        self.def_names->push(fn.name)
 
         // Compute frame object offsets on the shadow stack
         let frame_offs: List<int> = List<int>->new()
@@ -1707,6 +1753,24 @@ imp WasmBackend
             b->push_u8(WasmType.WT_I32 as uint8)
         }
 
+        let code_start: int = b->len()
+        let dbg: DebugInfo = self.mod.dbg
+        let dbg_id: int = 0 - 1
+        if (dbg.enabled)
+        {
+            dbg_id = dbg->begin_code(fn.name, code_start, code_start)
+            if (dbg_id >= 0)
+            {
+                self.dbg_func_refs->push(WasmDbgFuncRef { def_idx: def_idx, dbg_id: dbg_id })
+            }
+        }
+        let track_ir: bool = dbg.enabled
+        let ir_map: DbgIrMap = DbgIrMap { symbol: fn.name, start: 0 - 1, sizes: List<int>->new(), live: List<DbgLive>->new() }
+        let ir_prev: int = 0 - 1
+        let list_file: int = 0
+        let list_line: int = 0
+        let last_ln_off: int = 0 - 1
+
         // Frame prologue: reserve & zero shadow stack space
         if (frame_total > 0)
         {
@@ -1727,7 +1791,7 @@ imp WasmBackend
             let iend: int = bb_ends->get(0)
             while (ip < iend)
             {
-                self->emit_inst(b, fn, fn.insts->get(ip), vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, 0, 1, 0)
+                self->emit_inst_traced(b, fn, ip, def_idx, dbg_id, track_ir, ir_map, &mut ir_prev, &mut list_file, &mut list_line, &mut last_ln_off, vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, 0, 1, 0)
                 ip = ip + 1
             }
         }
@@ -1763,7 +1827,7 @@ imp WasmBackend
                 let d_disp: int = k - 1 - bi
                 while (ip < iend)
                 {
-                    self->emit_inst(b, fn, fn.insts->get(ip), vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, bi, k, d_disp)
+                    self->emit_inst_traced(b, fn, ip, def_idx, dbg_id, track_ir, ir_map, &mut ir_prev, &mut list_file, &mut list_line, &mut last_ln_off, vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, bi, k, d_disp)
                     ip = ip + 1
                 }
                 bi = bi + 1
@@ -1835,7 +1899,7 @@ imp WasmBackend
                     let iend: int = bb_ends->get(bi)
                     while (ip < iend)
                     {
-                        self->emit_inst(b, fn, fn.insts->get(ip), vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, bi, b_end, d_disp)
+                        self->emit_inst_traced(b, fn, ip, def_idx, dbg_id, track_ir, ir_map, &mut ir_prev, &mut list_file, &mut list_line, &mut last_ln_off, vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, bi, b_end, d_disp)
                         ip = ip + 1
                     }
                     ii = ii + 1
@@ -1861,7 +1925,108 @@ imp WasmBackend
         }
         wasm_i64_const(b, 0)
         b->push_u8(0x0B) // end function
+        if (dbg_id >= 0)
+        {
+            dbg->end_code(dbg_id, b->len())
+        }
+        if (track_ir)
+        {
+            if (ir_map.start < 0) { ir_map.start = code_start }
+            self.dbg_ir_refs->push(WasmDbgIrRef { def_idx: def_idx, map: ir_map })
+        }
         self.code_bodies->push(b)
+    }
+
+    func emit_inst_traced(
+        self: WasmBackend,
+        b: ByteBuffer,
+        fn: IrFunc,
+        ip: int,
+        def_idx: int,
+        dbg_id: int,
+        track_ir: bool,
+        ir_map: DbgIrMap,
+        ir_prev: *mut int,
+        list_file: *mut int,
+        list_line: *mut int,
+        last_ln_off: *mut int,
+        vbase: int,
+        fp_local: int,
+        pc_local: int,
+        frame_offs: List<int>,
+        frame_total: int,
+        label_to_bb: mut [int],
+        cur_bb: int,
+        chunk_end_bb: int,
+        dispatch_depth: int)
+    {
+        let ins: IrInst = fn.insts->get(ip)
+        let dbg: DebugInfo = self.mod.dbg
+        if (ins.op == IrOp.IR_DBG)
+        {
+            if (dbg_id >= 0)
+            {
+                switch (ins.aux)
+                {
+                    IrDbg.DBG_LINE | IrDbg.DBG_CONT =>
+                    {
+                        if (last_ln_off.* == b->len()) { b->push_u8(0x01) } // wasm nop
+                        last_ln_off.* = b->len()
+                        self.dbg_lines->push(WasmDbgLine {
+                            def_idx: def_idx, body_off: b->len(), is_stmt: ins.aux == IrDbg.DBG_LINE,
+                            file: ins.aux2, line: ins.imm
+                        })
+                    }
+                    IrDbg.DBG_BODY => dbg->set_body(dbg_id, b->len())
+                    IrDbg.DBG_VAR_ON =>
+                    {
+                        let v: DbgVar = dbg.funcs->get(dbg_id).vars->get(ins.aux2)
+                        let disp: int = ins.imm
+                        if (v.kind != DbgVarKind.APARAM && v.kind != DbgVarKind.ALOCAL)
+                        {
+                            disp = frame_offs->get(ins.imm)
+                        }
+                        dbg->var_on(dbg_id, ins.aux2, b->len(), disp)
+                    }
+                    IrDbg.DBG_VAR_OFF => dbg->var_off(dbg_id, ins.aux2, b->len())
+                }
+            }
+            return
+        }
+
+        // In `--listing` builds without `--debug`, attach source lines from `fn.inst_files`/`inst_lines`
+        if (dbg_id >= 0 && !dbg.debug && ip < fn.inst_files->len())
+        {
+            let lf: int = fn.inst_files->get(ip)
+            let ll: int = fn.inst_lines->get(ip)
+            if (lf > 0 && ll > 0 && (lf != list_file.* || ll != list_line.*))
+            {
+                if (last_ln_off.* == b->len()) { b->push_u8(0x01) }
+                last_ln_off.* = b->len()
+                list_file.* = lf
+                list_line.* = ll
+                self.dbg_lines->push(WasmDbgLine {
+                    def_idx: def_idx, body_off: b->len(), is_stmt: true, file: lf, line: ll
+                })
+            }
+        }
+
+        if (track_ir && ir_map.start < 0)
+        {
+            ir_map.start = b->len()
+            ir_prev.* = b->len()
+        }
+
+        self->emit_inst(b, fn, ins, vbase, fp_local, pc_local, frame_offs, frame_total, label_to_bb, cur_bb, chunk_end_bb, dispatch_depth)
+
+        if (track_ir)
+        {
+            let cur: int = b->len()
+            let sz: int = cur - ir_prev.*
+            if (sz < 0) { sz = 0 }
+            ir_map.sizes->push(sz)
+            ir_prev.* = cur
+        }
     }
 
     // ── Entry & `@[export]` JS wrapper bodies ────────────────────────────────
@@ -1890,6 +2055,7 @@ imp WasmBackend
             bs->push_u8(0x1A) // drop
             bs->push_u8(0x0B)
             self.code_bodies->push(bs)
+            self.def_names->push("_start")
 
             // `main() -> i32`
             self.def_type_idxs->push(self->intern_sig(p0, ri))
@@ -1905,6 +2071,7 @@ imp WasmBackend
             bm->push_u8(0xA7) // i32.wrap_i64
             bm->push_u8(0x0B)
             self.code_bodies->push(bm)
+            self.def_names->push("__wasm_main_wrap")
         }
 
         let ei: int = 0
@@ -1949,6 +2116,7 @@ imp WasmBackend
             }
             b->push_u8(0x0B)
             self.code_bodies->push(b)
+            self.def_names->push("__export_" + ex.js_name)
             ei = ei + 1
         }
     }
@@ -2141,15 +2309,30 @@ imp WasmBackend
             wasm_section(out, WasmSec.SEC_ELEM, sec_elem)
         }
 
-        // Section 10: Code
+        // Section 10: Code (record exact `.wasm` file byte offsets for `.prldbg`)
         let sec_code: ByteBuffer = ByteBuffer->with_capacity(65536)
         wasm_uleb(sec_code, self.code_bodies->len() as uint32)
+        let rel_offs: List<int> = List<int>->new()
         i = 0
         while (i < self.code_bodies->len())
         {
             let body: ByteBuffer = self.code_bodies->get(i)
             wasm_uleb(sec_code, body->len() as uint32)
+            rel_offs->push(sec_code->len())
             sec_code->push_bytes(body->as_slice())
+            i = i + 1
+        }
+        // Compute exact file offset where `sec_code` payload begins after section ID + ULEB size
+        let sec_hdr: ByteBuffer = ByteBuffer->with_capacity(8)
+        sec_hdr->push_u8(WasmSec.SEC_CODE as uint8)
+        wasm_uleb(sec_hdr, sec_code->len() as uint32)
+        self.code_sec_file_off = out->len() + sec_hdr->len()
+        self.code_sec_size = sec_code->len()
+        self.def_file_offs->clear()
+        i = 0
+        while (i < rel_offs->len())
+        {
+            self.def_file_offs->push(self.code_sec_file_off + rel_offs->get(i))
             i = i + 1
         }
         wasm_section(out, WasmSec.SEC_CODE, sec_code)
@@ -2168,6 +2351,191 @@ imp WasmBackend
         }
 
         return out
+    }
+
+    // Skips the local declarations at the start of a WASM function body and returns the byte
+    // offset of its first instruction.
+    func body_code_start(self: WasmBackend, body: ByteBuffer) : int
+    {
+        let s: [uint8] = body->as_slice()
+        let pos: int = 0
+        let groups: int = 0
+        let shift: int = 0
+        while (pos < s.len)
+        {
+            let byte: int = s[pos] as int
+            pos = pos + 1
+            groups = groups | ((byte & 0x7F) << shift)
+            if ((byte & 0x80) == 0) { break }
+            shift = shift + 7
+        }
+        let gi: int = 0
+        while (gi < groups && pos < s.len)
+        {
+            while (pos < s.len)
+            {
+                let byte: int = s[pos] as int
+                pos = pos + 1
+                if ((byte & 0x80) == 0) { break }
+            }
+            if (pos < s.len) { pos = pos + 1 } // valtype byte
+            gi = gi + 1
+        }
+        return pos
+    }
+
+    // Renders `.wasm.prldbg` (format v2) using exact `.wasm` file byte offsets as RVAs.
+    func render_prldbg(self: WasmBackend) : ByteBuffer
+    {
+        let dbg: DebugInfo = self.mod.dbg
+        let buf: ByteBuffer = ByteBuffer->new()
+        let def_n: int = self.code_bodies->len()
+        if (def_n == 0 || self.def_file_offs->len() != def_n) { return buf }
+
+        // Map defined func index -> DbgFunc id (-1 when runtime/helper has no DbgFunc)
+        let def_to_dbg: mut [int] = slice_alloc<int>(def_n)
+        let i: int = 0
+        while (i < def_n)
+        {
+            def_to_dbg[i] = 0 - 1
+            i = i + 1
+        }
+        i = 0
+        while (i < self.dbg_func_refs->len())
+        {
+            let r: WasmDbgFuncRef = self.dbg_func_refs->get(i)
+            if (r.def_idx >= 0 && r.def_idx < def_n) { def_to_dbg[r.def_idx] = r.dbg_id }
+            i = i + 1
+        }
+
+        // Entry offset: `_start` body instruction start (or first function)
+        let entry_off: int = self.def_file_offs->get(0) + self->body_code_start(self.code_bodies->get(0))
+        if (self.fn_start >= 0)
+        {
+            let start_di: int = self.fn_start - self.imports->len()
+            if (start_di >= 0 && start_di < def_n)
+            {
+                entry_off = self.def_file_offs->get(start_di) + self->body_code_start(self.code_bodies->get(start_di))
+            }
+        }
+
+        dbg_put(buf, "prldbg " + string(dbg_format_version()))
+        let build_kind: string = "plain"
+        if (dbg.debug) { build_kind = "debug" }
+        dbg_put(buf, "build " + build_kind)
+        dbg_put(buf, "image " + dbg_hex(entry_off) + " " + dbg_hex(self.code_sec_file_off) + " " + dbg_hex(self.code_sec_size) + " " + dbg_hex(wasm_data_base()) + " " + dbg_hex(self.mod.data_size))
+
+        dbg_put(buf, "files " + string(self.prog.source_files->len()))
+        i = 0
+        while (i < self.prog.source_files->len())
+        {
+            dbg_put(buf, "file " + dbg_absolute_path(self.prog.source_files->get(i)))
+            i = i + 1
+        }
+
+        dbg_render_types(buf, dbg.types)
+
+        dbg_put(buf, "globals " + string(dbg.globals->len()))
+        i = 0
+        while (i < dbg.globals->len())
+        {
+            let g: DbgGlobal = dbg.globals->get(i)
+            dbg_put(buf, "global " + dbg_hex(wasm_data_base() + g.data_off) + " " + string(g.type_id) + " " + string(g.file) + " " + string(g.line) + " " + g.name)
+            i = i + 1
+        }
+
+        dbg_put(buf, "imports " + string(self.imports->len()))
+        i = 0
+        while (i < self.imports->len())
+        {
+            let im: WasmImport = self.imports->get(i)
+            dbg_put(buf, "import " + dbg_hex(i) + " " + im.module_name + "!" + im.field_name)
+            i = i + 1
+        }
+
+        dbg_put(buf, "funcs " + string(def_n))
+        i = 0
+        while (i < def_n)
+        {
+            let fbase: int = self.def_file_offs->get(i)
+            let body: ByteBuffer = self.code_bodies->get(i)
+            let cstart: int = self->body_code_start(body)
+            let fstart: int = fbase + cstart
+            let fend: int = fbase + body->len()
+            let fbody: int = fstart
+            let fname: string = self.def_names->get(i)
+            let ffile: int = 0
+            let fline: int = 0
+            let did: int = def_to_dbg[i]
+            if (did >= 0)
+            {
+                let fn: DbgFunc = dbg.funcs->get(did)
+                fname = fn.name
+                ffile = fn.file
+                fline = fn.line
+                let rel_body: int = fn.body
+                if (rel_body >= cstart && fbase + rel_body <= fend) { fbody = fbase + rel_body }
+                dbg_put(buf, "func " + dbg_hex(fstart) + " " + dbg_hex(fend) + " " + dbg_hex(fbody) + " wasm " + string(ffile) + " " + string(fline) + " " + string(fn.vars->len()) + " " + fname)
+                let vi: int = 0
+                while (vi < fn.vars->len())
+                {
+                    let v: DbgVar = fn.vars->get(vi)
+                    let vk: string = switch (v.kind)
+                    {
+                        DbgVarKind.PARAM => "param"
+                        DbgVarKind.AFRAME => "aframe"
+                        DbgVarKind.APARAM => "aparam"
+                        DbgVarKind.ALOCAL => "alocal"
+                        _ => "local"
+                    }
+                    let vfrom: int = fbase + v.from_off
+                    let vto: int = fbase + v.to_off
+                    if (vfrom < fstart) { vfrom = fstart }
+                    if (vto < vfrom || vto > fend) { vto = fend }
+                    dbg_put(buf, "var " + vk + " " + string(v.disp) + " " + dbg_hex(vfrom) + " " + dbg_hex(vto) + " " + string(v.type_id) + " " + v.name)
+                    vi = vi + 1
+                }
+            }
+            else
+            {
+                dbg_put(buf, "func " + dbg_hex(fstart) + " " + dbg_hex(fend) + " " + dbg_hex(fbody) + " wasm 0 0 0 " + fname)
+            }
+            i = i + 1
+        }
+
+        // Emit lines strictly sorted by file offset (functions were emitted in ascending file offset)
+        dbg_put(buf, "lines " + string(self.dbg_lines->len()))
+        i = 0
+        while (i < self.dbg_lines->len())
+        {
+            let ln: WasmDbgLine = self.dbg_lines->get(i)
+            let abs_off: int = self.def_file_offs->get(ln.def_idx) + ln.body_off
+            let kind: string = "cont"
+            if (ln.file == 0) { kind = "none" }
+            else if (ln.is_stmt) { kind = "stmt" }
+            dbg_put(buf, "line " + dbg_hex(abs_off) + " " + kind + " " + string(ln.file) + " " + string(ln.line))
+            i = i + 1
+        }
+
+        dbg_put(buf, "irs " + string(self.dbg_ir_refs->len()))
+        i = 0
+        while (i < self.dbg_ir_refs->len())
+        {
+            let irref: WasmDbgIrRef = self.dbg_ir_refs->get(i)
+            let abs_start: int = self.def_file_offs->get(irref.def_idx) + irref.map.start
+            buf->push_ascii("ir " + string(irref.def_idx) + " " + dbg_hex(abs_start) + " " + string(irref.map.sizes->len()))
+            let k: int = 0
+            while (k < irref.map.sizes->len())
+            {
+                buf->push_ascii(" " + string(irref.map.sizes->get(k)))
+                k = k + 1
+            }
+            buf->push_u8(10)
+            i = i + 1
+        }
+        dbg_put(buf, "lives 0")
+        dbg_put(buf, "end")
+        return buf
     }
 }
 
@@ -2212,6 +2580,8 @@ func compile_to_wasm(prog: Program) : WasmOutput
 
     let be: WasmBackend = WasmBackend->new(prog, mod)
     let bin: ByteBuffer = ByteBuffer->new()
+    let dbg_text: ByteBuffer = ByteBuffer->new()
+    let ir_text: ByteBuffer = ByteBuffer->new()
     if (errors->len() == 0)
     {
         be->layout_strings()
@@ -2232,12 +2602,29 @@ func compile_to_wasm(prog: Program) : WasmOutput
             errors->push(be.errors->get(bi))
             bi = bi + 1
         }
+        if (errors->len() == 0 && (prog.debug || prog.listing))
+        {
+            dbg_text = be->render_prldbg()
+            if (prog.listing)
+            {
+                let lines: List<string> = ir_dump_module(mod, prog.source_files)
+                let li: int = 0
+                while (li < lines->len())
+                {
+                    ir_text->push_ascii(lines->get(li))
+                    ir_text->push_u8(10)
+                    li = li + 1
+                }
+            }
+        }
     }
 
     let exp_n: int = 1 + be.exports->len()
     if (be.fn_start >= 0) { exp_n = exp_n + 2 }
     return WasmOutput {
         binary: bin,
+        dbg_text: dbg_text,
+        ir_text: ir_text,
         func_count: be.code_bodies->len(),
         import_count: be.imports->len(),
         export_count: exp_n,

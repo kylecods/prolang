@@ -1,0 +1,749 @@
+/*
+ * WebAssembly 1.0 Binary Decoder (`wasm/module`)
+ *
+ * Pure ProLang parser for standalone WebAssembly 1.0 MVP `.wasm` binaries (`\0asm\x01\x00\x00\x00`).
+ * Decodes all sections, types, imports, globals, exports, tables, data segments, and pre-decodes
+ * every function body into flat instruction arrays with pre-resolved structured control-flow
+ * targets (`block`/`loop`/`if`/`else`/`end`/`br`/`br_if`/`br_table`) and exact `.wasm` file byte
+ * offsets. Shared by `wasm/disasm` (IDE Assembly & Binary views) and `wasm/vm` (IDE WASM debugger).
+ */
+
+import "collections/list"
+import "collections/hashmap"
+
+namespace wasm
+
+enum ValType
+{
+    VOID = 0x40,
+    I32 = 0x7F,
+    I64 = 0x7E,
+    F32 = 0x7D,
+    F64 = 0x7C
+}
+
+enum SectionId
+{
+    CUSTOM = 0,
+    TYPE = 1,
+    IMPORT = 2,
+    FUNCTION = 3,
+    TABLE = 4,
+    MEMORY = 5,
+    GLOBAL = 6,
+    EXPORT = 7,
+    START = 8,
+    ELEMENT = 9,
+    CODE = 10,
+    DATA = 11
+}
+
+func section_name(id: int) : string
+{
+    return switch (id)
+    {
+        0 => "Custom"
+        1 => "Type"
+        2 => "Import"
+        3 => "Function"
+        4 => "Table"
+        5 => "Memory"
+        6 => "Global"
+        7 => "Export"
+        8 => "Start"
+        9 => "Element"
+        10 => "Code"
+        11 => "Data"
+        _ => "Section(" + string(id) + ")"
+    }
+}
+
+func valtype_name(vt: int) : string
+{
+    return switch (vt)
+    {
+        0x7F => "i32"
+        0x7E => "i64"
+        0x7D => "f32"
+        0x7C => "f64"
+        0x70 => "funcref"
+        0x40 => "void"
+        _ => "type(" + string(vt) + ")"
+    }
+}
+
+class Section
+{
+    id: int;
+    name: string;
+    sec_off: int;       // file offset of section ID byte
+    payload_off: int;   // file offset of section payload byte 0
+    size: int;          // payload byte length
+}
+
+class Sig
+{
+    params: List<int>;
+    results: List<int>;
+}
+
+class Import
+{
+    module_name: string;
+    field_name: string;
+    kind: int;          // 0=func, 1=table, 2=mem, 3=global
+    type_idx: int;
+}
+
+class GlobalDef
+{
+    val_type: int;
+    is_mut: bool;
+    init_val: uint64;
+}
+
+class Export
+{
+    name: string;
+    kind: int;          // 0=func, 1=table, 2=mem, 3=global
+    idx: int;
+}
+
+class DataSeg
+{
+    mem_offset: int;
+    file_off: int;
+    len: int;
+}
+
+// One decoded WebAssembly instruction with exact `.wasm` file offset and pre-resolved branch target.
+class Inst
+{
+    op: int;
+    file_off: int;
+    size: int;
+    imm: int64;         // constant, local/global/func index, mem offset, or br_table id
+    aux: int;           // jump target pc (block/loop/if/else/br/br_if), or align/type_idx
+    aux2: int;          // if: else_pc (-1 if none); br/br_if: original depth
+}
+
+class FuncBody
+{
+    def_idx: int;       // 0-based index among defined functions
+    func_idx: int;      // module function index (import_funcs + def_idx)
+    type_idx: int;
+    body_off: int;      // file offset of body byte 0 (locals header)
+    code_off: int;      // file offset of first instruction
+    end_off: int;       // file offset one past final 0x0B
+    param_count: int;
+    local_count: int;   // params + declared locals
+    local_types: List<int>;
+    fp_local: int;      // shadow-stack frame pointer local index, or -1
+    insts: List<Inst>;
+    br_tables: List<List<int>>;     // resolved target PCs per br_table
+    br_depths: List<List<int>>;     // original depths per br_table (for disasm)
+}
+
+class Module
+{
+    error: string;
+    bytes: [uint8];
+    sections: List<Section>;
+    sigs: List<Sig>;
+    imports: List<Import>;
+    func_import_count: int;
+    func_types: List<int>;
+    globals: List<GlobalDef>;
+    exports: List<Export>;
+    export_map: HashMap<string, int>;   // export name -> func_idx (for kind == 0)
+    init_mem_pages: int;
+    table_elems: List<int>;             // slot -> func_idx (-1 for empty)
+    data_segs: List<DataSeg>;
+    bodies: List<FuncBody>;
+    start_func: int;
+}
+
+// Byte cursor over a `.wasm` file.
+class Cursor
+{
+    bytes: [uint8];
+    pos: int;
+    end: int;
+    error: string;
+}
+
+imp Cursor
+{
+    func new(bytes: [uint8], start: int, end: int) : Cursor
+    {
+        return Cursor { bytes: bytes, pos: start, end: end, error: "" }
+    }
+
+    func fail(self: Cursor, msg: string)
+    {
+        if (self.error == "") { self.error = msg }
+    }
+
+    func u8(self: Cursor) : int
+    {
+        if (self.pos >= self.end)
+        {
+            self->fail("unexpected end of wasm binary")
+            return 0
+        }
+        let v: int = self.bytes[self.pos] as int
+        self.pos = self.pos + 1
+        return v
+    }
+
+    func u32(self: Cursor) : int
+    {
+        let res: uint32 = 0
+        let shift: uint32 = 0
+        while (true)
+        {
+            let b: uint32 = self->u8() as uint32
+            res = res | ((b & 0x7F) << shift)
+            if ((b & 0x80) == 0) { return res as int }
+            shift = shift + 7
+            if (shift >= 35)
+            {
+                self->fail("malformed u32 LEB128")
+                return 0
+            }
+        }
+        return 0
+    }
+
+    func s32(self: Cursor) : int
+    {
+        let res: uint32 = 0
+        let shift: uint32 = 0
+        let b: uint32 = 0
+        while (true)
+        {
+            b = self->u8() as uint32
+            res = res | ((b & 0x7F) << shift)
+            shift = shift + 7
+            if ((b & 0x80) == 0) { break }
+            if (shift >= 35)
+            {
+                self->fail("malformed s32 LEB128")
+                return 0
+            }
+        }
+        if (shift < 32 && (b & 0x40) != 0)
+        {
+            let zero: uint32 = 0
+            res = res | ((zero - 1) << shift)
+        }
+        return res as int
+    }
+
+    func s64(self: Cursor) : int64
+    {
+        let res: uint64 = 0
+        let shift: uint64 = 0
+        let b: uint64 = 0
+        while (true)
+        {
+            b = self->u8() as uint64
+            res = res | ((b & 0x7F) << shift)
+            shift = shift + 7
+            if ((b & 0x80) == 0) { break }
+            if (shift >= 70)
+            {
+                self->fail("malformed s64 LEB128")
+                return 0
+            }
+        }
+        if (shift < 64 && (b & 0x40) != 0)
+        {
+            let zero: uint64 = 0
+            res = res | ((zero - 1) << shift)
+        }
+        return res as int64
+    }
+
+    func fixed_u32(self: Cursor) : uint64
+    {
+        let b0: uint64 = self->u8() as uint64
+        let b1: uint64 = self->u8() as uint64
+        let b2: uint64 = self->u8() as uint64
+        let b3: uint64 = self->u8() as uint64
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+
+    func fixed_u64(self: Cursor) : uint64
+    {
+        let lo: uint64 = self->fixed_u32()
+        let hi: uint64 = self->fixed_u32()
+        return lo | (hi << 32)
+    }
+
+    func str(self: Cursor) : string
+    {
+        let n: int = self->u32()
+        if (n <= 0 || self.pos + n > self.end)
+        {
+            if (n < 0 || self.pos + n > self.end) { self->fail("truncated wasm string") }
+            return ""
+        }
+        let chars: mut [char] = slice_alloc<char>(n)
+        let i: int = 0
+        while (i < n)
+        {
+            chars[i] = self.bytes[self.pos + i] as char
+            i = i + 1
+        }
+        self.pos = self.pos + n
+        return string_from_chars(chars)
+    }
+}
+
+// Helper for resolving control-flow targets while decoding one function body.
+class CtlFrame
+{
+    is_loop: bool;
+    start_pc: int;      // pc of block/loop/if instruction (or -1 for function root)
+    else_pc: int;       // pc of `else` instruction, or -1
+    br_pcs: List<int>;  // br/br_if instruction PCs targeting this frame's end
+    tbl_ids: List<int>; // (br_table_id, entry_idx) pairs targeting this frame's end
+    tbl_slots: List<int>;
+}
+
+func is_wasm_magic(bytes: [uint8]) : bool
+{
+    if (bytes.len < 8) { return false }
+    return bytes[0] == 0x00 && bytes[1] == 0x61 && bytes[2] == 0x73 && bytes[3] == 0x6D
+        && bytes[4] == 0x01 && bytes[5] == 0x00 && bytes[6] == 0x00 && bytes[7] == 0x00
+}
+
+func decode_const_expr(cur: Cursor) : uint64
+{
+    let val: uint64 = 0
+    while (cur.pos < cur.end && cur.error == "")
+    {
+        let op: int = cur->u8()
+        if (op == 0x0B) { return val }
+        if (op == 0x41) { val = (cur->s32() as uint32) as uint64 }
+        elif (op == 0x42) { val = cur->s64() as uint64 }
+        elif (op == 0x43) { val = cur->fixed_u32() }
+        elif (op == 0x44) { val = cur->fixed_u64() }
+        elif (op == 0x23) { cur->u32() }
+        else { cur->fail("unsupported init expr opcode " + string(op)) }
+    }
+    return val
+}
+
+func decode_body(bytes: [uint8], body_off: int, body_end: int, def_idx: int, func_idx: int, type_idx: int, sig: Sig) : FuncBody
+{
+    let cur: Cursor = Cursor->new(bytes, body_off, body_end)
+    let local_types: List<int> = List<int>->new()
+    let pi: int = 0
+    while (pi < sig.params->len())
+    {
+        local_types->push(sig.params->get(pi))
+        pi = pi + 1
+    }
+    let groups: int = cur->u32()
+    let gi: int = 0
+    while (gi < groups && cur.error == "")
+    {
+        let cnt: int = cur->u32()
+        let vt: int = cur->u8()
+        let k: int = 0
+        while (k < cnt)
+        {
+            local_types->push(vt)
+            k = k + 1
+        }
+        gi = gi + 1
+    }
+    let code_off: int = cur.pos
+
+    let insts: List<Inst> = List<Inst>->new()
+    let br_tables: List<List<int>> = List<List<int>>->new()
+    let br_depths: List<List<int>> = List<List<int>>->new()
+
+    // Control stack: frame 0 is the function body itself
+    let ctl: List<CtlFrame> = List<CtlFrame>->new()
+    ctl->push(CtlFrame {
+        is_loop: false, start_pc: 0 - 1, else_pc: 0 - 1,
+        br_pcs: List<int>->new(), tbl_ids: List<int>->new(), tbl_slots: List<int>->new()
+    })
+
+    while (cur.pos < body_end && cur.error == "")
+    {
+        let foff: int = cur.pos
+        let op: int = cur->u8()
+        let pc: int = insts->len()
+        let imm: int64 = 0
+        let aux: int = 0
+        let aux2: int = 0
+
+        switch (op)
+        {
+            0x02 | 0x03 | 0x04 => // block, loop, if
+            {
+                let bt: int = cur->u8()
+                imm = bt as int64
+                aux2 = 0 - 1
+                ctl->push(CtlFrame {
+                    is_loop: op == 0x03, start_pc: pc, else_pc: 0 - 1,
+                    br_pcs: List<int>->new(), tbl_ids: List<int>->new(), tbl_slots: List<int>->new()
+                })
+            }
+            0x05 => // else
+            {
+                if (ctl->len() > 1)
+                {
+                    let top: CtlFrame = ctl->get(ctl->len() - 1)
+                    top.else_pc = pc
+                    if (top.start_pc >= 0) { insts->get(top.start_pc).aux2 = pc }
+                }
+            }
+            0x0B => // end
+            {
+                if (ctl->len() > 0)
+                {
+                    let top: CtlFrame = ctl->pop()
+                    if (top.start_pc >= 0) { insts->get(top.start_pc).aux = pc }
+                    if (top.else_pc >= 0) { insts->get(top.else_pc).aux = pc }
+                    let bi: int = 0
+                    while (bi < top.br_pcs->len())
+                    {
+                        insts->get(top.br_pcs->get(bi)).aux = pc
+                        bi = bi + 1
+                    }
+                    let ti: int = 0
+                    while (ti < top.tbl_ids->len())
+                    {
+                        br_tables->get(top.tbl_ids->get(ti))->set(top.tbl_slots->get(ti), pc)
+                        ti = ti + 1
+                    }
+                }
+            }
+            0x0C | 0x0D => // br, br_if
+            {
+                let depth: int = cur->u32()
+                aux2 = depth
+                let fidx: int = ctl->len() - 1 - depth
+                if (fidx >= 0 && fidx < ctl->len())
+                {
+                    let target: CtlFrame = ctl->get(fidx)
+                    if (target.is_loop) { aux = target.start_pc }
+                    else
+                    {
+                        aux = 0 - 1
+                        target.br_pcs->push(pc)
+                    }
+                }
+            }
+            0x0E => // br_table
+            {
+                let cnt: int = cur->u32()
+                let tid: int = br_tables->len()
+                let targets: List<int> = List<int>->new()
+                let depths: List<int> = List<int>->new()
+                let k: int = 0
+                while (k <= cnt) // cnt entries + 1 default
+                {
+                    let d: int = cur->u32()
+                    depths->push(d)
+                    let fidx: int = ctl->len() - 1 - d
+                    if (fidx >= 0 && fidx < ctl->len())
+                    {
+                        let target: CtlFrame = ctl->get(fidx)
+                        if (target.is_loop) { targets->push(target.start_pc) }
+                        else
+                        {
+                            targets->push(0 - 1)
+                            target.tbl_ids->push(tid)
+                            target.tbl_slots->push(k)
+                        }
+                    }
+                    else
+                    {
+                        targets->push(0 - 1)
+                    }
+                    k = k + 1
+                }
+                br_tables->push(targets)
+                br_depths->push(depths)
+                imm = tid as int64
+                aux = cnt
+            }
+            0x10 => imm = cur->u32() as int64 // call
+            0x11 => // call_indirect
+            {
+                imm = cur->u32() as int64
+                aux = cur->u8() // table idx (0)
+            }
+            0x20 | 0x21 | 0x22 | 0x23 | 0x24 => imm = cur->u32() as int64 // local/global ops
+            0x28 | 0x29 | 0x2A | 0x2B | 0x2C | 0x2D | 0x2E | 0x2F | 0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35
+                | 0x36 | 0x37 | 0x38 | 0x39 | 0x3A | 0x3B | 0x3C | 0x3D | 0x3E => // mem ops
+            {
+                aux = cur->u32() // align
+                imm = cur->u32() as int64 // offset
+            }
+            0x3F | 0x40 => aux = cur->u8() // memory.size / memory.grow
+            0x41 => imm = cur->s32() as int64 // i32.const
+            0x42 => imm = cur->s64() // i64.const
+            0x43 => imm = cur->fixed_u32() as int64 // f32.const (raw bits)
+            0x44 => imm = cur->fixed_u64() as int64 // f64.const (raw bits)
+        }
+
+        insts->push(Inst {
+            op: op, file_off: foff, size: cur.pos - foff, imm: imm, aux: aux, aux2: aux2
+        })
+    }
+
+    // Detect ProLang shadow-stack prologue: global.get 0; i32.const N; i32.sub; local.tee fp; global.set 0
+    let fp_local: int = 0 - 1
+    if (insts->len() >= 5)
+    {
+        if (insts->get(0).op == 0x23 && insts->get(0).imm == 0
+            && insts->get(1).op == 0x41
+            && insts->get(2).op == 0x6B
+            && insts->get(3).op == 0x22
+            && insts->get(4).op == 0x24 && insts->get(4).imm == 0)
+        {
+            fp_local = insts->get(3).imm as int
+        }
+    }
+
+    return FuncBody {
+        def_idx: def_idx, func_idx: func_idx, type_idx: type_idx,
+        body_off: body_off, code_off: code_off, end_off: body_end,
+        param_count: sig.params->len(), local_count: local_types->len(),
+        local_types: local_types, fp_local: fp_local,
+        insts: insts, br_tables: br_tables, br_depths: br_depths
+    }
+}
+
+func decode_module(bytes: [uint8]) : Module
+{
+    let m: Module = Module {
+        error: "", bytes: bytes, sections: List<Section>->new(), sigs: List<Sig>->new(),
+        imports: List<Import>->new(), func_import_count: 0, func_types: List<int>->new(),
+        globals: List<GlobalDef>->new(), exports: List<Export>->new(),
+        export_map: HashMap<string, int>->new(), init_mem_pages: 0,
+        table_elems: List<int>->new(), data_segs: List<DataSeg>->new(),
+        bodies: List<FuncBody>->new(), start_func: 0 - 1
+    }
+    if (!is_wasm_magic(bytes))
+    {
+        m.error = "not a WebAssembly 1.0 binary"
+        return m
+    }
+
+    let cur: Cursor = Cursor->new(bytes, 8, bytes.len)
+    while (cur.pos < bytes.len && cur.error == "")
+    {
+        let sec_off: int = cur.pos
+        let sid: int = cur->u8()
+        let slen: int = cur->u32()
+        let pay_off: int = cur.pos
+        let pay_end: int = pay_off + slen
+        if (pay_end > bytes.len)
+        {
+            m.error = "truncated section " + section_name(sid)
+            return m
+        }
+        let sname: string = section_name(sid)
+        let sc: Cursor = Cursor->new(bytes, pay_off, pay_end)
+        if (sid == SectionId.CUSTOM)
+        {
+            let cname: string = sc->str()
+            if (cname.length() > 0) { sname = "Custom(\"" + cname + "\")" }
+        }
+        m.sections->push(Section { id: sid, name: sname, sec_off: sec_off, payload_off: pay_off, size: slen })
+
+        switch (sid)
+        {
+            SectionId.TYPE =>
+            {
+                let cnt: int = sc->u32()
+                let i: int = 0
+                while (i < cnt && sc.error == "")
+                {
+                    sc->u8() // 0x60
+                    let pn: int = sc->u32()
+                    let ps: List<int> = List<int>->new()
+                    let k: int = 0
+                    while (k < pn)
+                    {
+                        ps->push(sc->u8())
+                        k = k + 1
+                    }
+                    let rn: int = sc->u32()
+                    let rs: List<int> = List<int>->new()
+                    k = 0
+                    while (k < rn)
+                    {
+                        rs->push(sc->u8())
+                        k = k + 1
+                    }
+                    m.sigs->push(Sig { params: ps, results: rs })
+                    i = i + 1
+                }
+            }
+            SectionId.IMPORT =>
+            {
+                let cnt: int = sc->u32()
+                let i: int = 0
+                while (i < cnt && sc.error == "")
+                {
+                    let mod_nm: string = sc->str()
+                    let fld_nm: string = sc->str()
+                    let kind: int = sc->u8()
+                    let tidx: int = 0
+                    if (kind == 0)
+                    {
+                        tidx = sc->u32()
+                        m.func_import_count = m.func_import_count + 1
+                    }
+                    elif (kind == 1)
+                    {
+                        sc->u8()
+                        let flags: int = sc->u8()
+                        sc->u32()
+                        if ((flags & 1) != 0) { sc->u32() }
+                    }
+                    elif (kind == 2)
+                    {
+                        let flags: int = sc->u8()
+                        sc->u32()
+                        if ((flags & 1) != 0) { sc->u32() }
+                    }
+                    elif (kind == 3)
+                    {
+                        sc->u8()
+                        sc->u8()
+                    }
+                    m.imports->push(Import { module_name: mod_nm, field_name: fld_nm, kind: kind, type_idx: tidx })
+                    i = i + 1
+                }
+            }
+            SectionId.FUNCTION =>
+            {
+                let cnt: int = sc->u32()
+                let i: int = 0
+                while (i < cnt && sc.error == "")
+                {
+                    m.func_types->push(sc->u32())
+                    i = i + 1
+                }
+            }
+            SectionId.MEMORY =>
+            {
+                let cnt: int = sc->u32()
+                if (cnt > 0)
+                {
+                    let flags: int = sc->u8()
+                    m.init_mem_pages = sc->u32()
+                    if ((flags & 1) != 0) { sc->u32() }
+                }
+            }
+            SectionId.GLOBAL =>
+            {
+                let cnt: int = sc->u32()
+                let i: int = 0
+                while (i < cnt && sc.error == "")
+                {
+                    let vt: int = sc->u8()
+                    let mut_flag: int = sc->u8()
+                    let init_v: uint64 = decode_const_expr(sc)
+                    m.globals->push(GlobalDef { val_type: vt, is_mut: mut_flag != 0, init_val: init_v })
+                    i = i + 1
+                }
+            }
+            SectionId.EXPORT =>
+            {
+                let cnt: int = sc->u32()
+                let i: int = 0
+                while (i < cnt && sc.error == "")
+                {
+                    let nm: string = sc->str()
+                    let kind: int = sc->u8()
+                    let idx: int = sc->u32()
+                    m.exports->push(Export { name: nm, kind: kind, idx: idx })
+                    if (kind == 0) { m.export_map->set(nm, idx) }
+                    i = i + 1
+                }
+            }
+            SectionId.START => m.start_func = sc->u32()
+            SectionId.ELEMENT =>
+            {
+                let cnt: int = sc->u32()
+                let i: int = 0
+                while (i < cnt && sc.error == "")
+                {
+                    sc->u32() // table 0
+                    let off: int = decode_const_expr(sc) as int
+                    let n: int = sc->u32()
+                    while (m.table_elems->len() < off + n) { m.table_elems->push(0 - 1) }
+                    let k: int = 0
+                    while (k < n)
+                    {
+                        m.table_elems->set(off + k, sc->u32())
+                        k = k + 1
+                    }
+                    i = i + 1
+                }
+            }
+            SectionId.CODE =>
+            {
+                let cnt: int = sc->u32()
+                let i: int = 0
+                while (i < cnt && sc.error == "")
+                {
+                    let blen: int = sc->u32()
+                    let boff: int = sc.pos
+                    let bend: int = boff + blen
+                    if (bend > pay_end)
+                    {
+                        m.error = "truncated function body " + string(i)
+                        return m
+                    }
+                    let tidx: int = 0
+                    if (i < m.func_types->len()) { tidx = m.func_types->get(i) }
+                    let sig: Sig = Sig { params: List<int>->new(), results: List<int>->new() }
+                    if (tidx >= 0 && tidx < m.sigs->len()) { sig = m.sigs->get(tidx) }
+                    m.bodies->push(decode_body(bytes, boff, bend, i, m.func_import_count + i, tidx, sig))
+                    sc.pos = bend
+                    i = i + 1
+                }
+            }
+            SectionId.DATA =>
+            {
+                let cnt: int = sc->u32()
+                let i: int = 0
+                while (i < cnt && sc.error == "")
+                {
+                    sc->u32() // mem 0
+                    let moff: int = decode_const_expr(sc) as int
+                    let dlen: int = sc->u32()
+                    let foff: int = sc.pos
+                    if (foff + dlen > pay_end)
+                    {
+                        m.error = "truncated data segment"
+                        return m
+                    }
+                    m.data_segs->push(DataSeg { mem_offset: moff, file_off: foff, len: dlen })
+                    sc.pos = foff + dlen
+                    i = i + 1
+                }
+            }
+        }
+        if (sc.error != "")
+        {
+            m.error = sc.error
+            return m
+        }
+        cur.pos = pay_end
+    }
+    if (cur.error != "") { m.error = cur.error }
+    return m
+}

@@ -65,6 +65,9 @@ enum Cmd
     LIST_BYTES = 44,        // assembly shows the instructions' bytes
     NAV_BACK = 45,
     NAV_FORWARD = 46,
+    VIEW_BINARY = 47,       // Binary inspector + hex/ASCII dump of the compiled binary
+    SHOW_BINARY = 48,       // where the caret is, in the Binary view
+    TOGGLE_TARGET = 49,     // switch active project build/debug target (x86-64 / WASM)
     BUILD = 50,
     RUN = 51,
     STOP = 52,
@@ -173,6 +176,7 @@ func cmd_table() : List<CmdDef>
     t->push(cmd_def(Cmd.VIEW_REFERENCES, "&References", gui::Icon.REFERENCES, "", 0, 0, false))
     t->push(cmd_def(Cmd.VIEW_IR, "&IR", gui::Icon.SYM_STRUCT, "Ctrl+Shift+I", 'I', c | s, false))
     t->push(cmd_def(Cmd.VIEW_ASM, "&Assembly", gui::Icon.SETTINGS, "Ctrl+Shift+A", 'A', c | s, false))
+    t->push(cmd_def(Cmd.VIEW_BINARY, "Bi&nary", gui::Icon.FILE_MANIFEST, "Ctrl+Shift+B", 'B', c | s, false))
     t->push(cmd_def(Cmd.LIST_ALL, "Include &Library and Runtime Code", gui::Icon.NONE, "", 0, 0, false))
     t->push(cmd_def(Cmd.LIST_BYTES, "Show Instruction B&ytes", gui::Icon.NONE, "", 0, 0, false))
     t->push(cmd_def(Cmd.TOGGLE_SIDEBAR, "Toggle &Sidebar", gui::Icon.PANEL_LEFT, "Ctrl+Alt+B", 'B', c | a, false))
@@ -191,12 +195,14 @@ func cmd_table() : List<CmdDef>
     t->push(cmd_def(Cmd.FIND_REFS, "Find &References", gui::Icon.REFERENCES, "Shift+F12", gfx::Key.F12, s, false))
     t->push(cmd_def(Cmd.SHOW_IR, "Show in &IR", gui::Icon.SYM_STRUCT, "", 0, 0, false))
     t->push(cmd_def(Cmd.SHOW_ASM, "Show in &Assembly", gui::Icon.SETTINGS, "", 0, 0, false))
+    t->push(cmd_def(Cmd.SHOW_BINARY, "Sh&ow in Binary", gui::Icon.FILE_MANIFEST, "", 0, 0, false))
     t->push(cmd_def(Cmd.NEXT_PROBLEM, "&Next Problem", gui::Icon.DIAG_WARN, "F8", gfx::Key.F8, 0, false))
     t->push(cmd_def(Cmd.PREV_PROBLEM, "&Previous Problem", gui::Icon.NONE, "Shift+F8", gfx::Key.F8, s, false))
     let build: CmdDef = cmd_def(Cmd.BUILD, "&Build", gui::Icon.BUILD, "Ctrl+B", 'B', c, false)
     build.key2 = gfx::Key.F7
     build.mods2 = 0
     t->push(build)
+    t->push(cmd_def(Cmd.TOGGLE_TARGET, "Switch &Target", gui::Icon.SETTINGS, "", 0, 0, false))
     t->push(cmd_def(Cmd.NEXT_PROJECT, "&Next Project", gui::Icon.NEXT_PROJECT, "", 0, 0, false))
     let debug: CmdDef = cmd_def(Cmd.DEBUG, "Start &Debugging", gui::Icon.DEBUG, "F5", gfx::Key.F5, 0, false)
     debug.debug_label = "&Continue"
@@ -326,9 +332,10 @@ func cmd_enabled(id: int, st: CmdState) : bool
         Cmd.CUT | Cmd.COPY => return st.has_selection
         Cmd.PASTE | Cmd.SELECT_ALL => return st.focus_is_text
         Cmd.FIND | Cmd.FIND_NEXT => return st.has_doc
-        Cmd.VIEW_IR | Cmd.VIEW_ASM => return !st.is_library
-        Cmd.SHOW_IR => return !st.is_library && (st.on_disk || st.listing == debug::ListingKind.ASSEMBLY)
-        Cmd.SHOW_ASM => return !st.is_library && (st.on_disk || st.listing == debug::ListingKind.IR)
+        Cmd.VIEW_IR | Cmd.VIEW_ASM | Cmd.VIEW_BINARY => return !st.is_library
+        Cmd.SHOW_IR => return !st.is_library && (st.on_disk || st.listing == debug::ListingKind.ASSEMBLY || st.listing == debug::ListingKind.BINARY)
+        Cmd.SHOW_ASM => return !st.is_library && (st.on_disk || st.listing == debug::ListingKind.IR || st.listing == debug::ListingKind.BINARY)
+        Cmd.SHOW_BINARY => return !st.is_library && (st.on_disk || st.listing == debug::ListingKind.ASSEMBLY || st.listing == debug::ListingKind.IR)
         Cmd.LIST_ALL | Cmd.LIST_BYTES => return st.has_listing
         Cmd.GOTO_DEF if (st.listing >= 0) => return true
         Cmd.FORMAT | Cmd.GOTO_DEF | Cmd.FIND_REFS | Cmd.COMPLETE | Cmd.SIGNATURE => return st.has_doc && st.doc_is_prl
@@ -336,6 +343,7 @@ func cmd_enabled(id: int, st: CmdState) : bool
         Cmd.NAV_FORWARD => return st.can_nav_forward
         Cmd.NEXT_PROBLEM | Cmd.PREV_PROBLEM => return st.problem_count > 0
         Cmd.BUILD => return !st.running && !st.debugging
+        Cmd.TOGGLE_TARGET => return !st.is_library && !st.running && !st.debugging
         Cmd.RUN => return !st.is_library && !st.running && !st.debugging
         Cmd.DEBUG =>
         {
@@ -403,6 +411,7 @@ func build_menus(bar: gui::MenuBar, table: List<CmdDef>)
     bar->add_separator(view)
     menu_add(bar, table, view, Cmd.VIEW_IR)
     menu_add(bar, table, view, Cmd.VIEW_ASM)
+    menu_add(bar, table, view, Cmd.VIEW_BINARY)
     menu_add(bar, table, view, Cmd.LIST_ALL)
     menu_add(bar, table, view, Cmd.LIST_BYTES)
     bar->add_separator(view)
@@ -426,12 +435,14 @@ func build_menus(bar: gui::MenuBar, table: List<CmdDef>)
     bar->add_separator(go)
     menu_add(bar, table, go, Cmd.SHOW_IR)
     menu_add(bar, table, go, Cmd.SHOW_ASM)
+    menu_add(bar, table, go, Cmd.SHOW_BINARY)
     bar->add_separator(go)
     menu_add(bar, table, go, Cmd.NEXT_PROBLEM)
     menu_add(bar, table, go, Cmd.PREV_PROBLEM)
 
     let bld: int = bar->add_menu("&Build")
     menu_add(bar, table, bld, Cmd.BUILD)
+    menu_add(bar, table, bld, Cmd.TOGGLE_TARGET)
     bar->add_separator(bld)
     menu_add(bar, table, bld, Cmd.NEXT_PROJECT)
 
@@ -477,6 +488,7 @@ func build_editor_menu(bar: gui::MenuBar, table: List<CmdDef>, listing: bool) : 
     bar->add_separator(menu)
     menu_add(bar, table, menu, Cmd.SHOW_IR)
     menu_add(bar, table, menu, Cmd.SHOW_ASM)
+    menu_add(bar, table, menu, Cmd.SHOW_BINARY)
     if (listing)
     {
         bar->add_separator(menu)

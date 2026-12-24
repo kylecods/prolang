@@ -38,6 +38,7 @@ import "breakpoints.prl"
 import "debug_model.prl"
 import "explorer_ui.prl"
 import "debug/machine"
+import "wasm/disasm"
 import "listing_model.prl"
 import "listing.prl"
 import "debug.prl"
@@ -116,6 +117,7 @@ class App
     btn_run: gui::Widget;
     btn_stop: gui::Widget;
     pkg_lbl: gui::Widget;
+    btn_target: gui::Widget;
     btn_next_proj: gui::Widget;
     find_box: gui::Widget;
     btn_theme: gui::Widget;
@@ -1050,8 +1052,9 @@ func switch_tab(app: App, index: int)
     let doc: Doc = app.docs->get(index)
     app.code_view.editor = doc.editor
     app.code_view.syntax = doc.syntax
-    // ProLang and JSON get syntax colours; About, Keyboard Shortcuts and other text stay plain.
-    app.code_view.plain_text = doc.listing == null && !(path::has_extension(doc.name, ".prl") || path::has_extension(doc.name, ".json"))
+    // ProLang and JSON get syntax colours; About, Keyboard Shortcuts, Binary views and other text stay plain.
+    app.code_view.plain_text = (doc.listing == null && !(path::has_extension(doc.name, ".prl") || path::has_extension(doc.name, ".json")))
+        || (doc.listing != null && doc.listing.kind == debug::ListingKind.BINARY)
     app.code_view.scroll_x = doc.scroll_x
     app.code_view.scroll_y = doc.scroll_y
     refresh_diag_markers(app)
@@ -1122,6 +1125,13 @@ func open_buffer(app: App, file_path: string, display_name: string, text: string
     return idx
 }
 
+// True when `file_path` is a compiled binary that should open in the read-only Binary Inspector.
+func is_binary_path(file_path: string) : bool
+{
+    let ext: string = path::ascii_lower(path::extension(file_path))
+    return ext == ".wasm" || ext == ".exe" || ext == ".dll" || ext == ".obj" || ext == ".o" || ext == ".bin"
+}
+
 func open_file(app: App, file_path: string) : bool
 {
     if (file_path.length() == 0)
@@ -1139,6 +1149,42 @@ func open_file(app: App, file_path: string) : bool
     }
     let name: string = path::file_name(norm)
     if (name.length() == 0) { name = norm }
+    if (is_binary_path(norm))
+    {
+        let i: int = 0
+        while (i < app.docs->len())
+        {
+            if (paths_match(app.docs->get(i).path, norm))
+            {
+                switch_tab(app, i)
+                return true
+            }
+            i = i + 1
+        }
+        let bytes: [uint8] = os::read_file_bytes(norm)
+        let lines: List<string> = List<string>->new()
+        wasm::format_binary_view(name, bytes, 1048576, lines, null)
+        let ed: edit::Editor = edit::Editor->create("", false)
+        ed.buf = edit::Buffer->from_lines(lines)
+        ed.read_only = true
+        let doc: Doc = Doc {
+            path: norm,
+            name: name,
+            editor: ed,
+            syntax: edit::Syntax->new(),
+            scroll_x: 0,
+            scroll_y: 0,
+            seen_revision: 0,
+            list_revision: 0,
+            listing: null
+        }
+        let idx: int = app.docs->len()
+        app.docs->push(doc)
+        app.editor_tabs->tabs_add_icon(name, true, gui::Icon.FILE_MANIFEST)
+        switch_tab(app, idx)
+        set_status(app, StatusKind.INFO, "Binary: " + name + " (" + string(bytes.len) + " bytes, read-only)")
+        return true
+    }
     let text: string = os::read_file(norm)
     open_buffer(app, norm, name, text)
     return true
@@ -1360,7 +1406,7 @@ func debug_output_path(output_path: string) : string
 
 func do_build(app: App) : bool
 {
-    return build_to(app, app.project.output_path, false)
+    return build_to(app, project_binary_path(app.project), false)
 }
 
 // The file a build of the active project is about: the one in the editor, else the entry file. A
@@ -1385,12 +1431,24 @@ func build_args(app: App, file: string, output_path: string) : List<string>
     if (app.project.kind == PackageKind.EXECUTABLE)
     {
         args->push(app.project.root_dir)
+        if (app.project.target == BuildTarget.WASM)
+        {
+            args->push("--target")
+            args->push("wasm")
+        }
     }
     else
     {
         args->push(file)
         args->push("--target")
-        args->push("x86_64")
+        if (app.project.target == BuildTarget.WASM)
+        {
+            args->push("wasm")
+        }
+        else
+        {
+            args->push("x86_64")
+        }
         let std_dir: string = find_std_dir(app.project.root_dir, os::exe_path())
         if (std_dir.length() > 0)
         {
@@ -1524,18 +1582,78 @@ func do_run(app: App)
     {
         return
     }
-    if (!os::exists(app.project.output_path))
+    let out_bin: string = project_binary_path(app.project)
+    if (!os::exists(out_bin))
     {
-        app.output_list.items->push("error: built executable missing: " + app.project.output_path)
-        set_status(app, StatusKind.ERROR, "Run failed: executable missing")
+        app.output_list.items->push("error: built output missing: " + out_bin)
+        set_status(app, StatusKind.ERROR, "Run failed: output missing")
         app.form->invalidate()
         return
     }
 
     let empty_args: List<string> = List<string>->new()
+    if (app.project.target == BuildTarget.WASM)
+    {
+        let server_src: string = path::join(app.project.root_dir, "server.prl")
+        if (os::exists(server_src))
+        {
+            let srv_exe: string = path::join(path::dir_of(out_bin), app.project.name + "-server.exe")
+            let sargs: List<string> = List<string>->new()
+            sargs->push("build")
+            sargs->push(server_src)
+            sargs->push("--target")
+            sargs->push("x86_64")
+            let std_dir: string = find_std_dir(app.project.root_dir, os::exe_path())
+            if (std_dir.length() > 0)
+            {
+                sargs->push("--std")
+                sargs->push(std_dir)
+            }
+            sargs->push("-o")
+            sargs->push(srv_exe)
+            app.output_list.items->push("")
+            app.output_list.items->push("$ " + os::build_cmdline(app.project.compiler_path, sargs))
+            let sres: os::ProcessResult = os::run(app.project.compiler_path, sargs, app.project.root_dir)
+            if (!sres.ok || sres.exit_code != 0)
+            {
+                append_output_lines(app.output_list, sres.stdout + sres.stderr)
+                set_status(app, StatusKind.ERROR, "Web server build failed")
+                select_bottom_tab(app, 0)
+                app.form->invalidate()
+                return
+            }
+            app.output_list.items->push("$ " + os::build_cmdline(srv_exe, empty_args))
+            let sproc: os::ChildProcess = os::start(srv_exe, empty_args, app.project.root_dir)
+            if (!sproc.ok)
+            {
+                app.output_list.items->push(sproc.error)
+                set_status(app, StatusKind.ERROR, "Run failed: " + sproc.error)
+            }
+            else
+            {
+                app.running_proc = sproc
+                show_status(app, running_status(path::file_name(srv_exe)))
+            }
+            select_bottom_tab(app, 0)
+            if (app.output_list.items->len() > 0)
+            {
+                app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
+            }
+            app.form->invalidate()
+            return
+        }
+        let wbytes: [uint8] = os::read_file_bytes(out_bin)
+        app.output_list.items->push("Built WebAssembly module: " + out_bin + " (" + string(wbytes.len) + " bytes) - press F5 to run/debug in the built-in WASM VM")
+        select_bottom_tab(app, 0)
+        list_view(app, debug::ListingKind.BINARY)
+        set_status(app, StatusKind.OK, "Built " + path::file_name(out_bin) + " (" + string(wbytes.len) + " bytes) - press F5 to debug")
+        app.form->invalidate()
+        return
+    }
+
     app.output_list.items->push("")
-    app.output_list.items->push("$ " + os::build_cmdline(app.project.output_path, empty_args))
-    let proc: os::ChildProcess = os::start(app.project.output_path, empty_args, app.project.root_dir)
+    app.output_list.items->push("$ " + os::build_cmdline(out_bin, empty_args))
+    let proc: os::ChildProcess = os::start(out_bin, empty_args, app.project.root_dir)
     if (!proc.ok)
     {
         app.output_list.items->push(proc.error)
@@ -1544,7 +1662,7 @@ func do_run(app: App)
     else
     {
         app.running_proc = proc
-        show_status(app, running_status(path::file_name(app.project.output_path)))
+        show_status(app, running_status(path::file_name(out_bin)))
     }
     select_bottom_tab(app, 0)
     if (app.output_list.items->len() > 0)

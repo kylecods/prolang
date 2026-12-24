@@ -194,6 +194,24 @@ try {
                         $targetFail = $true
                     }
                 }
+                if (-not $targetFail) {
+                    $wflowSrc = Join-Path $repoRoot "tests\debug\targets\flow.prl"
+                    $wflowOut = Join-Path $dbgTargetsDir "flow.wasm"
+                    $wfb = & $prolangc build $wflowSrc --target wasm --debug --listing -o $wflowOut 2>&1
+                    if ($LASTEXITCODE -ne 0) {
+                        Record-Fail "tests\debug target flow.wasm (build)" ($wfb -join " | ")
+                        $targetFail = $true
+                    }
+                }
+                if (-not $targetFail) {
+                    $wshowDir = Join-Path $repoRoot "examples\46-web-widget-showcase"
+                    $wshowOut = Join-Path $dbgTargetsDir "showcase.wasm"
+                    $wsb = & $prolangc build $wshowDir --target wasm --debug --listing -o $wshowOut 2>&1
+                    if ($LASTEXITCODE -ne 0) {
+                        Record-Fail "tests\debug target showcase.wasm (build)" ($wsb -join " | ")
+                        $targetFail = $true
+                    }
+                }
                 if ($targetFail) { continue }
                 $runArgs = @($dbgTargetsDir)
             }

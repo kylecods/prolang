@@ -26,6 +26,8 @@ import "format"
 import "pkg/graph"
 import "mips"
 import "x64"
+import "wasm/module"
+import "wasm/disasm"
 import "main.prl"
 import "loader.prl"
 import "target.prl"
@@ -96,7 +98,7 @@ func print_help()
     print("  prolangc build [<package-dir>|<manifest.json>] [the same options]")
     print("  prolangc deps [<package-dir>|<manifest.json>] [--std <dir>]")
     print("  prolangc format <file-or-dir...> [--check] [--stdout] [--indent <N>] [--tabs]")
-    print("  prolangc disasm <file.exe|file.obj|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
+    print("  prolangc disasm <file.exe|file.wasm|file.obj|file.o|file.bin|HEX_WORD...> [--arch mips|x64] [--base <HEX>] [--validate]")
     print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
     print("  prolangc version")
     print("  prolangc help")
@@ -105,10 +107,10 @@ func print_help()
     print("importing gfx/window means on the platform windows. It is windows, linux, mips or psp by the")
     print("target unless given, and can be any name.")
     print("")
-    print("--debug builds an x86-64 .exe for the debugger and writes its metadata to <output>.prldbg;")
-    print("a single .prl file then targets x86_64 unless --target says otherwise. --listing leaves the")
-    print("code of the .exe exactly as it is without it, and writes the same kind of metadata and the")
-    print("IR, as text, to <output>.prlir; the two options can be combined.")
+    print("--debug builds an x86-64 .exe or wasm32 .wasm for the debugger and writes its metadata to")
+    print("<output>.prldbg; a single .prl file targets x86_64 unless --target says otherwise. --listing")
+    print("leaves the code as it is without it, and writes the same kind of metadata and the IR, as text,")
+    print("to <output>.prlir; the two options can be combined.")
     print("")
     print("A package is a directory with a prolang.json naming it, its version, its entry module and")
     print("its dependencies (ProLang packages and native libraries). With no input, build and deps")
@@ -727,13 +729,14 @@ func cmd_build(args: [string])
     {
         let option: string = "--listing"
         if (debug) { option = "--debug" }
-        if (target != TargetArch.TARGET_X86_64 || x64_format(format_explicit, format_str, target_str, output_path) != "pe")
+        let ok_dbg_target: bool = (target == TargetArch.TARGET_X86_64 && x64_format(format_explicit, format_str, target_str, output_path) == "pe") || target == TargetArch.TARGET_WASM32
+        if (!ok_dbg_target)
         {
-            assert(false, "prolangc build: " + option + " supports only x86_64 executables (--target x86_64 --format pe)")
+            assert(false, "prolangc build: " + option + " supports x86_64 PE executables and wasm32 modules")
         }
         if (output_path == "")
         {
-            assert(false, "prolangc build: " + option + " needs an output file (-o <out.exe>)")
+            assert(false, "prolangc build: " + option + " needs an output file (-o <out.exe|out.wasm>)")
         }
     }
 
@@ -819,6 +822,16 @@ func cmd_build(args: [string])
             if (is_package) { os::create_dirs(path::dir_of(path::normalize(output_path))) }
             os::write_file_bytes(output_path, wasm_out.binary->as_slice())
             print("wrote " + string(wasm_out.binary->len()) + " bytes (WebAssembly 1.0 wasm32) -> " + output_path)
+            if (debug || listing)
+            {
+                os::write_file_bytes(output_path + ".prldbg", wasm_out.dbg_text->as_slice())
+                print("wrote " + string(wasm_out.dbg_text->len()) + " bytes (debug info) -> " + output_path + ".prldbg")
+            }
+            if (listing)
+            {
+                os::write_file_bytes(output_path + ".prlir", wasm_out.ir_text->as_slice())
+                print("wrote " + string(wasm_out.ir_text->len()) + " bytes (IR listing) -> " + output_path + ".prlir")
+            }
         }
         print("compiled " + built_name + ": " + string(wasm_out.func_count) + " wasm functions, " + string(wasm_out.import_count) + " imports, " + string(wasm_out.export_count) + " exports, " + string(wasm_out.string_count) + " strings")
         return
@@ -1101,6 +1114,57 @@ func cmd_disasm(args: [string])
     if (file_path != "")
     {
         let raw: [uint8] = os::read_file_bytes(file_path)
+        if (wasm::is_wasm_magic(raw))
+        {
+            let mod: wasm::Module = wasm::decode_module(raw)
+            if (mod.error != "")
+            {
+                assert(false, "prolangc disasm: " + mod.error)
+            }
+            let empty_names: List<string> = List<string>->new()
+            let total_insts: int = 0
+            print("; wasm32 module: " + string(mod.sigs->len()) + " types, " + string(mod.imports->len()) + " imports, " + string(mod.bodies->len()) + " functions, " + string(mod.exports->len()) + " exports")
+            let bi: int = 0
+            while (bi < mod.bodies->len())
+            {
+                let body: wasm::FuncBody = mod.bodies->get(bi)
+                let fn_label: string = "func[" + string(body.func_idx) + "]"
+                let ei: int = 0
+                while (ei < mod.exports->len())
+                {
+                    let ex: wasm::Export = mod.exports->get(ei)
+                    if (ex.kind == 0 && ex.idx == body.func_idx)
+                    {
+                        fn_label = ex.name + " (" + fn_label + ")"
+                        break
+                    }
+                    ei = ei + 1
+                }
+                print(fn_label + ":")
+                let ii: int = 0
+                while (ii < body.insts->len())
+                {
+                    let ins: wasm::Inst = body.insts->get(ii)
+                    let hx: string = wasm::hex_bytes_col(raw, ins.file_off, ins.size, 8)
+                    let pad: string = ""
+                    let p: int = 26 - hx.length()
+                    while (p > 0)
+                    {
+                        pad = pad + " "
+                        p = p - 1
+                    }
+                    print("  " + wasm::hex_u32(ins.file_off) + "  " + hx + pad + wasm::format_inst(mod, body, ins, empty_names))
+                    total_insts = total_insts + 1
+                    ii = ii + 1
+                }
+                bi = bi + 1
+            }
+            if (validate)
+            {
+                print("OK: 0 validation errors (" + string(total_insts) + " instructions)")
+            }
+            return
+        }
         let pe: PeExtract = extract_pe64_text(raw)
         if (!pe.is_pe)
         {

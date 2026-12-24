@@ -157,6 +157,12 @@ func list_place_source(file: string, line: int, whole: bool) : ListPlace
 func list_place_of(l: debug::Listing, line: int) : ListPlace
 {
     let p: ListPlace = list_place_none()
+    if (l.kind == debug::ListingKind.BINARY)
+    {
+        let rva: int = l->code_at(line)
+        if (rva >= 0) { p.rva = rva }
+        return p
+    }
     let at: int = l->block_at(line)
     if (at >= 0)
     {
@@ -185,6 +191,31 @@ func list_func_line(l: debug::Listing, func_idx: int, offset: int) : int
 // listing when it is outside its scope.
 func list_find(l: debug::Listing, p: ListPlace) : int
 {
+    if (l.kind == debug::ListingKind.BINARY)
+    {
+        if (p.rva >= 0) { return l->line_of_rva(p.rva) }
+        if (p.file != "")
+        {
+            let file: int = l.info->find_file(p.file)
+            if (file == 0 || p.line <= 0) { return 0 - 1 }
+            if (p.whole)
+            {
+                let fi: int = l->func_of_source(file, p.line)
+                if (fi < 0) { return 0 - 1 }
+                return l->line_of_rva(l.info.funcs->get(fi).start)
+            }
+            let bound: debug::Binding = l.info->bind(file, p.line)
+            if (bound.rvas->len() == 0) { return 0 - 1 }
+            return l->line_of_rva(bound.rvas->get(0))
+        }
+        if (p.name != "")
+        {
+            let fi: int = l.info->find_func(p.name)
+            if (fi < 0) { return 0 - 1 }
+            return l->line_of_rva(l.info.funcs->get(fi).start)
+        }
+        return 0
+    }
     if (p.rva >= 0)
     {
         if (list_func_line(l, l.info->func_at(p.rva), 0) < 0) { return 0 - 1 }
@@ -208,6 +239,30 @@ func list_find(l: debug::Listing, p: ListPlace) : int
 // own, or the last one above it in the same function. `line` 0 when there is none.
 func list_source_of(l: debug::Listing, line: int) : ListPlace
 {
+    if (l.kind == debug::ListingKind.BINARY)
+    {
+        let rva: int = l->code_at(line)
+        if (rva < 0) { return list_place_none() }
+        let fi: int = l.info->func_at(rva)
+        if (fi < 0) { return list_place_none() }
+        let fn: debug::Func = l.info.funcs->get(fi)
+        let best_file: int = fn.file
+        let best_line: int = fn.line
+        let i: int = fn.line_from
+        while (i < fn.line_to)
+        {
+            let ln: debug::Line = l.info.lines->get(i)
+            if (ln.rva > rva) { break }
+            if (ln.file > 0)
+            {
+                best_file = ln.file
+                best_line = ln.line
+            }
+            i = i + 1
+        }
+        if (best_file > 0 && best_line > 0) { return list_place_source(l.info->file_name(best_file), best_line, false) }
+        return list_place_none()
+    }
     let at: int = l->block_at(line)
     if (at >= 0)
     {
@@ -285,7 +340,7 @@ func list_toggle_mark(l: debug::Listing, s: debug::Session, line: int) : bool
 // files have `kind` -1.
 func list_step_unit(kind: int) : int
 {
-    if (kind == debug::ListingKind.ASSEMBLY) { return debug::StepUnit.INSTRUCTION }
+    if (kind == debug::ListingKind.ASSEMBLY || kind == debug::ListingKind.BINARY) { return debug::StepUnit.INSTRUCTION }
     if (kind == debug::ListingKind.IR) { return debug::StepUnit.IR }
     return debug::StepUnit.LINE
 }
@@ -295,6 +350,7 @@ func list_step_unit(kind: int) : int
 func list_kind_name(kind: int) : string
 {
     if (kind == debug::ListingKind.IR) { return "IR" }
+    if (kind == debug::ListingKind.BINARY) { return "Binary" }
     return "Assembly"
 }
 
@@ -311,6 +367,12 @@ func list_title(project: string, kind: int, debug: bool, stale: bool) : string
 // `build_ms` is -1 when nothing had to be built.
 func list_ready_text(l: debug::Listing, project: string, build_ms: int, list_ms: int) : string
 {
+    if (l.kind == debug::ListingKind.BINARY)
+    {
+        let text: string = "Binary of " + project + ": " + string(l.image.len) + " bytes, " + string(l.lines->len()) + " lines ("
+        if (build_ms >= 0) { text = text + "built in " + string(build_ms) + " ms, " }
+        return text + "loaded in " + string(list_ms) + " ms)"
+    }
     let text: string = list_kind_name(l.kind) + " of " + project + ": " + string(l.lines->len()) + " lines, " + string(l.blocks->len()) + " functions ("
     if (build_ms >= 0) { text = text + "built in " + string(build_ms) + " ms, " }
     return text + "listed in " + string(list_ms) + " ms)"

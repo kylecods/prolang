@@ -97,4 +97,4 @@ artifacts\prolangc\prolangc-native.exe build examples\46-web-widget-showcase\ser
 .\showcase_server.exe
 ```
 
-The IDE's file dialogs, custom title bar and debugger are Windows-only and stay desktop-only; pure `std/gui` applications run unchanged across Windows, `headless`, and WebGL in the browser.
+The IDE itself stays desktop-only for file dialogs and the custom title bar, while pure `std/gui` applications run unchanged across Windows, `headless`, and WebGL in the browser. From the IDE, opening a WebAssembly / WebGL project (such as `examples/46-web-widget-showcase`) automatically selects the `WASM` target (toggleable via `Build > Switch Target` or the toolbar button): `F5` builds with `--target wasm --debug --listing` and debugs inside the built-in pure-ProLang WebAssembly 1.0 VM with a live desktop `std/gfx` preview window (`std/wasm/web_host.prl`), `Ctrl+F5` launches the project's `server.prl` for live browser preview, and `View > Assembly` (`Ctrl+Shift+A`) / `View > Binary` (`Ctrl+Shift+B`) inspect the WebAssembly disassembly and binary sections + hex/ASCII dump.

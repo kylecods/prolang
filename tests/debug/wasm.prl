@@ -1,0 +1,206 @@
+/*
+ * Native WebAssembly debugging & Binary listing tests (`tests/debug/wasm`).
+ *
+ * Exercises `debug::Session` and `debug::Listing` on real WebAssembly 1.0 `.wasm` binaries built
+ * with `prolangc build --target wasm --debug --listing`:
+ *   1. `flow.wasm` (`tests/debug/targets/flow.prl`): breakpoints in loops, hit counts, locals,
+ *      call stack, Step Over / Into / Out, instruction & IR stepping, WASM registers/globals,
+ *      address breakpoints, Pause/Resume, and stdout capture.
+ *   2. `showcase.wasm` (`examples/46-web-widget-showcase`, headless `WebHost`): breakpoint inside
+ *      the WebGL widget showcase's `paint_custom_showcase`, deep call stack, live strings/slices/
+ *      classes/scalars from WASM linear memory, stepping, and clean stop.
+ *   3. `ListingKind.ASSEMBLY` (WASM disassembly), `ListingKind.IR`, and `ListingKind.BINARY`
+ *      (both `.wasm` and PE32+ `.exe` header/sections + hex dump + `line_of_rva` / `code_at`).
+ */
+
+import "path"
+import "testing"
+import "collections/list"
+import "os/fs"
+import "debug/info"
+import "debug/stack"
+import "debug/inspect"
+import "debug/engine"
+import "debug/machine"
+import "debug/listing"
+import "main.prl"
+
+namespace wasm_tests
+
+func wasm_path(name: string) : string
+{
+    return path::join(dir, name + ".wasm")
+}
+
+func open_wasm(name: string) : debug::Session
+{
+    let s: debug::Session = debug::session_new(wasm_path(name))
+    t_eq_str(name + ".wasm metadata", s.error, "")
+    t_true(name + ".wasm is_wasm", s.is_wasm)
+    return s
+}
+
+func has_line_containing(l: debug::Listing, needle: string) : bool
+{
+    let i: int = 0
+    while (i < l.lines->len())
+    {
+        if (l.lines->get(i).indexOf(needle) >= 0) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+func test_wasm_flow()
+{
+    let wpath: string = wasm_path("flow")
+    t_true("flow.wasm exists", os::exists(wpath))
+    let s: debug::Session = open_wasm("flow")
+    t_true("flow.wasm frame is wasm", s.info.funcs->len() > 0 && s.info.funcs->get(0).frame == "wasm")
+
+    // Breakpoint in loop: hits 4 times with exact live locals from WASM linear memory
+    let bp: debug::Breakpoint = break_at(s, "flow.prl", 21)
+    t_eq_int("wasm bp bound", bp.bound_line, 21)
+    if (!start(s, "")) { return }
+    t_eq_str("wasm loop 1", wait(s), "breakpoint flow.prl:21")
+    t_eq_str("wasm loop 1 locals", locals(s, 0), "limit: int = 4; total: int = 0; i: int = 1")
+    t_eq_str("wasm loop 2", go(s), "breakpoint flow.prl:21")
+    t_eq_str("wasm loop 2 locals", locals(s, 0), "limit: int = 4; total: int = 1; i: int = 2")
+    t_eq_str("wasm loop 3", go(s), "breakpoint flow.prl:21")
+    t_eq_str("wasm loop 3 locals", locals(s, 0), "limit: int = 4; total: int = 5; i: int = 3")
+    t_eq_str("wasm loop 4", go(s), "breakpoint flow.prl:21")
+    t_eq_str("wasm loop 4 locals", locals(s, 0), "limit: int = 4; total: int = 14; i: int = 4")
+
+    // Step Into square, inspect call stack + caller locals, then Step Out back to sum_squares and main
+    t_eq_str("wasm into square", into(s), "step flow.prl:11")
+    t_eq_str("wasm stack in square", stack(s), "square flow.prl:11, sum_squares flow.prl:21, main flow.prl:49")
+    t_eq_str("wasm square locals", locals(s, 0), "n: int = 4")
+    t_eq_str("wasm caller locals", locals(s, 1), "limit: int = 4; total: int = 14; i: int = 4")
+
+    // WASM registers & instruction stepping
+    let r0: debug::Registers = s->registers()
+    t_true("wasm regs non-null", r0 != null)
+    let pc0: int = s->pc_rva()
+    t_true("wasm pc_rva > 0", pc0 > 0)
+    t_true("wasm mem_pages > 0", r0.general[5] > 0)
+    t_true("wasm steps > 0", r0.general[7] > 0)
+    t_true("wasm step_inst_into", s->step_inst_into())
+    t_eq_str("wasm inst step stopped", wait(s), "step flow.prl:11")
+    let r1: debug::Registers = s->registers()
+    t_true("wasm inst step advanced pc or steps", r1.general[7] > r0.general[7])
+
+    // Step Out twice -> returns to main, then Step Over
+    t_eq_str("wasm out to sum_squares", out(s), "step flow.prl:21")
+    t_eq_str("wasm out to main", out(s), "step flow.prl:49")
+    t_eq_str("wasm step over 50", over(s), "step flow.prl:50")
+    t_eq_str("wasm step over 51", over(s), "step flow.prl:51")
+
+    // Address breakpoint + IR step + Resume to clean exit
+    let sq_idx: int = s.info->find_func("square")
+    let sq_rva: int = s.info.funcs->get(sq_idx).body
+    t_true("wasm set_addr_breakpoint", s->set_addr_breakpoint(sq_rva) != null)
+    t_eq_str("wasm hit addr bp", go(s), "breakpoint flow.prl:11")
+    t_true("wasm clear_addr_breakpoint", s->clear_addr_breakpoint(sq_rva))
+    t_true("wasm step_ir_over", s->step_ir_over())
+    let ir_res: string = wait(s)
+    t_true("wasm ir step stops cleanly", ir_res.indexOf("step ") == 0)
+
+    t_eq_str("wasm exit 0", go(s), "exited 0")
+    t_eq_str("wasm stdout", join(s.out_lines), "sum 30|both 13|two10")
+    t_eq_int("wasm bp hits", bp.hits, 4)
+}
+
+func test_wasm_showcase()
+{
+    let spath: string = wasm_path("showcase")
+    t_true("showcase.wasm exists", os::exists(spath))
+    let s: debug::Session = open_wasm("showcase")
+    s.wasm_headless = true
+
+    // Break inside paint_custom_showcase after chart_w/chart_h/badge_text are initialized
+    let bp: debug::Breakpoint = break_at(s, "main.prl", 348)
+    t_eq_int("showcase bp bound", bp.bound_line, 348)
+    if (!start(s, "")) { return }
+    t_eq_str("showcase hit bp", wait(s), "breakpoint main.prl:348")
+
+    let frames: List<debug::Frame> = s->stack()
+    t_true("showcase stack depth >= 3", frames->len() >= 3)
+    t_eq_str("showcase top frame", frames->get(0).name, "paint_custom_showcase")
+
+    // Inspect live locals from WASM linear memory: scalar, string, slice, and class
+    let locs: List<debug::Value> = s->locals(frames->get(0))
+    t_eq_str("showcase dpi", find(locs, "dpi").text, "96")
+    t_eq_str("showcase badge_text", find(locs, "badge_text").type_name, "string")
+    t_true("showcase badge_text has Scale", find(locs, "badge_text").text.indexOf("Scale ") >= 0)
+    t_eq_str("showcase sw_colors", find(locs, "sw_colors").text, "[6]")
+    t_eq_str("showcase app type", find(locs, "app").type_name, "Showcase")
+
+    // Step Over one line inside WebGL paint callback & verify registers
+    let st: string = over(s)
+    t_true("showcase step over", st.indexOf("step main.prl:") == 0)
+    let regs: debug::Registers = s->registers()
+    t_true("showcase regs non-null", regs != null)
+    t_true("showcase mem_pages >= 16", regs.general[5] >= 16)
+
+    // Clean stop terminates the headless WebGL VM immediately
+    s->stop()
+    t_eq_int("showcase stopped state", s.state, debug::State.EXITED)
+    t_false("showcase poll false after stop", s->poll())
+}
+
+func test_wasm_and_binary_listings()
+{
+    let wpath: string = wasm_path("flow")
+
+    // 1. WASM Assembly listing (disassembled WebAssembly 1.0 instructions)
+    let wa: debug::Listing = debug::listing_load(wpath, debug::ListingKind.ASSEMBLY)
+    t_eq_str("wasm asm load", wa.error, "")
+    t_true("wasm asm is_wasm", wa.is_wasm)
+    wa->begin(path::dir_of(wa.info->file_name(1)), "", false, true)
+    while (wa->advance()) { }
+    t_true("wasm asm has lines", wa.lines->len() > 20)
+    t_true("wasm asm has square heading", has_line_containing(wa, "square:"))
+    t_true("wasm asm has i64.mul", has_line_containing(wa, "i64.mul"))
+    let sq_idx: int = wa.info->find_func("square")
+    let sq_rva: int = wa.info.funcs->get(sq_idx).body
+    let sq_line: int = wa->line_of_rva(sq_rva)
+    t_true("wasm asm line_of_rva valid", sq_line >= 0)
+    t_eq_int("wasm asm code_at round trip", wa->code_at(sq_line), sq_rva)
+
+    // 2. WASM IR listing
+    let wr: debug::Listing = debug::listing_load(wpath, debug::ListingKind.IR)
+    t_eq_str("wasm ir load", wr.error, "")
+    wr->begin(path::dir_of(wr.info->file_name(1)), "", false, true)
+    while (wr->advance()) { }
+    t_true("wasm ir has lines", wr.lines->len() > 20)
+    t_true("wasm ir has func square", has_line_containing(wr, "func square"))
+
+    // 3. WASM Binary listing (structured WASM sections/imports/exports + incremental hex dump)
+    let wb: debug::Listing = debug::listing_load(wpath, debug::ListingKind.BINARY)
+    t_eq_str("wasm binary load", wb.error, "")
+    t_true("wasm binary is_wasm", wb.is_wasm)
+    wb->begin(dir, "", false, true)
+    while (wb->advance()) { }
+    t_true("wasm binary has magic header", has_line_containing(wb, "WebAssembly 1.0 wasm32"))
+    t_true("wasm binary has sections", has_line_containing(wb, "Sections"))
+    t_true("wasm binary has exports", has_line_containing(wb, "Exports"))
+    t_true("wasm binary has hex dump magic", has_line_containing(wb, "00000000  00 61 73 6d"))
+    let wb_sq: int = wb->line_of_rva(sq_rva)
+    t_true("wasm binary line_of_rva hits square", wb_sq >= 0)
+    t_true("wasm binary code_at maps back", wb->code_at(wb_sq) >= 0)
+
+    // 4. PE32+ Binary listing on flow.exe
+    let pe_path: string = exe("flow")
+    let pb: debug::Listing = debug::listing_load(pe_path, debug::ListingKind.BINARY)
+    t_eq_str("pe binary load", pb.error, "")
+    t_false("pe binary not wasm", pb.is_wasm)
+    pb->begin(dir, "", false, true)
+    while (pb->advance()) { }
+    t_true("pe binary has PE32+ header", has_line_containing(pb, "Windows PE32+ x86-64"))
+    t_true("pe binary has .text section", has_line_containing(pb, ".text"))
+    t_true("pe binary has MZ hex dump", has_line_containing(pb, "00000000  4d 5a"))
+    let pe_main: int = pb.info.funcs->get(pb.info->find_func("main")).start
+    let pb_main_line: int = pb->line_of_rva(pe_main)
+    t_true("pe binary line_of_rva hits main", pb_main_line >= 0)
+    t_true("pe binary code_at maps back into .text", pb->code_at(pb_main_line) >= pb.info.text_rva)
+}

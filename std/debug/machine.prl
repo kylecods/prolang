@@ -133,6 +133,7 @@ imp Session
     func begin_machine_step(self: Session, kind: int, unit: int) : bool
     {
         if (self.state != State.STOPPED) { return false }
+        if (self.is_wasm) { return self->wasm_begin_step(kind, unit) }
         // As with lines, a step starts in the innermost function that can be stepped through
         let frames: List<Frame> = self->stack()
         let k: int = 0
@@ -232,7 +233,8 @@ imp Session
         if (old != null) { return old }
         let bp: AddrBreakpoint = AddrBreakpoint { rva: rva, hits: 0 }
         self.addr_breakpoints->push(bp)
-        if (self->is_loaded()) { self.target->arm(self.target->address(rva), false) }
+        if (self.is_wasm) { self->wasm_sync_breakpoints() }
+        elif (self->is_loaded()) { self.target->arm(self.target->address(rva), false) }
         return bp
     }
 
@@ -245,7 +247,8 @@ imp Session
             if (self.addr_breakpoints->get(i).rva == rva)
             {
                 self.addr_breakpoints->swap_remove(i)
-                if (self->is_loaded()) { self.target->disarm(self.target->address(rva), false) }
+                if (self.is_wasm) { self->wasm_sync_breakpoints() }
+                elif (self->is_loaded()) { self.target->disarm(self.target->address(rva), false) }
                 return true
             }
             i = i + 1
@@ -260,6 +263,11 @@ imp Session
     func pc_rva(self: Session) : int
     {
         if (!self->is_stopped()) { return 0 - 1 }
+        if (self.is_wasm)
+        {
+            if (self.wasm_vm == null) { return 0 - 1 }
+            return self.wasm_vm->current_file_off()
+        }
         self.ctx->load(self.target->thread(self.thread_id))
         if (!self.target->is_code(self.ctx->rip())) { return 0 - 1 }
         return self.target->rva(self.ctx->rip())
@@ -269,6 +277,35 @@ imp Session
     func registers(self: Session) : Registers
     {
         if (!self->is_stopped()) { return null }
+        if (self.is_wasm)
+        {
+            let vm: wasm::Vm = self.wasm_vm
+            if (vm == null) { return null }
+            let res: Registers = Registers {
+                general: slice_alloc<uint64>(16),
+                rip: vm->current_file_off() as uint64,
+                flags: vm.sp as uint32,
+                xmm: slice_alloc<uint64>(xmm_count())
+            }
+            let g: mut [uint64] = res.general
+            let gi: int = 0
+            while (gi < 5 && gi < vm.globals.len)
+            {
+                g[gi] = vm.globals[gi]
+                gi = gi + 1
+            }
+            g[5] = vm.mem_pages as uint64
+            g[6] = vm.mem_len as uint64
+            g[7] = vm.steps_total
+            // Slots 8..15: top of operand stack (8 = top)
+            let si: int = 0
+            while (si < 8 && si < vm.sp)
+            {
+                g[8 + si] = vm.stack[vm.sp - 1 - si]
+                si = si + 1
+            }
+            return res
+        }
         let ctx: Context = context_new()
         if (!ctx->load_all(self.target->thread(self.thread_id))) { return null }
         let res: Registers = Registers {
@@ -292,6 +329,7 @@ imp Session
     func ir_values(self: Session) : List<IrValue>
     {
         let res: List<IrValue> = List<IrValue>->new()
+        if (self.is_wasm) { return res }
         let rva: int = self->pc_rva()
         if (rva < 0) { return res }
         let map: IrMap = self.info->ir_of(self.info->func_at(rva))

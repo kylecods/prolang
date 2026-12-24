@@ -1,0 +1,1796 @@
+/*
+ * WebAssembly 1.0 Debug Virtual Machine (`wasm/vm`)
+ *
+ * Pure-ProLang WebAssembly 1.0 MVP interpreter over pre-decoded `wasm::Module` instructions,
+ * built for source-level, IR-level, and WASM-instruction debugging inside the ProLang IDE and
+ * `std/debug`. Supports exact `.wasm` file-offset breakpoints, single-step execution, full call
+ * stack and linear-memory inspection, `env.prolang_write`/`env.prolang_abort`, and the `web.*`
+ * host bridge (`wasm/web_host`) for live debugging of WebGL / `std/gui` applications.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "gfx/event"
+import "wasm/module"
+import "wasm/web_host"
+
+namespace wasm
+
+enum VmStop
+{
+    NONE = 0,
+    BREAKPOINT = 1,
+    STEP = 2,
+    EXITED = 3,
+    ABORTED = 4,
+    TRAPPED = 5,
+    IDLE_WEB = 6
+}
+
+class Frame
+{
+    func_idx: int;
+    def_idx: int;
+    body: FuncBody;
+    pc: int;
+    sp_base: int;
+    ret_count: int;
+    locals: mut [uint64];
+}
+
+class Vm
+{
+    mod: Module;
+    mem: mut [uint8];
+    mem_pages: int;
+    mem_len: int;
+    globals: mut [uint64];
+    stack: mut [uint64];
+    sp: int;
+    frames: List<Frame>;
+    call_args: mut [uint64];
+
+    // Debug state
+    breakpoints: HashMap<int, int>;     // .wasm file offset -> 1
+    skip_bp_off: int;                   // skip breakpoint at this offset on the very first step
+    stop_kind: int;                     // VmStop
+    stop_msg: string;
+    exit_code: int;
+    steps_total: uint64;
+
+    // Host I/O & web platform bridge
+    out_lines: List<string>;
+    out_partial: string;
+    web: WebHost;
+    idle_web: bool;
+    in_tick: bool;
+    pending_events: List<gfx::Event>;
+    need_tick: bool;
+}
+
+func sar32(val: uint32, cnt: uint32) : uint32
+{
+    let sh: uint32 = cnt & 31
+    if (sh == 0) { return val }
+    let res: uint32 = val >> sh
+    if ((val & 0x80000000) != 0)
+    {
+        let zero: uint32 = 0
+        res = res | ((zero - 1) << (32 - sh))
+    }
+    return res
+}
+
+func sar64(val: uint64, cnt: uint64) : uint64
+{
+    let sh: uint64 = cnt & 63
+    if (sh == 0) { return val }
+    let res: uint64 = val >> sh
+    let sign: uint64 = 1
+    sign = sign << 63
+    if ((val & sign) != 0)
+    {
+        let zero: uint64 = 0
+        res = res | ((zero - 1) << (64 - sh))
+    }
+    return res
+}
+
+func clz32(val: uint32) : uint32
+{
+    if (val == 0) { return 32 }
+    let n: uint32 = 0
+    let mask: uint32 = 0x80000000
+    while ((val & mask) == 0)
+    {
+        n = n + 1
+        mask = mask >> 1
+    }
+    return n
+}
+
+func ctz32(val: uint32) : uint32
+{
+    if (val == 0) { return 32 }
+    let n: uint32 = 0
+    let v: uint32 = val
+    while ((v & 1) == 0)
+    {
+        n = n + 1
+        v = v >> 1
+    }
+    return n
+}
+
+func popcnt32(val: uint32) : uint32
+{
+    let n: uint32 = 0
+    let v: uint32 = val
+    while (v != 0)
+    {
+        n = n + (v & 1)
+        v = v >> 1
+    }
+    return n
+}
+
+func clz64(val: uint64) : uint64
+{
+    if (val == 0) { return 64 }
+    let n: uint64 = 0
+    let mask: uint64 = 1
+    mask = mask << 63
+    while ((val & mask) == 0)
+    {
+        n = n + 1
+        mask = mask >> 1
+    }
+    return n
+}
+
+func ctz64(val: uint64) : uint64
+{
+    if (val == 0) { return 64 }
+    let n: uint64 = 0
+    let v: uint64 = val
+    while ((v & 1) == 0)
+    {
+        n = n + 1
+        v = v >> 1
+    }
+    return n
+}
+
+func popcnt64(val: uint64) : uint64
+{
+    let n: uint64 = 0
+    let v: uint64 = val
+    while (v != 0)
+    {
+        n = n + (v & 1)
+        v = v >> 1
+    }
+    return n
+}
+
+func vm_new(mod: Module, headless_web: bool) : Vm
+{
+    let pages: int = mod.init_mem_pages
+    if (pages < 1) { pages = 1 }
+    let mlen: int = pages * 65536
+    let mem: mut [uint8] = slice_alloc<uint8>(mlen)
+
+    // Copy active data segments into linear memory
+    let i: int = 0
+    while (i < mod.data_segs->len())
+    {
+        let ds: DataSeg = mod.data_segs->get(i)
+        if (ds.mem_offset >= 0 && ds.mem_offset + ds.len <= mlen && ds.file_off + ds.len <= mod.bytes.len)
+        {
+            let k: int = 0
+            while (k < ds.len)
+            {
+                mem[ds.mem_offset + k] = mod.bytes[ds.file_off + k]
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+
+    let gn: int = mod.globals->len()
+    if (gn < 1) { gn = 1 }
+    let globs: mut [uint64] = slice_alloc<uint64>(gn)
+    i = 0
+    while (i < mod.globals->len())
+    {
+        globs[i] = mod.globals->get(i).init_val
+        i = i + 1
+    }
+
+    return Vm {
+        mod: mod,
+        mem: mem,
+        mem_pages: pages,
+        mem_len: mlen,
+        globals: globs,
+        stack: slice_alloc<uint64>(4096),
+        sp: 0,
+        frames: List<Frame>->new(),
+        call_args: slice_alloc<uint64>(32),
+        breakpoints: HashMap<int, int>->new(),
+        skip_bp_off: 0 - 1,
+        stop_kind: VmStop.NONE,
+        stop_msg: "",
+        exit_code: 0,
+        steps_total: 0,
+        out_lines: List<string>->new(),
+        out_partial: "",
+        web: web_host_new(headless_web),
+        idle_web: false,
+        in_tick: false,
+        pending_events: List<gfx::Event>->new(),
+        need_tick: false
+    }
+}
+
+imp Vm
+{
+    func push(self: Vm, v: uint64)
+    {
+        if (self.sp >= self.stack.len)
+        {
+            let next: mut [uint64] = slice_alloc<uint64>(self.stack.len * 2)
+            let i: int = 0
+            while (i < self.sp)
+            {
+                next[i] = self.stack[i]
+                i = i + 1
+            }
+            self.stack = next
+        }
+        self.stack[self.sp] = v
+        self.sp = self.sp + 1
+    }
+
+    func pop(self: Vm) : uint64
+    {
+        if (self.sp <= 0) { return 0 }
+        self.sp = self.sp - 1
+        return self.stack[self.sp]
+    }
+
+    func flush_output_partial(self: Vm)
+    {
+        if (self.out_partial.length() > 0)
+        {
+            self.out_lines->push(self.out_partial)
+            self.out_partial = ""
+        }
+    }
+
+    func append_output(self: Vm, text: string)
+    {
+        let combined: string = self.out_partial + text
+        let start: int = 0
+        let i: int = 0
+        while (i < combined.length())
+        {
+            if (combined.charCode(i) == 10)
+            {
+                let end: int = i
+                if (end > start && combined.charCode(end - 1) == 13) { end = end - 1 }
+                self.out_lines->push(combined.substring(start, end))
+                start = i + 1
+            }
+            i = i + 1
+        }
+        self.out_partial = combined.substring(start, combined.length())
+    }
+
+    func current_file_off(self: Vm) : int
+    {
+        if (self.frames->len() == 0) { return 0 - 1 }
+        let f: Frame = self.frames->get(self.frames->len() - 1)
+        if (f.pc < 0 || f.pc >= f.body.insts->len()) { return f.body.end_off - 1 }
+        return f.body.insts->get(f.pc).file_off
+    }
+
+    func frame_fp(self: Vm, frame_idx: int) : uint64
+    {
+        if (frame_idx < 0 || frame_idx >= self.frames->len()) { return 0 }
+        let f: Frame = self.frames->get(frame_idx)
+        if (f.body.fp_local < 0 || f.body.fp_local >= f.locals.len) { return 0 }
+        return f.locals[f.body.fp_local] & 0xFFFFFFFF
+    }
+
+    func set_breakpoint(self: Vm, file_off: int)
+    {
+        self.breakpoints->set(file_off, 1)
+    }
+
+    func clear_breakpoint(self: Vm, file_off: int)
+    {
+        self.breakpoints->remove(file_off)
+    }
+
+    func clear_all_breakpoints(self: Vm)
+    {
+        self.breakpoints = HashMap<int, int>->new()
+    }
+
+    func grow_memory(self: Vm, delta: int) : int
+    {
+        let old_pages: int = self.mem_pages
+        if (delta < 0 || old_pages + delta > 2048) { return 0 - 1 }
+        if (delta == 0) { return old_pages }
+        let new_pages: int = old_pages + delta
+        let new_len: int = new_pages * 65536
+        let next: mut [uint8] = slice_alloc<uint8>(new_len)
+        let i: int = 0
+        while (i < self.mem_len)
+        {
+            next[i] = self.mem[i]
+            i = i + 1
+        }
+        self.mem = next
+        self.mem_pages = new_pages
+        self.mem_len = new_len
+        return old_pages
+    }
+
+    func trap(self: Vm, kind: int, msg: string)
+    {
+        self.stop_kind = kind
+        self.stop_msg = msg
+        self->flush_output_partial()
+    }
+
+    func enter_func(self: Vm, func_idx: int, args: mut [uint64], arg_count: int) : bool
+    {
+        let di: int = func_idx - self.mod.func_import_count
+        if (di < 0 || di >= self.mod.bodies->len())
+        {
+            self->trap(VmStop.TRAPPED, "invalid function index " + string(func_idx))
+            return false
+        }
+        let body: FuncBody = self.mod.bodies->get(di)
+        let sig: Sig = self.mod.sigs->get(body.type_idx)
+        let nloc: int = body.local_count
+        if (nloc < 1) { nloc = 1 }
+        let locs: mut [uint64] = slice_alloc<uint64>(nloc)
+        let i: int = 0
+        while (i < arg_count && i < body.param_count)
+        {
+            locs[i] = args[i]
+            i = i + 1
+        }
+        self.frames->push(Frame {
+            func_idx: func_idx,
+            def_idx: di,
+            body: body,
+            pc: 0,
+            sp_base: self.sp,
+            ret_count: sig.results->len(),
+            locals: locs
+        })
+        return true
+    }
+
+    func start_entry(self: Vm) : bool
+    {
+        let entry_idx: int = 0 - 1
+        if (self.mod.export_map->contains("_start")) { entry_idx = self.mod.export_map->get_or("_start", 0 - 1) }
+        elif (self.mod.export_map->contains("main")) { entry_idx = self.mod.export_map->get_or("main", 0 - 1) }
+        elif (self.mod.start_func >= 0) { entry_idx = self.mod.start_func }
+        if (entry_idx < 0)
+        {
+            self->trap(VmStop.TRAPPED, "module exports neither '_start' nor 'main'")
+            return false
+        }
+        self.stop_kind = VmStop.NONE
+        self.stop_msg = ""
+        self.idle_web = false
+        self.in_tick = false
+        return self->enter_func(entry_idx, self.call_args, 0)
+    }
+
+    func call_import(self: Vm, imp_idx: int)
+    {
+        let im: Import = self.mod.imports->get(imp_idx)
+        let sig: Sig = self.mod.sigs->get(im.type_idx)
+        let pn: int = sig.params->len()
+        if (pn > self.call_args.len) { self.call_args = slice_alloc<uint64>(pn) }
+        let i: int = pn - 1
+        while (i >= 0)
+        {
+            self.call_args[i] = self->pop()
+            i = i - 1
+        }
+
+        let res: uint64 = 0
+        if (im.module_name == "env" && im.field_name == "prolang_write")
+        {
+            let text: string = read_mem_str(self.mem, self.mem_len, self.call_args[0] as int, self.call_args[1] as int)
+            self->append_output(text)
+        }
+        elif (im.module_name == "env" && im.field_name == "prolang_abort")
+        {
+            let msg: string = read_mem_str(self.mem, self.mem_len, self.call_args[0] as int, self.call_args[1] as int)
+            if (msg == "") { msg = "assertion failed" }
+            self->trap(VmStop.ABORTED, msg)
+            return
+        }
+        elif (im.module_name == "web")
+        {
+            res = self.web->call(im.field_name, self.call_args, self.mem, self.mem_len)
+        }
+
+        if (sig.results->len() > 0)
+        {
+            self->push(res)
+        }
+    }
+
+    func finish_frame(self: Vm)
+    {
+        let f: Frame = self.frames->pop()
+        let ret_val: uint64 = 0
+        if (f.ret_count > 0 && self.sp > f.sp_base)
+        {
+            ret_val = self->pop()
+        }
+        self.sp = f.sp_base
+        if (self.frames->len() > 0)
+        {
+            if (f.ret_count > 0) { self->push(ret_val) }
+            let caller: Frame = self.frames->get(self.frames->len() - 1)
+            caller.pc = caller.pc + 1
+            return
+        }
+
+        // Top-level call finished
+        if (self.in_tick)
+        {
+            self.in_tick = false
+            let delay: int = ret_val as int
+            self.web->set_schedule(delay)
+            if (delay == (0 - 2) || !self.web->is_alive())
+            {
+                self.web->close()
+                self.idle_web = false
+                self->flush_output_partial()
+                self.stop_kind = VmStop.EXITED
+                self.exit_code = 0
+            }
+            else
+            {
+                self.idle_web = true
+                self.stop_kind = VmStop.IDLE_WEB
+            }
+            return
+        }
+
+        if (self.web->is_alive())
+        {
+            self.idle_web = true
+            self.stop_kind = VmStop.IDLE_WEB
+            return
+        }
+        self->flush_output_partial()
+        self.stop_kind = VmStop.EXITED
+        self.exit_code = 0
+        if (f.ret_count > 0) { self.exit_code = ret_val as int }
+    }
+
+    // Dispatches queued browser/preview-window events or scheduled ticks into the WASM module.
+    func pump_web_events(self: Vm) : bool
+    {
+        if (!self.idle_web || self.frames->len() > 0) { return false }
+        if (!self.web->is_alive())
+        {
+            self.web->close()
+            self.idle_web = false
+            self->flush_output_partial()
+            self.stop_kind = VmStop.EXITED
+            self.exit_code = 0
+            return false
+        }
+
+        let polled: List<gfx::Event> = self.web->poll_events()
+        let i: int = 0
+        while (i < polled->len())
+        {
+            self.pending_events->push(polled->get(i))
+            i = i + 1
+        }
+
+        if (self.pending_events->len() > 0)
+        {
+            let ev: gfx::Event = self.pending_events->get(0)
+            let k: int = 0
+            while (k + 1 < self.pending_events->len())
+            {
+                self.pending_events->set(k, self.pending_events->get(k + 1))
+                k = k + 1
+            }
+            self.pending_events->pop()
+            self.need_tick = true
+            if (self.mod.export_map->contains("prolang_push_event"))
+            {
+                let push_fn: int = self.mod.export_map->get_or("prolang_push_event", 0 - 1)
+                self.call_args[0] = (ev.kind as uint32) as uint64
+                self.call_args[1] = (ev.x as uint32) as uint64
+                self.call_args[2] = (ev.y as uint32) as uint64
+                self.call_args[3] = (ev.key as uint32) as uint64
+                self.call_args[4] = (ev.mods as uint32) as uint64
+                self.call_args[5] = (ev.delta as uint32) as uint64
+                self.idle_web = false
+                self.stop_kind = VmStop.NONE
+                self->enter_func(push_fn, self.call_args, 6)
+                return true
+            }
+        }
+
+        if (self.need_tick || self.web->timer_due())
+        {
+            self.need_tick = false
+            if (self.mod.export_map->contains("prolang_tick"))
+            {
+                let tick_fn: int = self.mod.export_map->get_or("prolang_tick", 0 - 1)
+                self.idle_web = false
+                self.in_tick = true
+                self.stop_kind = VmStop.NONE
+                self->enter_func(tick_fn, self.call_args, 0)
+                return true
+            }
+        }
+        return false
+    }
+
+    // Executes one single WebAssembly instruction. Returns true when execution may continue.
+    func step_one(self: Vm, check_bp: bool) : bool
+    {
+        if (self.frames->len() == 0)
+        {
+            if (self.idle_web && self->pump_web_events())
+            {
+                // Entered prolang_push_event or prolang_tick; continue to execute its first inst
+            }
+            else
+            {
+                return false
+            }
+        }
+        if (self.frames->len() == 0) { return false }
+
+        let f: Frame = self.frames->get(self.frames->len() - 1)
+        if (f.pc >= f.body.insts->len())
+        {
+            self->finish_frame()
+            return self.stop_kind == VmStop.NONE
+        }
+
+        let ins: Inst = f.body.insts->get(f.pc)
+        if (check_bp && ins.file_off != self.skip_bp_off && self.breakpoints->contains(ins.file_off))
+        {
+            self.stop_kind = VmStop.BREAKPOINT
+            return false
+        }
+        self.skip_bp_off = 0 - 1
+        self.steps_total = self.steps_total + 1
+
+        let op: int = ins.op
+        let mem: mut [uint8] = self.mem
+        let mlen: int = self.mem_len
+
+        switch (op)
+        {
+            0x00 =>
+            {
+                self->trap(VmStop.TRAPPED, "wasm unreachable executed")
+                return false
+            }
+            0x01 | 0x02 | 0x03 => f.pc = f.pc + 1 // nop, block, loop
+            0x04 => // if
+            {
+                let cond: uint32 = self->pop() as uint32
+                if (cond != 0) { f.pc = f.pc + 1 }
+                elif (ins.aux2 >= 0) { f.pc = ins.aux2 + 1 }
+                else { f.pc = ins.aux + 1 }
+            }
+            0x05 => f.pc = ins.aux + 1 // else -> skip to past end
+            0x0B => // end
+            {
+                if (f.pc == f.body.insts->len() - 1) { self->finish_frame() }
+                else { f.pc = f.pc + 1 }
+            }
+            0x0C => // br
+            {
+                let tpc: int = ins.aux
+                if (tpc < 0 || tpc >= f.body.insts->len() - 1) { self->finish_frame() }
+                else { f.pc = tpc + 1 }
+            }
+            0x0D => // br_if
+            {
+                let cond: uint32 = self->pop() as uint32
+                if (cond != 0)
+                {
+                    let tpc: int = ins.aux
+                    if (tpc < 0 || tpc >= f.body.insts->len() - 1) { self->finish_frame() }
+                    else { f.pc = tpc + 1 }
+                }
+                else { f.pc = f.pc + 1 }
+            }
+            0x0E => // br_table
+            {
+                let idx: uint32 = self->pop() as uint32
+                let tbl: List<int> = f.body.br_tables->get(ins.imm as int)
+                let slot: int = tbl->len() - 1
+                if ((idx as int) >= 0 && (idx as int) < slot) { slot = idx as int }
+                let tpc: int = tbl->get(slot)
+                if (tpc < 0 || tpc >= f.body.insts->len() - 1) { self->finish_frame() }
+                else { f.pc = tpc + 1 }
+            }
+            0x0F => self->finish_frame() // return
+            0x10 => // call
+            {
+                let fidx: int = ins.imm as int
+                if (fidx < self.mod.func_import_count)
+                {
+                    self->call_import(fidx)
+                    if (self.stop_kind != VmStop.NONE) { return false }
+                    f.pc = f.pc + 1
+                }
+                else
+                {
+                    let di: int = fidx - self.mod.func_import_count
+                    let tbody: FuncBody = self.mod.bodies->get(di)
+                    let pn: int = tbody.param_count
+                    if (pn > self.call_args.len) { self.call_args = slice_alloc<uint64>(pn) }
+                    let ai: int = pn - 1
+                    while (ai >= 0)
+                    {
+                        self.call_args[ai] = self->pop()
+                        ai = ai - 1
+                    }
+                    self->enter_func(fidx, self.call_args, pn)
+                }
+            }
+            0x11 => // call_indirect
+            {
+                let slot: int = (self->pop() as uint32) as int
+                if (slot < 0 || slot >= self.mod.table_elems->len())
+                {
+                    self->trap(VmStop.TRAPPED, "indirect call out of table bounds")
+                    return false
+                }
+                let fidx: int = self.mod.table_elems->get(slot)
+                if (fidx < 0)
+                {
+                    self->trap(VmStop.TRAPPED, "uninitialized indirect function slot " + string(slot))
+                    return false
+                }
+                if (fidx < self.mod.func_import_count)
+                {
+                    self->call_import(fidx)
+                    if (self.stop_kind != VmStop.NONE) { return false }
+                    f.pc = f.pc + 1
+                }
+                else
+                {
+                    let di: int = fidx - self.mod.func_import_count
+                    let tbody: FuncBody = self.mod.bodies->get(di)
+                    let pn: int = tbody.param_count
+                    if (pn > self.call_args.len) { self.call_args = slice_alloc<uint64>(pn) }
+                    let ai: int = pn - 1
+                    while (ai >= 0)
+                    {
+                        self.call_args[ai] = self->pop()
+                        ai = ai - 1
+                    }
+                    self->enter_func(fidx, self.call_args, pn)
+                }
+            }
+            0x1A =>
+            {
+                self->pop()
+                f.pc = f.pc + 1
+            }
+            0x1B => // select
+            {
+                let c: uint32 = self->pop() as uint32
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                if (c != 0) { self->push(a) } else { self->push(b) }
+                f.pc = f.pc + 1
+            }
+            0x20 =>
+            {
+                self->push(f.locals[ins.imm as int])
+                f.pc = f.pc + 1
+            }
+            0x21 =>
+            {
+                f.locals[ins.imm as int] = self->pop()
+                f.pc = f.pc + 1
+            }
+            0x22 =>
+            {
+                let v: uint64 = self->pop()
+                f.locals[ins.imm as int] = v
+                self->push(v)
+                f.pc = f.pc + 1
+            }
+            0x23 =>
+            {
+                self->push(self.globals[ins.imm as int])
+                f.pc = f.pc + 1
+            }
+            0x24 =>
+            {
+                self.globals[ins.imm as int] = self->pop()
+                f.pc = f.pc + 1
+            }
+
+            // ── Memory loads ─────────────────────────────────────────────────
+            0x28 | 0x2A => // i32.load / f32.load
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 4 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load out of bounds at " + string(ea))
+                    return false
+                }
+                let v: uint32 = (mem[ea] as uint32) | ((mem[ea + 1] as uint32) << 8) | ((mem[ea + 2] as uint32) << 16) | ((mem[ea + 3] as uint32) << 24)
+                self->push(v as uint64)
+                f.pc = f.pc + 1
+            }
+            0x29 | 0x2B => // i64.load / f64.load
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 8 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load64 out of bounds at " + string(ea))
+                    return false
+                }
+                let lo: uint64 = ((mem[ea] as uint32) | ((mem[ea + 1] as uint32) << 8) | ((mem[ea + 2] as uint32) << 16) | ((mem[ea + 3] as uint32) << 24)) as uint64
+                let hi: uint64 = ((mem[ea + 4] as uint32) | ((mem[ea + 5] as uint32) << 8) | ((mem[ea + 6] as uint32) << 16) | ((mem[ea + 7] as uint32) << 24)) as uint64
+                self->push(lo | (hi << 32))
+                f.pc = f.pc + 1
+            }
+            0x2C => // i32.load8_s
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 1 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load8 out of bounds")
+                    return false
+                }
+                let b: int = mem[ea] as int
+                if (b >= 128) { b = b - 256 }
+                self->push((b as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x2D => // i32.load8_u
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 1 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load8 out of bounds")
+                    return false
+                }
+                self->push(mem[ea] as uint64)
+                f.pc = f.pc + 1
+            }
+            0x2E => // i32.load16_s
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 2 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load16 out of bounds")
+                    return false
+                }
+                let w: int = (mem[ea] as int) | ((mem[ea + 1] as int) << 8)
+                if (w >= 32768) { w = w - 65536 }
+                self->push((w as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x2F => // i32.load16_u
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 2 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load16 out of bounds")
+                    return false
+                }
+                let w: uint32 = (mem[ea] as uint32) | ((mem[ea + 1] as uint32) << 8)
+                self->push(w as uint64)
+                f.pc = f.pc + 1
+            }
+            0x30 => // i64.load8_s
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 1 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load8 out of bounds")
+                    return false
+                }
+                let b: int64 = mem[ea] as int64
+                if (b >= 128) { b = b - 256 }
+                self->push(b as uint64)
+                f.pc = f.pc + 1
+            }
+            0x31 => // i64.load8_u
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 1 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load8 out of bounds")
+                    return false
+                }
+                self->push(mem[ea] as uint64)
+                f.pc = f.pc + 1
+            }
+            0x32 => // i64.load16_s
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 2 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load16 out of bounds")
+                    return false
+                }
+                let w: int64 = ((mem[ea] as int) | ((mem[ea + 1] as int) << 8)) as int64
+                if (w >= 32768) { w = w - 65536 }
+                self->push(w as uint64)
+                f.pc = f.pc + 1
+            }
+            0x33 => // i64.load16_u
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 2 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load16 out of bounds")
+                    return false
+                }
+                let w: uint64 = ((mem[ea] as uint32) | ((mem[ea + 1] as uint32) << 8)) as uint64
+                self->push(w)
+                f.pc = f.pc + 1
+            }
+            0x34 => // i64.load32_s
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 4 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load32 out of bounds")
+                    return false
+                }
+                let v: int = ((mem[ea] as uint32) | ((mem[ea + 1] as uint32) << 8) | ((mem[ea + 2] as uint32) << 16) | ((mem[ea + 3] as uint32) << 24)) as int
+                self->push((v as int64) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x35 => // i64.load32_u
+            {
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 4 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory load32 out of bounds")
+                    return false
+                }
+                let v: uint32 = (mem[ea] as uint32) | ((mem[ea + 1] as uint32) << 8) | ((mem[ea + 2] as uint32) << 16) | ((mem[ea + 3] as uint32) << 24)
+                self->push(v as uint64)
+                f.pc = f.pc + 1
+            }
+
+            // ── Memory stores ────────────────────────────────────────────────
+            0x36 | 0x38 | 0x3E => // i32.store / f32.store / i64.store32
+            {
+                let v: uint32 = self->pop() as uint32
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 4 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory store32 out of bounds")
+                    return false
+                }
+                mem[ea] = (v & 0xFF) as uint8
+                mem[ea + 1] = ((v >> 8) & 0xFF) as uint8
+                mem[ea + 2] = ((v >> 16) & 0xFF) as uint8
+                mem[ea + 3] = ((v >> 24) & 0xFF) as uint8
+                f.pc = f.pc + 1
+            }
+            0x37 | 0x39 => // i64.store / f64.store
+            {
+                let v: uint64 = self->pop()
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 8 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory store64 out of bounds")
+                    return false
+                }
+                let lo: uint32 = v as uint32
+                let hi: uint32 = (v >> 32) as uint32
+                mem[ea] = (lo & 0xFF) as uint8
+                mem[ea + 1] = ((lo >> 8) & 0xFF) as uint8
+                mem[ea + 2] = ((lo >> 16) & 0xFF) as uint8
+                mem[ea + 3] = ((lo >> 24) & 0xFF) as uint8
+                mem[ea + 4] = (hi & 0xFF) as uint8
+                mem[ea + 5] = ((hi >> 8) & 0xFF) as uint8
+                mem[ea + 6] = ((hi >> 16) & 0xFF) as uint8
+                mem[ea + 7] = ((hi >> 24) & 0xFF) as uint8
+                f.pc = f.pc + 1
+            }
+            0x3A | 0x3C => // i32.store8 / i64.store8
+            {
+                let v: uint8 = (self->pop() & 0xFF) as uint8
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 1 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory store8 out of bounds")
+                    return false
+                }
+                mem[ea] = v
+                f.pc = f.pc + 1
+            }
+            0x3B | 0x3D => // i32.store16 / i64.store16
+            {
+                let v: uint32 = self->pop() as uint32
+                let ea: int = ((self->pop() as uint32) as int) + (ins.imm as int)
+                if (ea < 0 || ea + 2 > mlen)
+                {
+                    self->trap(VmStop.TRAPPED, "memory store16 out of bounds")
+                    return false
+                }
+                mem[ea] = (v & 0xFF) as uint8
+                mem[ea + 1] = ((v >> 8) & 0xFF) as uint8
+                f.pc = f.pc + 1
+            }
+            0x3F =>
+            {
+                self->push(self.mem_pages as uint64)
+                f.pc = f.pc + 1
+            }
+            0x40 =>
+            {
+                let delta: int = (self->pop() as uint32) as int
+                let old: int = self->grow_memory(delta)
+                self->push((old as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+
+            // ── Constants ────────────────────────────────────────────────────
+            0x41 =>
+            {
+                self->push((ins.imm as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x42 | 0x43 | 0x44 =>
+            {
+                self->push(ins.imm as uint64)
+                f.pc = f.pc + 1
+            }
+
+            // ── i32 comparisons & arithmetic ─────────────────────────────────
+            0x45 =>
+            {
+                let a: uint32 = self->pop() as uint32
+                let r: uint64 = 0
+                if (a == 0) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x46 =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                let r: uint64 = 0
+                if (a == b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x47 =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                let r: uint64 = 0
+                if (a != b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x48 =>
+            {
+                let b: int = (self->pop() as uint32) as int
+                let a: int = (self->pop() as uint32) as int
+                let r: uint64 = 0
+                if (a < b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x49 =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                let r: uint64 = 0
+                if (a < b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x4A =>
+            {
+                let b: int = (self->pop() as uint32) as int
+                let a: int = (self->pop() as uint32) as int
+                let r: uint64 = 0
+                if (a > b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x4B =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                let r: uint64 = 0
+                if (a > b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x4C =>
+            {
+                let b: int = (self->pop() as uint32) as int
+                let a: int = (self->pop() as uint32) as int
+                let r: uint64 = 0
+                if (a <= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x4D =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                let r: uint64 = 0
+                if (a <= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x4E =>
+            {
+                let b: int = (self->pop() as uint32) as int
+                let a: int = (self->pop() as uint32) as int
+                let r: uint64 = 0
+                if (a >= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x4F =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                let r: uint64 = 0
+                if (a >= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+
+            // ── i64 comparisons ──────────────────────────────────────────────
+            0x50 =>
+            {
+                let a: uint64 = self->pop()
+                let r: uint64 = 0
+                if (a == 0) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x51 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                let r: uint64 = 0
+                if (a == b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x52 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                let r: uint64 = 0
+                if (a != b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x53 =>
+            {
+                let b: int64 = self->pop() as int64
+                let a: int64 = self->pop() as int64
+                let r: uint64 = 0
+                if (a < b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x54 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                let r: uint64 = 0
+                if (a < b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x55 =>
+            {
+                let b: int64 = self->pop() as int64
+                let a: int64 = self->pop() as int64
+                let r: uint64 = 0
+                if (a > b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x56 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                let r: uint64 = 0
+                if (a > b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x57 =>
+            {
+                let b: int64 = self->pop() as int64
+                let a: int64 = self->pop() as int64
+                let r: uint64 = 0
+                if (a <= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x58 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                let r: uint64 = 0
+                if (a <= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x59 =>
+            {
+                let b: int64 = self->pop() as int64
+                let a: int64 = self->pop() as int64
+                let r: uint64 = 0
+                if (a >= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x5A =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                let r: uint64 = 0
+                if (a >= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+
+            // ── f32 / f64 comparisons ────────────────────────────────────────
+            0x5B =>
+            {
+                let b: f32 = f32_from_bits(self->pop() as uint32)
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                let r: uint64 = 0
+                if (a == b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x5C =>
+            {
+                let b: f32 = f32_from_bits(self->pop() as uint32)
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                let r: uint64 = 0
+                if (a != b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x5D =>
+            {
+                let b: f32 = f32_from_bits(self->pop() as uint32)
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                let r: uint64 = 0
+                if (a < b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x5E =>
+            {
+                let b: f32 = f32_from_bits(self->pop() as uint32)
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                let r: uint64 = 0
+                if (a > b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x5F =>
+            {
+                let b: f32 = f32_from_bits(self->pop() as uint32)
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                let r: uint64 = 0
+                if (a <= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x60 =>
+            {
+                let b: f32 = f32_from_bits(self->pop() as uint32)
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                let r: uint64 = 0
+                if (a >= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x61 =>
+            {
+                let b: f64 = f64_from_bits(self->pop())
+                let a: f64 = f64_from_bits(self->pop())
+                let r: uint64 = 0
+                if (a == b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x62 =>
+            {
+                let b: f64 = f64_from_bits(self->pop())
+                let a: f64 = f64_from_bits(self->pop())
+                let r: uint64 = 0
+                if (a != b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x63 =>
+            {
+                let b: f64 = f64_from_bits(self->pop())
+                let a: f64 = f64_from_bits(self->pop())
+                let r: uint64 = 0
+                if (a < b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x64 =>
+            {
+                let b: f64 = f64_from_bits(self->pop())
+                let a: f64 = f64_from_bits(self->pop())
+                let r: uint64 = 0
+                if (a > b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x65 =>
+            {
+                let b: f64 = f64_from_bits(self->pop())
+                let a: f64 = f64_from_bits(self->pop())
+                let r: uint64 = 0
+                if (a <= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x66 =>
+            {
+                let b: f64 = f64_from_bits(self->pop())
+                let a: f64 = f64_from_bits(self->pop())
+                let r: uint64 = 0
+                if (a >= b) { r = 1 }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+
+            // ── i32 numeric ──────────────────────────────────────────────────
+            0x67 =>
+            {
+                self->push(clz32(self->pop() as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x68 =>
+            {
+                self->push(ctz32(self->pop() as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x69 =>
+            {
+                self->push(popcnt32(self->pop() as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x6A =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                self->push((a + b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x6B =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                self->push((a - b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x6C =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                self->push((a * b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x6D =>
+            {
+                let b: int = (self->pop() as uint32) as int
+                let a: int = (self->pop() as uint32) as int
+                if (b == 0)
+                {
+                    self->trap(VmStop.TRAPPED, "division by zero")
+                    return false
+                }
+                self->push(((a / b) as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x6E =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                if (b == 0)
+                {
+                    self->trap(VmStop.TRAPPED, "division by zero")
+                    return false
+                }
+                self->push((a / b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x6F =>
+            {
+                let b: int = (self->pop() as uint32) as int
+                let a: int = (self->pop() as uint32) as int
+                if (b == 0)
+                {
+                    self->trap(VmStop.TRAPPED, "division by zero")
+                    return false
+                }
+                self->push(((a % b) as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x70 =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                if (b == 0)
+                {
+                    self->trap(VmStop.TRAPPED, "division by zero")
+                    return false
+                }
+                self->push((a % b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x71 =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                self->push((a & b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x72 =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                self->push((a | b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x73 =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                self->push((a ^ b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x74 =>
+            {
+                let b: uint32 = (self->pop() as uint32) & 31
+                let a: uint32 = self->pop() as uint32
+                self->push((a << b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x75 =>
+            {
+                let b: uint32 = self->pop() as uint32
+                let a: uint32 = self->pop() as uint32
+                self->push(sar32(a, b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x76 =>
+            {
+                let b: uint32 = (self->pop() as uint32) & 31
+                let a: uint32 = self->pop() as uint32
+                self->push((a >> b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x77 =>
+            {
+                let b: uint32 = (self->pop() as uint32) & 31
+                let a: uint32 = self->pop() as uint32
+                let r: uint32 = a
+                if (b != 0) { r = (a << b) | (a >> (32 - b)) }
+                self->push(r as uint64)
+                f.pc = f.pc + 1
+            }
+            0x78 =>
+            {
+                let b: uint32 = (self->pop() as uint32) & 31
+                let a: uint32 = self->pop() as uint32
+                let r: uint32 = a
+                if (b != 0) { r = (a >> b) | (a << (32 - b)) }
+                self->push(r as uint64)
+                f.pc = f.pc + 1
+            }
+
+            // ── i64 numeric ──────────────────────────────────────────────────
+            0x79 =>
+            {
+                self->push(clz64(self->pop()))
+                f.pc = f.pc + 1
+            }
+            0x7A =>
+            {
+                self->push(ctz64(self->pop()))
+                f.pc = f.pc + 1
+            }
+            0x7B =>
+            {
+                self->push(popcnt64(self->pop()))
+                f.pc = f.pc + 1
+            }
+            0x7C =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                self->push(a + b)
+                f.pc = f.pc + 1
+            }
+            0x7D =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                self->push(a - b)
+                f.pc = f.pc + 1
+            }
+            0x7E =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                self->push(a * b)
+                f.pc = f.pc + 1
+            }
+            0x7F =>
+            {
+                let b: int64 = self->pop() as int64
+                let a: int64 = self->pop() as int64
+                if (b == 0)
+                {
+                    self->trap(VmStop.TRAPPED, "division by zero")
+                    return false
+                }
+                self->push((a / b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x80 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                if (b == 0)
+                {
+                    self->trap(VmStop.TRAPPED, "division by zero")
+                    return false
+                }
+                self->push(a / b)
+                f.pc = f.pc + 1
+            }
+            0x81 =>
+            {
+                let b: int64 = self->pop() as int64
+                let a: int64 = self->pop() as int64
+                if (b == 0)
+                {
+                    self->trap(VmStop.TRAPPED, "division by zero")
+                    return false
+                }
+                self->push((a % b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x82 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                if (b == 0)
+                {
+                    self->trap(VmStop.TRAPPED, "division by zero")
+                    return false
+                }
+                self->push(a % b)
+                f.pc = f.pc + 1
+            }
+            0x83 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                self->push(a & b)
+                f.pc = f.pc + 1
+            }
+            0x84 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                self->push(a | b)
+                f.pc = f.pc + 1
+            }
+            0x85 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                self->push(a ^ b)
+                f.pc = f.pc + 1
+            }
+            0x86 =>
+            {
+                let b: uint64 = self->pop() & 63
+                let a: uint64 = self->pop()
+                self->push(a << b)
+                f.pc = f.pc + 1
+            }
+            0x87 =>
+            {
+                let b: uint64 = self->pop()
+                let a: uint64 = self->pop()
+                self->push(sar64(a, b))
+                f.pc = f.pc + 1
+            }
+            0x88 =>
+            {
+                let b: uint64 = self->pop() & 63
+                let a: uint64 = self->pop()
+                self->push(a >> b)
+                f.pc = f.pc + 1
+            }
+            0x89 =>
+            {
+                let b: uint64 = self->pop() & 63
+                let a: uint64 = self->pop()
+                let r: uint64 = a
+                if (b != 0) { r = (a << b) | (a >> (64 - b)) }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+            0x8A =>
+            {
+                let b: uint64 = self->pop() & 63
+                let a: uint64 = self->pop()
+                let r: uint64 = a
+                if (b != 0) { r = (a >> b) | (a << (64 - b)) }
+                self->push(r)
+                f.pc = f.pc + 1
+            }
+
+            // ── f32 / f64 numeric ────────────────────────────────────────────
+            0x8B =>
+            {
+                self->push((self->pop() as uint32 & 0x7FFFFFFF) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x8C =>
+            {
+                self->push((self->pop() as uint32 ^ 0x80000000) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x92 =>
+            {
+                let b: f32 = f32_from_bits(self->pop() as uint32)
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                self->push(f32_bits(a + b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x93 =>
+            {
+                let b: f32 = f32_from_bits(self->pop() as uint32)
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                self->push(f32_bits(a - b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x94 =>
+            {
+                let b: f32 = f32_from_bits(self->pop() as uint32)
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                self->push(f32_bits(a * b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x95 =>
+            {
+                let b: f32 = f32_from_bits(self->pop() as uint32)
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                self->push(f32_bits(a / b) as uint64)
+                f.pc = f.pc + 1
+            }
+            0x99 =>
+            {
+                let mask: uint64 = 1
+                mask = (mask << 63) - 1
+                self->push(self->pop() & mask)
+                f.pc = f.pc + 1
+            }
+            0x9A =>
+            {
+                let sign: uint64 = 1
+                sign = sign << 63
+                self->push(self->pop() ^ sign)
+                f.pc = f.pc + 1
+            }
+            0xA0 =>
+            {
+                let b: f64 = f64_from_bits(self->pop())
+                let a: f64 = f64_from_bits(self->pop())
+                self->push(f64_bits(a + b))
+                f.pc = f.pc + 1
+            }
+            0xA1 =>
+            {
+                let b: f64 = f64_from_bits(self->pop())
+                let a: f64 = f64_from_bits(self->pop())
+                self->push(f64_bits(a - b))
+                f.pc = f.pc + 1
+            }
+            0xA2 =>
+            {
+                let b: f64 = f64_from_bits(self->pop())
+                let a: f64 = f64_from_bits(self->pop())
+                self->push(f64_bits(a * b))
+                f.pc = f.pc + 1
+            }
+            0xA3 =>
+            {
+                let b: f64 = f64_from_bits(self->pop())
+                let a: f64 = f64_from_bits(self->pop())
+                self->push(f64_bits(a / b))
+                f.pc = f.pc + 1
+            }
+
+            // ── Conversions & reinterpretations ──────────────────────────────
+            0xA7 =>
+            {
+                self->push((self->pop() as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xA8 =>
+            {
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                self->push(((a as int) as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xA9 =>
+            {
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                self->push((a as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xAA =>
+            {
+                let a: f64 = f64_from_bits(self->pop())
+                self->push(((a as int) as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xAB =>
+            {
+                let a: f64 = f64_from_bits(self->pop())
+                self->push((a as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xAC =>
+            {
+                let a: int = (self->pop() as uint32) as int
+                self->push((a as int64) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xAD =>
+            {
+                self->push((self->pop() as uint32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xAE =>
+            {
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                self->push((a as int64) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xAF =>
+            {
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                self->push(a as uint64)
+                f.pc = f.pc + 1
+            }
+            0xB0 =>
+            {
+                let a: f64 = f64_from_bits(self->pop())
+                self->push((a as int64) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xB1 =>
+            {
+                let a: f64 = f64_from_bits(self->pop())
+                self->push(a as uint64)
+                f.pc = f.pc + 1
+            }
+            0xB2 =>
+            {
+                let a: int = (self->pop() as uint32) as int
+                self->push(f32_bits(a as f32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xB3 =>
+            {
+                let a: uint32 = self->pop() as uint32
+                self->push(f32_bits(a as f32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xB4 =>
+            {
+                let a: int64 = self->pop() as int64
+                self->push(f32_bits(a as f32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xB5 =>
+            {
+                let a: uint64 = self->pop()
+                self->push(f32_bits(a as f32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xB6 =>
+            {
+                let a: f64 = f64_from_bits(self->pop())
+                self->push(f32_bits(a as f32) as uint64)
+                f.pc = f.pc + 1
+            }
+            0xB7 =>
+            {
+                let a: int = (self->pop() as uint32) as int
+                self->push(f64_bits(a as f64))
+                f.pc = f.pc + 1
+            }
+            0xB8 =>
+            {
+                let a: uint32 = self->pop() as uint32
+                self->push(f64_bits(a as f64))
+                f.pc = f.pc + 1
+            }
+            0xB9 =>
+            {
+                let a: int64 = self->pop() as int64
+                self->push(f64_bits(a as f64))
+                f.pc = f.pc + 1
+            }
+            0xBA =>
+            {
+                let a: uint64 = self->pop()
+                self->push(f64_bits(a as f64))
+                f.pc = f.pc + 1
+            }
+            0xBB =>
+            {
+                let a: f32 = f32_from_bits(self->pop() as uint32)
+                self->push(f64_bits(a as f64))
+                f.pc = f.pc + 1
+            }
+            0xBC | 0xBD | 0xBE | 0xBF => f.pc = f.pc + 1 // bit-preserving reinterpretations
+            _ =>
+            {
+                self->trap(VmStop.TRAPPED, "unsupported wasm opcode 0x" + string(op))
+                return false
+            }
+        }
+        return self.stop_kind == VmStop.NONE
+    }
+
+    func close(self: Vm)
+    {
+        self.web->close()
+        self.frames->clear()
+        self.idle_web = false
+    }
+}
