@@ -35,6 +35,7 @@ import "debug_writer.prl"
 import "coff_writer.prl"
 import "elf64_writer.prl"
 import "c_backend.prl"
+import "wasm_backend.prl"
 
 namespace prolangc::cli
 
@@ -86,10 +87,10 @@ func version() : string { return "0.3.0" }
 
 func print_help()
 {
-    print("prolangc " + version() + " - Self-Hosted ProLang Compiler (MIPS/Allegrex & x86-64 PE/COFF/ELF64)")
+    print("prolangc " + version() + " - Self-Hosted ProLang Compiler (MIPS/Allegrex, x86-64 PE/COFF/ELF64 & WebAssembly)")
     print("")
     print("Usage:")
-    print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]")
+    print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux|wasm]")
     print("                 [--format elf|pe|coff|obj|bin|c] [--abi win64|sysv] [--base <HEX>] [--disasm] [--run]")
     print("                 [--emit-ir] [--std <dir>] [--platform <name>] [--debug] [--listing]")
     print("  prolangc build [<package-dir>|<manifest.json>] [the same options]")
@@ -143,9 +144,10 @@ func x64_is_object(fmt: string) : bool
 }
 
 // The platform of a build that names none: what programs for its target run on.
-func default_platform(target_str: string, is_x64: bool, x64_format: string) : string
+func default_platform(target_str: string, target: int, x64_format: string) : string
 {
-    if (is_x64)
+    if (target == TargetArch.TARGET_WASM32) { return "web" }
+    if (target == TargetArch.TARGET_X86_64)
     {
         if (x64_format == "elf" || x64_format == "elf64") { return "linux" }
         return "windows"
@@ -212,9 +214,10 @@ func resolve_package(manifest_file: string, std_dir: string, command: string, st
 }
 
 // The file extension a build result has when the manifest names no output.
-func default_extension(is_x64: bool, x64_format: string, mips_format: string) : string
+func default_extension(target: int, x64_format: string, mips_format: string) : string
 {
-    if (is_x64)
+    if (target == TargetArch.TARGET_WASM32) { return ".wasm" }
+    if (target == TargetArch.TARGET_X86_64)
     {
         return switch (x64_format)
         {
@@ -697,8 +700,8 @@ func cmd_build(args: [string])
             }
             else
             {
-                let is_x64: bool = parse_target(target_str) == TargetArch.TARGET_X86_64
-                let ext: string = default_extension(is_x64, x64_format(format_explicit, format_str, target_str, ""), format_str)
+                let t_arch: int = parse_target(target_str)
+                let ext: string = default_extension(t_arch, x64_format(format_explicit, format_str, target_str, ""), format_str)
                 output_path = path::join(root.dir, root.name + ext)
             }
         }
@@ -712,11 +715,12 @@ func cmd_build(args: [string])
     // Only an x86-64 executable can be debugged, so that is what `--debug` builds by default; the same
     // goes for `--listing`
     if ((debug || listing) && !is_package && !target_explicit) { target_str = "x86_64" }
+    if (!target_explicit && ends_with(output_path, ".wasm")) { target_str = "wasm" }
 
     let target: int = parse_target(target_str)
-    if (target != TargetArch.TARGET_MIPS_ALLEGREX && target != TargetArch.TARGET_X86_64)
+    if (target != TargetArch.TARGET_MIPS_ALLEGREX && target != TargetArch.TARGET_X86_64 && target != TargetArch.TARGET_WASM32)
     {
-        assert(false, "prolangc build: unknown target '" + target_str + "' (expected mips, psp, allegrex, or x86_64)")
+        assert(false, "prolangc build: unknown target '" + target_str + "' (expected mips, psp, allegrex, x86_64, or wasm)")
     }
 
     if (debug || listing)
@@ -740,30 +744,36 @@ func cmd_build(args: [string])
 
     if (!platform_explicit)
     {
-        let is_x64: bool = target == TargetArch.TARGET_X86_64
-        platform = default_platform(target_str, is_x64, x64_format(format_explicit, format_str, target_str, output_path))
+        platform = default_platform(target_str, target, x64_format(format_explicit, format_str, target_str, output_path))
     }
     if (!is_platform_name(platform))
     {
         assert(false, "prolangc build: '" + platform + "' cannot be the name of a platform (letters, digits, '-' and '_' only)")
     }
 
-    // An x86-64 executable carries the allocator, GC and string runtime from std/runtime;
-    // objects and MIPS output do not. Both x86-64 forms carry the async scheduler when used.
+    // Executables (x86-64 PE/C and WebAssembly) carry the allocator, GC and string runtime from
+    // std/runtime; objects and MIPS output do not. Both x86-64 and WASM carry the async scheduler when used.
+    let is_wasm: bool = target == TargetArch.TARGET_WASM32
     let with_runtime: bool = false
     if (target == TargetArch.TARGET_X86_64)
     {
         with_runtime = !x64_is_object(x64_format(format_explicit, format_str, target_str, output_path))
     }
+    else if (is_wasm)
+    {
+        with_runtime = true
+    }
+    let with_async: bool = target == TargetArch.TARGET_X86_64 || is_wasm
     let prog: Program = Program->new()
     if (is_package)
     {
-        // Native libraries are bound where they are linked: in an executable's import table.
-        prog = load_package(graph, package_std, platform, with_runtime, target == TargetArch.TARGET_X86_64, with_runtime)
+        // Native DLL bindings apply to Windows x86-64 executables, not WASM host imports.
+        let bind_dlls: bool = target == TargetArch.TARGET_X86_64 && with_runtime
+        prog = load_package_ex(graph, package_std, platform, with_runtime, with_async, bind_dlls, is_wasm)
     }
     else
     {
-        prog = load_program(input_path, std_dir, platform, with_runtime, target == TargetArch.TARGET_X86_64)
+        prog = load_program_ex(input_path, std_dir, platform, with_runtime, with_async, is_wasm)
     }
     if (prog.errors->len() > 0)
     {
@@ -777,6 +787,42 @@ func cmd_build(args: [string])
     }
     prog.debug = debug
     prog.listing = listing
+
+    if (target == TargetArch.TARGET_WASM32)
+    {
+        if (emit_ir)
+        {
+            let wir: List<string> = wasm_ir_dump(prog)
+            let wli: int = 0
+            while (wli < wir->len())
+            {
+                print(wir->get(wli))
+                wli = wli + 1
+            }
+            return
+        }
+
+        let wasm_out: WasmOutput = compile_to_wasm(prog)
+        if (wasm_out.errors->len() > 0)
+        {
+            let wi: int = 0
+            while (wi < wasm_out.errors->len())
+            {
+                print("codegen error: " + wasm_out.errors->get(wi))
+                wi = wi + 1
+            }
+            assert(false, "prolangc build: wasm32 codegen failed with " + string(wasm_out.errors->len()) + " error(s)")
+        }
+
+        if (output_path != "")
+        {
+            if (is_package) { os::create_dirs(path::dir_of(path::normalize(output_path))) }
+            os::write_file_bytes(output_path, wasm_out.binary->as_slice())
+            print("wrote " + string(wasm_out.binary->len()) + " bytes (WebAssembly 1.0 wasm32) -> " + output_path)
+        }
+        print("compiled " + built_name + ": " + string(wasm_out.func_count) + " wasm functions, " + string(wasm_out.import_count) + " imports, " + string(wasm_out.export_count) + " exports, " + string(wasm_out.string_count) + " strings")
+        return
+    }
 
     if (target == TargetArch.TARGET_X86_64)
     {
@@ -1257,7 +1303,7 @@ func main(args: [string])
         }
         "version" | "--version" =>
         {
-            print("prolangc " + version() + " (targets: mipsel-allegrex, x86_64-windows-pe)")
+            print("prolangc " + version() + " (targets: mipsel-allegrex, x86_64-windows-pe, wasm32)")
             return
         }
         "build" =>

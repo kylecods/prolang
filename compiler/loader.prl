@@ -101,7 +101,7 @@ func loader_is_runtime_mod(name: string) : bool
 func loader_is_memory_mod(path: string) : bool
 {
     let name: string = path.substring(path::name_start(path), path.length())
-    return name == "gc.prl" || name == "string.prl" || name == "arena.prl"
+    return name == "gc.prl" || name == "gc_wasm.prl" || name == "string.prl" || name == "arena.prl"
 }
 
 // The name of the standard library as a package.
@@ -141,6 +141,7 @@ class Loader
     found_pkg: int;                 //   the package that file belongs to,
     found_runtime: bool;            //   and whether it is a `runtime/` module
     is_x64: bool;                   // the program is for x86-64
+    is_wasm: bool;                  // the program is for WebAssembly (wasm32)
 }
 
 imp Loader
@@ -151,7 +152,7 @@ imp Loader
             prog: Program->new(), graph: graph, std_dir: std_dir, platform: platform, std_pkg: graph->find(loader_std_name()),
             visited: HashMap<string, int>->new(), deferred: List<string>->new(), deferred_pkg: List<int>->new(),
             func_pkg: List<int>->new(), memory_mods: List<int>->new(), found_path: "", found_pkg: 0 - 1, found_runtime: false,
-            is_x64: false
+            is_x64: false, is_wasm: false
         }
     }
 
@@ -234,6 +235,14 @@ imp Loader
                 self.found_runtime = loader_is_runtime_mod(rest)
             }
             self.found_pkg = dep
+            return true
+        }
+
+        if (self.is_wasm && imp_name == "runtime/gc")
+        {
+            self.found_path = path::join(self.std_dir, "runtime/gc_wasm.prl")
+            self.found_pkg = self.std_pkg
+            self.found_runtime = true
             return true
         }
 
@@ -365,16 +374,18 @@ imp Loader
     func load(self: Loader, entry_path: string, pkg: int, with_runtime: bool, with_async: bool)
     {
         let prog: Program = self.prog
-        self.is_x64 = with_async
+        self.is_x64 = with_async && !self.is_wasm
         self->visit(entry_path, pkg, false)
 
         if (with_runtime)
         {
-            let gc_path: string = path::join(self.std_dir, "runtime/gc.prl")
+            let gc_file: string = "runtime/gc.prl"
+            if (self.is_wasm) { gc_file = "runtime/gc_wasm.prl" }
+            let gc_path: string = path::join(self.std_dir, gc_file)
             let str_path: string = path::join(self.std_dir, "runtime/string.prl")
             if (!os::exists(gc_path) || !os::exists(str_path))
             {
-                prog.errors->push("standard library not found: the runtime modules 'runtime/gc' and 'runtime/string' are not in '" + self.std_dir + "' (pass --std <dir>)")
+                prog.errors->push("standard library not found: the runtime modules '" + gc_file + "' and 'runtime/string' are not in '" + self.std_dir + "' (pass --std <dir>)")
                 return
             }
             self.deferred->push(gc_path)
@@ -494,8 +505,14 @@ imp Loader
 // consulted: every extensionless import is the standard library's.
 func load_program(entry_path: string, explicit_std: string, platform: string, with_runtime: bool, with_async: bool) : Program
 {
+    return load_program_ex(entry_path, explicit_std, platform, with_runtime, with_async, false)
+}
+
+func load_program_ex(entry_path: string, explicit_std: string, platform: string, with_runtime: bool, with_async: bool, is_wasm: bool) : Program
+{
     let std_dir: string = loader_find_std_dir(entry_path, explicit_std)
     let ld: Loader = Loader->new(pkg::Graph->new(""), std_dir, platform)
+    ld.is_wasm = is_wasm
     ld->load(entry_path, 0 - 1, with_runtime, with_async)
     return ld.prog
 }
@@ -526,7 +543,13 @@ func loader_attach_std(graph: pkg::Graph, explicit_std: string) : string
 // their packages' native dependencies.
 func load_package(graph: pkg::Graph, std_dir: string, platform: string, with_runtime: bool, with_async: bool, bind_natives: bool) : Program
 {
+    return load_package_ex(graph, std_dir, platform, with_runtime, with_async, bind_natives, false)
+}
+
+func load_package_ex(graph: pkg::Graph, std_dir: string, platform: string, with_runtime: bool, with_async: bool, bind_natives: bool, is_wasm: bool) : Program
+{
     let ld: Loader = Loader->new(graph, std_dir, platform)
+    ld.is_wasm = is_wasm
     let root: pkg::Manifest = graph.packages->get(0)
     ld->load(root->entry_file(), 0, with_runtime, with_async)
     if (bind_natives && ld.prog.errors->len() == 0)

@@ -1,0 +1,126 @@
+/*
+ * Typefaces on the web: Browser 2D Canvas rasteriser (`gfx/typeface`)
+ *
+ * Uses an offscreen HTML 2D canvas inside `web/prolang-web.js` to measure real system/web fonts
+ * and extract crisp antialiased alpha coverage bitmaps for the shared WebGL glyph atlas.
+ */
+
+import "gfx/image"
+
+namespace gfx
+
+@[extern(lib = "web", symbol = "font_create")]
+extern func web_font_create(face_ptr: *uint8, face_len: int, pixel_height: int, bold: int, italic: int, out_metrics: *mut int) : int
+
+@[extern(lib = "web", symbol = "font_advance")]
+extern func web_font_advance(handle: int, codepoint: int) : int
+
+@[extern(lib = "web", symbol = "font_rasterize")]
+extern func web_font_rasterize(handle: int, codepoint: int, adv: int, out_box: *mut int, out_pixels: *mut uint8, cap: int) : int
+
+@[extern(lib = "web", symbol = "font_destroy")]
+extern func web_font_destroy(handle: int)
+
+func ui_face() : string
+{
+    return "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, system-ui, sans-serif"
+}
+
+func code_face() : string
+{
+    return "'Cascadia Code', 'JetBrains Mono', 'Fira Code', Consolas, ui-monospace, monospace"
+}
+
+class Typeface
+{
+    ok: bool;
+    ascent: int;
+    descent: int;
+    line_height: int;
+    fixed_pitch: bool;
+    handle: int;
+    box_buf: mut [int];
+    scratch_alpha: mut [uint8];
+}
+
+imp Typeface
+{
+    func none() : Typeface
+    {
+        return Typeface {
+            ok: false, ascent: 0, descent: 0, line_height: 0, fixed_pitch: false, handle: 0,
+            box_buf: slice_alloc<int>(4), scratch_alpha: slice_alloc<uint8>(1)
+        }
+    }
+
+    func create(face: string, pixel_height: int, bold: bool, italic: bool) : Typeface
+    {
+        if (pixel_height <= 0) { return Typeface->none() }
+        let fptr: *uint8 = 0 as *uint8
+        let flen: int = face.length()
+        if (flen > 0) { fptr = face as *uint8 }
+
+        let bflag: int = 0
+        if (bold) { bflag = 1 }
+        let iflag: int = 0
+        if (italic) { iflag = 1 }
+
+        let metrics: mut [int] = slice_alloc<int>(4)
+        let handle: int = web_font_create(fptr, flen, pixel_height, bflag, iflag, &mut metrics[0])
+        if (handle <= 0) { return Typeface->none() }
+
+        let asc: int = metrics[0]
+        let desc: int = metrics[1]
+        let lh: int = metrics[2]
+        let fixed: bool = metrics[3] != 0
+        let cap: int = (pixel_height * 2 + 16) * (lh + 8)
+        if (cap < 512) { cap = 512 }
+
+        return Typeface {
+            ok: true, ascent: asc, descent: desc, line_height: lh, fixed_pitch: fixed, handle: handle,
+            box_buf: slice_alloc<int>(4), scratch_alpha: slice_alloc<uint8>(cap)
+        }
+    }
+
+    func advance(self: Typeface, codepoint: int) : int
+    {
+        if (!self.ok) { return 0 }
+        let a: int = web_font_advance(self.handle, codepoint)
+        if (a < 0) { return 0 }
+        return a
+    }
+
+    func rasterize(self: Typeface, codepoint: int, adv: int) : GlyphBitmap
+    {
+        if (!self.ok)
+        {
+            return GlyphBitmap { x_off: 0, y_off: 0, w: 0, h: 0, advance: adv, pixels: self.scratch_alpha }
+        }
+        let box: mut [int] = self.box_buf
+        let cap: int = self.scratch_alpha.len
+        let n: int = web_font_rasterize(self.handle, codepoint, adv, &mut box[0], &mut self.scratch_alpha[0], cap)
+        if (n < 0)
+        {
+            let need: int = 0 - n
+            self.scratch_alpha = slice_alloc<uint8>(need)
+            n = web_font_rasterize(self.handle, codepoint, adv, &mut box[0], &mut self.scratch_alpha[0], need)
+        }
+        if (n <= 0 || box[2] <= 0 || box[3] <= 0)
+        {
+            return GlyphBitmap { x_off: 0, y_off: 0, w: 0, h: 0, advance: adv, pixels: self.scratch_alpha }
+        }
+        return GlyphBitmap {
+            x_off: box[0], y_off: box[1], w: box[2], h: box[3], advance: adv, pixels: self.scratch_alpha
+        }
+    }
+
+    func destroy(self: Typeface)
+    {
+        if (self.handle > 0)
+        {
+            web_font_destroy(self.handle)
+            self.handle = 0
+        }
+        self.ok = false
+    }
+}

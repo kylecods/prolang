@@ -19,7 +19,7 @@ Nothing in `std/gui` may import `os/*` or a version of a module by its full name
 
 `prolangc build --platform <name>` says what a program is for. When `window.windows.prl` is beside `window.prl`, `import "gfx/window"` means the first in a program for `windows` and the second in every other one. A module with a version for each platform it is made for needs no plain file, and importing it on any other platform is an error that says so. This works the same in the standard library, in packages and for files imported by their name.
 
-Without the option the platform follows the target: `windows` for x86-64, `linux` for its ELF objects, `mips` and `psp`. Any other name can be given, such as `headless`. The IDE shows the versions for Windows, and in a file that is itself a version, such as `native.headless.prl`, those for the same platform.
+Without the option the platform follows the target: `windows` for x86-64 PE, `linux` for x86-64 ELF objects, `web` for WebAssembly (`--target wasm`), `mips` and `psp`. Any other name can be given, such as `headless`. The IDE shows the versions for Windows, and in a file that is itself a version, such as `native.headless.prl`, those for the same platform.
 
 All versions of a module declare the same names. That is a convention the compiler checks only by using them: what is missing is an error in the program that needs it.
 
@@ -38,6 +38,7 @@ Four files, with the versions for Windows as the reference:
 | Platform | Window | Typeface | Device |
 | --- | --- | --- | --- |
 | `windows` | Win32 | GDI | OpenGL 1.1 |
+| `web` | HTML `<canvas>` + DOM events (`web/prolang-web.js`) | Offscreen 2D `<canvas>` alpha rasteriser | WebGL 1.0 shader + `GL_ALPHA` coverage atlas |
 | `headless` | a size, a title and a queue of events | built in, five by seven pixels, ASCII only | an array of pixels, whole numbers only |
 
 ## The loop
@@ -80,16 +81,20 @@ Underneath are three functions that never sleep: `step` handles everything that 
 
 ## In a browser
 
-There is no `web` platform yet. What has been tried: `tests/gui` and `tests/gfx` for `headless`, translated to C (`--format c`) and compiled for `wasm32-wasi` by `zig cc`, pass all their checks in Node, and a form with every kind of widget gives the same pixels in all six themes as the native program.
+`prolangc` compiles directly to standalone WebAssembly 1.0 (`.wasm`) via `--target wasm` (`compiler/wasm_backend.prl` and `std/runtime/gc_wasm.prl`), with zero external C compiler (`zig cc`, `clang`, or Emscripten). When `--platform` is omitted, `--target wasm` defaults to `web` and selects the four browser platform modules:
+
+- [`std/gfx/device.web.prl`](../../std/gfx/device.web.prl): WebGL batched quad + `GL_ALPHA` coverage atlas shader, scissor clipping, and `read_pixel`.
+- [`std/gfx/window.web.prl`](../../std/gfx/window.web.prl): HTML `<canvas>` window with HiDPI scaling, cursors, pointer capture, and exported `prolang_push_event`.
+- [`std/gfx/typeface.web.prl`](../../std/gfx/typeface.web.prl): browser typography metrics and antialiased alpha coverage rasterisation via an offscreen 2D `<canvas>`.
+- [`std/gfx/platform.web.prl`](../../std/gfx/platform.web.prl): `performance.now()` clock, paste-backed clipboard, event-driven `run_loop` (`prolang_tick`), and safe-point GC (`__prl_gc_maybe_collect()`) between turns when the WebAssembly stack is empty.
+
+[`web/prolang-web.js`](../../web/prolang-web.js) is the zero-dependency browser host runtime that mounts any `--target wasm --platform web` module onto a `<canvas>`. [examples/46-web-widget-showcase](../../examples/46-web-widget-showcase/main.prl) demonstrates all 13 `std/gui` widget kinds live in a browser, served by its own native ProLang `std/web` server ([server.prl](../../examples/46-web-widget-showcase/server.prl)) that builds `showcase.wasm`, serves `/`, `/showcase.wasm`, and `/web/prolang-web.js`, and opens the browser automatically:
 
 ```powershell
-artifacts\prolangc\prolangc-native.exe build tests\gui --platform headless --format c -o gui.c
-zig cc -target wasm32-wasi -std=c99 -O1 -w gui.c -o gui.wasm "-Wl,-z,stack-size=8388608"
+pwsh -NoProfile -File examples/46-web-widget-showcase/start.ps1
+# Or directly with prolangc:
+artifacts\prolangc\prolangc-native.exe build examples\46-web-widget-showcase\server.prl -o showcase_server.exe
+.\showcase_server.exe
 ```
 
-What is left:
-
-- The four files for `web`: WebGL, glyphs from a 2D canvas, DOM events, `requestAnimationFrame` for `run_loop`, and a way to import functions of JavaScript.
-- Memory: the runtime of the C backend never frees anything. A page that stays open needs a collector, and between two turns of the loop there is nothing on the stack that it would have to search.
-- The clipboard: a browser gives its text away only in a paste event, not when asked. `clipboard_text` has to answer with what the last one brought.
-- The file dialogs, the title bar and the debugger of the IDE are Windows programs and stay so.
+The IDE's file dialogs, custom title bar and debugger are Windows-only and stay desktop-only; pure `std/gui` applications run unchanged across Windows, `headless`, and WebGL in the browser.

@@ -1,0 +1,244 @@
+/*
+ * Browser canvas window (`gfx/window`)
+ *
+ * Backs `gfx::Window` with an HTML `<canvas>` managed by `web/prolang-web.js`. DOM pointer,
+ * keyboard, wheel, focus and resize events enter through the exported `prolang_push_event`
+ * function and are drained by `Window.poll` in exact arrival order.
+ */
+
+import "collections/list"
+import "gfx/event"
+import "gfx/image"
+
+namespace gfx
+
+@[extern(lib = "web", symbol = "win_create")]
+extern func web_win_create(title_ptr: *uint8, title_len: int, width: int, height: int) : int
+
+@[extern(lib = "web", symbol = "win_width")]
+extern func web_win_width() : int
+
+@[extern(lib = "web", symbol = "win_height")]
+extern func web_win_height() : int
+
+@[extern(lib = "web", symbol = "win_dpi")]
+extern func web_win_dpi() : int
+
+@[extern(lib = "web", symbol = "win_renderer")]
+extern func web_win_renderer(dst: *mut uint8, cap: int) : int
+
+@[extern(lib = "web", symbol = "win_set_title")]
+extern func web_win_set_title(title_ptr: *uint8, title_len: int)
+
+@[extern(lib = "web", symbol = "win_set_cursor")]
+extern func web_win_set_cursor(cursor: int)
+
+@[extern(lib = "web", symbol = "win_capture_mouse")]
+extern func web_win_capture_mouse(captured: int)
+
+@[extern(lib = "web", symbol = "win_present")]
+extern func web_win_present()
+
+@[extern(lib = "web", symbol = "win_close")]
+extern func web_win_close()
+
+global web_active_win: Window = null
+
+class Window
+{
+    open: bool;
+    err: string;
+    width: int;
+    height: int;
+    dpi_val: int;
+    title: string;
+    cursor: int;
+    mouse_captured: bool;
+    renderer_name: string;
+    posted: List<Event>;
+}
+
+// Called by `web/prolang-web.js` whenever a DOM event occurs on the canvas.
+@[export("prolang_push_event")]
+func web_push_event(kind: int, x: int, y: int, key: int, mods: int, delta: int)
+{
+    let w: Window = web_active_win
+    if (w == null || !w.open) { return }
+    if (kind == EventKind.RESIZE)
+    {
+        w.width = x
+        w.height = y
+        let d: int = web_win_dpi()
+        if (d > 0) { w.dpi_val = d }
+    }
+    w.posted->push(Event { kind: kind, x: x, y: y, key: key, mods: mods, delta: delta })
+}
+
+imp Window
+{
+    func create(title: string, width: int, height: int, visible: bool) : Window
+    {
+        let tptr: *uint8 = 0 as *uint8
+        let tlen: int = title.length()
+        if (tlen > 0) { tptr = title as *uint8 }
+
+        let ok: int = web_win_create(tptr, tlen, width, height)
+        if (ok == 0)
+        {
+            return Window {
+                open: false, err: "WebGL canvas initialization failed", width: 0, height: 0, dpi_val: 96,
+                title: title, cursor: Cursor.ARROW, mouse_captured: false, renderer_name: "",
+                posted: List<Event>->new()
+            }
+        }
+
+        let actual_w: int = web_win_width()
+        if (actual_w <= 0) { actual_w = width }
+        let actual_h: int = web_win_height()
+        if (actual_h <= 0) { actual_h = height }
+        let actual_dpi: int = web_win_dpi()
+        if (actual_dpi <= 0) { actual_dpi = 96 }
+
+        let rbuf: mut [uint8] = slice_alloc<uint8>(160)
+        let rlen: int = web_win_renderer(&mut rbuf[0], 160)
+        let rname: string = "WebGL"
+        if (rlen > 0)
+        {
+            let chars: mut [char] = slice_alloc<char>(rlen)
+            let i: int = 0
+            while (i < rlen)
+            {
+                chars[i] = rbuf[i] as char
+                i = i + 1
+            }
+            rname = string_from_chars(chars)
+        }
+
+        let win: Window = Window {
+            open: true, err: "", width: actual_w, height: actual_h, dpi_val: actual_dpi,
+            title: title, cursor: Cursor.ARROW, mouse_captured: false, renderer_name: rname,
+            posted: List<Event>->new()
+        }
+        web_active_win = win
+        return win
+    }
+
+    func is_open(self: Window) : bool
+    {
+        return self.open
+    }
+
+    func error(self: Window) : string
+    {
+        return self.err
+    }
+
+    func client_width(self: Window) : int
+    {
+        return self.width
+    }
+
+    func client_height(self: Window) : int
+    {
+        return self.height
+    }
+
+    func dpi(self: Window) : int
+    {
+        return self.dpi_val
+    }
+
+    func is_accelerated(self: Window) : bool
+    {
+        return true
+    }
+
+    func renderer(self: Window) : string
+    {
+        return self.renderer_name
+    }
+
+    func make_current(self: Window) : bool
+    {
+        return self.open
+    }
+
+    func present(self: Window)
+    {
+        if (self.open) { web_win_present() }
+    }
+
+    func set_title(self: Window, title: string)
+    {
+        self.title = title
+        let tptr: *uint8 = 0 as *uint8
+        let tlen: int = title.length()
+        if (tlen > 0) { tptr = title as *uint8 }
+        web_win_set_title(tptr, tlen)
+    }
+
+    func set_cursor(self: Window, cursor: int)
+    {
+        if (self.cursor != cursor)
+        {
+            self.cursor = cursor
+            web_win_set_cursor(cursor)
+        }
+    }
+
+    func capture_mouse(self: Window)
+    {
+        self.mouse_captured = true
+        web_win_capture_mouse(1)
+    }
+
+    func release_mouse(self: Window)
+    {
+        self.mouse_captured = false
+        web_win_capture_mouse(0)
+    }
+
+    func icon_size(self: Window, big: bool) : int
+    {
+        if (big) { return scale(32, self.dpi_val) }
+        return scale(16, self.dpi_val)
+    }
+
+    func set_icons(self: Window, small: Image, big: Image)
+    {
+    }
+
+    func post(self: Window, event: Event)
+    {
+        self.posted->push(event)
+    }
+
+    func resize(self: Window, width: int, height: int)
+    {
+        self.width = width
+        self.height = height
+        self->post(Event { kind: EventKind.RESIZE, x: width, y: height, key: 0, mods: 0, delta: 0 })
+    }
+
+    func poll(self: Window, events: List<Event>)
+    {
+        if (!self.open) { return }
+        let i: int = 0
+        while (i < self.posted->len())
+        {
+            events->push(self.posted->get(i))
+            i = i + 1
+        }
+        self.posted->clear()
+    }
+
+    func close(self: Window)
+    {
+        self.open = false
+        if (web_active_win != null && (web_active_win as uint64) == (self as uint64))
+        {
+            web_active_win = null
+        }
+        web_win_close()
+    }
+}
