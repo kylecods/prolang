@@ -1,18 +1,23 @@
 /*
- * Example 33: Zero-.NET Native Win32/OpenGL Desktop GUI (`std/gui`, `std/gfx`)
+ * Example 33: Desktop GUI with widgets drawn by ProLang itself (`std/gui`, `std/gfx`)
  *
- * Replaces legacy Stage-0 WinForms/GLHelper apps with a pure native x86-64 Win32 + OpenGL 1.1
- * widget tree (`gui::Form`, docking panels, buttons, labels, idle-blocking event loop).
+ * A counter with a label and three buttons. The program builds its widgets once and hands the form a
+ * function (`Form.run`), which the form calls every time something may have happened. The program has no
+ * loop of its own and calls nothing of Windows, so it also builds for other platforms of `std/gfx`.
  *
  * Build & run as a package:
  *   prolangc build examples/33-native-gui -o gui_counter.exe
  *   .\gui_counter.exe                  (interactive desktop window)
- *   .\gui_counter.exe --self-test      (headless hidden-form layout + click verification)
+ *   .\gui_counter.exe --self-test      (hidden window, clicks its own buttons)
+ *
+ * Without a window, a font or a graphics card, drawing into memory:
+ *   prolangc build examples/33-native-gui --platform headless -o gui_headless.exe
+ *   .\gui_headless.exe --self-test
  */
 
 import "io"
 import "test"
-import "gfx/window"
+import "gfx/event"
 import "gui/widget"
 import "gui/form"
 
@@ -30,6 +35,49 @@ func click_widget(form: gui::Form, w: gui::Widget)
     form->inject(send_mouse(gfx::EventKind.MOUSE_UP, cx, cy, gfx::MOUSE_LEFT))
 }
 
+// What the program keeps between two calls of `turn`
+class Counter
+{
+    count: int;
+    title: gui::Widget;
+    increment: gui::Widget;
+    decrement: gui::Widget;
+    reset: gui::Widget;
+}
+
+// Called by the form every time something may have happened; `state` is the `Counter`.
+func turn(form: gui::Form, state: uint64)
+{
+    let counter: Counter = state as Counter
+    while (form->has_event())
+    {
+        let ev: gui::Event = form->take_event()
+        switch (ev.kind)
+        {
+            gui::EventKind.CLOSE =>
+            {
+                form->close()
+                return
+            }
+            gui::EventKind.CLICK =>
+            {
+                counter.count = switch (ev.widget)
+                {
+                    id if (id == counter.increment.id) => counter.count + 1
+                    id if (id == counter.decrement.id) => counter.count - 1
+                    id if (id == counter.reset.id) => 0
+                    _ => counter.count
+                }
+                form->set_text(counter.title, "Count: " + string(counter.count))
+            }
+        }
+    }
+    if (form->begin_paint())
+    {
+        form->end_paint()
+    }
+}
+
 func main(args: [string])
 {
     let self_test: bool = args.len > 0 && args[0] == "--self-test"
@@ -42,75 +90,42 @@ func main(args: [string])
     {
         form = gui::Form->create("ProLang Native GUI Counter", 420, 220)
     }
-    assert(form->is_open(), "failed to create native Win32/OpenGL gui::Form: " + form->error())
+    assert(form->is_open(), "failed to create the window: " + form->error())
 
     let root: gui::Widget = form->root()
     root->set_padding(16)
-
     let title: gui::Widget = form->add_label(root, "Count: 0", gui::Dock.TOP)
     let bar: gui::Widget = form->add_panel(root, gui::Dock.TOP)
     bar.h = 44
     bar->set_padding(4)
 
-    let btn_inc: gui::Widget = form->add_button(bar, "Increment (+1)", gui::Dock.LEFT)
-    btn_inc.w = 130
-    let btn_dec: gui::Widget = form->add_button(bar, "Decrement (-1)", gui::Dock.LEFT)
-    btn_dec.w = 130
-    let btn_rst: gui::Widget = form->add_button(bar, "Reset", gui::Dock.LEFT)
-    btn_rst.w = 90
-
+    let counter: Counter = Counter {
+        count: 0,
+        title: title,
+        increment: form->add_button(bar, "Increment (+1)", gui::Dock.LEFT),
+        decrement: form->add_button(bar, "Decrement (-1)", gui::Dock.LEFT),
+        reset: form->add_button(bar, "Reset", gui::Dock.LEFT)
+    }
+    counter.increment.w = 130
+    counter.decrement.w = 130
+    counter.reset.w = 90
     form->run_layout()
-
-    let count: int = 0
 
     if (self_test)
     {
-        // Deterministically simulate clicking Increment twice and Decrement once
-        click_widget(form, btn_inc)
-        click_widget(form, btn_inc)
-        click_widget(form, btn_dec)
-
-        while (form->has_event())
-        {
-            let ev: gui::Event = form->take_event()
-            if (ev.kind == gui::EventKind.CLICK)
-            {
-                if (ev.widget == btn_inc.id) { count += 1 }
-                elif (ev.widget == btn_dec.id) { count -= 1 }
-                elif (ev.widget == btn_rst.id) { count = 0 }
-                form->set_text(title, "Count: " + string(count))
-            }
-        }
-        assert(count == 1, "expected count == 1 after +1, +1, -1 clicks")
+        // Click Increment twice and Decrement once
+        click_widget(form, counter.increment)
+        click_widget(form, counter.increment)
+        click_widget(form, counter.decrement)
+        turn(form, counter as uint64)
+        assert(counter.count == 1, "expected count == 1 after +1, +1, -1 clicks")
         assert(title.text == "Count: 1", "expected label text 'Count: 1'")
-        form->close()
+        form->push_event(gui::EventKind.CLOSE, 0, 0, 0, 0, 0, 0)
+        form->run(turn, counter as uint64)
+        assert(!form->is_open(), "expected the close event to end the loop")
         print("native-gui self-test OK: label='" + title.text + "'")
         return
     }
 
-    let running: bool = true
-    while (running && form->is_open())
-    {
-        form->update()
-        while (form->has_event())
-        {
-            let ev: gui::Event = form->take_event()
-            if (ev.kind == gui::EventKind.CLOSE)
-            {
-                running = false
-            }
-            elif (ev.kind == gui::EventKind.CLICK)
-            {
-                if (ev.widget == btn_inc.id) { count += 1 }
-                elif (ev.widget == btn_dec.id) { count -= 1 }
-                elif (ev.widget == btn_rst.id) { count = 0 }
-                form->set_text(title, "Count: " + string(count))
-            }
-        }
-        if (form->begin_paint())
-        {
-            form->end_paint()
-        }
-    }
-    form->close()
+    form->run(turn, counter as uint64)
 }

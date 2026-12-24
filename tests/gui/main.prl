@@ -2,6 +2,10 @@
  * Native tests for std/gui (layout, routing, focus, widgets, painting, dirty tracking).
  *
  * Uses a hidden `gui::Form` and `inject()` for deterministic testing with no machine-specific output.
+ *
+ * The tests run on two platforms: on Windows, and without a screen (`--platform headless`), which shows
+ * that the widgets need nothing of Windows. What is particular to one of them is in its version of
+ * `native.prl`.
  */
 
 import "io"
@@ -9,13 +13,10 @@ import "fs"
 import "testing"
 import "collections/list"
 import "text/utf8"
-import "os/win32"
-import "os/clipboard"
-import "os/fs"
-import "os/process"
-import "path"
-import "gfx/window"
 import "gfx/canvas"
+import "gfx/event"
+import "gfx/image"
+import "gfx/platform"
 import "edit/buffer"
 import "edit/marks"
 import "edit/editor"
@@ -28,6 +29,8 @@ import "gui/menu"
 import "gui/lucide"
 import "explorer.prl"
 import "listing.prl"
+import "loop.prl"
+import "native.prl"
 
 func eq_rgb(name: string, actual: uint32, expected: uint32)
 {
@@ -143,16 +146,7 @@ func test_layout()
     t_eq_int("tiny fill h zero", fill.abs_h, 0)
 
     // Real window resize updates layout
-    let hwnd: uint64 = form->window()->hwnd()
-    let rect: mut [uint8] = slice_alloc<uint8>(16)
-    win32::write_i32(rect, 0, 0)
-    win32::write_i32(rect, 4, 0)
-    win32::write_i32(rect, 8, 500)
-    win32::write_i32(rect, 12, 360)
-    win32::adjust_window_rect_ex_for_dpi(&mut rect[0], win32::WS_OVERLAPPEDWINDOW, 0, 0, form->window()->dpi() as uint32)
-    let nw: int = win32::read_i32(rect, 8) - win32::read_i32(rect, 0)
-    let nh: int = win32::read_i32(rect, 12) - win32::read_i32(rect, 4)
-    win32::set_window_pos(hwnd, 0, 0, 0, nw, nh, win32::SWP_NOMOVE | win32::SWP_NOZORDER | win32::SWP_NOACTIVATE)
+    native_tests::resize(form, 500, 360)
     form->update_no_wait()
     t_eq_int("resized fill w", fill.abs_w, 340)
     t_eq_int("resized fill h", fill.abs_h, 290)
@@ -464,16 +458,7 @@ func test_icons()
     t_eq_int("button padding constant", gui::button_pad_x(theme), theme.item_pad_x + gfx::scale(2, theme.dpi))
     t_eq_int("icon+text button preferred width", tbtn->preferred_width(theme), isz + gfx::scale(6, theme.dpi) + tw + gui::button_pad_x(theme) * 2)
 
-    // Real Win32 HICON for the window and taskbar.
-    let hicon: uint64 = gui::create_logo_hicon(32)
-    t_true("logo HICON created", hicon != 0)
-    t_true("logo HICON destroyed", win32::destroy_icon(hicon) != 0)
-    let owned: uint64 = gui::create_logo_hicon(16)
-    t_true("small logo HICON created", owned != 0)
-    form->set_icon(owned)
-    t_true("form owns icon", form.hicon == owned)
     form->close()
-    t_true("form icon released on close", form.hicon == 0)
 }
 
 func test_themes()
@@ -605,29 +590,29 @@ func test_focus()
     form->run_layout()
 
     // Forward Tab skips disabled and hidden, wraps around
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_TAB, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.TAB, 0, 0))
     t_eq_int("tab 1 -> b1", form->focused_id_value(), b1.id)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_TAB, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.TAB, 0, 0))
     t_eq_int("tab 2 -> chk", form->focused_id_value(), chk.id)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_TAB, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.TAB, 0, 0))
     t_eq_int("tab 3 -> b2", form->focused_id_value(), b2.id)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_TAB, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.TAB, 0, 0))
     t_eq_int("tab wrap -> b1", form->focused_id_value(), b1.id)
 
     // Shift+Tab moves backward
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_TAB, gfx::MOD_SHIFT, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.TAB, gfx::MOD_SHIFT, 0))
     t_eq_int("shift-tab -> b2", form->focused_id_value(), b2.id)
 
     // Space activates focused button
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_SPACE, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.SPACE, 0, 0))
     let ek1: gui::Event = form->take_event()
     t_eq_int("space button click", ek1.kind, gui::EventKind.CLICK)
     t_eq_int("space button id", ek1.widget, b2.id)
 
     // Shift+Tab to checkbox, Enter toggles it
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_TAB, gfx::MOD_SHIFT, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.TAB, gfx::MOD_SHIFT, 0))
     t_eq_int("shift-tab -> chk", form->focused_id_value(), chk.id)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RETURN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ENTER, 0, 0))
     let ek2: gui::Event = form->take_event()
     t_eq_int("enter checkbox toggle", ek2.kind, gui::EventKind.TOGGLE)
     t_eq_int("enter checkbox value 1", ek2.value, 1)
@@ -730,19 +715,19 @@ func test_widgets()
     t_eq_int("lb activate val 1", elb2.value, 1)
 
     // Listbox keys: Down, Up, PageDown, PageUp, End, Home + scroll into view
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_DOWN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.DOWN, 0, 0))
     t_eq_int("lb key Down", lb.selected_index, 2)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_UP, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.UP, 0, 0))
     t_eq_int("lb key Up", lb.selected_index, 1)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_NEXT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.PAGE_DOWN, 0, 0))
     t_true("lb key PageDown moved", lb.selected_index > 1)
     let after_pgdn: int = lb.selected_index
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_PRIOR, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.PAGE_UP, 0, 0))
     t_true("lb key PageUp moved back", lb.selected_index < after_pgdn)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_END, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.END, 0, 0))
     t_eq_int("lb key End", lb.selected_index, 999)
     t_true("lb End scrolled into view", lb.scroll_y > 0)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_HOME, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.HOME, 0, 0))
     t_eq_int("lb key Home", lb.selected_index, 0)
     t_eq_int("lb Home scrolled to 0", lb.scroll_y, 0)
     drain_events(form)
@@ -850,7 +835,7 @@ func test_paint_and_dirty()
     eq_rgb("button pressed bg", form->canvas()->read_pixel(40, 25), gfx::blend_over(theme.bg_pressed, theme.bg_window))
     t_false("click focus hides ring", form.focus_visible)
     t_true("click focuses button", form->focused_id_value() == btn.id)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_TAB, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.TAB, 0, 0))
     t_true("Tab shows the focus ring again", form.focus_visible)
     form->set_focus(btn)
     eq_rgb("no focus ring after click", form->canvas()->read_pixel(btn.abs_x + btn.abs_w / 2, btn.abs_y), gfx::blend_over(theme.separator, gfx::blend_over(theme.bg_pressed, theme.bg_window)))
@@ -888,23 +873,9 @@ func test_paint_and_dirty()
     form->close()
 }
 
-func test_clipboard()
-{
-    let saved: string = os::clipboard_get_text()
-
-    t_true("clip set ascii", os::clipboard_set_text("hello prolang"))
-    t_eq_str("clip get ascii", os::clipboard_get_text(), "hello prolang")
-
-    let uni: string = "caf" + utf8::encode(0x00E9) + " " + utf8::encode(0x2588) + " " + utf8::encode(0x1F600)
-    t_true("clip set unicode", os::clipboard_set_text(uni))
-    t_eq_str("clip get unicode", os::clipboard_get_text(), uni)
-
-    os::clipboard_set_text(saved)
-}
-
 func test_code_and_textbox()
 {
-    let saved_clip: string = os::clipboard_get_text()
+    let saved_clip: string = gfx::clipboard_text()
     let form: gui::Form = gui::Form->create_hidden("Code Test", 500, 320)
     let root: gui::Widget = form->root()
     let theme: gui::Theme = form->theme()
@@ -959,7 +930,7 @@ func test_code_and_textbox()
     form->inject(event_of(gfx::EventKind.MOUSE_UP, beta_x, line1_y, gfx::MOUSE_LEFT, 0, 0))
     code.editor->select_word_at(edit::pos(1, 7))
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 'C', gfx::MOD_CTRL, 0))
-    t_eq_str("Ctrl+C copied word", os::clipboard_get_text(), "beta")
+    t_eq_str("Ctrl+C copied word", gfx::clipboard_text(), "beta")
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 'X', gfx::MOD_CTRL, 0))
     t_eq_str("Ctrl+X cut word", code.editor.buf->line(1), "alpha  gamma")
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 'V', gfx::MOD_CTRL, 0))
@@ -968,7 +939,7 @@ func test_code_and_textbox()
     // Key bindings: Ctrl+D duplicate, Alt+Down move line, Ctrl+/ comment, Ctrl+Z undo, CHAR 4-byte + control ignored
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 'D', gfx::MOD_CTRL, 0))
     t_eq_int("Ctrl+D duplicated line", code.editor.buf->line_count(), 4)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_OEM_2, gfx::MOD_CTRL, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.SLASH, gfx::MOD_CTRL, 0))
     t_eq_str("Ctrl+/ commented", code.editor.buf->line(2), "// alpha beta gamma")
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 'Z', gfx::MOD_CTRL, 0))
     t_eq_str("Ctrl+Z undid comment", code.editor.buf->line(2), "alpha beta gamma")
@@ -983,7 +954,7 @@ func test_code_and_textbox()
 
     // Tab inside CODE indents; Ctrl+Tab moves focus to textbox
     code.editor->move_to(edit::pos(2, 0), false)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_TAB, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.TAB, 0, 0))
     t_eq_str("Tab inside CODE indents", code.editor.buf->line(2), "    third line" + utf8::encode(0x1F600))
     t_eq_int("Tab kept focus in CODE", form->focused_id_value(), code.id)
 
@@ -995,7 +966,7 @@ func test_code_and_textbox()
     t_eq_int("shortcut Ctrl+S key", sk.key, 'S')
 
     // Ctrl+Tab leaves CODE and focuses textbox
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_TAB, gfx::MOD_CTRL, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.TAB, gfx::MOD_CTRL, 0))
     t_eq_int("Ctrl+Tab left CODE to textbox", form->focused_id_value(), tb.id)
 
     // Textbox typing, horizontal scroll, selection, and Enter SUBMIT
@@ -1012,7 +983,7 @@ func test_code_and_textbox()
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 'A', gfx::MOD_CTRL, 0))
     t_eq_str("textbox Ctrl+A selects all", tb.editor->selected_text(), long_s)
     drain_events(form)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RETURN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ENTER, 0, 0))
     let sub: gui::Event = form->take_event()
     t_eq_int("textbox Enter emits SUBMIT", sub.kind, gui::EventKind.SUBMIT)
     t_eq_int("textbox SUBMIT widget", sub.widget, tb.id)
@@ -1093,7 +1064,7 @@ func test_code_and_textbox()
     form->end_paint()
 
     // Ctrl+End jumps to line 99999 and scrolls caret into view
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_END, gfx::MOD_CTRL, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.END, gfx::MOD_CTRL, 0))
     t_eq_int("100k Ctrl+End line", code.editor.caret.line, 99999)
     t_true("100k scrolled down", code.scroll_y > 100000)
 
@@ -1123,12 +1094,12 @@ func test_code_and_textbox()
     code.popup_details->push("field")
     code.popup_selected = 0
     code.popup_visible = true
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_DOWN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.DOWN, 0, 0))
     t_eq_int("popup Down -> 1", code.popup_selected, 1)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_UP, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.UP, 0, 0))
     t_eq_int("popup Up -> 0", code.popup_selected, 0)
     drain_events(form)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RETURN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ENTER, 0, 0))
     let ev_sub: gui::Event = form->take_event()
     t_eq_int("popup Enter SUBMIT", ev_sub.kind, gui::EventKind.SUBMIT)
     t_eq_int("popup Enter value", ev_sub.value, 0)
@@ -1160,7 +1131,7 @@ func test_code_and_textbox()
     form->inject(event_of(gfx::EventKind.CHAR, 0, 0, 'a', gfx::MOD_CTRL | gfx::MOD_ALT, 0))
     t_eq_str("AltGr Ctrl+Alt CHAR inserted", code.editor.buf->line(0), "a" + before_ctrl_char)
 
-    os::clipboard_set_text(saved_clip)
+    gfx::set_clipboard_text(saved_clip)
     form->close()
 }
 
@@ -1210,11 +1181,11 @@ func test_tabs()
 
     // Keyboard Right wraps 1 -> 2 -> 0, Left wraps 0 -> 2
     drain_events(form)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RIGHT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.RIGHT, 0, 0))
     t_eq_int("tabs Right -> 2", tabs.selected_index, 2)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RIGHT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.RIGHT, 0, 0))
     t_eq_int("tabs Right wrap -> 0", tabs.selected_index, 0)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_LEFT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.LEFT, 0, 0))
     t_eq_int("tabs Left wrap -> 2", tabs.selected_index, 2)
 
     // Left-click close button on tab 1 emits TAB_CLOSE
@@ -1306,18 +1277,18 @@ func test_tree()
     t_eq_int("tree dblclick node", e2.value, 2)
 
     // Keyboard nav: Left moves to parent (sub=1), Left again collapses sub, Right expands sub, Right moves to child (2), Down moves to main.prl (3), Enter activates
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_LEFT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.LEFT, 0, 0))
     t_eq_int("tree Left -> parent sub", tree.selected_index, 1)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_LEFT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.LEFT, 0, 0))
     t_false("tree Left collapsed sub", tree.tree_nodes->get(1).expanded)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RIGHT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.RIGHT, 0, 0))
     t_true("tree Right expanded sub", tree.tree_nodes->get(1).expanded)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RIGHT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.RIGHT, 0, 0))
     t_eq_int("tree Right -> first child", tree.selected_index, 2)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_DOWN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.DOWN, 0, 0))
     t_eq_int("tree Down -> main.prl", tree.selected_index, 3)
     drain_events(form)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RETURN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ENTER, 0, 0))
     let ev_ent: gui::Event = form->take_event()
     t_eq_int("tree Enter ACTIVATE leaf", ev_ent.kind, gui::EventKind.ACTIVATE)
     t_eq_int("tree Enter value", ev_ent.value, 3)
@@ -1339,361 +1310,6 @@ func test_tree()
     form->end_paint()
 
     form->close()
-}
-
-func test_os_fs()
-{
-    let cwd: string = os::current_dir()
-    t_true("os::current_dir non-empty", cwd.length() > 0)
-    t_true("os::current_dir exists", os::exists(cwd))
-    t_true("os::current_dir is_dir", os::is_dir(cwd))
-
-    let exe: string = os::exe_path()
-    t_true("os::exe_path non-empty", exe.length() > 0)
-    t_true("os::exe_path exists", os::exists(exe))
-    t_false("os::exe_path not dir", os::is_dir(exe))
-    t_false("os::exists missing path", os::exists(path::join(cwd, "__prolang_no_such_file_xyz__")))
-
-    // List parent directory of exe and verify dirs-first + case-insensitive order
-    let exe_dir: string = path::dir_of(exe)
-    let entries: List<os::DirEntry> = os::list_dir(exe_dir)
-    t_true("os::list_dir found entries", entries->len() > 0)
-    let found_self: bool = false
-    let self_name: string = path::ascii_lower(path::file_name(exe))
-    let sorted_ok: bool = true
-    let i: int = 0
-    while (i < entries->len())
-    {
-        let e: os::DirEntry = entries->get(i)
-        if (path::ascii_lower(e.name) == self_name)
-        {
-            found_self = true
-        }
-        if (i > 0)
-        {
-            let prev: os::DirEntry = entries->get(i - 1)
-            if (!prev.is_dir && e.is_dir)
-            {
-                sorted_ok = false
-            }
-        }
-        i = i + 1
-    }
-    t_true("os::list_dir contains self exe", found_self)
-    t_true("os::list_dir dirs-first order", sorted_ok)
-
-    let missing_list: List<os::DirEntry> = os::list_dir(path::join(cwd, "__prolang_no_such_dir_xyz__"))
-    t_eq_int("os::list_dir missing returns empty", missing_list->len(), 0)
-
-    // Create + remove dir and file
-    let tmp_dir: string = path::join(exe_dir, "_gui_test_fs_tmp")
-    let tmp_file: string = path::join(tmp_dir, "hello.txt")
-    t_true("os::create_dir tmp", os::create_dir(tmp_dir))
-    t_true("tmp_dir is_dir", os::is_dir(tmp_dir))
-    let b: mut [uint8] = slice_alloc<uint8>(2)
-    b[0] = 79
-    b[1] = 75
-    writeFileBytes(tmp_file, b)
-    t_true("tmp_file exists", os::exists(tmp_file))
-    t_true("os::remove_file tmp", os::remove_file(tmp_file))
-    t_false("tmp_file removed", os::exists(tmp_file))
-    t_true("os::remove_dir tmp", os::remove_dir(tmp_dir))
-    t_false("tmp_dir removed", os::exists(tmp_dir))
-
-    test_os_fs_write_file(exe_dir)
-    explorer_tests::test_os_fs_create_new(exe_dir)
-}
-
-func bytes_equal(actual: [uint8], expected: [uint8]) : bool
-{
-    if (actual.len != expected.len)
-    {
-        return false
-    }
-    let i: int = 0
-    while (i < actual.len)
-    {
-        if (actual[i] != expected[i])
-        {
-            return false
-        }
-        i = i + 1
-    }
-    return true
-}
-
-func test_os_fs_write_file(dir: string)
-{
-    let wf: string = path::join(dir, "_gui_test_write.bin")
-    if (os::exists(wf))
-    {
-        os::set_read_only(wf, false)
-        os::remove_file(wf)
-    }
-
-    // Round trip: every byte value, including NUL, CR and LF.
-    let all: mut [uint8] = slice_alloc<uint8>(256)
-    let i: int = 0
-    while (i < 256)
-    {
-        all[i] = i as uint8
-        i = i + 1
-    }
-    t_true("write_file 256 bytes", os::write_file(wf, all))
-    let back: mut [uint8] = readFileBytes(wf)
-    t_eq_int("write_file read back length", back.len, 256)
-    t_true("write_file read back bytes", bytes_equal(back, all))
-
-    // Overwrite with shorter content truncates.
-    let abc: mut [uint8] = slice_alloc<uint8>(3)
-    abc[0] = 65
-    abc[1] = 66
-    abc[2] = 67
-    t_true("write_file overwrite shorter", os::write_file(wf, abc))
-    let back2: mut [uint8] = readFileBytes(wf)
-    t_eq_int("write_file shorter length", back2.len, 3)
-    t_true("write_file shorter bytes", bytes_equal(back2, abc))
-
-    // Empty content gives an empty file.
-    let empty: mut [uint8] = slice_alloc<uint8>(0)
-    t_true("write_file empty", os::write_file(wf, empty))
-    t_true("write_file empty exists", os::exists(wf))
-    t_eq_int("write_file empty length", readFileBytes(wf).len, 0)
-
-    // Read-only target: false, original content intact, process keeps running.
-    let ro: mut [uint8] = slice_alloc<uint8>(2)
-    ro[0] = 82
-    ro[1] = 79
-    t_true("write_file before read-only", os::write_file(wf, ro))
-    t_true("set read-only", os::set_read_only(wf, true))
-    t_false("write_file read-only fails", os::write_file(wf, abc))
-    t_true("write_file read-only content intact", bytes_equal(readFileBytes(wf), ro))
-    t_true("clear read-only", os::set_read_only(wf, false))
-    t_true("write_file after clearing read-only", os::write_file(wf, abc))
-    t_true("write_file after clearing read-only bytes", bytes_equal(readFileBytes(wf), abc))
-
-    // Missing directory and empty path fail cleanly.
-    t_false("write_file missing dir", os::write_file(path::join(dir, "_gui_no_such_dir_/x.bin"), abc))
-    t_false("write_file empty path", os::write_file("", abc))
-
-    t_true("write_file cleanup", os::remove_file(wf))
-    t_false("write_file cleanup gone", os::exists(wf))
-}
-
-func test_os_process()
-{
-    // Exact Windows CommandLineToArgvW quoting edge cases
-    t_eq_str("quote empty", os::quote_arg(""), "\"\"")
-    t_eq_str("quote plain", os::quote_arg("hello"), "hello")
-    t_eq_str("quote spaces", os::quote_arg("a b"), "\"a b\"")
-    t_eq_str("quote tab", os::quote_arg("a\tb"), "\"a\tb\"")
-    t_eq_str("quote embedded quote", os::quote_arg("a\"b"), "\"a\\\"b\"")
-    t_eq_str("quote trailing backslash with space", os::quote_arg("a b\\"), "\"a b\\\\\"")
-    t_eq_str("quote backslash before quote", os::quote_arg("a\\\"b"), "\"a\\\\\\\"b\"")
-
-    let qargs: List<string> = List<string>->new()
-    qargs->push("-o")
-    qargs->push("my dir/out.exe")
-    t_eq_str("build cmdline", os::build_cmdline("C:/Program Files/tool.exe", qargs), "\"C:/Program Files/tool.exe\" -o \"my dir/out.exe\"")
-
-    // Real process: >8 KB on BOTH stdout and stderr concurrently (deadlock test)
-    let args1: List<string> = List<string>->new()
-    args1->push("/c")
-    args1->push("for /L %i in (1,1,200) do @(echo OUT_%i_0123456789012345678901234567890123456789 & echo ERR_%i_0123456789012345678901234567890123456789 1>&2)")
-    let r1: os::ProcessResult = os::run("cmd.exe", args1, "")
-    t_true("proc >8KB ok", r1.ok)
-    t_eq_int("proc >8KB exit 0", r1.exit_code, 0)
-    t_true("proc stdout > 8192 bytes", r1.stdout.length() > 8192)
-    t_true("proc stderr > 8192 bytes", r1.stderr.length() > 8192)
-
-    // Non-zero exit code
-    let args2: List<string> = List<string>->new()
-    args2->push("/c")
-    args2->push("exit 7")
-    let r2: os::ProcessResult = os::run("cmd.exe", args2, "")
-    t_true("proc nonzero ok", r2.ok)
-    t_eq_int("proc nonzero exit 7", r2.exit_code, 7)
-
-    // Missing executable returns ok=false, exit_code=-1, error message
-    let args3: List<string> = List<string>->new()
-    let r3: os::ProcessResult = os::run("__prolang_no_such_exe_xyz__.exe", args3, "")
-    t_false("proc missing not ok", r3.ok)
-    t_eq_int("proc missing exit -1", r3.exit_code, 0 - 1)
-    t_true("proc missing has error", r3.error.length() > 0)
-}
-
-func list_contains(lines: List<string>, text: string) : bool
-{
-    let i: int = 0
-    while (i < lines->len())
-    {
-        if (lines->get(i) == text)
-        {
-            return true
-        }
-        i = i + 1
-    }
-    return false
-}
-
-func test_os_child_process()
-{
-    // Long-lived child: stream "PROC_READY" while running, then kill the whole tree.
-    let args1: List<string> = List<string>->new()
-    args1->push("/c")
-    args1->push("echo PROC_READY& ping -n 20 127.0.0.1 > NUL")
-    let t0: uint64 = win32::get_tick_count64()
-    let p1: os::ChildProcess = os::start("cmd.exe", args1, "")
-    t_true("child start ok", p1.ok)
-    t_true("child running after start", p1->is_running())
-    let out1: List<string> = List<string>->new()
-    let err1: List<string> = List<string>->new()
-    let seen_ready: bool = false
-    let still_running: bool = true
-    while (!seen_ready && still_running && win32::get_tick_count64() - t0 < 4000)
-    {
-        still_running = p1->poll(out1, err1)
-        seen_ready = list_contains(out1, "PROC_READY")
-        if (!seen_ready)
-        {
-            win32::sleep(10)
-        }
-    }
-    t_true("child PROC_READY received", seen_ready)
-    t_true("child running while ping waits", p1->is_running())
-    t_true("child kill returns true", p1->kill())
-    t_false("child not running after kill", p1->is_running())
-    t_true("child killed flag", p1.killed)
-    t_eq_int("child killed exit code", p1.exit_code, 1)
-    t_false("child second kill returns false", p1->kill())
-    t_false("child poll after kill returns false", p1->poll(out1, err1))
-    t_true("child start+poll+kill under 5 s", win32::get_tick_count64() - t0 < 5000)
-
-    // A child that writes without pause must not stall poll(): each call reads a bounded budget.
-    // `type` writes a 12 KB file in large blocks, so the pipe refills as fast as it is read.
-    let flood_dir: string = path::dir_of(os::exe_path())
-    let flood_file: string = path::join(flood_dir, "_gui_test_flood.txt")
-    let flood_line: string = "FLOOD\r\n"
-    let flood_bytes: mut [uint8] = slice_alloc<uint8>(2048 * 7)
-    let fb: int = 0
-    while (fb < 2048 * 7)
-    {
-        flood_bytes[fb] = flood_line.charCode(fb % 7) as uint8
-        fb = fb + 1
-    }
-    writeFileBytes(flood_file, flood_bytes)
-    let args2: List<string> = List<string>->new()
-    args2->push("/c")
-    args2->push("for /L %i in (0,0,1) do @type _gui_test_flood.txt")
-    let p2: os::ChildProcess = os::start("cmd.exe", args2, flood_dir)
-    t_true("flood start ok", p2.ok)
-    let out2: List<string> = List<string>->new()
-    let err2: List<string> = List<string>->new()
-    let t1: uint64 = win32::get_tick_count64()
-    let all_true: bool = true
-    let k: int = 0
-    while (k < 20)
-    {
-        if (!p2->poll(out2, err2))
-        {
-            all_true = false
-        }
-        win32::sleep(10)
-        k = k + 1
-    }
-    let flood_ms: uint64 = win32::get_tick_count64() - t1
-    t_true("flood 20 polls all returned true", all_true)
-    t_true("flood 20 polls under 5 s", flood_ms < 5000)
-    t_true("flood FLOOD line arrived", list_contains(out2, "FLOOD"))
-    t_true("flood kill returns true", p2->kill())
-    t_false("flood not running after kill", p2->is_running())
-    t_true("flood killed flag", p2.killed)
-    t_true("flood temp file removed", os::remove_file(flood_file))
-
-    // Budget: with ~196 KB already waiting in the stdout pipe, each poll() of a running child
-    // consumes exactly os::poll_budget() bytes and keeps the cut line as the partial line.
-    let budget_rd: mut [uint64] = slice_alloc<uint64>(1)
-    let budget_wr: mut [uint64] = slice_alloc<uint64>(1)
-    t_true("budget pipe created", win32::create_pipe(&mut budget_rd[0], &mut budget_wr[0], 0 as *uint8, 262144) != 0)
-    let budget_total: int = 28000 * 7
-    let budget_bytes: mut [uint8] = slice_alloc<uint8>(budget_total)
-    let bb: int = 0
-    while (bb < budget_total)
-    {
-        budget_bytes[bb] = flood_line.charCode(bb % 7) as uint8
-        bb = bb + 1
-    }
-    let written: mut [uint32] = slice_alloc<uint32>(1)
-    t_true("budget pipe write ok", win32::write_file(budget_wr[0], &budget_bytes[0], budget_total as uint32, &mut written[0], 0 as *uint8) != 0)
-    t_eq_int("budget pipe bytes written", written[0] as int, budget_total)
-    win32::close_handle(budget_wr[0])
-
-    let args5: List<string> = List<string>->new()
-    args5->push("/c")
-    args5->push("ping -n 20 127.0.0.1 > NUL")
-    let p5: os::ChildProcess = os::start("cmd.exe", args5, "")
-    t_true("budget child start ok", p5.ok)
-    win32::close_handle(p5.out_rd)
-    p5.out_rd = budget_rd[0]
-    let out5: List<string> = List<string>->new()
-    let err5: List<string> = List<string>->new()
-    t_true("budget poll 1 running", p5->poll(out5, err5))
-    t_eq_int("budget poll 1 lines", out5->len(), 65536 / 7)
-    t_eq_str("budget poll 1 partial", p5.out_partial, "FL")
-    t_true("budget poll 2 running", p5->poll(out5, err5))
-    t_eq_int("budget poll 2 lines", out5->len(), 131072 / 7)
-    t_eq_str("budget poll 2 partial", p5.out_partial, "FLOO")
-    let all_flood: bool = true
-    let li: int = 0
-    while (li < out5->len())
-    {
-        if (out5->get(li) != "FLOOD")
-        {
-            all_flood = false
-        }
-        li = li + 1
-    }
-    t_true("budget lines all FLOOD", all_flood)
-    t_true("budget child kill", p5->kill())
-    t_false("budget child stopped", p5->is_running())
-
-    // Normal exit: exact stdout/stderr lines and exit code once poll() reports the end.
-    let args3: List<string> = List<string>->new()
-    args3->push("/c")
-    args3->push("echo LINE_ONE& echo LINE_TWO& (echo ERR_ONE)1>&2& exit 3")
-    let p3: os::ChildProcess = os::start("cmd.exe", args3, "")
-    t_true("exit child start ok", p3.ok)
-    let out3: List<string> = List<string>->new()
-    let err3: List<string> = List<string>->new()
-    let t2: uint64 = win32::get_tick_count64()
-    while (p3->poll(out3, err3) && win32::get_tick_count64() - t2 < 5000)
-    {
-        win32::sleep(5)
-    }
-    t_false("exit child not running", p3->is_running())
-    t_false("exit child not killed", p3.killed)
-    t_eq_int("exit child exit code 3", p3.exit_code, 3)
-    t_eq_int("exit child stdout line count", out3->len(), 2)
-    if (out3->len() == 2)
-    {
-        t_eq_str("exit child stdout 0", out3->get(0), "LINE_ONE")
-        t_eq_str("exit child stdout 1", out3->get(1), "LINE_TWO")
-    }
-    t_eq_int("exit child stderr line count", err3->len(), 1)
-    if (err3->len() == 1)
-    {
-        t_eq_str("exit child stderr 0", err3->get(0), "ERR_ONE")
-    }
-    t_false("exit child kill after exit returns false", p3->kill())
-
-    // Missing executable.
-    let p4: os::ChildProcess = os::start("__prolang_no_such_exe_xyz__.exe", List<string>->new(), "")
-    t_false("missing child not ok", p4.ok)
-    t_false("missing child not running", p4->is_running())
-    t_eq_int("missing child exit -1", p4.exit_code, 0 - 1)
-    t_true("missing child has error", p4.error.length() > 0)
-    t_false("missing child poll false", p4->poll(out3, err3))
-    t_false("missing child kill false", p4->kill())
 }
 
 func count_kind(form: gui::Form, kind: int, out_last: mut [int]) : int
@@ -1839,60 +1455,60 @@ func test_menu()
 
     // Keyboard: Alt tap focuses the bar, arrows move, Down opens, disabled items are skipped,
     // Right opens a submenu.
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_MENU, gfx::MOD_ALT, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ALT, gfx::MOD_ALT, 0))
     t_false("Alt down alone does not activate", form->menu_active())
-    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, win32::VK_MENU, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, gfx::Key.ALT, 0, 0))
     t_true("Alt tap focuses bar", bar.kb_active && bar.open_top < 0)
     t_eq_int("Alt tap hot File", bar.bar_hot, 0)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RIGHT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.RIGHT, 0, 0))
     t_eq_int("Right moves to Edit", bar.bar_hot, 1)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_LEFT, 0, 0))
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_LEFT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.LEFT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.LEFT, 0, 0))
     t_eq_int("Left wraps to Help", bar.bar_hot, 2)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RIGHT, 0, 0))
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RIGHT, 0, 0))
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_DOWN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.RIGHT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.RIGHT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.DOWN, 0, 0))
     t_eq_int("Down opens Edit", bar.open_top, 1)
     t_eq_int("first item hot", bar.hot_item, 0)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_DOWN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.DOWN, 0, 0))
     t_eq_int("Down reaches disabled Redo (Win32 style)", bar.hot_item, 1)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RETURN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ENTER, 0, 0))
     t_eq_int("Enter on disabled item does nothing", count_kind(form, gui::EventKind.MENU, last), 0)
     t_eq_int("Enter on disabled keeps menu", bar.open_top, 1)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_DOWN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.DOWN, 0, 0))
     t_eq_int("Down to Theme", bar.hot_item, 2)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RIGHT, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.RIGHT, 0, 0))
     t_eq_int("Right opens submenu", bar.sub_menu, sub)
     t_eq_int("submenu first hot", bar.sub_hot, 0)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_DOWN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.DOWN, 0, 0))
     t_eq_int("submenu Down", bar.sub_hot, 1)
 
     // Esc closes one level at a time.
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_ESCAPE, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ESCAPE, 0, 0))
     t_true("Esc closes submenu only", bar.sub_menu < 0 && bar.open_top == 1)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_ESCAPE, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ESCAPE, 0, 0))
     t_true("Esc closes menu, bar keeps focus", bar.open_top < 0 && bar.kb_active)
     t_eq_int("Esc leaves bar hot on Edit", bar.bar_hot, 1)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_ESCAPE, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ESCAPE, 0, 0))
     t_false("Esc leaves the bar", form->menu_active())
     t_eq_int("menus consume their Esc", count_kind(form, gui::EventKind.KEY, last), 0)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_ESCAPE, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ESCAPE, 0, 0))
     t_eq_int("Esc with no menu reaches the app", count_kind(form, gui::EventKind.KEY, last), 1)
 
     // Alt+mnemonic opens a menu; a mnemonic inside it activates; Enter activates the hot item.
     // The characters Windows sends for those keys never reach the focused editor.
     form->set_focus(ed)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_MENU, gfx::MOD_ALT, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ALT, gfx::MOD_ALT, 0))
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 70, gfx::MOD_ALT, 0))
     t_eq_int("Alt+F opens File", bar.open_top, 0)
-    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, win32::VK_MENU, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, gfx::Key.ALT, 0, 0))
     t_eq_int("Alt release keeps File open", bar.open_top, 0)
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 88, 0, 0))
     form->inject(event_of(gfx::EventKind.CHAR, 0, 0, 120, 0, 0))
     t_eq_int("mnemonic X emits one MENU", count_kind(form, gui::EventKind.MENU, last), 1)
     t_eq_int("mnemonic X command id", last[1], 103)
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 72, gfx::MOD_ALT, 0))
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_RETURN, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ENTER, 0, 0))
     form->inject(event_of(gfx::EventKind.CHAR, 0, 0, 13, 0, 0))
     t_eq_int("Enter emits one MENU", count_kind(form, gui::EventKind.MENU, last), 1)
     t_eq_int("Enter command id", last[1], 401)
@@ -1901,16 +1517,16 @@ func test_menu()
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 88, 0, 0))
     form->inject(event_of(gfx::EventKind.CHAR, 0, 0, 120, 0, 0))
     t_eq_str("plain typing still reaches the editor", ed.editor.buf->line(0), "x")
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_F10, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.F10, 0, 0))
     t_true("F10 focuses bar", bar.kb_active)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_F10, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.F10, 0, 0))
     t_false("F10 again leaves bar", form->menu_active())
 
     // Alt+F4 and AltGr are not taken by the bar.
-    t_false("Alt+F4 not consumed by idle bar", bar->key(win32::VK_F4, gfx::MOD_ALT))
+    t_false("Alt+F4 not consumed by idle bar", bar->key(gfx::Key.F4, gfx::MOD_ALT))
     drain_events(form)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_MENU, gfx::MOD_ALT | gfx::MOD_CTRL, 0))
-    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, win32::VK_MENU, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ALT, gfx::MOD_ALT | gfx::MOD_CTRL, 0))
+    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, gfx::Key.ALT, 0, 0))
     t_false("AltGr does not focus the bar", form->menu_active())
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 69, gfx::MOD_ALT | gfx::MOD_CTRL, 0))
     t_false("AltGr+E does not open Edit", form->menu_active())
@@ -1919,10 +1535,10 @@ func test_menu()
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 69, gfx::MOD_ALT, 0))
     t_eq_int("Alt+E opens Edit", bar.open_top, 1)
     drain_events(form)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_F4, gfx::MOD_ALT, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.F4, gfx::MOD_ALT, 0))
     t_false("Alt+F4 closes the open menu", form->menu_active())
     t_eq_int("Alt+F4 still reaches the app", count_kind(form, gui::EventKind.KEY, last), 1)
-    t_eq_int("Alt+F4 key", last[4], win32::VK_F4)
+    t_eq_int("Alt+F4 key", last[4], gfx::Key.F4)
 
     // Focus loss closes menus.
     form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, 69, gfx::MOD_ALT, 0))
@@ -2173,7 +1789,7 @@ func test_hover_card()
             {
                 form->inject(event_of(gfx::EventKind.CHAR, 0, 0, 120, 0, 0))
                 t_false("card hidden by typing before undo", form->hover_card_visible())
-                form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_BACK, 0, 0))
+                form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.BACKSPACE, 0, 0))
                 t_eq_str("typed char removed", code.editor.buf->line(0), "let total: int = add(1, 2)")
             }
             1 =>
@@ -2188,7 +1804,7 @@ func test_hover_card()
             }
             3 =>
             {
-                form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_ESCAPE, 0, 0))
+                form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ESCAPE, 0, 0))
                 t_eq_int("Esc on card consumed", count_kind(form, gui::EventKind.KEY, last), 0)
             }
             4 =>
@@ -2237,7 +1853,7 @@ func test_hover_card()
     let uy: int = form.code_metrics_buf[1] + theme.padding + gui::code_text_dy(theme) + theme.code_font->line_height() - gfx::scale(1, theme.dpi)
     eq_rgb("link underline pixel", form->canvas()->read_pixel(base_x + 17 * cw + 1, uy), theme.accent)
     form->end_paint()
-    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, win32::VK_CONTROL, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, gfx::Key.CTRL, 0, 0))
     t_eq_int("Ctrl up clears link", code.link_line, 0 - 1)
     form->inject(event_of(gfx::EventKind.MOUSE_MOVE, total_x, row0, 0, gfx::MOD_CTRL, 0))
     t_eq_int("Ctrl link moves to total", code.link_c0, 4)
@@ -2371,10 +1987,10 @@ func test_icon_cache()
         t_true("logo " + string(lsz) + " smooth edge", partial2 > 0)
         i = i + 1
     }
-    t_eq_int("small window icon at 96 dpi", gui::window_icon_size(false, 96), 16)
-    t_eq_int("big window icon at 96 dpi", gui::window_icon_size(true, 96), 32)
-    t_eq_int("small window icon at 144 dpi", gui::window_icon_size(false, 144), 24)
-    t_eq_int("big window icon at 144 dpi", gui::window_icon_size(true, 144), 48)
+    let logo: gfx::Image = gui::logo_image(24)
+    t_eq_int("logo image width", logo.width, 24)
+    t_eq_int("logo image height", logo.height, 24)
+    t_eq_int("logo image pixels", logo.pixels.len, 24 * 24 * 4)
     form->close()
 }
 
@@ -2473,9 +2089,8 @@ func test_theme_fields()
         th->destroy()
         i = i + 1
     }
-    let code_face: string = gui::theme_code_face()
-    t_true("code face from fallback chain", code_face == "Cascadia Code" || code_face == "Cascadia Mono" || code_face == "Consolas")
     let th0: gui::Theme = gui::theme_by_index(0, 96)
+    t_true("code characters equally wide", th0.code_font->is_fixed_pitch())
     let ratio: int = gui::code_line_height(th0) * 100 / th0.code_font->line_height()
     t_true("editor line spacing 1.35-1.45x", ratio >= 135 && ratio <= 145)
     th0->destroy()
@@ -2628,18 +2243,18 @@ func test_f10()
     let bar: gui::MenuBar = form->add_menubar(form->root()).menubar
     let menu: int = bar->add_menu("&File")
     bar->add_item(menu, "&Open", "", 7, 0)
-    form->register_shortcut(win32::VK_F10, 0)
+    form->register_shortcut(gfx::Key.F10, 0)
     form->run_layout()
     let last: mut [int] = slice_alloc<int>(5)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_F10, 0, 0))
-    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, win32::VK_F10, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.F10, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, gfx::Key.F10, 0, 0))
     t_false("F10 leaves the bar alone", form->menu_active())
     t_eq_int("F10 reaches the application", count_kind(form, gui::EventKind.KEY, last), 1)
-    t_eq_int("as F10", last[4], win32::VK_F10)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_MENU, gfx::MOD_ALT, 0))
-    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, win32::VK_MENU, 0, 0))
+    t_eq_int("as F10", last[4], gfx::Key.F10)
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.ALT, gfx::MOD_ALT, 0))
+    form->inject(event_of(gfx::EventKind.KEY_UP, 0, 0, gfx::Key.ALT, 0, 0))
     t_true("Alt still focuses the bar", bar.kb_active)
-    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, win32::VK_F10, 0, 0))
+    form->inject(event_of(gfx::EventKind.KEY_DOWN, 0, 0, gfx::Key.F10, 0, 0))
     t_false("F10 leaves an active bar", form->menu_active())
     t_eq_int("without reaching the application", count_kind(form, gui::EventKind.KEY, last), 0)
 
@@ -2711,10 +2326,6 @@ func main()
     t_end_module("gui/gutter")
 
     t_begin_module()
-    test_clipboard()
-    t_end_module("os/clipboard")
-
-    t_begin_module()
     test_code_and_textbox()
     t_end_module("gui/code")
 
@@ -2744,13 +2355,10 @@ func main()
     t_end_module("gui/tree-edit")
 
     t_begin_module()
-    test_os_fs()
-    t_end_module("os/fs")
+    loop_tests::run()
+    t_end_module("gui/loop")
 
-    t_begin_module()
-    test_os_process()
-    test_os_child_process()
-    t_end_module("os/process")
+    native_tests::run()
 
     t_report()
 }

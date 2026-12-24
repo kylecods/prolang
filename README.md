@@ -90,6 +90,7 @@ Installs the native `prolangc.exe`, `mips-disasm.exe`, and `std\` into `%LOCALAP
 - **Sockets & HTTP (Windows x86-64):** Awaitable TCP on an I/O completion port (`std/net`) and an HTTP/1.1 server with async handlers (`std/http`), which read and send bodies of any size in pieces, also straight to and from files (`std/os/file`), in one process or several that share a port; see [docs/architecture/networking.md](docs/architecture/networking.md).
 - **REST APIs & web applications (Windows x86-64):** `std/web` makes routes out of plain functions (`app->get("/users/{id:int}", get_user)`), with JSON from the fields of classes, middleware, static files with caching and ranges, gzip, and an OpenAPI description of it all; see [docs/architecture/web.md](docs/architecture/web.md).
 - **Dates, timers & logging (Windows x86-64):** `import "time"` has `time::DateTime` with calendar arithmetic, formats and local time, `time::Duration`, `time::Stopwatch` and timers for async programs; `import "log"` has levels, fields, named loggers, and outputs to the console and to plain, rolling and daily files, as text or JSON lines; see [docs/architecture/time-and-logging.md](docs/architecture/time-and-logging.md).
+- **Desktop UI (Windows x86-64):** `std/gui` has windows with docked panels, buttons, lists, trees, tabs, menus and a code editor, all drawn by ProLang itself on a batched canvas (`std/gfx`). What it needs of the system is in four modules with a version for each platform; without a screen (`--platform headless`) the same program draws into memory. See [docs/architecture/gui.md](docs/architecture/gui.md).
 - **XML:** A namespace-aware pull parser over bytes and a writer into them (`std/xml`).
 - **SOAP (Windows x86-64):** SOAP 1.1 and 1.2 services over the HTTP server (`std/soap`): async operations, header blocks, faults, and a WSDL 1.1 description for client generators.
 - **FFI, Inline `asm` & Intrinsics:** `@[extern(lib = "...", symbol = "...")]`, `@[psp_import(module = "...", nid = 0x...)]`, inline `asm`, and all 14 PSP Allegrex bit-manipulation intrinsics.
@@ -101,7 +102,7 @@ Installs the native `prolangc.exe`, `mips-disasm.exe`, and `std\` into `%LOCALAP
 
 - **The ProLang Native Compiler Book:** [docs/book/README.md](docs/book/README.md) — 11 chapters documenting every language feature, exact native IR opcode (`0..52`), register allocation, backends, runtime, and debugging strictly from `compiler/*.prl`.
 - **Examples:** [examples/README.md](examples/README.md) — runnable native examples covering every language feature from basics to custom attributes, floats & callbacks, async/await, packages, MIPS/Allegrex, and native Win32/OpenGL GUI (`std/gfx` / `std/gui`).
-- **Architecture Docs:** [docs/architecture/native-ir.md](docs/architecture/native-ir.md), [docs/architecture/build-system.md](docs/architecture/build-system.md), [docs/architecture/debugger.md](docs/architecture/debugger.md).
+- **Architecture Docs:** [docs/architecture/native-ir.md](docs/architecture/native-ir.md), [docs/architecture/build-system.md](docs/architecture/build-system.md), [docs/architecture/debugger.md](docs/architecture/debugger.md), [docs/architecture/gui.md](docs/architecture/gui.md).
 
 ## Deprecated Stage-0 Compiler (`.NET` / C99 / WinForms)
 

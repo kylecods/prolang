@@ -91,7 +91,7 @@ func print_help()
     print("Usage:")
     print("  prolangc build <input.prl> [-o <output>] [--target mips|psp|x86_64|x86_64-linux]")
     print("                 [--format elf|pe|coff|obj|bin|c] [--abi win64|sysv] [--base <HEX>] [--disasm] [--run]")
-    print("                 [--emit-ir] [--std <dir>] [--debug] [--listing]")
+    print("                 [--emit-ir] [--std <dir>] [--platform <name>] [--debug] [--listing]")
     print("  prolangc build [<package-dir>|<manifest.json>] [the same options]")
     print("  prolangc deps [<package-dir>|<manifest.json>] [--std <dir>]")
     print("  prolangc format <file-or-dir...> [--check] [--stdout] [--indent <N>] [--tabs]")
@@ -99,6 +99,10 @@ func print_help()
     print("  prolangc run <input.prl|file.o|file.bin> [--base <HEX>]")
     print("  prolangc version")
     print("  prolangc help")
+    print("")
+    print("--platform picks the version of every module that has several: gfx/window.windows.prl is what")
+    print("importing gfx/window means on the platform windows. It is windows, linux, mips or psp by the")
+    print("target unless given, and can be any name.")
     print("")
     print("--debug builds an x86-64 .exe for the debugger and writes its metadata to <output>.prldbg;")
     print("a single .prl file then targets x86_64 unless --target says otherwise. --listing leaves the")
@@ -136,6 +140,35 @@ func x64_format(format_explicit: bool, format_str: string, target_str: string, o
 func x64_is_object(fmt: string) : bool
 {
     return fmt == "coff" || fmt == "obj" || fmt == "elf" || fmt == "elf64"
+}
+
+// The platform of a build that names none: what programs for its target run on.
+func default_platform(target_str: string, is_x64: bool, x64_format: string) : string
+{
+    if (is_x64)
+    {
+        if (x64_format == "elf" || x64_format == "elf64") { return "linux" }
+        return "windows"
+    }
+    if (target_str == "psp" || target_str == "allegrex") { return "psp" }
+    return "mips"
+}
+
+// True when `name` can be part of a file name: letters, digits, '-' and '_'.
+func is_platform_name(name: string) : bool
+{
+    let i: int = 0
+    while (i < name.length())
+    {
+        let ok: bool = switch (name.charCode(i))
+        {
+            'a' to 'z' | 'A' to 'Z' | '0' to '9' | '-' | '_' => true
+            _ => false
+        }
+        if (!ok) { return false }
+        i = i + 1
+    }
+    return name.length() > 0
 }
 
 // The manifest a build or deps argument refers to, or "" when it is not a package: an argument
@@ -743,6 +776,8 @@ func cmd_build(args: [string])
     let format_explicit: bool = false
     let abi_str: string = ""
     let std_dir: string = ""
+    let platform: string = ""
+    let platform_explicit: bool = false
     let base_pc: uint32 = 0x08900000
     let show_disasm: bool = false
     let run_vm: bool = false
@@ -792,6 +827,12 @@ func cmd_build(args: [string])
         {
             i = i + 1
             std_dir = args[i]
+        }
+        else if (arg == "--platform" && i + 1 < args.len)
+        {
+            i = i + 1
+            platform = args[i]
+            platform_explicit = true
         }
         else if (arg == "--base" && i + 1 < args.len)
         {
@@ -891,6 +932,16 @@ func cmd_build(args: [string])
         assert(false, "prolangc build: input file not found: " + input_path)
     }
 
+    if (!platform_explicit)
+    {
+        let is_x64: bool = target == TargetArch.TARGET_X86_64
+        platform = default_platform(target_str, is_x64, x64_format(format_explicit, format_str, target_str, output_path))
+    }
+    if (!is_platform_name(platform))
+    {
+        assert(false, "prolangc build: '" + platform + "' cannot be the name of a platform (letters, digits, '-' and '_' only)")
+    }
+
     // An x86-64 executable carries the allocator, GC and string runtime from std/runtime;
     // objects and MIPS output do not. Both x86-64 forms carry the async scheduler when used.
     let with_runtime: bool = false
@@ -902,11 +953,11 @@ func cmd_build(args: [string])
     if (is_package)
     {
         // Native libraries are bound where they are linked: in an executable's import table.
-        prog = load_package(graph, package_std, with_runtime, target == TargetArch.TARGET_X86_64, with_runtime)
+        prog = load_package(graph, package_std, platform, with_runtime, target == TargetArch.TARGET_X86_64, with_runtime)
     }
     else
     {
-        prog = load_program(input_path, std_dir, with_runtime, target == TargetArch.TARGET_X86_64)
+        prog = load_program(input_path, std_dir, platform, with_runtime, target == TargetArch.TARGET_X86_64)
     }
     if (prog.errors->len() > 0)
     {

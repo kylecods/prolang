@@ -8,6 +8,11 @@
  *   - Extensionless ("collections/list", "mips", "x64") -> `<std_dir>/<mod>.prl`
  * Deduplicates files so every `.prl` file is parsed once into a single `Program`.
  *
+ * A module can have a version of its own for a platform (`--platform`, by default the one of the
+ * target): when `window.windows.prl` is beside `window.prl`, `import "gfx/window"` means the former
+ * in a program for "windows" and the latter in every other. A module that has a version for each
+ * platform it is made for needs no plain `window.prl`.
+ *
  * A package build (`load_package`) starts from a resolved dependency graph (`pkg/graph`)
  * instead of a file, and every file then belongs to a package — the one whose import reached it:
  *   - An extensionless import whose first segment names a ProLang package the importing file's
@@ -120,6 +125,13 @@ func loader_std_name() : string
     return "std"
 }
 
+// The file of the version for `platform` of the module in the file `path`: "gfx/window.prl" ->
+// "gfx/window.windows.prl".
+func loader_platform_file(path: string, platform: string) : string
+{
+    return path.substring(0, path.length() - 4) + "." + platform + ".prl"
+}
+
 // What an extern function without a `lib` binds to, as `normalize_dll_name` in the x86-64
 // backend resolves it.
 func loader_c_runtime() : string
@@ -133,6 +145,7 @@ class Loader
     prog: Program;
     graph: pkg::Graph;              // the packages of a package build; empty for a single file
     std_dir: string;
+    platform: string;               // what the program is for, such as "windows"
     std_pkg: int;                   // the standard library's package in `graph`, or -1
     visited: HashMap<string, int>;
     deferred: List<string>;         // `runtime/` modules waiting to be parsed last
@@ -147,14 +160,23 @@ class Loader
 
 imp Loader
 {
-    func new(graph: pkg::Graph, std_dir: string) : Loader
+    func new(graph: pkg::Graph, std_dir: string, platform: string) : Loader
     {
         return Loader {
-            prog: Program->new(), graph: graph, std_dir: std_dir, std_pkg: graph->find(loader_std_name()),
+            prog: Program->new(), graph: graph, std_dir: std_dir, platform: platform, std_pkg: graph->find(loader_std_name()),
             visited: HashMap<string, int>->new(), deferred: List<string>->new(), deferred_pkg: List<int>->new(),
             func_pkg: List<int>->new(), memory_mods: List<int>->new(), found_path: "", found_pkg: 0 - 1, found_runtime: false,
             is_x64: false
         }
+    }
+
+    // The file that holds the module in the file `path` on this platform: its version for the platform
+    // when there is one, otherwise `path`.
+    func for_platform(self: Loader, path: string) : string
+    {
+        let own: string = loader_platform_file(path, self.platform)
+        if (fileExists(own)) { return own }
+        return path
     }
 
     // Works out the file `imp_name` refers to when `cur_file`, a file of package `pkg` in
@@ -165,7 +187,7 @@ imp Loader
         self.found_runtime = false
         if (loader_has_prl(imp_name))
         {
-            self.found_path = path::join(cur_dir, imp_name)
+            self.found_path = self->for_platform(path::join(cur_dir, imp_name))
             self.found_pkg = pkg
             if (pkg >= 0)
             {
@@ -208,15 +230,15 @@ imp Loader
                     self.prog.errors->push(cur_file + ": import '" + imp_name + "': package '" + target.name + "' has no entry module; import one of its modules as '" + target.name + "/<module>'")
                     return false
                 }
-                self.found_path = target->entry_file()
+                self.found_path = self->for_platform(target->entry_file())
             }
             else
             {
-                self.found_path = path::join(target->source_dir(), rest + ".prl")
+                self.found_path = self->for_platform(path::join(target->source_dir(), rest + ".prl"))
             }
             if (dep != self.std_pkg)
             {
-                if (fileExists(path::join(self.std_dir, imp_name + ".prl")))
+                if (fileExists(self->for_platform(path::join(self.std_dir, imp_name + ".prl"))))
                 {
                     self.prog.errors->push(cur_file + ": import '" + imp_name + "' is ambiguous: the dependency '" + head + "' and the standard library both provide it")
                     return false
@@ -230,7 +252,7 @@ imp Loader
             return true
         }
 
-        self.found_path = path::join(self.std_dir, imp_name + ".prl")
+        self.found_path = self->for_platform(path::join(self.std_dir, imp_name + ".prl"))
         self.found_pkg = self.std_pkg
         self.found_runtime = loader_is_runtime_mod(imp_name)
         if (pkg >= 0)
@@ -267,7 +289,8 @@ imp Loader
 
         if (!fileExists(norm))
         {
-            prog.errors->push("import file not found: " + norm)
+            let own: string = loader_platform_file(norm, self.platform)
+            prog.errors->push("import file not found: " + norm + " (nor " + own.substring(path::name_start(own), own.length()) + ", for the platform '" + self.platform + "')")
             return
         }
 
@@ -482,12 +505,12 @@ imp Loader
 
 // Loads the program rooted at the file `entry_path`. With `with_runtime`, the native runtime
 // is loaded as well, and with `with_async` the scheduler of a program that uses async (see
-// `Loader.load`). No manifest is consulted: every extensionless import
-// is the standard library's.
-func load_program(entry_path: string, explicit_std: string, with_runtime: bool, with_async: bool) : Program
+// `Loader.load`). `platform` picks the versions of the modules that have several. No manifest is
+// consulted: every extensionless import is the standard library's.
+func load_program(entry_path: string, explicit_std: string, platform: string, with_runtime: bool, with_async: bool) : Program
 {
     let std_dir: string = loader_find_std_dir(entry_path, explicit_std)
-    let ld: Loader = Loader->new(pkg::Graph->new(""), std_dir)
+    let ld: Loader = Loader->new(pkg::Graph->new(""), std_dir, platform)
     ld->load(entry_path, 0 - 1, with_runtime, with_async)
     return ld.prog
 }
@@ -512,12 +535,13 @@ func loader_attach_std(graph: pkg::Graph, explicit_std: string) : string
 }
 
 // Loads the program of a resolved package build: the entry module of `graph`'s root package and
-// everything it imports, across packages. `std_dir` is what `loader_attach_std` returned.
+// everything it imports, across packages. `std_dir` is what `loader_attach_std` returned, and
+// `platform` picks the versions of the modules that have several.
 // With `bind_natives`, as for an executable, extern functions are checked against and bound by
 // their packages' native dependencies.
-func load_package(graph: pkg::Graph, std_dir: string, with_runtime: bool, with_async: bool, bind_natives: bool) : Program
+func load_package(graph: pkg::Graph, std_dir: string, platform: string, with_runtime: bool, with_async: bool, bind_natives: bool) : Program
 {
-    let ld: Loader = Loader->new(graph, std_dir)
+    let ld: Loader = Loader->new(graph, std_dir, platform)
     let root: pkg::Manifest = graph.packages->get(0)
     ld->load(root->entry_file(), 0, with_runtime, with_async)
     if (bind_natives && ld.prog.errors->len() == 0)

@@ -78,6 +78,7 @@ Defined in `compiler/cli.prl`, `prolangc` reports version `0.3.0` (`prolangc 0.3
 | `--format <fmt>` | Inferred from target & output extension | x86-64: `pe` (`.exe`), `coff`/`obj` (`.obj`), `elf`/`elf64` (`.o`), `bin` (flat `.text`). MIPS: `elf` (`.o`, default), `bin` (flat `.text`). |
 | `--abi <abi>` | `win64` (or `sysv` when format is `elf`/`elf64` or target is `x86_64-linux`/`x86_64-elf`) | Selects `X64Abi.ABI_WIN64` or `X64Abi.ABI_SYSV`. |
 | `--std <dir>` | Auto-discovered (`loader_find_std_dir`) | Overrides standard library directory. |
+| `--platform <name>` | `windows` for x86-64, `linux` when the format is `elf`/`elf64`, `psp` for `--target psp`/`allegrex`, else `mips` | Picks the version of every module that has several (section 1.5): `<module>.<name>.prl` before `<module>.prl`. Any name of letters, digits, `-` and `_`. |
 | `--base <HEX>` | `0x08900000` (MIPS PSP user base) | Base PC for MIPS codegen, disassembly, and VM execution. |
 | `--emit-ir` | `false` | Lowers the program to target-independent IR and prints `ir_dump_module` to stdout, then exits without emitting machine code. |
 | `--disasm` / `--emit-asm` | `false` | Prints disassembled instructions of the emitted `.text` stream to stdout. |
@@ -163,6 +164,15 @@ artifacts\prolangc\prolangc-native.exe deps compiler
 | Ends with `.prl` (case-insensitive) | Resolved relative to the importing file's directory. In a package build, escaping the owning package's source directory is an error. |
 | Extensionless `"pkg"` or `"pkg/sub"` (in a package build) | If `pkg` matches a **direct** dependency of the importing file's package, `"pkg"` resolves to that dependency's `entry` file and `"pkg/sub"` to `<dep source_dir>/sub.prl`. Transitive dependencies are not visible. Ambiguity with `std/` is an error. |
 | Extensionless `"mod"` (otherwise) | Resolved to `<std_dir>/<mod>.prl`. |
+
+**Versions for a platform (`Loader.for_platform`).** Whatever file `<module>.prl` a rule arrives at, `<module>.<platform>.prl` beside it is loaded instead when it exists, where the platform is that of `--platform` or of the target. A module with a version for each platform it is made for needs no plain file:
+
+```text
+gfx/window.windows.prl      import "gfx/window" in a program for Windows
+gfx/window.headless.prl     the same import with --platform headless
+```
+
+When there is neither, the error names both: `import file not found: std/gfx/window.prl (nor window.linux.prl, for the platform 'linux')`. [docs/architecture/gui.md](../architecture/gui.md) shows what this is used for.
 
 ### Standard Library Discovery (`loader_find_std_dir`)
 

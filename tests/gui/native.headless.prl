@@ -1,0 +1,158 @@
+/*
+ * What only a program without a screen can test: the clock stands still between two events, and the
+ * window remembers what it was told.
+ */
+
+import "testing"
+import "gfx/event"
+import "gfx/image"
+import "gfx/platform"
+import "gfx/window"
+import "gui/form"
+import "gui/icons"
+import "gui/widget"
+
+namespace native_tests
+
+// Gives the window of `form` a client area of `width * height` pixels, as its user would.
+func resize(form: gui::Form, width: int, height: int)
+{
+    form->window()->resize(width, height)
+}
+
+func mouse(kind: int, x: int, y: int) : gfx::Event
+{
+    return gfx::Event { kind: kind, x: x, y: y, key: gfx::MOUSE_LEFT, mods: 0, delta: 0 }
+}
+
+func forget_events(form: gui::Form)
+{
+    while (form->has_event())
+    {
+        form->take_event()
+    }
+}
+
+// The kind of the only event of `form`, or 0 when it has none or several.
+func only_event(form: gui::Form) : int
+{
+    if (!form->has_event()) { return 0 }
+    let kind: int = form->take_event().kind
+    if (form->has_event()) { return 0 }
+    return kind
+}
+
+func test_window()
+{
+    let form: gui::Form = gui::Form->create("Window Test", 300, 200)
+    let win: gfx::Window = form->window()
+    let button: gui::Widget = form->add_button(form->root(), "Go", gui::Dock.TOP)
+    let box: gui::Widget = form->add_textbox(form->root(), "Text", gui::Dock.TOP)
+    let left: gui::Widget = form->add_panel(form->root(), gui::Dock.LEFT)
+    left.w = 80
+    let splitter: gui::Widget = form->add_splitter(form->root(), gui::Dock.LEFT)
+    form->run_layout()
+    t_eq_str("title", win.title, "Window Test")
+    t_eq_int("dpi", win->dpi(), 96)
+
+    // The window delivers what was posted to it, in order and once
+    win->post(mouse(gfx::EventKind.MOUSE_MOVE, button.abs_x + 5, button.abs_y + 5))
+    win->post(mouse(gfx::EventKind.MOUSE_DOWN, button.abs_x + 5, button.abs_y + 5))
+    form->step()
+    t_eq_int("button pressed", form->pressed_id_value(), button.id)
+    t_true("a pressed button captures the mouse", win.mouse_captured)
+    win->post(mouse(gfx::EventKind.MOUSE_UP, button.abs_x + 5, button.abs_y + 5))
+    form->step()
+    t_eq_int("button clicked", only_event(form), gui::EventKind.CLICK)
+    t_false("and let go of it", win.mouse_captured)
+    form->step()
+    t_false("events arrive once", form->has_event())
+
+    // Cursor shapes
+    t_eq_int("arrow over a button", win.cursor, gfx::Cursor.ARROW)
+    win->post(mouse(gfx::EventKind.MOUSE_MOVE, box.abs_x + 5, box.abs_y + 5))
+    form->step()
+    t_eq_int("text cursor over a text box", win.cursor, gfx::Cursor.TEXT)
+    win->post(mouse(gfx::EventKind.MOUSE_MOVE, splitter.abs_x + 1, splitter.abs_y + 20))
+    form->step()
+    t_eq_int("arrows over a splitter", win.cursor, gfx::Cursor.SIZE_WE)
+
+    form->set_icons(gui::logo_image(win->icon_size(false)), gui::logo_image(win->icon_size(true)))
+    t_eq_int("small icon", win.icon_small.width, 16)
+    t_eq_int("big icon", win.icon_big.width, 32)
+
+    t_true("paints", form->begin_paint())
+    form->end_paint()
+    t_eq_int("one picture", win.pictures, 1)
+    form->close()
+}
+
+func test_clock()
+{
+    let form: gui::Form = gui::Form->create("Clock Test", 300, 200)
+    let box: gui::Widget = form->add_textbox(form->root(), "Text", gui::Dock.TOP)
+    let list: gui::Widget = form->add_listbox(form->root(), gui::Dock.FILL)
+    list.items->push("one")
+    list.items->push("two")
+    form->run_layout()
+
+    // The caret blinks every 530 ms
+    let start: uint64 = gfx::now_ms()
+    form->set_focus(box)
+    form->begin_paint()
+    form->end_paint()
+    t_true("caret on", box.caret_visible)
+    t_eq_int("sleeps until it blinks", form->idle_ms(), 530)
+    form->update()
+    t_eq_int("slept until then", (gfx::now_ms() - start) as int, 530)
+    t_false("caret off", box.caret_visible)
+    t_eq_int("to be painted", form->idle_ms(), 0)
+    form->begin_paint()
+    form->end_paint()
+    form->update()
+    t_true("caret on again", box.caret_visible)
+    t_eq_int("after the same time", (gfx::now_ms() - start) as int, 1060)
+
+    // Two clicks are a double click when they are at most 500 ms apart
+    forget_events(form)
+    let y: int = list.abs_y + 10
+    for (let round = 0 to 1)
+    {
+        form->inject(mouse(gfx::EventKind.MOUSE_DOWN, 20, y))
+        form->inject(mouse(gfx::EventKind.MOUSE_UP, 20, y))
+        forget_events(form)
+        gfx::advance_clock(500 + round)
+        form->inject(mouse(gfx::EventKind.MOUSE_DOWN, 20, y))
+        form->inject(mouse(gfx::EventKind.MOUSE_UP, 20, y))
+        if (round == 0) { t_eq_int("500 ms apart", only_event(form), gui::EventKind.ACTIVATE) }
+        else { t_false("501 ms apart", form->has_event()) }
+        gfx::advance_clock(5000)
+    }
+    form->close()
+}
+
+func turn_once(form: gui::Form, state: uint64)
+{
+    if (form->begin_paint())
+    {
+        form->end_paint()
+    }
+}
+
+func test_run()
+{
+    let form: gui::Form = gui::Form->create("Run Test", 100, 100)
+    form->run(turn_once, 0)
+    t_true("ends when nothing can happen any more", form->is_open())
+    t_eq_int("after the first picture", form->window().pictures, 1)
+    form->close()
+}
+
+func run()
+{
+    t_begin_module()
+    test_window()
+    test_clock()
+    test_run()
+    t_end_module("gui/headless")
+}
