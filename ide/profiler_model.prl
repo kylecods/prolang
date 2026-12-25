@@ -1,0 +1,497 @@
+/*
+ * ProLang IDE Profiler & Jank Visualizer model and layout geometry (`ide/profiler_model`)
+ *
+ * Window-free state, filtering, layout computation, and hit-testing for the IDE Profiler view.
+ * Kept independent of Win32 and `App` so every layout, filter, budget switch, worst-frame jump,
+ * and hit-test invariant is directly tested in `tests/ide`.
+ */
+
+import "collections/list"
+import "gfx/event"
+import "profile/trace"
+
+namespace ide
+
+enum ProfBtn
+{
+    NONE = 0,
+    RECORD = 1,
+    BUDGET = 2,
+    JANK_ONLY = 3,
+    WORST = 4,
+    CLOSE = 5
+}
+
+struct ProfRect
+{
+    x: int;
+    y: int;
+    w: int;
+    h: int;
+}
+
+func prof_rect(x: int, y: int, w: int, h: int) : ProfRect
+{
+    return ProfRect { x: x, y: y, w: w, h: h }
+}
+
+func prof_rect_hit(r: ProfRect, px: int, py: int) : bool
+{
+    return r.w > 0 && r.h > 0 && px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+class ProfLayout
+{
+    header: ProfRect;
+    btn_record: ProfRect;
+    btn_budget: ProfRect;
+    btn_jank: ProfRect;
+    btn_worst: ProfRect;
+    btn_close: ProfRect;
+
+    kpi_x: int;
+    kpi_y: int;
+    kpi_w: int;
+    kpi_h: int;
+    kpi_gap: int;
+
+    chart: ProfRect;
+    plot: ProfRect;
+
+    detail: ProfRect;
+    bottom_left: ProfRect;
+    bottom_right: ProfRect;
+
+    table_header_h: int;
+    table_row_h: int;
+    pad: int;
+}
+
+class ProfChartView
+{
+    first_vis: int;
+    vis_count: int;
+    bar_pitch: int;
+    bar_w: int;
+    y_max_us: int64;
+}
+
+class ProfModel
+{
+    trace: profile::Trace;
+    recording: bool;
+    status_text: string;
+    selected_frame: int;
+    hover_frame: int;
+    jank_only: bool;
+    auto_follow: bool;
+    scroll_col: int;
+    visible_frames: List<int>;
+    worst_frames: List<int>;
+    hover_btn: int;
+    hover_hot: int;
+    hover_right: int;
+    hot_scroll: int;
+    right_scroll: int;
+}
+
+imp ProfModel
+{
+    func new() : ProfModel
+    {
+        return ProfModel {
+            trace: null,
+            recording: false,
+            status_text: "",
+            selected_frame: 0 - 1,
+            hover_frame: 0 - 1,
+            jank_only: false,
+            auto_follow: true,
+            scroll_col: 0,
+            visible_frames: List<int>->new(),
+            worst_frames: List<int>->new(),
+            hover_btn: ProfBtn.NONE,
+            hover_hot: 0 - 1,
+            hover_right: 0 - 1,
+            hot_scroll: 0,
+            right_scroll: 0
+        }
+    }
+
+    func set_trace(self: ProfModel, t: profile::Trace)
+    {
+        self.trace = t
+        self.selected_frame = 0 - 1
+        self.hover_frame = 0 - 1
+        self.scroll_col = 0
+        self.hot_scroll = 0
+        self.right_scroll = 0
+        self.auto_follow = true
+        self->rebuild_views()
+        if (t != null && t.summary.worst_frame >= 0)
+        {
+            self.selected_frame = t.summary.worst_frame
+        }
+        elif (t != null && t.frames->len() > 0)
+        {
+            self.selected_frame = 0
+        }
+    }
+
+    // Recomputes filtered visible frame indices and slowest jank-frame ranking.
+    func rebuild_views(self: ProfModel)
+    {
+        self.visible_frames->clear()
+        self.worst_frames->clear()
+        if (self.trace == null)
+        {
+            self.selected_frame = 0 - 1
+            self.hover_frame = 0 - 1
+            self.scroll_col = 0
+            return
+        }
+        if (self.trace.dirty) { self.trace->analyze() }
+        let nf: int = self.trace.frames->len()
+        let i: int = 0
+        while (i < nf)
+        {
+            let f: profile::FrameRecord = self.trace.frames->get(i)
+            if (!self.jank_only || f.jank != profile::JankLevel.OK)
+            {
+                self.visible_frames->push(i)
+            }
+            if (f.jank != profile::JankLevel.OK)
+            {
+                self.worst_frames->push(i)
+            }
+            i = i + 1
+        }
+        // Sort worst_frames descending by total_us (keep at most top 200 to stay O(1) on huge traces)
+        let wn: int = self.worst_frames->len()
+        if (wn > 1)
+        {
+            // Insertion sort on up to 500 janky frames; for larger sets take top-N pass
+            let limit: int = wn
+            if (limit > 400) { limit = 400 }
+            let k: int = 1
+            while (k < limit)
+            {
+                let key_idx: int = self.worst_frames->get(k)
+                let key_us: int64 = self.trace.frames->get(key_idx).total_us
+                let j: int = k - 1
+                while (j >= 0 && self.trace.frames->get(self.worst_frames->get(j)).total_us < key_us)
+                {
+                    self.worst_frames->set(j + 1, self.worst_frames->get(j))
+                    j = j - 1
+                }
+                self.worst_frames->set(j + 1, key_idx)
+                k = k + 1
+            }
+        }
+        if (self.selected_frame >= nf) { self.selected_frame = nf - 1 }
+        if (self.hover_frame >= nf) { self.hover_frame = 0 - 1 }
+        if (self.scroll_col < 0) { self.scroll_col = 0 }
+        let nv: int = self.visible_frames->len()
+        if (self.scroll_col >= nv && nv > 0) { self.scroll_col = nv - 1 }
+        elif (nv == 0) { self.scroll_col = 0 }
+    }
+
+    func cycle_budget(self: ProfModel)
+    {
+        if (self.trace == null) { return }
+        let next_fps: int = 60
+        if (self.trace.target_fps == 60) { next_fps = 120 }
+        elif (self.trace.target_fps == 120) { next_fps = 30 }
+        else { next_fps = 60 }
+        self.trace->set_target_fps(next_fps)
+        self->rebuild_views()
+    }
+
+    func toggle_jank_only(self: ProfModel)
+    {
+        self.jank_only = !self.jank_only
+        self.scroll_col = 0
+        self.auto_follow = false
+        self->rebuild_views()
+    }
+
+    // Finds visible slot index for `frame_idx`, or -1.
+    func visible_slot_of(self: ProfModel, frame_idx: int) : int
+    {
+        let i: int = 0
+        while (i < self.visible_frames->len())
+        {
+            if (self.visible_frames->get(i) == frame_idx) { return i }
+            i = i + 1
+        }
+        return 0 - 1
+    }
+
+    func select_frame(self: ProfModel, frame_idx: int, visible_cap: int)
+    {
+        if (self.trace == null || frame_idx < 0 || frame_idx >= self.trace.frames->len()) { return }
+        self.selected_frame = frame_idx
+        self.auto_follow = false
+        let slot: int = self->visible_slot_of(frame_idx)
+        if (slot < 0 && self.jank_only)
+        {
+            self.jank_only = false
+            self->rebuild_views()
+            slot = self->visible_slot_of(frame_idx)
+        }
+        if (slot >= 0 && visible_cap > 0)
+        {
+            let target_scroll: int = slot - visible_cap / 2
+            let max_s: int = self.visible_frames->len() - visible_cap
+            if (max_s < 0) { max_s = 0 }
+            if (target_scroll < 0) { target_scroll = 0 }
+            if (target_scroll > max_s) { target_scroll = max_s }
+            self.scroll_col = target_scroll
+        }
+    }
+
+    func select_worst(self: ProfModel, visible_cap: int)
+    {
+        if (self.trace == null) { return }
+        if (self.trace.dirty) { self.trace->analyze() }
+        if (self.trace.summary.worst_frame >= 0)
+        {
+            self->select_frame(self.trace.summary.worst_frame, visible_cap)
+        }
+    }
+
+    func scroll_chart(self: ProfModel, delta_bars: int, visible_cap: int)
+    {
+        let nv: int = self.visible_frames->len()
+        if (nv <= 0 || visible_cap <= 0) { return }
+        let max_s: int = nv - visible_cap
+        if (max_s < 0) { max_s = 0 }
+        let cur: int = self.scroll_col
+        if (self.auto_follow) { cur = max_s }
+        cur = cur + delta_bars
+        if (cur < 0) { cur = 0 }
+        if (cur > max_s) { cur = max_s }
+        self.scroll_col = cur
+        self.auto_follow = (cur >= max_s && self.recording)
+    }
+
+    func has_data(self: ProfModel) : bool
+    {
+        if (self.trace == null) { return false }
+        return self.trace.frames->len() > 0 || self.trace.samples->len() > 0 || self.trace.spans->len() > 0
+    }
+
+    func right_shows_spans(self: ProfModel) : bool
+    {
+        return self.trace != null && self.trace.span_stats->len() > 0
+    }
+}
+
+// Computes responsive DPI-scaled pixel rectangles for every region of the Profiler view.
+func prof_compute_layout(x: int, y: int, w: int, h: int, dpi: int, row_h: int) : ProfLayout
+{
+    let d: int = dpi
+    if (d <= 0) { d = 96 }
+    let pad: int = gfx::scale(12, d)
+    let gap: int = gfx::scale(10, d)
+    let header_h: int = gfx::scale(38, d)
+    let btn_h: int = gfx::scale(26, d)
+    let btn_y: int = y + (header_h - btn_h) / 2
+    let btn_gap: int = gfx::scale(6, d)
+
+    let inner_w: int = w - pad * 2
+    if (inner_w < 100) { inner_w = 100 }
+
+    // Right-aligned action buttons in the header bar
+    let w_close: int = gfx::scale(72, d)
+    let w_worst: int = gfx::scale(106, d)
+    let w_jank: int = gfx::scale(86, d)
+    let w_budget: int = gfx::scale(126, d)
+    let w_rec: int = gfx::scale(78, d)
+
+    let rx: int = x + w - pad
+    rx = rx - w_close
+    let btn_close: ProfRect = prof_rect(rx, btn_y, w_close, btn_h)
+    rx = rx - btn_gap - w_worst
+    let btn_worst: ProfRect = prof_rect(rx, btn_y, w_worst, btn_h)
+    rx = rx - btn_gap - w_jank
+    let btn_jank: ProfRect = prof_rect(rx, btn_y, w_jank, btn_h)
+    rx = rx - btn_gap - w_budget
+    let btn_budget: ProfRect = prof_rect(rx, btn_y, w_budget, btn_h)
+    rx = rx - btn_gap - w_rec
+    let btn_record: ProfRect = prof_rect(rx, btn_y, w_rec, btn_h)
+
+    let cur_y: int = y + header_h + gap
+    let kpi_h: int = gfx::scale(62, d)
+    let kpi_gap: int = gfx::scale(8, d)
+    let kpi_w: int = (inner_w - kpi_gap * 4) / 5
+    if (kpi_w < 40) { kpi_w = 40 }
+    let kpi_y: int = cur_y
+    cur_y = cur_y + kpi_h + gap
+
+    // Divide remaining vertical space between Frame Chart (~38%), Selected Detail (~24%), Tables (~38%)
+    let rem_h: int = (y + h - pad) - cur_y
+    if (rem_h < 120) { rem_h = 120 }
+    let chart_h: int = (rem_h - gap * 2) * 38 / 100
+    let detail_h: int = (rem_h - gap * 2) * 24 / 100
+    if (chart_h < gfx::scale(110, d)) { chart_h = gfx::scale(110, d) }
+    if (detail_h < gfx::scale(86, d)) { detail_h = gfx::scale(86, d) }
+    let bottom_h: int = rem_h - chart_h - detail_h - gap * 2
+    if (bottom_h < gfx::scale(80, d))
+    {
+        bottom_h = gfx::scale(80, d)
+        let avail: int = rem_h - bottom_h - gap * 2
+        if (avail > 60)
+        {
+            chart_h = avail * 60 / 100
+            detail_h = avail - chart_h
+        }
+    }
+
+    let chart_r: ProfRect = prof_rect(x + pad, cur_y, inner_w, chart_h)
+    let plot_left: int = gfx::scale(52, d)
+    let plot_top: int = gfx::scale(28, d)
+    let plot_right: int = gfx::scale(12, d)
+    let plot_bottom: int = gfx::scale(20, d)
+    let pw: int = chart_r.w - plot_left - plot_right
+    let ph: int = chart_r.h - plot_top - plot_bottom
+    if (pw < 10) { pw = 10 }
+    if (ph < 10) { ph = 10 }
+    let plot_r: ProfRect = prof_rect(chart_r.x + plot_left, chart_r.y + plot_top, pw, ph)
+
+    cur_y = cur_y + chart_h + gap
+    let detail_r: ProfRect = prof_rect(x + pad, cur_y, inner_w, detail_h)
+
+    cur_y = cur_y + detail_h + gap
+    let half_w: int = (inner_w - gap) / 2
+    let bl_r: ProfRect = prof_rect(x + pad, cur_y, half_w, bottom_h)
+    let br_r: ProfRect = prof_rect(x + pad + half_w + gap, cur_y, inner_w - half_w - gap, bottom_h)
+
+    let rh: int = row_h
+    if (rh < gfx::scale(22, d)) { rh = gfx::scale(22, d) }
+    let th: int = gfx::scale(26, d)
+
+    return ProfLayout {
+        header: prof_rect(x, y, w, header_h),
+        btn_record: btn_record,
+        btn_budget: btn_budget,
+        btn_jank: btn_jank,
+        btn_worst: btn_worst,
+        btn_close: btn_close,
+        kpi_x: x + pad,
+        kpi_y: kpi_y,
+        kpi_w: kpi_w,
+        kpi_h: kpi_h,
+        kpi_gap: kpi_gap,
+        chart: chart_r,
+        plot: plot_r,
+        detail: detail_r,
+        bottom_left: bl_r,
+        bottom_right: br_r,
+        table_header_h: th,
+        table_row_h: rh,
+        pad: pad
+    }
+}
+
+func prof_hit_button(lay: ProfLayout, px: int, py: int) : int
+{
+    if (prof_rect_hit(lay.btn_record, px, py)) { return ProfBtn.RECORD }
+    if (prof_rect_hit(lay.btn_budget, px, py)) { return ProfBtn.BUDGET }
+    if (prof_rect_hit(lay.btn_jank, px, py)) { return ProfBtn.JANK_ONLY }
+    if (prof_rect_hit(lay.btn_worst, px, py)) { return ProfBtn.WORST }
+    if (prof_rect_hit(lay.btn_close, px, py)) { return ProfBtn.CLOSE }
+    return ProfBtn.NONE
+}
+
+// Computes the visible frame bar window and Y-axis scale for the Frame Chart.
+func prof_chart_view(model: ProfModel, lay: ProfLayout, dpi: int) : ProfChartView
+{
+    let d: int = dpi
+    if (d <= 0) { d = 96 }
+    let nv: int = model.visible_frames->len()
+    let bar_pitch: int = gfx::scale(10, d)
+    let bar_gap: int = gfx::scale(2, d)
+    if (nv > 0 && nv <= 60)
+    {
+        let wide: int = lay.plot.w / nv
+        if (wide > bar_pitch) { bar_pitch = wide }
+        let max_pitch: int = gfx::scale(28, d)
+        if (bar_pitch > max_pitch) { bar_pitch = max_pitch }
+    }
+    if (bar_pitch < 4) { bar_pitch = 4 }
+    let bar_w: int = bar_pitch - bar_gap
+    if (bar_w < 2) { bar_w = 2 }
+
+    let cap: int = lay.plot.w / bar_pitch
+    if (cap < 1) { cap = 1 }
+
+    let first_vis: int = model.scroll_col
+    if (model.auto_follow || first_vis + cap > nv)
+    {
+        first_vis = nv - cap
+    }
+    if (first_vis < 0) { first_vis = 0 }
+
+    let vis_count: int = nv - first_vis
+    if (vis_count > cap) { vis_count = cap }
+    if (vis_count < 0) { vis_count = 0 }
+
+    let budget: int64 = 16667
+    if (model.trace != null && model.trace.budget_us > 0) { budget = model.trace.budget_us }
+    let y_max: int64 = (budget * 26) / 10
+    if (model.trace != null)
+    {
+        let i: int = 0
+        while (i < vis_count)
+        {
+            let fidx: int = model.visible_frames->get(first_vis + i)
+            let tot: int64 = model.trace.frames->get(fidx).total_us
+            let padded: int64 = (tot * 115) / 100
+            if (padded > y_max) { y_max = padded }
+            i = i + 1
+        }
+    }
+    if (y_max < 2000) { y_max = 2000 }
+
+    return ProfChartView {
+        first_vis: first_vis,
+        vis_count: vis_count,
+        bar_pitch: bar_pitch,
+        bar_w: bar_w,
+        y_max_us: y_max
+    }
+}
+
+func prof_chart_capacity(lay: ProfLayout, dpi: int) : int
+{
+    let d: int = dpi
+    if (d <= 0) { d = 96 }
+    let bar_pitch: int = gfx::scale(10, d)
+    if (bar_pitch < 4) { bar_pitch = 4 }
+    let cap: int = lay.plot.w / bar_pitch
+    if (cap < 1) { cap = 1 }
+    return cap
+}
+
+// Returns the `Trace.frames` index under `(px, py)` in the chart plot, or -1.
+func prof_hit_frame(model: ProfModel, lay: ProfLayout, cv: ProfChartView, px: int, py: int) : int
+{
+    if (cv.vis_count <= 0 || !prof_rect_hit(lay.plot, px, py)) { return 0 - 1 }
+    let col: int = (px - lay.plot.x) / cv.bar_pitch
+    if (col < 0 || col >= cv.vis_count) { return 0 - 1 }
+    let vis_idx: int = cv.first_vis + col
+    if (vis_idx < 0 || vis_idx >= model.visible_frames->len()) { return 0 - 1 }
+    return model.visible_frames->get(vis_idx)
+}
+
+// Returns the 0-based row index inside a table card at `(px, py)`, or -1.
+func prof_hit_table_row(card: ProfRect, header_h: int, row_h: int, scroll: int, count: int, px: int, py: int) : int
+{
+    if (count <= 0 || row_h <= 0 || !prof_rect_hit(card, px, py)) { return 0 - 1 }
+    let body_y: int = card.y + header_h
+    if (py < body_y) { return 0 - 1 }
+    let row: int = scroll + (py - body_y) / row_h
+    if (row < 0 || row >= count) { return 0 - 1 }
+    return row
+}

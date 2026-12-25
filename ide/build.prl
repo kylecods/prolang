@@ -43,6 +43,10 @@ import "listing_model.prl"
 import "listing.prl"
 import "debug.prl"
 import "nav.prl"
+import "profile/trace"
+import "profile/sampler"
+import "profiler_model.prl"
+import "profiler.prl"
 
 namespace ide
 
@@ -88,6 +92,21 @@ class Debug
     regs_before: debug::Registers;
     ir_shown: bool;             // Locals has had the node of the IR registers
     reveal_due: bool;           // the source has not been scrolled to this stop
+}
+
+// The profiler's side of the IDE (`ide/profiler`).
+class Profiler
+{
+    model: ProfModel;
+    proc: os::ChildProcess;
+    sampler: profile::Sampler;
+    tailer: profile::TraceTailer;
+    trace_path: string;
+    exe_path: string;
+    active: bool;
+    last_sample_ms: uint64;
+    last_tail_ms: uint64;
+    last_analyze_ms: uint64;
 }
 
 class App
@@ -174,6 +193,11 @@ class App
     stack_list: gui::Widget;
     locals_tree: gui::Widget;
     regs_list: gui::Widget;
+
+    // Profiler
+    prof: Profiler;
+    btn_profile: gui::Widget;
+    profiler_view: gui::Widget;
 
     explorer: Explorer;
     lister: Lister;
@@ -447,6 +471,10 @@ func set_status(app: App, kind: int, note: string)
     {
         st = debug_status(app.dbg.status, app.dbg.stale)
     }
+    elif (note.length() == 0 && is_profiling(app))
+    {
+        st = Status { kind: StatusKind.RUNNING, text: $"Profiling {app.project.name}" }
+    }
     let text: string = st.text
     let icon: int = status_icon(st.kind)
     if (app.status_icon.icon != icon)
@@ -504,16 +532,21 @@ func symbol_icon(kind: int) : int
     }
 }
 
-// Shows the Welcome view instead of the editor while no document is open.
+// Shows the Profiler view, the Welcome view, or the code editor in the center area.
 func refresh_welcome(app: App)
 {
-    let show: bool = app.docs->len() == 0
+    let show_prof: bool = app.prof != null && app.prof.active && app.profiler_view != null
+    let has_docs: bool = app.docs->len() > 0
+    if (app.profiler_view != null)
+    {
+        app.form->set_visible(app.profiler_view, show_prof)
+    }
     if (app.welcome != null)
     {
-        app.form->set_visible(app.welcome, show)
+        app.form->set_visible(app.welcome, !show_prof && !has_docs)
     }
-    app.form->set_visible(app.editor_tabs, !show)
-    app.form->set_visible(app.code_view, !show)
+    app.form->set_visible(app.editor_tabs, has_docs)
+    app.form->set_visible(app.code_view, !show_prof && has_docs)
 }
 
 // Whether a program started without the debugger runs.
@@ -1048,6 +1081,7 @@ func switch_tab(app: App, index: int)
     }
 
     app.active_doc = index
+    if (app.prof != null) { app.prof.active = false }
     app.editor_tabs.selected_index = index
     let doc: Doc = app.docs->get(index)
     app.code_view.editor = doc.editor
@@ -1149,6 +1183,10 @@ func open_file(app: App, file_path: string) : bool
     }
     let name: string = path::file_name(norm)
     if (name.length() == 0) { name = norm }
+    if (path::has_extension(norm, ".prlprof"))
+    {
+        return prof_open_file(app, norm)
+    }
     if (is_binary_path(norm))
     {
         let i: int = 0
@@ -1499,7 +1537,12 @@ func build_report(app: App, text: string, exit_code: int, file: string)
 // debugger. Problems go to the Problems list. Returns true when the build succeeded.
 func build_to(app: App, output_path: string, debug: bool) : bool
 {
-    if (is_running(app) && app.project.kind != PackageKind.LIBRARY)
+    return build_to_opts(app, output_path, debug, false)
+}
+
+func build_to_opts(app: App, output_path: string, debug: bool, force_listing: bool) : bool
+{
+    if ((is_running(app) || is_profiling(app)) && app.project.kind != PackageKind.LIBRARY)
     {
         set_status(app, StatusKind.WARN, "Stop the running program (Shift+F5) before building")
         return false
@@ -1524,7 +1567,7 @@ func build_to(app: App, output_path: string, debug: bool) : bool
 
     let args: List<string> = List<string>->new()
     let default_file: string = build_file(app)
-    let listed: bool = debug || list_any_open(app)
+    let listed: bool = debug || force_listing || list_any_open(app)
     if (app.project.kind == PackageKind.LIBRARY)
     {
         args->push("deps")

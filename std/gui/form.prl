@@ -30,6 +30,7 @@ import "gui/paint"
 import "gui/codeview"
 import "gui/treeedit"
 import "gui/input"
+import "profile/runtime"
 
 namespace gui
 
@@ -113,6 +114,14 @@ class Form
     // What `run` calls every turn
     turn_fn: func(Form, uint64);
     turn_state: uint64;
+
+    // Frame profiler accumulators (zero allocations; active only when `profile::is_active()`)
+    prof_frame_start_us: int64;
+    prof_has_frame_start: bool;
+    prof_layout_us: int64;
+    prof_paint_start_us: int64;
+    prof_gc_count_prev: int64;
+    prof_gc_pause_prev_us: int64;
 }
 
 imp Form
@@ -185,7 +194,13 @@ imp Form
             tree_edit: null,
             context_id: 0,
             turn_fn: null,
-            turn_state: 0
+            turn_state: 0,
+            prof_frame_start_us: 0,
+            prof_has_frame_start: false,
+            prof_layout_us: 0,
+            prof_paint_start_us: 0,
+            prof_gc_count_prev: 0,
+            prof_gc_pause_prev_us: 0
         }
         form->run_layout()
         return form
@@ -943,6 +958,9 @@ imp Form
 
     func run_layout(self: Form)
     {
+        let prof_on: bool = profile::is_active()
+        let lt0: int64 = 0
+        if (prof_on) { lt0 = profile::now_us() }
         layout_widget(self.root_widget, 0, 0, self.win->client_width(), self.win->client_height())
         self.layout_dirty = false
         let mb: Widget = self->find_widget(self.menubar_id)
@@ -956,6 +974,11 @@ imp Form
             code_card_place(hc, self.theme_obj, self.code_metrics_buf, self.win->client_width(), self.win->client_height())
         }
         tree_place_edit(self)
+        if (prof_on)
+        {
+            let dt: int64 = profile::now_us() - lt0
+            if (dt > 0) { self.prof_layout_us = self.prof_layout_us + dt }
+        }
     }
 
     func hit_test_node(self: Form, w: Widget, px: int, py: int) : Widget
@@ -1179,6 +1202,15 @@ imp Form
     // Handles everything that has happened since the last time, and never waits.
     func step(self: Form)
     {
+        if (profile::is_active())
+        {
+            self.prof_frame_start_us = profile::now_us()
+            self.prof_has_frame_start = true
+            self.prof_layout_us = 0
+            let live_kb: int64 = 0
+            profile::gc_stats(&mut self.prof_gc_count_prev, &mut self.prof_gc_pause_prev_us, &mut live_kb)
+            profile::enter_frame()
+        }
         self->wake()
         self->update_no_wait()
         self->tick()
@@ -1274,11 +1306,25 @@ imp Form
         {
             return false
         }
+        let prof_on: bool = profile::is_active()
+        if (prof_on && !self.prof_has_frame_start)
+        {
+            self.prof_frame_start_us = profile::now_us()
+            self.prof_has_frame_start = true
+            self.prof_layout_us = 0
+            let live_kb: int64 = 0
+            profile::gc_stats(&mut self.prof_gc_count_prev, &mut self.prof_gc_pause_prev_us, &mut live_kb)
+            profile::enter_frame()
+        }
         if (self.layout_dirty)
         {
             self->run_layout()
         }
         tree_place_edit(self)
+        if (prof_on)
+        {
+            self.prof_paint_start_us = profile::now_us()
+        }
 
         self.paint_ops->clear()
         self.paint_widgets->clear()
@@ -1351,9 +1397,48 @@ imp Form
         {
             return
         }
+        let prof_on: bool = profile::is_active() && self.prof_has_frame_start
         self->flush_paint()
+        let t_flush: int64 = 0
+        if (prof_on) { t_flush = profile::now_us() }
         self.win->present()
         self.painting = false
+        if (prof_on)
+        {
+            let t_end: int64 = profile::now_us()
+            let total_us: int64 = t_end - self.prof_frame_start_us
+            if (total_us < 0) { total_us = 0 }
+            let paint_us: int64 = t_flush - self.prof_paint_start_us
+            if (paint_us < 0) { paint_us = 0 }
+            let present_us: int64 = t_end - t_flush
+            if (present_us < 0) { present_us = 0 }
+            let layout_us: int64 = self.prof_layout_us
+            if (layout_us < 0) { layout_us = 0 }
+            let step_us: int64 = total_us - layout_us - paint_us - present_us
+            if (step_us < 0) { step_us = 0 }
+
+            let gc_cnt: int64 = 0
+            let gc_pause: int64 = 0
+            let live_kb: int64 = 0
+            profile::gc_stats(&mut gc_cnt, &mut gc_pause, &mut live_kb)
+            let d_gc_cnt: int = (gc_cnt - self.prof_gc_count_prev) as int
+            let d_gc_us: int64 = gc_pause - self.prof_gc_pause_prev_us
+            if (d_gc_cnt < 0) { d_gc_cnt = 0 }
+            if (d_gc_us < 0) { d_gc_us = 0 }
+
+            profile::record_frame(
+                self.prof_frame_start_us,
+                total_us,
+                step_us,
+                layout_us,
+                paint_us,
+                present_us,
+                d_gc_us,
+                d_gc_cnt,
+                live_kb)
+            self.prof_has_frame_start = false
+            self.prof_layout_us = 0
+        }
     }
 
     // Sets the window's small (title bar, taskbar small) and big (Alt+Tab) icons, ideally of the

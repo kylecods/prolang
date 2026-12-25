@@ -230,7 +230,7 @@ Setting `"type": "web"` in `prolang.json` enables automatic detection and bundli
     "port": 8080
   },
   "dependencies": {
-    "std": { "path": "../../std", "version": "^0.6.0" }
+    "std": { "path": "../../std", "version": "^0.7.0" }
   }
 }
 ```

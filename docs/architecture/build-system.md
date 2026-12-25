@@ -169,7 +169,7 @@ acceptable:
 
 ```json
 "dependencies": {
-  "std": { "path": "../std", "version": "^0.6.0" }
+  "std": { "path": "../std", "version": "^0.7.0" }
 }
 ```
 
@@ -191,7 +191,7 @@ graph too when it has a manifest. Either way its modules are imported without a 
   "entry": "cli.prl",
   "target": "x86_64",
   "dependencies": {
-    "std": { "path": "../std", "version": "^0.6.0" }
+    "std": { "path": "../std", "version": "^0.7.0" }
   }
 }
 ```

@@ -38,7 +38,7 @@ typedef struct { uint64_t a; uint64_t b; } PrlRet;
 static inline PrlRet prl_r1(uint64_t a) { PrlRet r; r.a = a; r.b = 0; return r; }
 static inline PrlRet prl_r2(uint64_t a, uint64_t b) { PrlRet r; r.a = a; r.b = b; return r; }
 
-static union { uint64_t _align; uint8_t b[1000]; } prl_data;
+static union { uint64_t _align; uint8_t b[1048]; } prl_data;
 static const char *prl_argv0 = "";
 
 static inline uint64_t prl_ld8u(uint64_t p) { uint8_t v = 0; memcpy(&v, (const void *)(uintptr_t)p, 1); return (uint64_t)v; }
@@ -2584,7 +2584,7 @@ static const union { uint64_t _a; uint8_t b[50]; } prl_str_2367 = { .b = {41,0,0
 static const union { uint64_t _a; uint8_t b[24]; } prl_str_2368 = { .b = {15,0,0,0,0,0,0,0,112,114,111,108,97,110,103,99,32,110,101,119,58,32,39,0} };
 static const union { uint64_t _a; uint8_t b[42]; } prl_str_2369 = { .b = {33,0,0,0,0,0,0,0,39,32,97,108,114,101,97,100,121,32,99,111,110,116,97,105,110,115,32,97,32,112,114,111,108,97,110,103,46,106,115,111,110,0} };
 static const union { uint64_t _a; uint8_t b[45]; } prl_str_2370 = { .b = {36,0,0,0,0,0,0,0,112,114,111,108,97,110,103,99,32,110,101,119,58,32,105,110,118,97,108,105,100,32,112,97,99,107,97,103,101,32,110,97,109,101,32,39,0} };
-static const union { uint64_t _a; uint8_t b[14]; } prl_str_2371 = { .b = {5,0,0,0,0,0,0,0,48,46,54,46,48,0} };
+static const union { uint64_t _a; uint8_t b[14]; } prl_str_2371 = { .b = {5,0,0,0,0,0,0,0,48,46,55,46,48,0} };
 static const union { uint64_t _a; uint8_t b[17]; } prl_str_2372 = { .b = {8,0,0,0,0,0,0,0,99,114,101,97,116,101,100,32,0} };
 static const union { uint64_t _a; uint8_t b[23]; } prl_str_2373 = { .b = {14,0,0,0,0,0,0,0,32,119,101,98,32,112,114,111,106,101,99,116,32,39,0} };
 static const union { uint64_t _a; uint8_t b[14]; } prl_str_2374 = { .b = {5,0,0,0,0,0,0,0,39,32,105,110,32,0} };
@@ -2651,6 +2651,7 @@ static PrlRet prl_fn_os_X3A__X3A_create_new_file(uint64_t p0);
 static PrlRet prl_fn_os_X3A__X3A_create_new_dir(uint64_t p0);
 static PrlRet prl_fn_os_X3A__X3A_error_text(uint64_t p0);
 static PrlRet prl_fn_os_X3A__X3A_read_file(uint64_t p0);
+static PrlRet prl_fn_os_X3A__X3A_read_file_from(uint64_t p0, uint64_t p1, uint64_t p2);
 static PrlRet prl_fn_os_X3A__X3A_read_file_bytes(uint64_t p0);
 static PrlRet prl_fn_os_X3A__X3A_write_file(uint64_t p0, uint64_t p1, uint64_t p2);
 static PrlRet prl_fn_os_X3A__X3A_write_file_bytes(uint64_t p0, uint64_t p1, uint64_t p2);
@@ -2678,6 +2679,7 @@ static PrlRet prl_fn_win32_X3A__X3A_fs_is_path_not_found(uint64_t p0);
 static PrlRet prl_fn_win32_X3A__X3A_fs_last_error(void);
 static PrlRet prl_fn_win32_X3A__X3A_fs_read_file_bytes(uint64_t p0);
 static PrlRet prl_fn_win32_X3A__X3A_fs_read_file(uint64_t p0);
+static PrlRet prl_fn_win32_X3A__X3A_fs_read_file_from(uint64_t p0, uint64_t p1, uint64_t p2);
 static PrlRet prl_fn_win32_X3A__X3A_fs_write_handle(uint64_t p0, uint64_t p1, uint64_t p2);
 static PrlRet prl_fn_win32_X3A__X3A_fs_write_file(uint64_t p0, uint64_t p1, uint64_t p2);
 static PrlRet prl_fn_win32_X3A__X3A_fs_write_file_bytes(uint64_t p0, uint64_t p1, uint64_t p2);
@@ -4550,7 +4552,7 @@ static PrlRet prl_fn___prl_init_globals(void) {
     uint64_t v96 = 0, v97 = 0, v98 = 0, v99 = 0, v100 = 0, v101 = 0, v102 = 0, v103 = 0, v104 = 0, v105 = 0, v106 = 0, v107 = 0, v108 = 0, v109 = 0, v110 = 0, v111 = 0;
     uint64_t v112 = 0, v113 = 0, v114 = 0, v115 = 0, v116 = 0, v117 = 0, v118 = 0, v119 = 0, v120 = 0, v121 = 0, v122 = 0, v123 = 0, v124 = 0, v125 = 0, v126 = 0, v127 = 0;
     uint64_t v128 = 0, v129 = 0, v130 = 0, v131 = 0, v132 = 0, v133 = 0, v134 = 0, v135 = 0, v136 = 0, v137 = 0, v138 = 0, v139 = 0, v140 = 0, v141 = 0, v142 = 0, v143 = 0;
-    uint64_t v144 = 0, v145 = 0, v146 = 0, v147 = 0, v148 = 0, v149 = 0, v150 = 0, v151 = 0;
+    uint64_t v144 = 0, v145 = 0, v146 = 0, v147 = 0, v148 = 0, v149 = 0, v150 = 0, v151 = 0, v152 = 0, v153 = 0, v154 = 0, v155 = 0;
     v0 = (uint64_t)2LL;
     v1 = (uint64_t)(uintptr_t)(prl_data.b + 256);
     prl_st32((v1 + (uint64_t)0LL), v0);
@@ -4767,15 +4769,21 @@ static PrlRet prl_fn___prl_init_globals(void) {
     v144 = (uint64_t)8192LL;
     v145 = (uint64_t)(uintptr_t)(prl_data.b + 808);
     prl_st32((v145 + (uint64_t)0LL), v144);
-    v146 = (uint64_t)0LL;
+    v146 = (uint64_t)8LL;
     v147 = (uint64_t)(uintptr_t)(prl_data.b + 816);
-    prl_st8((v147 + (uint64_t)0LL), v146);
-    v148 = (uint64_t)0LL;
+    prl_st32((v147 + (uint64_t)0LL), v146);
+    v148 = (uint64_t)16LL;
     v149 = (uint64_t)(uintptr_t)(prl_data.b + 824);
-    prl_st8((v149 + (uint64_t)0LL), v148);
+    prl_st32((v149 + (uint64_t)0LL), v148);
     v150 = (uint64_t)0LL;
     v151 = (uint64_t)(uintptr_t)(prl_data.b + 832);
-    prl_st32((v151 + (uint64_t)0LL), v150);
+    prl_st8((v151 + (uint64_t)0LL), v150);
+    v152 = (uint64_t)0LL;
+    v153 = (uint64_t)(uintptr_t)(prl_data.b + 840);
+    prl_st8((v153 + (uint64_t)0LL), v152);
+    v154 = (uint64_t)0LL;
+    v155 = (uint64_t)(uintptr_t)(prl_data.b + 848);
+    prl_st32((v155 + (uint64_t)0LL), v154);
     return prl_r1(0);
     return prl_r1(0);
 }
@@ -8808,6 +8816,20 @@ static PrlRet prl_fn_os_X3A__X3A_read_file(uint64_t p0) {
     return prl_r1(0);
 }
 
+static PrlRet prl_fn_os_X3A__X3A_read_file_from(uint64_t p0, uint64_t p1, uint64_t p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+    v0 = p0;
+    v1 = p1;
+    v2 = p2;
+    { PrlRet _r = prl_fn_win32_X3A__X3A_fs_read_file_from(v0, v1, v2); v3 = _r.a; }
+    return prl_r1(v3);
+    return prl_r1(0);
+    return prl_r1(0);
+}
+
 static PrlRet prl_fn_os_X3A__X3A_read_file_bytes(uint64_t p0) {
     (void)p0;
     uint64_t v0 = 0, v1 = 0, v2 = 0;
@@ -10284,6 +10306,258 @@ L12:;
 L16:;
     { PrlRet _r = prl_fn___prl_str_from_cstr(v57); v91 = _r.a; }
     return prl_r1(v91);
+    return prl_r1(0);
+L2:;
+    prl_fail("index out of bounds");
+    return prl_r1(0);
+}
+
+static PrlRet prl_fn_win32_X3A__X3A_fs_read_file_from(uint64_t p0, uint64_t p1, uint64_t p2) {
+    (void)p0;
+    (void)p1;
+    (void)p2;
+    union { uint64_t _a; uint8_t b[8]; } frame0; memset(&frame0, 0, sizeof(frame0));
+    union { uint64_t _a; uint8_t b[8]; } frame1; memset(&frame1, 0, sizeof(frame1));
+    union { uint64_t _a; uint8_t b[8]; } frame2; memset(&frame2, 0, sizeof(frame2));
+    uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0, v8 = 0, v9 = 0, v10 = 0, v11 = 0, v12 = 0, v13 = 0, v14 = 0, v15 = 0;
+    uint64_t v16 = 0, v17 = 0, v18 = 0, v19 = 0, v20 = 0, v21 = 0, v22 = 0, v23 = 0, v24 = 0, v25 = 0, v26 = 0, v27 = 0, v28 = 0, v29 = 0, v30 = 0, v31 = 0;
+    uint64_t v32 = 0, v33 = 0, v34 = 0, v35 = 0, v36 = 0, v37 = 0, v38 = 0, v39 = 0, v40 = 0, v41 = 0, v42 = 0, v43 = 0, v44 = 0, v45 = 0, v46 = 0, v47 = 0;
+    uint64_t v48 = 0, v49 = 0, v50 = 0, v51 = 0, v52 = 0, v53 = 0, v54 = 0, v55 = 0, v56 = 0, v57 = 0, v58 = 0, v59 = 0, v60 = 0, v61 = 0, v62 = 0, v63 = 0;
+    uint64_t v64 = 0, v65 = 0, v66 = 0, v67 = 0, v68 = 0, v69 = 0, v70 = 0, v71 = 0, v72 = 0, v73 = 0, v74 = 0, v75 = 0, v76 = 0, v77 = 0, v78 = 0, v79 = 0;
+    uint64_t v80 = 0, v81 = 0, v82 = 0, v83 = 0, v84 = 0, v85 = 0, v86 = 0, v87 = 0, v88 = 0, v89 = 0, v90 = 0, v91 = 0, v92 = 0, v93 = 0, v94 = 0, v95 = 0;
+    uint64_t v96 = 0, v97 = 0, v98 = 0, v99 = 0;
+    v0 = p0;
+    v1 = p1;
+    v2 = p2;
+    prl_st64((v2 + (uint64_t)0LL), v1);
+    v3 = (uint64_t)0LL;
+    if (v0 == (uint64_t)0LL) goto L1;
+    v3 = prl_ld64((v0 + (uint64_t)-8LL));
+L1:;
+    if (v3 != (uint64_t)0LL) goto L0;
+    v4 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
+    return prl_r1(v4);
+L0:;
+    { PrlRet _r = prl_fn_win32_X3A__X3A_to_wstr(v0); v5 = _r.a; v6 = _r.b; }
+    v7 = v5;
+    v8 = v6;
+    if (v8 <= (uint64_t)0LL) goto L2;
+    v9 = (uint64_t)(uintptr_t)(prl_data.b + 432);
+    v10 = prl_ld32u((v9 + (uint64_t)0LL));
+    v11 = (uint64_t)(uintptr_t)(prl_data.b + 472);
+    v12 = prl_ld32u((v11 + (uint64_t)0LL));
+    v13 = (uint64_t)(uintptr_t)(prl_data.b + 480);
+    v14 = prl_ld32u((v13 + (uint64_t)0LL));
+    v15 = v12 | v14;
+    v16 = (v15 & 0xFFFFFFFFULL);
+    v17 = (uint64_t)(uintptr_t)(prl_data.b + 488);
+    v18 = prl_ld32u((v17 + (uint64_t)0LL));
+    v19 = v16 | v18;
+    v20 = (v19 & 0xFFFFFFFFULL);
+    v21 = (uint64_t)0LL;
+    v22 = (uint64_t)(uintptr_t)(prl_data.b + 512);
+    v23 = prl_ld32u((v22 + (uint64_t)0LL));
+    v24 = (uint64_t)(uintptr_t)(prl_data.b + 408);
+    v25 = prl_ld32u((v24 + (uint64_t)0LL));
+    v26 = (uint64_t)0LL;
+    { uint64_t _er = 0;
+#if defined(_WIN32)
+      static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CreateFileW");
+      typedef uint64_t (*_efn_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+      _er = ((_efn_t)_ep)(v7, v10, v20, v21, v23, v25, v26);
+#else
+      _er = prl_posix_k32("CreateFileW", v7, v10, v20, v21, v23, v25, v26);
+#endif
+      v28 = _er;
+    }
+    { PrlRet _r = prl_fn_win32_X3A__X3A_invalid_handle_value(); v29 = _r.a; }
+    v30 = (v28 == v29) ? 1ULL : 0ULL;
+    if (v30 != (uint64_t)0LL) goto L4;
+    v32 = (v28 == (uint64_t)0LL) ? 1ULL : 0ULL;
+    v31 = (v32 != (uint64_t)0LL) ? 1ULL : 0ULL;
+    goto L5;
+L4:;
+    v31 = (uint64_t)1LL;
+L5:;
+    if (v31 == (uint64_t)0LL) goto L3;
+    v33 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
+    return prl_r1(v33);
+L3:;
+    v34 = (uint64_t)0LL;
+    prl_st64((uint64_t)(uintptr_t)(frame0.b + 0), v34);
+    v35 = (uint64_t)(uintptr_t)(frame0.b + 0);
+    { uint64_t _er = 0;
+#if defined(_WIN32)
+      static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "GetFileSizeEx");
+      typedef uint64_t (*_efn_t)(uint64_t, uint64_t);
+      _er = ((_efn_t)_ep)(v28, v35);
+#else
+      _er = prl_posix_k32("GetFileSizeEx", v28, v35, 0, 0, 0, 0, 0);
+#endif
+      v36 = _er;
+    }
+    v37 = (uint64_t)(int64_t)(int32_t)(uint32_t)v36;
+    v38 = (v37 == (uint64_t)0LL) ? 1ULL : 0ULL;
+    if (v38 != (uint64_t)0LL) goto L7;
+    v40 = prl_ld64((uint64_t)(uintptr_t)(frame0.b + 0));
+    v41 = ((int64_t)v40 <= (int64_t)(uint64_t)0LL) ? 1ULL : 0ULL;
+    v39 = (v41 != (uint64_t)0LL) ? 1ULL : 0ULL;
+    goto L8;
+L7:;
+    v39 = (uint64_t)1LL;
+L8:;
+    if (v39 != (uint64_t)0LL) goto L9;
+    v43 = prl_ld64((uint64_t)(uintptr_t)(frame0.b + 0));
+    v44 = ((int64_t)v43 > (int64_t)(uint64_t)2147483646LL) ? 1ULL : 0ULL;
+    v42 = (v44 != (uint64_t)0LL) ? 1ULL : 0ULL;
+    goto L10;
+L9:;
+    v42 = (uint64_t)1LL;
+L10:;
+    if (v42 == (uint64_t)0LL) goto L6;
+    { uint64_t _er = 0;
+#if defined(_WIN32)
+      static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CloseHandle");
+      typedef uint64_t (*_efn_t)(uint64_t);
+      _er = ((_efn_t)_ep)(v28);
+#else
+      _er = prl_posix_k32("CloseHandle", v28, 0, 0, 0, 0, 0, 0);
+#endif
+      v45 = _er;
+    }
+    v46 = (uint64_t)(int64_t)(int32_t)(uint32_t)v45;
+    v47 = prl_ld64((uint64_t)(uintptr_t)(frame0.b + 0));
+    if (v47 != (uint64_t)0LL) goto L11;
+    v48 = (uint64_t)0LL;
+    prl_st64((v2 + (uint64_t)0LL), v48);
+L11:;
+    v49 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
+    return prl_r1(v49);
+L6:;
+    v50 = v1;
+    v51 = ((int64_t)v50 < (int64_t)(uint64_t)0LL) ? 1ULL : 0ULL;
+    if (v51 != (uint64_t)0LL) goto L13;
+    v53 = prl_ld64((uint64_t)(uintptr_t)(frame0.b + 0));
+    v54 = ((int64_t)v50 > (int64_t)v53) ? 1ULL : 0ULL;
+    v52 = (v54 != (uint64_t)0LL) ? 1ULL : 0ULL;
+    goto L14;
+L13:;
+    v52 = (uint64_t)1LL;
+L14:;
+    if (v52 == (uint64_t)0LL) goto L12;
+    v50 = (uint64_t)0LL;
+L12:;
+    v56 = prl_ld64((uint64_t)(uintptr_t)(frame0.b + 0));
+    if (v50 != v56) goto L15;
+    { uint64_t _er = 0;
+#if defined(_WIN32)
+      static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CloseHandle");
+      typedef uint64_t (*_efn_t)(uint64_t);
+      _er = ((_efn_t)_ep)(v28);
+#else
+      _er = prl_posix_k32("CloseHandle", v28, 0, 0, 0, 0, 0, 0);
+#endif
+      v57 = _er;
+    }
+    v58 = (uint64_t)(int64_t)(int32_t)(uint32_t)v57;
+    v59 = prl_ld64((uint64_t)(uintptr_t)(frame0.b + 0));
+    prl_st64((v2 + (uint64_t)0LL), v59);
+    v60 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
+    return prl_r1(v60);
+L15:;
+    v61 = (uint64_t)0LL;
+    prl_st64((uint64_t)(uintptr_t)(frame1.b + 0), v61);
+    if ((int64_t)v50 <= (int64_t)(uint64_t)0LL) goto L16;
+    v62 = (uint64_t)(uintptr_t)(frame1.b + 0);
+    v63 = (uint64_t)0LL;
+    { uint64_t _er = 0;
+#if defined(_WIN32)
+      static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "SetFilePointerEx");
+      typedef uint64_t (*_efn_t)(uint64_t, uint64_t, uint64_t, uint64_t);
+      _er = ((_efn_t)_ep)(v28, v50, v62, v63);
+#else
+      _er = prl_posix_k32("SetFilePointerEx", v28, v50, v62, v63, 0, 0, 0);
+#endif
+      v64 = _er;
+    }
+    v65 = (uint64_t)(int64_t)(int32_t)(uint32_t)v64;
+    if (v65 != (uint64_t)0LL) goto L16;
+    { uint64_t _er = 0;
+#if defined(_WIN32)
+      static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CloseHandle");
+      typedef uint64_t (*_efn_t)(uint64_t);
+      _er = ((_efn_t)_ep)(v28);
+#else
+      _er = prl_posix_k32("CloseHandle", v28, 0, 0, 0, 0, 0, 0);
+#endif
+      v66 = _er;
+    }
+    v67 = (uint64_t)(int64_t)(int32_t)(uint32_t)v66;
+    v68 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
+    return prl_r1(v68);
+L16:;
+    v69 = prl_ld64((uint64_t)(uintptr_t)(frame0.b + 0));
+    v71 = v69 - v50;
+    if ((int64_t)v71 <= (int64_t)(uint64_t)4194304LL) goto L17;
+    v71 = (uint64_t)4194304LL;
+L17:;
+    { PrlRet _r = prl_fn___prl_rt_str_new(v71); v74 = _r.a; }
+    v76 = (uint64_t)0LL;
+    v77 = (uint64_t)0LL;
+    prl_st32((uint64_t)(uintptr_t)(frame2.b + 0), v77);
+L18:;
+    if ((int64_t)v76 >= (int64_t)v71) goto L19;
+    v79 = v71 - v76;
+    v80 = (uint64_t)0LL;
+    prl_st32((uint64_t)(uintptr_t)(frame2.b + 0), v80);
+    v82 = v74 + v76;
+    v83 = (v79 & 0xFFFFFFFFULL);
+    v84 = (uint64_t)(uintptr_t)(frame2.b + 0);
+    v85 = (uint64_t)0LL;
+    { uint64_t _er = 0;
+#if defined(_WIN32)
+      static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "ReadFile");
+      typedef uint64_t (*_efn_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+      _er = ((_efn_t)_ep)(v28, v82, v83, v84, v85);
+#else
+      _er = prl_posix_k32("ReadFile", v28, v82, v83, v84, v85, 0, 0);
+#endif
+      v86 = _er;
+    }
+    v87 = (uint64_t)(int64_t)(int32_t)(uint32_t)v86;
+    if (v87 != (uint64_t)0LL) goto L20;
+    goto L19;
+L20:;
+    v88 = prl_ld32u((uint64_t)(uintptr_t)(frame2.b + 0));
+    if (v88 != (uint64_t)0LL) goto L21;
+    goto L19;
+L21:;
+    v89 = prl_ld32u((uint64_t)(uintptr_t)(frame2.b + 0));
+    v76 = v76 + v89;
+    goto L18;
+L19:;
+    { uint64_t _er = 0;
+#if defined(_WIN32)
+      static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CloseHandle");
+      typedef uint64_t (*_efn_t)(uint64_t);
+      _er = ((_efn_t)_ep)(v28);
+#else
+      _er = prl_posix_k32("CloseHandle", v28, 0, 0, 0, 0, 0, 0);
+#endif
+      v91 = _er;
+    }
+    v92 = (uint64_t)(int64_t)(int32_t)(uint32_t)v91;
+    if ((int64_t)v76 >= (int64_t)v71) goto L22;
+    v94 = v74 - (uint64_t)8LL;
+    prl_st64((v94 + (uint64_t)0LL), v76);
+    v96 = v74 + v76;
+    v97 = (uint64_t)0LL;
+    prl_st8((v96 + (uint64_t)0LL), v97);
+L22:;
+    v98 = v50 + v76;
+    prl_st64((v2 + (uint64_t)0LL), v98);
+    { PrlRet _r = prl_fn___prl_str_from_cstr(v74); v99 = _r.a; }
+    return prl_r1(v99);
     return prl_r1(0);
 L2:;
     prl_fail("index out of bounds");
@@ -13814,7 +14088,7 @@ L2:;
 
 static PrlRet prl_fn_win32_X3A__X3A_console_enable_utf8(void) {
     uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0, v8 = 0, v9 = 0, v10 = 0, v11 = 0;
-    v0 = (uint64_t)(uintptr_t)(prl_data.b + 816);
+    v0 = (uint64_t)(uintptr_t)(prl_data.b + 832);
     v1 = prl_ld8u((v0 + (uint64_t)0LL));
     if (v1 == (uint64_t)0LL) goto L0;
     return prl_r1(0);
@@ -13846,7 +14120,7 @@ L0:;
     }
     v9 = (uint64_t)(int64_t)(int32_t)(uint32_t)v8;
     v10 = (uint64_t)1LL;
-    v11 = (uint64_t)(uintptr_t)(prl_data.b + 816);
+    v11 = (uint64_t)(uintptr_t)(prl_data.b + 832);
     prl_st8((v11 + (uint64_t)0LL), v10);
     return prl_r1(0);
     return prl_r1(0);
@@ -14948,14 +15222,14 @@ L0:;
     return prl_r1(v10);
 L1:;
     if (v0 == (uint64_t)0LL) goto L2;
-    v11 = (uint64_t)(uintptr_t)(prl_data.b + 824);
+    v11 = (uint64_t)(uintptr_t)(prl_data.b + 840);
     v12 = prl_ld8u((v11 + (uint64_t)0LL));
     if (v12 != (uint64_t)0LL) goto L3;
     v13 = prl_ld32u((uint64_t)(uintptr_t)(frame0.b + 0));
-    v14 = (uint64_t)(uintptr_t)(prl_data.b + 832);
+    v14 = (uint64_t)(uintptr_t)(prl_data.b + 848);
     prl_st32((v14 + (uint64_t)0LL), v13);
     v15 = (uint64_t)1LL;
-    v16 = (uint64_t)(uintptr_t)(prl_data.b + 824);
+    v16 = (uint64_t)(uintptr_t)(prl_data.b + 840);
     prl_st8((v16 + (uint64_t)0LL), v15);
 L3:;
     v17 = (uint64_t)(uintptr_t)(prl_data.b + 328);
@@ -14988,13 +15262,13 @@ L3:;
     v37 = (v36 != (uint64_t)0LL) ? 1ULL : 0ULL;
     return prl_r1(v37);
 L2:;
-    v38 = (uint64_t)(uintptr_t)(prl_data.b + 824);
+    v38 = (uint64_t)(uintptr_t)(prl_data.b + 840);
     v39 = prl_ld8u((v38 + (uint64_t)0LL));
     if (v39 == (uint64_t)0LL) goto L4;
     v40 = (uint64_t)0LL;
-    v41 = (uint64_t)(uintptr_t)(prl_data.b + 824);
+    v41 = (uint64_t)(uintptr_t)(prl_data.b + 840);
     prl_st8((v41 + (uint64_t)0LL), v40);
-    v42 = (uint64_t)(uintptr_t)(prl_data.b + 832);
+    v42 = (uint64_t)(uintptr_t)(prl_data.b + 848);
     v43 = prl_ld32u((v42 + (uint64_t)0LL));
     { uint64_t _er = 0;
 #if defined(_WIN32)
@@ -119153,9 +119427,9 @@ static PrlRet prl_fn_os_X3A__X3A_poll_budget(void) {
 static PrlRet prl_fn_os_X3A__X3A_failed_child(uint64_t p0) {
     (void)p0;
     uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0, v8 = 0, v9 = 0, v10 = 0, v11 = 0, v12 = 0, v13 = 0, v14 = 0, v15 = 0;
-    uint64_t v16 = 0, v17 = 0, v18 = 0, v19 = 0, v20 = 0, v21 = 0, v22 = 0, v23 = 0, v24 = 0, v25 = 0, v26 = 0;
+    uint64_t v16 = 0, v17 = 0, v18 = 0, v19 = 0, v20 = 0, v21 = 0, v22 = 0, v23 = 0, v24 = 0, v25 = 0, v26 = 0, v27 = 0, v28 = 0, v29 = 0;
     v0 = p0;
-    v1 = (uint64_t)120LL;
+    v1 = (uint64_t)136LL;
     { PrlRet _r = prl_fn___prl_alloc(v1); v2 = _r.a; }
     v3 = (uint64_t)0LL;
     prl_st8((v2 + (uint64_t)0LL), v3);
@@ -119173,28 +119447,34 @@ static PrlRet prl_fn_os_X3A__X3A_failed_child(uint64_t p0) {
     v10 = (uint64_t)0LL;
     prl_st64((v2 + (uint64_t)32LL), v10);
     v11 = (uint64_t)0LL;
-    prl_st64((v2 + (uint64_t)40LL), v11);
+    prl_st32((v2 + (uint64_t)40LL), v11);
     v12 = (uint64_t)0LL;
-    prl_st64((v2 + (uint64_t)48LL), v12);
-    v13 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
-    prl_st64((v2 + (uint64_t)56LL), v13);
-    v14 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
-    prl_st64((v2 + (uint64_t)64LL), v14);
-    v15 = (uint64_t)1LL;
-    v16 = (uint64_t)1LL;
-    { PrlRet _r = prl_fn___prl_slice_alloc_atomic(v15, v16); v17 = _r.a; v18 = _r.b; }
-    prl_st64((v2 + (uint64_t)72LL), v17);
-    prl_st64((v2 + (uint64_t)80LL), v18);
+    prl_st32((v2 + (uint64_t)44LL), v12);
+    v13 = (uint64_t)0LL;
+    prl_st64((v2 + (uint64_t)48LL), v13);
+    v14 = (uint64_t)0LL;
+    prl_st64((v2 + (uint64_t)56LL), v14);
+    v15 = (uint64_t)0LL;
+    prl_st64((v2 + (uint64_t)64LL), v15);
+    v16 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
+    prl_st64((v2 + (uint64_t)72LL), v16);
+    v17 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
+    prl_st64((v2 + (uint64_t)80LL), v17);
+    v18 = (uint64_t)1LL;
     v19 = (uint64_t)1LL;
-    v20 = (uint64_t)4LL;
-    { PrlRet _r = prl_fn___prl_slice_alloc_atomic(v19, v20); v21 = _r.a; v22 = _r.b; }
-    prl_st64((v2 + (uint64_t)88LL), v21);
-    prl_st64((v2 + (uint64_t)96LL), v22);
-    v23 = (uint64_t)1LL;
-    v24 = (uint64_t)4LL;
-    { PrlRet _r = prl_fn___prl_slice_alloc_atomic(v23, v24); v25 = _r.a; v26 = _r.b; }
-    prl_st64((v2 + (uint64_t)104LL), v25);
-    prl_st64((v2 + (uint64_t)112LL), v26);
+    { PrlRet _r = prl_fn___prl_slice_alloc_atomic(v18, v19); v20 = _r.a; v21 = _r.b; }
+    prl_st64((v2 + (uint64_t)88LL), v20);
+    prl_st64((v2 + (uint64_t)96LL), v21);
+    v22 = (uint64_t)1LL;
+    v23 = (uint64_t)4LL;
+    { PrlRet _r = prl_fn___prl_slice_alloc_atomic(v22, v23); v24 = _r.a; v25 = _r.b; }
+    prl_st64((v2 + (uint64_t)104LL), v24);
+    prl_st64((v2 + (uint64_t)112LL), v25);
+    v26 = (uint64_t)1LL;
+    v27 = (uint64_t)4LL;
+    { PrlRet _r = prl_fn___prl_slice_alloc_atomic(v26, v27); v28 = _r.a; v29 = _r.b; }
+    prl_st64((v2 + (uint64_t)120LL), v28);
+    prl_st64((v2 + (uint64_t)128LL), v29);
     return prl_r1(v2);
     return prl_r1(0);
     return prl_r1(0);
@@ -119305,6 +119585,7 @@ static PrlRet prl_fn_os_X3A__X3A_start_with(uint64_t p0, uint64_t p1, uint64_t p
     uint64_t v192 = 0, v193 = 0, v194 = 0, v195 = 0, v196 = 0, v197 = 0, v198 = 0, v199 = 0, v200 = 0, v201 = 0, v202 = 0, v203 = 0, v204 = 0, v205 = 0, v206 = 0, v207 = 0;
     uint64_t v208 = 0, v209 = 0, v210 = 0, v211 = 0, v212 = 0, v213 = 0, v214 = 0, v215 = 0, v216 = 0, v217 = 0, v218 = 0, v219 = 0, v220 = 0, v221 = 0, v222 = 0, v223 = 0;
     uint64_t v224 = 0, v225 = 0, v226 = 0, v227 = 0, v228 = 0, v229 = 0, v230 = 0, v231 = 0, v232 = 0, v233 = 0, v234 = 0, v235 = 0, v236 = 0, v237 = 0, v238 = 0, v239 = 0;
+    uint64_t v240 = 0, v241 = 0, v242 = 0, v243 = 0;
     v0 = p0;
     v1 = p1;
     v2 = p2;
@@ -119745,6 +120026,10 @@ L9:;
     { PrlRet _r = prl_fn_win32_X3A__X3A_read_u64(v136, v137, v205); v207 = _r.a; }
     v208 = (uint64_t)8LL;
     { PrlRet _r = prl_fn_win32_X3A__X3A_read_u64(v136, v137, v208); v210 = _r.a; }
+    v211 = (uint64_t)16LL;
+    { PrlRet _r = prl_fn_win32_X3A__X3A_read_u32(v136, v137, v211); v213 = _r.a; }
+    v214 = (uint64_t)20LL;
+    { PrlRet _r = prl_fn_win32_X3A__X3A_read_u32(v136, v137, v214); v216 = _r.a; }
     if (v7 == (uint64_t)0LL) goto L11;
     { uint64_t _er = 0;
 #if defined(_WIN32)
@@ -119754,9 +120039,9 @@ L9:;
 #else
       _er = prl_posix_k32("AssignProcessToJobObject", v7, v207, 0, 0, 0, 0, 0);
 #endif
-      v211 = _er;
+      v217 = _er;
     }
-    v212 = (uint64_t)(int64_t)(int32_t)(uint32_t)v211;
+    v218 = (uint64_t)(int64_t)(int32_t)(uint32_t)v217;
 L11:;
     { uint64_t _er = 0;
 #if defined(_WIN32)
@@ -119766,60 +120051,52 @@ L11:;
 #else
       _er = prl_posix_k32("ResumeThread", v210, 0, 0, 0, 0, 0, 0);
 #endif
-      v213 = _er;
+      v219 = _er;
     }
-    v214 = (v213 & 0xFFFFFFFFULL);
-    { uint64_t _er = 0;
-#if defined(_WIN32)
-      static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CloseHandle");
-      typedef uint64_t (*_efn_t)(uint64_t);
-      _er = ((_efn_t)_ep)(v210);
-#else
-      _er = prl_posix_k32("CloseHandle", v210, 0, 0, 0, 0, 0, 0);
-#endif
-      v215 = _er;
-    }
-    v216 = (uint64_t)(int64_t)(int32_t)(uint32_t)v215;
-    v217 = (uint64_t)120LL;
-    { PrlRet _r = prl_fn___prl_alloc(v217); v218 = _r.a; }
-    v219 = (uint64_t)1LL;
-    prl_st8((v218 + (uint64_t)0LL), v219);
-    v220 = (uint64_t)1LL;
-    prl_st8((v218 + (uint64_t)1LL), v220);
-    v221 = (uint64_t)0LL;
-    prl_st32((v218 + (uint64_t)4LL), v221);
-    v222 = (uint64_t)0LL;
-    prl_st8((v218 + (uint64_t)8LL), v222);
-    v223 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
-    prl_st64((v218 + (uint64_t)16LL), v223);
-    prl_st64((v218 + (uint64_t)24LL), v207);
-    prl_st64((v218 + (uint64_t)32LL), v7);
-    if (v43 <= (uint64_t)0LL) goto L1;
-    v224 = prl_ld64((v42 + (uint64_t)0LL));
-    prl_st64((v218 + (uint64_t)40LL), v224);
-    if (v55 <= (uint64_t)0LL) goto L1;
-    v225 = prl_ld64((v54 + (uint64_t)0LL));
-    prl_st64((v218 + (uint64_t)48LL), v225);
-    v226 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
-    prl_st64((v218 + (uint64_t)56LL), v226);
+    v220 = (v219 & 0xFFFFFFFFULL);
+    v221 = (uint64_t)136LL;
+    { PrlRet _r = prl_fn___prl_alloc(v221); v222 = _r.a; }
+    v223 = (uint64_t)1LL;
+    prl_st8((v222 + (uint64_t)0LL), v223);
+    v224 = (uint64_t)1LL;
+    prl_st8((v222 + (uint64_t)1LL), v224);
+    v225 = (uint64_t)0LL;
+    prl_st32((v222 + (uint64_t)4LL), v225);
+    v226 = (uint64_t)0LL;
+    prl_st8((v222 + (uint64_t)8LL), v226);
     v227 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
-    prl_st64((v218 + (uint64_t)64LL), v227);
-    v228 = (uint64_t)4096LL;
-    v229 = (uint64_t)1LL;
-    { PrlRet _r = prl_fn___prl_slice_alloc_atomic(v228, v229); v230 = _r.a; v231 = _r.b; }
-    prl_st64((v218 + (uint64_t)72LL), v230);
-    prl_st64((v218 + (uint64_t)80LL), v231);
-    v232 = (uint64_t)1LL;
-    v233 = (uint64_t)4LL;
+    prl_st64((v222 + (uint64_t)16LL), v227);
+    prl_st64((v222 + (uint64_t)24LL), v207);
+    prl_st64((v222 + (uint64_t)32LL), v210);
+    prl_st32((v222 + (uint64_t)40LL), v213);
+    prl_st32((v222 + (uint64_t)44LL), v216);
+    prl_st64((v222 + (uint64_t)48LL), v7);
+    if (v43 <= (uint64_t)0LL) goto L1;
+    v228 = prl_ld64((v42 + (uint64_t)0LL));
+    prl_st64((v222 + (uint64_t)56LL), v228);
+    if (v55 <= (uint64_t)0LL) goto L1;
+    v229 = prl_ld64((v54 + (uint64_t)0LL));
+    prl_st64((v222 + (uint64_t)64LL), v229);
+    v230 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
+    prl_st64((v222 + (uint64_t)72LL), v230);
+    v231 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
+    prl_st64((v222 + (uint64_t)80LL), v231);
+    v232 = (uint64_t)4096LL;
+    v233 = (uint64_t)1LL;
     { PrlRet _r = prl_fn___prl_slice_alloc_atomic(v232, v233); v234 = _r.a; v235 = _r.b; }
-    prl_st64((v218 + (uint64_t)88LL), v234);
-    prl_st64((v218 + (uint64_t)96LL), v235);
+    prl_st64((v222 + (uint64_t)88LL), v234);
+    prl_st64((v222 + (uint64_t)96LL), v235);
     v236 = (uint64_t)1LL;
     v237 = (uint64_t)4LL;
     { PrlRet _r = prl_fn___prl_slice_alloc_atomic(v236, v237); v238 = _r.a; v239 = _r.b; }
-    prl_st64((v218 + (uint64_t)104LL), v238);
-    prl_st64((v218 + (uint64_t)112LL), v239);
-    return prl_r1(v218);
+    prl_st64((v222 + (uint64_t)104LL), v238);
+    prl_st64((v222 + (uint64_t)112LL), v239);
+    v240 = (uint64_t)1LL;
+    v241 = (uint64_t)4LL;
+    { PrlRet _r = prl_fn___prl_slice_alloc_atomic(v240, v241); v242 = _r.a; v243 = _r.b; }
+    prl_st64((v222 + (uint64_t)120LL), v242);
+    prl_st64((v222 + (uint64_t)128LL), v243);
+    return prl_r1(v222);
     return prl_r1(0);
 L1:;
     prl_fail("index out of bounds");
@@ -119839,11 +120116,11 @@ static PrlRet prl_fn_os_X3A__X3A_ChildProcess__is_running(uint64_t p0) {
 static PrlRet prl_fn_os_X3A__X3A_ChildProcess__close_handles(uint64_t p0) {
     (void)p0;
     uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0, v8 = 0, v9 = 0, v10 = 0, v11 = 0, v12 = 0, v13 = 0, v14 = 0, v15 = 0;
-    uint64_t v16 = 0, v17 = 0, v18 = 0, v19 = 0, v20 = 0;
+    uint64_t v16 = 0, v17 = 0, v18 = 0, v19 = 0, v20 = 0, v21 = 0, v22 = 0, v23 = 0, v24 = 0, v25 = 0;
     v0 = p0;
-    v1 = prl_ld64((v0 + (uint64_t)40LL));
+    v1 = prl_ld64((v0 + (uint64_t)56LL));
     if (v1 == (uint64_t)0LL) goto L0;
-    v2 = prl_ld64((v0 + (uint64_t)40LL));
+    v2 = prl_ld64((v0 + (uint64_t)56LL));
     { uint64_t _er = 0;
 #if defined(_WIN32)
       static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CloseHandle");
@@ -119856,11 +120133,11 @@ static PrlRet prl_fn_os_X3A__X3A_ChildProcess__close_handles(uint64_t p0) {
     }
     v4 = (uint64_t)(int64_t)(int32_t)(uint32_t)v3;
     v5 = (uint64_t)0LL;
-    prl_st64((v0 + (uint64_t)40LL), v5);
+    prl_st64((v0 + (uint64_t)56LL), v5);
 L0:;
-    v6 = prl_ld64((v0 + (uint64_t)48LL));
+    v6 = prl_ld64((v0 + (uint64_t)64LL));
     if (v6 == (uint64_t)0LL) goto L1;
-    v7 = prl_ld64((v0 + (uint64_t)48LL));
+    v7 = prl_ld64((v0 + (uint64_t)64LL));
     { uint64_t _er = 0;
 #if defined(_WIN32)
       static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CloseHandle");
@@ -119873,11 +120150,11 @@ L0:;
     }
     v9 = (uint64_t)(int64_t)(int32_t)(uint32_t)v8;
     v10 = (uint64_t)0LL;
-    prl_st64((v0 + (uint64_t)48LL), v10);
+    prl_st64((v0 + (uint64_t)64LL), v10);
 L1:;
-    v11 = prl_ld64((v0 + (uint64_t)24LL));
+    v11 = prl_ld64((v0 + (uint64_t)32LL));
     if (v11 == (uint64_t)0LL) goto L2;
-    v12 = prl_ld64((v0 + (uint64_t)24LL));
+    v12 = prl_ld64((v0 + (uint64_t)32LL));
     { uint64_t _er = 0;
 #if defined(_WIN32)
       static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CloseHandle");
@@ -119890,11 +120167,11 @@ L1:;
     }
     v14 = (uint64_t)(int64_t)(int32_t)(uint32_t)v13;
     v15 = (uint64_t)0LL;
-    prl_st64((v0 + (uint64_t)24LL), v15);
+    prl_st64((v0 + (uint64_t)32LL), v15);
 L2:;
-    v16 = prl_ld64((v0 + (uint64_t)32LL));
+    v16 = prl_ld64((v0 + (uint64_t)24LL));
     if (v16 == (uint64_t)0LL) goto L3;
-    v17 = prl_ld64((v0 + (uint64_t)32LL));
+    v17 = prl_ld64((v0 + (uint64_t)24LL));
     { uint64_t _er = 0;
 #if defined(_WIN32)
       static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CloseHandle");
@@ -119907,8 +120184,25 @@ L2:;
     }
     v19 = (uint64_t)(int64_t)(int32_t)(uint32_t)v18;
     v20 = (uint64_t)0LL;
-    prl_st64((v0 + (uint64_t)32LL), v20);
+    prl_st64((v0 + (uint64_t)24LL), v20);
 L3:;
+    v21 = prl_ld64((v0 + (uint64_t)48LL));
+    if (v21 == (uint64_t)0LL) goto L4;
+    v22 = prl_ld64((v0 + (uint64_t)48LL));
+    { uint64_t _er = 0;
+#if defined(_WIN32)
+      static void *_ep = NULL; if (!_ep) _ep = prl_resolve_extern("kernel32.dll", "CloseHandle");
+      typedef uint64_t (*_efn_t)(uint64_t);
+      _er = ((_efn_t)_ep)(v22);
+#else
+      _er = prl_posix_k32("CloseHandle", v22, 0, 0, 0, 0, 0, 0);
+#endif
+      v23 = _er;
+    }
+    v24 = (uint64_t)(int64_t)(int32_t)(uint32_t)v23;
+    v25 = (uint64_t)0LL;
+    prl_st64((v0 + (uint64_t)48LL), v25);
+L4:;
     return prl_r1(0);
     return prl_r1(0);
 }
@@ -119925,42 +120219,42 @@ static PrlRet prl_fn_os_X3A__X3A_ChildProcess__drain_into_lines(uint64_t p0, uin
     v1 = p1;
     v2 = p2;
     v3 = p3;
-    v4 = prl_ld64((v0 + (uint64_t)40LL));
+    v4 = prl_ld64((v0 + (uint64_t)56LL));
     if (v4 == (uint64_t)0LL) goto L0;
     { PrlRet _r = prl_fn_ByteBuffer__new(); v6 = _r.a; }
-    v7 = prl_ld64((v0 + (uint64_t)40LL));
-    v8 = prl_ld64((v0 + (uint64_t)72LL));
-    v9 = prl_ld64((v0 + (uint64_t)80LL));
-    v10 = prl_ld64((v0 + (uint64_t)88LL));
-    v11 = prl_ld64((v0 + (uint64_t)96LL));
-    v12 = prl_ld64((v0 + (uint64_t)104LL));
-    v13 = prl_ld64((v0 + (uint64_t)112LL));
+    v7 = prl_ld64((v0 + (uint64_t)56LL));
+    v8 = prl_ld64((v0 + (uint64_t)88LL));
+    v9 = prl_ld64((v0 + (uint64_t)96LL));
+    v10 = prl_ld64((v0 + (uint64_t)104LL));
+    v11 = prl_ld64((v0 + (uint64_t)112LL));
+    v12 = prl_ld64((v0 + (uint64_t)120LL));
+    v13 = prl_ld64((v0 + (uint64_t)128LL));
     { PrlRet _r = prl_fn_os_X3A__X3A_drain_pipe_max(v7, v8, v9, v10, v11, v12, v13, v6, v3); v14 = _r.a; }
     { PrlRet _r = prl_fn_ByteBuffer__len(v6); v15 = _r.a; }
     if ((int64_t)v15 <= (int64_t)(uint64_t)0LL) goto L1;
-    v16 = prl_ld64((v0 + (uint64_t)56LL));
+    v16 = prl_ld64((v0 + (uint64_t)72LL));
     { PrlRet _r = prl_fn_os_X3A__X3A_bytes_to_string(v6); v17 = _r.a; }
     { PrlRet _r = prl_fn_os_X3A__X3A_split_lines(v16, v17, v1); v18 = _r.a; }
-    prl_st64((v0 + (uint64_t)56LL), v18);
+    prl_st64((v0 + (uint64_t)72LL), v18);
 L1:;
 L0:;
-    v19 = prl_ld64((v0 + (uint64_t)48LL));
+    v19 = prl_ld64((v0 + (uint64_t)64LL));
     if (v19 == (uint64_t)0LL) goto L2;
     { PrlRet _r = prl_fn_ByteBuffer__new(); v21 = _r.a; }
-    v22 = prl_ld64((v0 + (uint64_t)48LL));
-    v23 = prl_ld64((v0 + (uint64_t)72LL));
-    v24 = prl_ld64((v0 + (uint64_t)80LL));
-    v25 = prl_ld64((v0 + (uint64_t)88LL));
-    v26 = prl_ld64((v0 + (uint64_t)96LL));
-    v27 = prl_ld64((v0 + (uint64_t)104LL));
-    v28 = prl_ld64((v0 + (uint64_t)112LL));
+    v22 = prl_ld64((v0 + (uint64_t)64LL));
+    v23 = prl_ld64((v0 + (uint64_t)88LL));
+    v24 = prl_ld64((v0 + (uint64_t)96LL));
+    v25 = prl_ld64((v0 + (uint64_t)104LL));
+    v26 = prl_ld64((v0 + (uint64_t)112LL));
+    v27 = prl_ld64((v0 + (uint64_t)120LL));
+    v28 = prl_ld64((v0 + (uint64_t)128LL));
     { PrlRet _r = prl_fn_os_X3A__X3A_drain_pipe_max(v22, v23, v24, v25, v26, v27, v28, v21, v3); v29 = _r.a; }
     { PrlRet _r = prl_fn_ByteBuffer__len(v21); v30 = _r.a; }
     if ((int64_t)v30 <= (int64_t)(uint64_t)0LL) goto L3;
-    v31 = prl_ld64((v0 + (uint64_t)64LL));
+    v31 = prl_ld64((v0 + (uint64_t)80LL));
     { PrlRet _r = prl_fn_os_X3A__X3A_bytes_to_string(v21); v32 = _r.a; }
     { PrlRet _r = prl_fn_os_X3A__X3A_split_lines(v31, v32, v2); v33 = _r.a; }
-    prl_st64((v0 + (uint64_t)64LL), v33);
+    prl_st64((v0 + (uint64_t)80LL), v33);
 L3:;
 L2:;
     return prl_r1(0);
@@ -120007,13 +120301,13 @@ L0:;
 L1:;
     v15 = (uint64_t)0LL;
     { PrlRet _r = prl_fn_os_X3A__X3A_ChildProcess__drain_into_lines(v0, v1, v2, v15); v16 = _r.a; }
-    v17 = prl_ld64((v0 + (uint64_t)56LL));
+    v17 = prl_ld64((v0 + (uint64_t)72LL));
     v18 = (uint64_t)0LL;
     if (v17 == (uint64_t)0LL) goto L3;
     v18 = prl_ld64((v17 + (uint64_t)-8LL));
 L3:;
     if ((int64_t)v18 <= (int64_t)(uint64_t)0LL) goto L2;
-    v20 = prl_ld64((v0 + (uint64_t)56LL));
+    v20 = prl_ld64((v0 + (uint64_t)72LL));
     v21 = (uint64_t)0LL;
     if (v20 == (uint64_t)0LL) goto L5;
     v21 = prl_ld64((v20 + (uint64_t)-8LL));
@@ -120037,15 +120331,15 @@ L7:;
 L4:;
     { PrlRet _r = prl_fn_List__push_D_str(v1, v20); v32 = _r.a; }
     v33 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
-    prl_st64((v0 + (uint64_t)56LL), v33);
+    prl_st64((v0 + (uint64_t)72LL), v33);
 L2:;
-    v34 = prl_ld64((v0 + (uint64_t)64LL));
+    v34 = prl_ld64((v0 + (uint64_t)80LL));
     v35 = (uint64_t)0LL;
     if (v34 == (uint64_t)0LL) goto L9;
     v35 = prl_ld64((v34 + (uint64_t)-8LL));
 L9:;
     if ((int64_t)v35 <= (int64_t)(uint64_t)0LL) goto L8;
-    v37 = prl_ld64((v0 + (uint64_t)64LL));
+    v37 = prl_ld64((v0 + (uint64_t)80LL));
     v38 = (uint64_t)0LL;
     if (v37 == (uint64_t)0LL) goto L11;
     v38 = prl_ld64((v37 + (uint64_t)-8LL));
@@ -120069,7 +120363,7 @@ L12:;
 L10:;
     { PrlRet _r = prl_fn_List__push_D_str(v2, v37); v49 = _r.a; }
     v50 = (uint64_t)(uintptr_t)(prl_str_3.b + 8);
-    prl_st64((v0 + (uint64_t)64LL), v50);
+    prl_st64((v0 + (uint64_t)80LL), v50);
 L8:;
     v51 = (uint64_t)1LL;
     v52 = (uint64_t)4LL;
@@ -120116,9 +120410,9 @@ static PrlRet prl_fn_os_X3A__X3A_ChildProcess__kill(uint64_t p0) {
     v2 = (uint64_t)0LL;
     return prl_r1(v2);
 L0:;
-    v3 = prl_ld64((v0 + (uint64_t)32LL));
+    v3 = prl_ld64((v0 + (uint64_t)48LL));
     if (v3 == (uint64_t)0LL) goto L1;
-    v4 = prl_ld64((v0 + (uint64_t)32LL));
+    v4 = prl_ld64((v0 + (uint64_t)48LL));
     v5 = (uint64_t)1LL;
     { uint64_t _er = 0;
 #if defined(_WIN32)

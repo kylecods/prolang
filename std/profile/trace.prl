@@ -1,0 +1,874 @@
+/*
+ * Profiler trace model, jank detector, and `.prlprof` NDJSON codec (`profile/trace`)
+ *
+ * Pure ProLang (zero OS dependencies; runs identically on native x86-64, Headless, and WebAssembly).
+ *
+ * Holds captured frames (`FrameRecord`), nested spans (`SpanRecord`), CPU call-stack samples
+ * (`CpuSample`), and instant markers (`MarkerRecord`). Computes exact frame-time percentiles
+ * (p50/p90/p95/p99/max), FPS, dropped frames, consecutive jank streaks, automatic jank root-cause
+ * attribution (GC Pause / Layout / Paint / Present / App Logic), span rollups, and CPU hot-function
+ * rankings correlated against janky frame intervals.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "text/builder"
+import "json"
+
+namespace profile
+
+enum JankLevel
+{
+    OK = 0,
+    JANK = 1,
+    SEVERE = 2
+}
+
+enum JankCause
+{
+    NONE = 0,
+    GC_PAUSE = 1,
+    LAYOUT = 2,
+    PAINT = 3,
+    PRESENT = 4,
+    APP_LOGIC = 5,
+    MIXED = 6
+}
+
+func jank_level_name(level: int) : string
+{
+    return switch (level)
+    {
+        JankLevel.OK => "OK"
+        JankLevel.JANK => "JANK"
+        JankLevel.SEVERE => "SEVERE JANK"
+        _ => "OK"
+    }
+}
+
+func jank_cause_name(cause: int) : string
+{
+    return switch (cause)
+    {
+        JankCause.GC_PAUSE => "GC Pause"
+        JankCause.LAYOUT => "Layout"
+        JankCause.PAINT => "Paint / Draw"
+        JankCause.PRESENT => "Present / VSync"
+        JankCause.APP_LOGIC => "App / Events"
+        JankCause.MIXED => "Mixed"
+        _ => "None"
+    }
+}
+
+func budget_us_for_fps(fps: int) : int64
+{
+    if (fps <= 0) { return 16667 }
+    return (1000000 + fps / 2) / fps as int64
+}
+
+// Formats microseconds cleanly in milliseconds (e.g. `0.42ms`, `16.7ms`, `142.3ms`).
+func format_ms(us: int64) : string
+{
+    let v: int64 = us
+    let neg: bool = false
+    if (v < 0) { neg = true; v = 0 - v }
+    let prefix: string = ""
+    if (neg) { prefix = "-" }
+    if (v < 1000)
+    {
+        let hundredths: int64 = (v + 5) / 10
+        let h_str: string = string(hundredths)
+        if (hundredths < 10) { h_str = $"0{h_str}" }
+        return $"{prefix}0.{h_str}ms"
+    }
+    let tenths: int64 = (v + 50) / 100
+    let whole: int64 = tenths / 10
+    let frac: int64 = tenths % 10
+    return $"{prefix}{whole}.{frac}ms"
+}
+
+// Formats a percentage in tenths (`583` -> `"58.3%"`).
+func format_pct_tenths(tenths: int) : string
+{
+    let v: int = tenths
+    if (v < 0) { v = 0 }
+    return $"{v / 10}.{v % 10}%"
+}
+
+// Formats kilobytes cleanly (`512 KB`, `12.4 MB`).
+func format_kb(kb: int64) : string
+{
+    if (kb < 1024) { return $"{kb} KB" }
+    let tenths_mb: int64 = (kb * 10 + 512) / 1024
+    return $"{tenths_mb / 10}.{tenths_mb % 10} MB"
+}
+
+// ── Core records ──────────────────────────────────────────────────────────────
+
+class FrameRecord
+{
+    index: int;
+    start_us: int64;
+    total_us: int64;
+    step_us: int64;
+    layout_us: int64;
+    paint_us: int64;
+    present_us: int64;
+    gc_us: int64;
+    gc_count: int;
+    heap_kb: int64;
+    jank: int;
+    cause: int;
+    dropped_frames: int;
+}
+
+class SpanRecord
+{
+    name: string;
+    category: string;
+    start_us: int64;
+    dur_us: int64;
+    depth: int;
+    frame: int;
+}
+
+class CpuSample
+{
+    time_us: int64;
+    func_name: string;
+    file: string;
+    line: int;
+    stack: List<string>;
+}
+
+class MarkerRecord
+{
+    time_us: int64;
+    name: string;
+    kind: string;
+}
+
+class HotFunc
+{
+    name: string;
+    file: string;
+    line: int;
+    self_samples: int;
+    total_samples: int;
+    jank_samples: int;
+    self_pct_tenths: int;
+    total_pct_tenths: int;
+}
+
+class SpanStats
+{
+    name: string;
+    category: string;
+    calls: int;
+    total_us: int64;
+    avg_us: int64;
+    max_us: int64;
+    p95_us: int64;
+}
+
+class Summary
+{
+    frame_count: int;
+    jank_frames: int;
+    severe_frames: int;
+    jank_pct_tenths: int;
+    dropped_frames: int;
+    longest_jank_streak: int;
+    avg_us: int64;
+    p50_us: int64;
+    p90_us: int64;
+    p95_us: int64;
+    p99_us: int64;
+    max_us: int64;
+    avg_fps_tenths: int;
+    gc_count: int;
+    gc_total_us: int64;
+    gc_max_us: int64;
+    peak_heap_kb: int64;
+    cpu_sample_count: int;
+    span_count: int;
+    duration_us: int64;
+    worst_frame: int;
+}
+
+class Trace
+{
+    app_name: string;
+    target_fps: int;
+    budget_us: int64;
+    epoch_us: int64;
+    frames: List<FrameRecord>;
+    spans: List<SpanRecord>;
+    samples: List<CpuSample>;
+    markers: List<MarkerRecord>;
+    summary: Summary;
+    hot_funcs: List<HotFunc>;
+    span_stats: List<SpanStats>;
+    dirty: bool;
+}
+
+func empty_summary() : Summary
+{
+    return Summary {
+        frame_count: 0, jank_frames: 0, severe_frames: 0, jank_pct_tenths: 0,
+        dropped_frames: 0, longest_jank_streak: 0,
+        avg_us: 0, p50_us: 0, p90_us: 0, p95_us: 0, p99_us: 0, max_us: 0,
+        avg_fps_tenths: 0, gc_count: 0, gc_total_us: 0, gc_max_us: 0, peak_heap_kb: 0,
+        cpu_sample_count: 0, span_count: 0, duration_us: 0, worst_frame: 0 - 1
+    }
+}
+
+// Classifies a frame against `budget_us` and attributes its primary jank cause.
+func classify_frame(f: FrameRecord, budget_us: int64)
+{
+    let b: int64 = budget_us
+    if (b <= 0) { b = 16667 }
+    if (f.total_us <= b)
+    {
+        f.jank = JankLevel.OK
+        f.cause = JankCause.NONE
+        f.dropped_frames = 0
+        return
+    }
+    if (f.total_us > b * 2) { f.jank = JankLevel.SEVERE }
+    else { f.jank = JankLevel.JANK }
+    f.dropped_frames = ((f.total_us - 1) / b) as int
+
+    // Root-cause attribution
+    if (f.gc_us > 0 && f.gc_us * 3 >= f.total_us)
+    {
+        f.cause = JankCause.GC_PAUSE
+        return
+    }
+    let best_us: int64 = f.step_us
+    let best_cause: int = JankCause.APP_LOGIC
+    if (f.layout_us > best_us) { best_us = f.layout_us; best_cause = JankCause.LAYOUT }
+    if (f.paint_us > best_us) { best_us = f.paint_us; best_cause = JankCause.PAINT }
+    if (f.present_us > best_us) { best_us = f.present_us; best_cause = JankCause.PRESENT }
+
+    if (best_us * 100 >= f.total_us * 45)
+    {
+        f.cause = best_cause
+    }
+    elif (f.gc_us > 0 && f.gc_us >= best_us)
+    {
+        f.cause = JankCause.GC_PAUSE
+    }
+    else
+    {
+        f.cause = JankCause.MIXED
+    }
+}
+
+// Shell-sorts `arr[0..n)` ascending (O(n log^2 n), zero recursion, fast for up to 100k frames).
+func sort_i64(arr: mut [int64], n: int)
+{
+    let gap: int = n / 2
+    while (gap > 0)
+    {
+        let i: int = gap
+        while (i < n)
+        {
+            let key: int64 = arr[i]
+            let j: int = i
+            while (j >= gap && arr[j - gap] > key)
+            {
+                arr[j] = arr[j - gap]
+                j = j - gap
+            }
+            arr[j] = key
+            i = i + 1
+        }
+        gap = gap / 2
+    }
+}
+
+func percentile_sorted(sorted: [int64], n: int, pct: int) : int64
+{
+    if (n <= 0) { return 0 }
+    let idx: int = ((n - 1) * pct) / 100
+    if (idx < 0) { idx = 0 }
+    if (idx >= n) { idx = n - 1 }
+    return sorted[idx]
+}
+
+// Binary search over `frames` to check if timestamp `time_us` fell inside a janky frame.
+func sample_in_jank_frame(frames: List<FrameRecord>, time_us: int64) : bool
+{
+    let n: int = frames->len()
+    if (n == 0) { return false }
+    let lo: int = 0
+    let hi: int = n - 1
+    let best: int = 0 - 1
+    while (lo <= hi)
+    {
+        let mid: int = (lo + hi) / 2
+        if (frames->get(mid).start_us <= time_us)
+        {
+            best = mid
+            lo = mid + 1
+        }
+        else { hi = mid - 1 }
+    }
+    if (best < 0) { return false }
+    let f: FrameRecord = frames->get(best)
+    return f.jank != JankLevel.OK && time_us <= f.start_us + f.total_us
+}
+
+// ── NDJSON (`.prlprof`) serialization & parsing ───────────────────────────────
+
+func json_i64(doc: json::Doc, root: int, key: string, fallback: int64) : int64
+{
+    let node: int = doc->member(root, key)
+    if (node < 0 || doc->kind(node) != json::Kind.JSON_NUMBER) { return fallback }
+    let txt: string = doc->text(node)
+    let n: int = txt.length()
+    if (n == 0) { return fallback }
+    let i: int = 0
+    let neg: bool = false
+    if (txt.charCode(0) == '-') { neg = true; i = 1 }
+    let acc: int64 = 0
+    while (i < n)
+    {
+        let c: int = txt.charCode(i)
+        if (c < '0' || c > '9') { break }
+        acc = acc * 10 + (c - '0') as int64
+        i = i + 1
+    }
+    if (neg) { return 0 - acc }
+    return acc
+}
+
+func json_str(doc: json::Doc, root: int, key: string, fallback: string) : string
+{
+    let node: int = doc->member(root, key)
+    if (node < 0 || doc->kind(node) != json::Kind.JSON_STRING) { return fallback }
+    return doc->text(node)
+}
+
+func format_meta_line(app_name: string, target_fps: int) : string
+{
+    return $"{{\"k\":\"meta\",\"app\":{json::quote(app_name)},\"fps\":{target_fps}}}"
+}
+
+func format_meta_line_epoch(app_name: string, target_fps: int, epoch_us: int64) : string
+{
+    return $"{{\"k\":\"meta\",\"app\":{json::quote(app_name)},\"fps\":{target_fps},\"epoch\":{epoch_us}}}"
+}
+
+func format_frame_line(f: FrameRecord) : string
+{
+    return $"{{\"k\":\"frame\",\"i\":{f.index},\"t\":{f.start_us},\"tot\":{f.total_us},\"step\":{f.step_us},\"lay\":{f.layout_us},\"pnt\":{f.paint_us},\"prs\":{f.present_us},\"gc\":{f.gc_us},\"gcc\":{f.gc_count},\"heap\":{f.heap_kb}}}"
+}
+
+func format_span_line(s: SpanRecord) : string
+{
+    return $"{{\"k\":\"span\",\"n\":{json::quote(s.name)},\"c\":{json::quote(s.category)},\"t\":{s.start_us},\"d\":{s.dur_us},\"dep\":{s.depth},\"f\":{s.frame}}}"
+}
+
+func format_sample_line(s: CpuSample) : string
+{
+    let sb: StringBuilder = StringBuilder->with_capacity(128)
+    sb->append($"{{\"k\":\"sample\",\"t\":{s.time_us},\"fn\":{json::quote(s.func_name)},\"file\":{json::quote(s.file)},\"line\":{s.line},\"st\":[")
+    if (s.stack != null)
+    {
+        let i: int = 0
+        while (i < s.stack->len())
+        {
+            if (i > 0) { sb->append(",") }
+            sb->append(json::quote(s.stack->get(i)))
+            i = i + 1
+        }
+    }
+    sb->append("]}")
+    return sb->to_string()
+}
+
+func format_marker_line(m: MarkerRecord) : string
+{
+    return $"{{\"k\":\"mark\",\"t\":{m.time_us},\"n\":{json::quote(m.name)},\"m\":{json::quote(m.kind)}}}"
+}
+
+imp Trace
+{
+    func new(app_name: string, target_fps: int) : Trace
+    {
+        let fps: int = target_fps
+        if (fps <= 0) { fps = 60 }
+        return Trace {
+            app_name: app_name,
+            target_fps: fps,
+            budget_us: budget_us_for_fps(fps),
+            epoch_us: 0,
+            frames: List<FrameRecord>->new(),
+            spans: List<SpanRecord>->new(),
+            samples: List<CpuSample>->new(),
+            markers: List<MarkerRecord>->new(),
+            summary: empty_summary(),
+            hot_funcs: List<HotFunc>->new(),
+            span_stats: List<SpanStats>->new(),
+            dirty: true
+        }
+    }
+
+    func set_target_fps(self: Trace, fps: int)
+    {
+        let f: int = fps
+        if (f <= 0) { f = 60 }
+        self.target_fps = f
+        self.budget_us = budget_us_for_fps(f)
+        self.dirty = true
+        self->analyze()
+    }
+
+    func add_frame(self: Trace, f: FrameRecord)
+    {
+        classify_frame(f, self.budget_us)
+        self.frames->push(f)
+        self.dirty = true
+    }
+
+    func add_span(self: Trace, s: SpanRecord)
+    {
+        self.spans->push(s)
+        self.dirty = true
+    }
+
+    func add_sample(self: Trace, s: CpuSample)
+    {
+        self.samples->push(s)
+        self.dirty = true
+    }
+
+    func add_marker(self: Trace, m: MarkerRecord)
+    {
+        self.markers->push(m)
+        self.dirty = true
+    }
+
+    func parse_line(self: Trace, line: string) : bool
+    {
+        let n: int = line.length()
+        let lo: int = 0
+        while (lo < n && (line.charCode(lo) == ' ' || line.charCode(lo) == '\t' || line.charCode(lo) == '\r')) { lo = lo + 1 }
+        if (lo >= n || line.charCode(lo) != '{') { return false }
+
+        let doc: json::Doc = json::parse(line.substring(lo, n))
+        if (!doc->ok() || doc->kind(doc.root) != json::Kind.JSON_OBJECT) { return false }
+        let r: int = doc.root
+        let kind: string = json_str(doc, r, "k", "")
+
+        switch (kind)
+        {
+            "meta" =>
+            {
+                let name: string = json_str(doc, r, "app", "")
+                if (name.length() > 0) { self.app_name = name }
+                let fps: int = json_i64(doc, r, "fps", 0) as int
+                if (fps > 0)
+                {
+                    self.target_fps = fps
+                    self.budget_us = budget_us_for_fps(fps)
+                }
+                let ep: int64 = json_i64(doc, r, "epoch", 0)
+                if (ep > 0) { self.epoch_us = ep }
+                self.dirty = true
+                return true
+            }
+            "frame" =>
+            {
+                let f: FrameRecord = FrameRecord {
+                    index: json_i64(doc, r, "i", self.frames->len() as int64) as int,
+                    start_us: json_i64(doc, r, "t", 0),
+                    total_us: json_i64(doc, r, "tot", 0),
+                    step_us: json_i64(doc, r, "step", 0),
+                    layout_us: json_i64(doc, r, "lay", 0),
+                    paint_us: json_i64(doc, r, "pnt", 0),
+                    present_us: json_i64(doc, r, "prs", 0),
+                    gc_us: json_i64(doc, r, "gc", 0),
+                    gc_count: json_i64(doc, r, "gcc", 0) as int,
+                    heap_kb: json_i64(doc, r, "heap", 0),
+                    jank: JankLevel.OK,
+                    cause: JankCause.NONE,
+                    dropped_frames: 0
+                }
+                self->add_frame(f)
+                return true
+            }
+            "span" =>
+            {
+                self->add_span(SpanRecord {
+                    name: json_str(doc, r, "n", ""),
+                    category: json_str(doc, r, "c", "app"),
+                    start_us: json_i64(doc, r, "t", 0),
+                    dur_us: json_i64(doc, r, "d", 0),
+                    depth: json_i64(doc, r, "dep", 0) as int,
+                    frame: json_i64(doc, r, "f", 0 - 1) as int
+                })
+                return true
+            }
+            "sample" =>
+            {
+                let st: List<string> = List<string>->new()
+                let arr: int = doc->member(r, "st")
+                if (arr >= 0 && doc->kind(arr) == json::Kind.JSON_ARRAY)
+                {
+                    let cur: int = doc->first(arr)
+                    while (cur >= 0)
+                    {
+                        if (doc->kind(cur) == json::Kind.JSON_STRING) { st->push(doc->text(cur)) }
+                        cur = doc->next(cur)
+                    }
+                }
+                self->add_sample(CpuSample {
+                    time_us: json_i64(doc, r, "t", 0),
+                    func_name: json_str(doc, r, "fn", ""),
+                    file: json_str(doc, r, "file", ""),
+                    line: json_i64(doc, r, "line", 0) as int,
+                    stack: st
+                })
+                return true
+            }
+            "mark" =>
+            {
+                self->add_marker(MarkerRecord {
+                    time_us: json_i64(doc, r, "t", 0),
+                    name: json_str(doc, r, "n", ""),
+                    kind: json_str(doc, r, "m", "mark")
+                })
+                return true
+            }
+        }
+        return false
+    }
+
+    func parse_text(self: Trace, text: string) : int
+    {
+        let count: int = 0
+        let n: int = text.length()
+        let start: int = 0
+        let i: int = 0
+        while (i <= n)
+        {
+            if (i == n || text.charCode(i) == '\n')
+            {
+                if (i > start)
+                {
+                    if (self->parse_line(text.substring(start, i))) { count = count + 1 }
+                }
+                start = i + 1
+            }
+            i = i + 1
+        }
+        self->analyze()
+        return count
+    }
+
+    func to_text(self: Trace) : string
+    {
+        let sb: StringBuilder = StringBuilder->with_capacity(1024)
+        sb->append(format_meta_line(self.app_name, self.target_fps) + "\n")
+        let i: int = 0
+        while (i < self.frames->len())
+        {
+            sb->append(format_frame_line(self.frames->get(i)) + "\n")
+            i = i + 1
+        }
+        i = 0
+        while (i < self.spans->len())
+        {
+            sb->append(format_span_line(self.spans->get(i)) + "\n")
+            i = i + 1
+        }
+        i = 0
+        while (i < self.samples->len())
+        {
+            sb->append(format_sample_line(self.samples->get(i)) + "\n")
+            i = i + 1
+        }
+        i = 0
+        while (i < self.markers->len())
+        {
+            sb->append(format_marker_line(self.markers->get(i)) + "\n")
+            i = i + 1
+        }
+        return sb->to_string()
+    }
+
+    // Recomputes summary statistics, percentiles, jank classification, hot functions, and span rollups.
+    func analyze(self: Trace)
+    {
+        let s: Summary = empty_summary()
+        let nf: int = self.frames->len()
+        s.frame_count = nf
+        s.span_count = self.spans->len()
+        s.cpu_sample_count = self.samples->len()
+
+        let min_t: int64 = 0
+        let max_t: int64 = 0
+        let has_t: bool = false
+
+        if (nf > 0)
+        {
+            let times: mut [int64] = [0; nf]
+            let sum_us: int64 = 0
+            let cur_streak: int = 0
+            let i: int = 0
+            while (i < nf)
+            {
+                let f: FrameRecord = self.frames->get(i)
+                classify_frame(f, self.budget_us)
+                times[i] = f.total_us
+                sum_us = sum_us + f.total_us
+                if (f.total_us > s.max_us || s.worst_frame < 0)
+                {
+                    s.max_us = f.total_us
+                    s.worst_frame = i
+                }
+                if (f.jank != JankLevel.OK)
+                {
+                    s.jank_frames = s.jank_frames + 1
+                    if (f.jank == JankLevel.SEVERE) { s.severe_frames = s.severe_frames + 1 }
+                    s.dropped_frames = s.dropped_frames + f.dropped_frames
+                    cur_streak = cur_streak + 1
+                    if (cur_streak > s.longest_jank_streak) { s.longest_jank_streak = cur_streak }
+                }
+                else
+                {
+                    cur_streak = 0
+                }
+                s.gc_count = s.gc_count + f.gc_count
+                s.gc_total_us = s.gc_total_us + f.gc_us
+                if (f.gc_us > s.gc_max_us) { s.gc_max_us = f.gc_us }
+                if (f.heap_kb > s.peak_heap_kb) { s.peak_heap_kb = f.heap_kb }
+
+                if (!has_t || f.start_us < min_t) { min_t = f.start_us; has_t = true }
+                let fend: int64 = f.start_us + f.total_us
+                if (fend > max_t) { max_t = fend }
+                i = i + 1
+            }
+
+            sort_i64(times, nf)
+            s.avg_us = sum_us / (nf as int64)
+            s.p50_us = percentile_sorted(times, nf, 50)
+            s.p90_us = percentile_sorted(times, nf, 90)
+            s.p95_us = percentile_sorted(times, nf, 95)
+            s.p99_us = percentile_sorted(times, nf, 99)
+            s.jank_pct_tenths = (s.jank_frames * 1000 + nf / 2) / nf
+            if (s.avg_us > 0)
+            {
+                let fps10: int64 = (10000000 + s.avg_us / 2) / s.avg_us
+                if (fps10 > 9999) { fps10 = 9999 }
+                s.avg_fps_tenths = fps10 as int
+            }
+        }
+
+        // Extend timeline bounds with spans & CPU samples
+        let si: int = 0
+        while (si < self.spans->len())
+        {
+            let sp: SpanRecord = self.spans->get(si)
+            if (!has_t || sp.start_us < min_t) { min_t = sp.start_us; has_t = true }
+            if (sp.start_us + sp.dur_us > max_t) { max_t = sp.start_us + sp.dur_us }
+            si = si + 1
+        }
+        let ci: int = 0
+        while (ci < self.samples->len())
+        {
+            let sm: CpuSample = self.samples->get(ci)
+            if (!has_t || sm.time_us < min_t) { min_t = sm.time_us; has_t = true }
+            if (sm.time_us > max_t) { max_t = sm.time_us }
+            ci = ci + 1
+        }
+        if (has_t && max_t >= min_t) { s.duration_us = max_t - min_t }
+        self.summary = s
+
+        // Aggregate CPU samples into hot functions (self + inclusive + jank-correlated hits)
+        let hf_list: List<HotFunc> = List<HotFunc>->new()
+        let hf_map: HashMap<string, int> = HashMap<string, int>->new()
+        let ns: int = self.samples->len()
+        ci = 0
+        while (ci < ns)
+        {
+            let sm: CpuSample = self.samples->get(ci)
+            let in_jank: bool = sample_in_jank_frame(self.frames, sm.time_us)
+            let top_name: string = sm.func_name
+            if (top_name.length() > 0)
+            {
+                let idx: int = hf_map->get_or(top_name, 0 - 1)
+                if (idx < 0)
+                {
+                    idx = hf_list->len()
+                    hf_map->set(top_name, idx)
+                    hf_list->push(HotFunc {
+                        name: top_name, file: sm.file, line: sm.line,
+                        self_samples: 0, total_samples: 0, jank_samples: 0,
+                        self_pct_tenths: 0, total_pct_tenths: 0
+                    })
+                }
+                let hf: HotFunc = hf_list->get(idx)
+                hf.self_samples = hf.self_samples + 1
+                if (hf.file.length() == 0 && sm.file.length() > 0)
+                {
+                    hf.file = sm.file
+                    hf.line = sm.line
+                }
+                if (in_jank) { hf.jank_samples = hf.jank_samples + 1 }
+            }
+
+            // Inclusive stack hits (deduplicate recursive appearances within a single sample)
+            let seen_in_sample: HashMap<string, int> = HashMap<string, int>->new()
+            if (sm.stack != null && sm.stack->len() > 0)
+            {
+                let k: int = 0
+                while (k < sm.stack->len())
+                {
+                    let fn_name: string = sm.stack->get(k)
+                    if (fn_name.length() > 0 && !seen_in_sample->contains(fn_name))
+                    {
+                        seen_in_sample->set(fn_name, 1)
+                        let idx: int = hf_map->get_or(fn_name, 0 - 1)
+                        if (idx < 0)
+                        {
+                            idx = hf_list->len()
+                            hf_map->set(fn_name, idx)
+                            hf_list->push(HotFunc {
+                                name: fn_name, file: "", line: 0,
+                                self_samples: 0, total_samples: 0, jank_samples: 0,
+                                self_pct_tenths: 0, total_pct_tenths: 0
+                            })
+                        }
+                        let hf: HotFunc = hf_list->get(idx)
+                        hf.total_samples = hf.total_samples + 1
+                        if (in_jank && fn_name != top_name) { hf.jank_samples = hf.jank_samples + 1 }
+                    }
+                    k = k + 1
+                }
+            }
+            elif (top_name.length() > 0)
+            {
+                let idx: int = hf_map->get_or(top_name, 0 - 1)
+                if (idx >= 0) { hf_list->get(idx).total_samples = hf_list->get(idx).total_samples + 1 }
+            }
+            ci = ci + 1
+        }
+
+        if (ns > 0)
+        {
+            let i: int = 0
+            while (i < hf_list->len())
+            {
+                let hf: HotFunc = hf_list->get(i)
+                hf.self_pct_tenths = (hf.self_samples * 1000 + ns / 2) / ns
+                hf.total_pct_tenths = (hf.total_samples * 1000 + ns / 2) / ns
+                i = i + 1
+            }
+        }
+        // Sort hot functions descending by self_samples, then total_samples
+        let i: int = 1
+        while (i < hf_list->len())
+        {
+            let key: HotFunc = hf_list->get(i)
+            let j: int = i - 1
+            while (j >= 0 && (hf_list->get(j).self_samples < key.self_samples
+                || (hf_list->get(j).self_samples == key.self_samples && hf_list->get(j).total_samples < key.total_samples)))
+            {
+                hf_list->set(j + 1, hf_list->get(j))
+                j = j - 1
+            }
+            hf_list->set(j + 1, key)
+            i = i + 1
+        }
+        self.hot_funcs = hf_list
+
+        // Aggregate spans by name
+        let st_list: List<SpanStats> = List<SpanStats>->new()
+        let st_durs: List<List<int64>> = List<List<int64>>->new()
+        let st_map: HashMap<string, int> = HashMap<string, int>->new()
+        si = 0
+        while (si < self.spans->len())
+        {
+            let sp: SpanRecord = self.spans->get(si)
+            let idx: int = st_map->get_or(sp.name, 0 - 1)
+            if (idx < 0)
+            {
+                idx = st_list->len()
+                st_map->set(sp.name, idx)
+                st_list->push(SpanStats {
+                    name: sp.name, category: sp.category, calls: 0,
+                    total_us: 0, avg_us: 0, max_us: 0, p95_us: 0
+                })
+                st_durs->push(List<int64>->new())
+            }
+            let st: SpanStats = st_list->get(idx)
+            st.calls = st.calls + 1
+            st.total_us = st.total_us + sp.dur_us
+            if (sp.dur_us > st.max_us) { st.max_us = sp.dur_us }
+            st_durs->get(idx)->push(sp.dur_us)
+            si = si + 1
+        }
+        i = 0
+        while (i < st_list->len())
+        {
+            let st: SpanStats = st_list->get(i)
+            let dlist: List<int64> = st_durs->get(i)
+            let dn: int = dlist->len()
+            if (dn > 0)
+            {
+                st.avg_us = st.total_us / (dn as int64)
+                let arr: mut [int64] = [0; dn]
+                let k: int = 0
+                while (k < dn) { arr[k] = dlist->get(k); k = k + 1 }
+                sort_i64(arr, dn)
+                st.p95_us = percentile_sorted(arr, dn, 95)
+            }
+            i = i + 1
+        }
+        i = 1
+        while (i < st_list->len())
+        {
+            let key: SpanStats = st_list->get(i)
+            let j: int = i - 1
+            while (j >= 0 && st_list->get(j).total_us < key.total_us)
+            {
+                st_list->set(j + 1, st_list->get(j))
+                j = j - 1
+            }
+            st_list->set(j + 1, key)
+            i = i + 1
+        }
+        self.span_stats = st_list
+        self.dirty = false
+    }
+
+    // Returns all spans that overlap frame `frame_index` (or all spans if `frame_index < 0`).
+    func spans_for_frame(self: Trace, frame_index: int) : List<SpanRecord>
+    {
+        let out: List<SpanRecord> = List<SpanRecord>->new()
+        if (frame_index < 0 || frame_index >= self.frames->len())
+        {
+            let i: int = 0
+            while (i < self.spans->len()) { out->push(self.spans->get(i)); i = i + 1 }
+            return out
+        }
+        let f: FrameRecord = self.frames->get(frame_index)
+        let f_start: int64 = f.start_us
+        let f_end: int64 = f.start_us + f.total_us
+        let i: int = 0
+        while (i < self.spans->len())
+        {
+            let sp: SpanRecord = self.spans->get(i)
+            if (sp.frame == f.index || (sp.frame < 0 && sp.start_us + sp.dur_us >= f_start && sp.start_us <= f_end))
+            {
+                out->push(sp)
+            }
+            i = i + 1
+        }
+        return out
+    }
+}

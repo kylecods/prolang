@@ -1,0 +1,471 @@
+/*
+ * ProLang IDE live profiling session controller (`ide/profiler`)
+ *
+ * Launches the active x86-64 project at full release speed with `--listing` (emitting `.prldbg`
+ * symbols with zero debug-event overhead), injects `PROLANG_PROFILE=<cache>/profile.prlprof`,
+ * runs the external CPU call-stack sampler (`profile::Sampler`) and live `.prlprof` tailer
+ * (`profile::TraceTailer`) non-blockingly from the IDE event loop, and handles mouse interaction
+ * on the GPU-accelerated Profiler & Jank Visualizer view.
+ */
+
+import "path"
+import "collections/list"
+import "os/fs"
+import "os/console"
+import "os/process"
+import "gfx/event"
+import "gfx/platform"
+import "gui/theme"
+import "gui/widget"
+import "gui/form"
+import "profile/trace"
+import "profile/sampler"
+import "project.prl"
+import "build.prl"
+import "profiler_model.prl"
+import "profiler_view.prl"
+
+namespace ide
+
+func prof_new() : Profiler
+{
+    return Profiler {
+        model: ProfModel->new(),
+        proc: null,
+        sampler: null,
+        tailer: null,
+        trace_path: "",
+        exe_path: "",
+        active: false,
+        last_sample_ms: 0,
+        last_tail_ms: 0,
+        last_analyze_ms: 0
+    }
+}
+
+func is_profiling(app: App) : bool
+{
+    return app.prof != null && app.prof.proc != null && app.prof.proc->is_running()
+}
+
+func prof_wake_ms(app: App) : int
+{
+    if (!is_profiling(app)) { return 0 - 1 }
+    return 8
+}
+
+// Shows or hides the Profiler view in the center editor area.
+func prof_show(app: App, show: bool)
+{
+    if (app.prof == null) { return }
+    app.prof.active = show
+    refresh_welcome(app)
+    if (!show && app.active_doc >= 0)
+    {
+        app.form->set_focus(app.code_view)
+    }
+    app.form->invalidate()
+}
+
+// Builds the active x86-64 project with `--listing` and starts live frame + CPU profiling.
+func prof_start(app: App)
+{
+    if (app.project.kind == PackageKind.LIBRARY)
+    {
+        set_status(app, StatusKind.WARN, "Library packages cannot be profiled directly")
+        return
+    }
+    if (app.project.target == BuildTarget.WASM)
+    {
+        set_status(app, StatusKind.WARN, "Switch target to x86-64 to profile natively")
+        return
+    }
+    if (is_running(app) || is_debugging(app) || is_profiling(app))
+    {
+        set_status(app, StatusKind.WARN, "Stop the active session (Shift+F5) before profiling")
+        return
+    }
+
+    let out_bin: string = project_binary_path(app.project)
+    if (!build_to_opts(app, out_bin, false, true))
+    {
+        return
+    }
+    if (!os::exists(out_bin))
+    {
+        app.output_list.items->push($"error: built output missing: {out_bin}")
+        set_status(app, StatusKind.ERROR, "Profile failed: output missing")
+        app.form->invalidate()
+        return
+    }
+
+    let cache_dir: string = path::join(app.project.root_dir, ".prolang-cache")
+    ensure_dir_chain(cache_dir)
+    let trace_path: string = path::join(cache_dir, "profile.prlprof")
+    write_text_file(trace_path, "")
+
+    let fps: int = 60
+    if (app.prof.model.trace != null && app.prof.model.trace.target_fps > 0)
+    {
+        fps = app.prof.model.trace.target_fps
+    }
+
+    // Pass PROLANG_PROFILE exclusively to the child process, restoring the IDE environment at once.
+    let had_env: bool = os::has_env("PROLANG_PROFILE")
+    let prev_env: string = ""
+    if (had_env) { prev_env = os::env("PROLANG_PROFILE") }
+    os::set_env("PROLANG_PROFILE", trace_path)
+    let empty_args: List<string> = List<string>->new()
+    let proc: os::ChildProcess = os::start(out_bin, empty_args, app.project.root_dir)
+    if (had_env) { os::set_env("PROLANG_PROFILE", prev_env) }
+    else { os::remove_env("PROLANG_PROFILE") }
+
+    app.output_list.items->push("")
+    app.output_list.items->push($"$ PROLANG_PROFILE={trace_path} {os::build_cmdline(out_bin, empty_args)}")
+    if (!proc.ok)
+    {
+        app.output_list.items->push(proc.error)
+        set_status(app, StatusKind.ERROR, $"Profile failed: {proc.error}")
+        select_bottom_tab(app, 0)
+        app.form->invalidate()
+        return
+    }
+
+    let trace: profile::Trace = profile::Trace->new(app.project.name, fps)
+    let sampler: profile::Sampler = profile::Sampler->attach(proc, out_bin)
+    if (sampler.error.length() > 0)
+    {
+        app.output_list.items->push($"profiler sampler note: {sampler.error}")
+    }
+    let tailer: profile::TraceTailer = profile::TraceTailer->new(trace_path)
+
+    app.prof.proc = proc
+    app.prof.sampler = sampler
+    app.prof.tailer = tailer
+    app.prof.trace_path = trace_path
+    app.prof.exe_path = out_bin
+    app.prof.last_sample_ms = 0
+    app.prof.last_tail_ms = 0
+    app.prof.last_analyze_ms = 0
+    app.prof.model->set_trace(trace)
+    app.prof.model.recording = true
+    app.prof.model.auto_follow = true
+    app.prof.model.status_text = ""
+
+    prof_show(app, true)
+    select_bottom_tab(app, 0)
+    if (app.output_list.items->len() > 0)
+    {
+        app.form->listbox_ensure_visible(app.output_list, app.output_list.items->len() - 1)
+    }
+    set_status(app, StatusKind.RUNNING, $"Profiling {app.project.name} (Shift+F5 stops)")
+}
+
+func prof_finish(app: App, stopped_by_user: bool)
+{
+    if (app.prof == null) { return }
+    let trace: profile::Trace = app.prof.model.trace
+    if (app.prof.tailer != null && trace != null)
+    {
+        app.prof.tailer->finish(trace)
+    }
+    let code: int = 0
+    if (app.prof.proc != null)
+    {
+        code = app.prof.proc.exit_code
+        app.prof.proc->close()
+        app.prof.proc = null
+    }
+    app.prof.sampler = null
+    app.prof.tailer = null
+    app.prof.model.recording = false
+    app.prof.model.auto_follow = false
+
+    let summary_msg: string = "Profile finished"
+    if (trace != null)
+    {
+        trace->analyze()
+        app.prof.model->rebuild_views()
+        let theme: gui::Theme = app.form->theme()
+        let lay: ProfLayout = prof_compute_layout(0, 0, app.profiler_view.abs_w, app.profiler_view.abs_h, theme.dpi, theme.row_height)
+        let cap: int = prof_chart_capacity(lay, theme.dpi)
+        if (trace.summary.worst_frame >= 0)
+        {
+            app.prof.model->select_worst(cap)
+        }
+        let s: profile::Summary = trace.summary
+        if (s.frame_count > 0)
+        {
+            summary_msg = $"Profile: {s.frame_count} frames, {profile::format_pct_tenths(s.jank_pct_tenths)} jank (p95 {profile::format_ms(s.p95_us)}), {s.cpu_sample_count} CPU samples"
+        }
+        else
+        {
+            summary_msg = $"Profile: {s.cpu_sample_count} CPU samples, {s.span_count} spans"
+        }
+        app.prof.model.status_text = $"{s.frame_count} frames"
+        if (s.frame_count == 0) { app.prof.model.status_text = $"{s.cpu_sample_count} samples" }
+    }
+
+    if (stopped_by_user)
+    {
+        app.output_list.items->push("[profiling stopped by user]")
+    }
+    else
+    {
+        app.output_list.items->push($"exit code: {code}")
+    }
+    app.output_list.items->push(summary_msg)
+    output_settle(app, true)
+    let kind: int = StatusKind.OK
+    if (trace != null && trace.summary.severe_frames > 0) { kind = StatusKind.WARN }
+    set_status(app, kind, summary_msg)
+    app.form->invalidate()
+}
+
+// Polled from the main IDE loop while profiling is active: streams output, samples CPU stacks,
+// and tails `.prlprof` frames live.
+func prof_poll(app: App)
+{
+    if (app.prof == null || app.prof.proc == null) { return }
+
+    let follow: bool = output_at_end(app)
+    let out_lines: List<string> = List<string>->new()
+    let err_lines: List<string> = List<string>->new()
+    let still: bool = app.prof.proc->poll(out_lines, err_lines)
+    output_push(app, out_lines)
+    output_push(app, err_lines)
+    if (out_lines->len() > 0 || err_lines->len() > 0)
+    {
+        output_settle(app, follow)
+    }
+
+    let now: uint64 = gfx::now_ms()
+    let trace: profile::Trace = app.prof.model.trace
+
+    // Sample external CPU call stack at ~125-160 Hz while child runs
+    if (still && app.prof.sampler != null && trace != null && now >= app.prof.last_sample_ms + 6)
+    {
+        app.prof.last_sample_ms = now
+        app.prof.sampler->sample_once(trace)
+    }
+
+    // Tail newly written `.prlprof` frames/spans every ~40 ms
+    let added: int = 0
+    if (app.prof.tailer != null && trace != null && now >= app.prof.last_tail_ms + 40)
+    {
+        app.prof.last_tail_ms = now
+        added = app.prof.tailer->poll(trace)
+    }
+
+    if (!still)
+    {
+        prof_finish(app, false)
+        return
+    }
+
+    // Re-analyze and redraw live charts at ~15 Hz when new data arrives
+    if (trace != null && trace.dirty && (added > 0 || now >= app.prof.last_analyze_ms + 65))
+    {
+        app.prof.last_analyze_ms = now
+        trace->analyze()
+        app.prof.model->rebuild_views()
+        if (app.prof.active) { app.form->invalidate() }
+    }
+}
+
+func prof_stop(app: App)
+{
+    if (app.prof == null || app.prof.proc == null)
+    {
+        set_status(app, StatusKind.INFO, "No profiling session is active")
+        return
+    }
+    if (app.prof.proc->is_running())
+    {
+        app.prof.proc->kill()
+    }
+    prof_finish(app, true)
+}
+
+// Silent teardown on workspace switch or IDE exit.
+func prof_close(app: App)
+{
+    if (app.prof == null) { return }
+    if (app.prof.proc != null)
+    {
+        app.prof.proc->close()
+        app.prof.proc = null
+    }
+    app.prof.sampler = null
+    app.prof.tailer = null
+    app.prof.model.recording = false
+}
+
+// Loads a saved `.prlprof` trace file from disk and opens it in the Profiler visualizer.
+func prof_open_file(app: App, file_path: string) : bool
+{
+    if (file_path.length() == 0 || !os::exists(file_path) || os::is_dir(file_path)) { return false }
+    let text: string = os::read_file(file_path)
+    let trace: profile::Trace = profile::Trace->new(path::file_name(file_path), 60)
+    let count: int = trace->parse_text(text)
+    app.prof.model->set_trace(trace)
+    app.prof.model.recording = false
+    app.prof.model.status_text = $"{path::file_name(file_path)} ({count} records)"
+    prof_show(app, true)
+    set_status(app, StatusKind.INFO, $"Opened profile {path::file_name(file_path)}: {trace.summary.frame_count} frames, {trace.summary.cpu_sample_count} samples")
+    return true
+}
+
+func paint_profiler(app: App, w: gui::Widget)
+{
+    if (app.prof == null) { return }
+    paint_profiler_canvas(app.form->canvas(), app.form->theme(), w.abs_x, w.abs_y, w.abs_w, w.abs_h, app.prof.model)
+}
+
+// Handles hover, wheel scroll, button clicks, frame bar inspection, and hotspot source jumps.
+func prof_handle_mouse(app: App, w: gui::Widget, ev: gui::Event)
+{
+    if (app.prof == null) { return }
+    let model: ProfModel = app.prof.model
+    let theme: gui::Theme = app.form->theme()
+    let lay: ProfLayout = prof_compute_layout(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.dpi, theme.row_height)
+    let cv: ProfChartView = prof_chart_view(model, lay, theme.dpi)
+    let cap: int = prof_chart_capacity(lay, theme.dpi)
+    let ax: int = w.abs_x + ev.x
+    let ay: int = w.abs_y + ev.y
+
+    if (ev.value == gui::MouseAction.LEAVE)
+    {
+        if (model.hover_btn != ProfBtn.NONE || model.hover_frame >= 0 || model.hover_hot >= 0 || model.hover_right >= 0)
+        {
+            model.hover_btn = ProfBtn.NONE
+            model.hover_frame = 0 - 1
+            model.hover_hot = 0 - 1
+            model.hover_right = 0 - 1
+            app.form->invalidate()
+        }
+        return
+    }
+
+    if (ev.value == gui::MouseAction.WHEEL)
+    {
+        let step: int = 0 - 3
+        if (ev.key > 0) { step = 3 }
+        if (prof_rect_hit(lay.chart, ax, ay))
+        {
+            let delta: int = 0 - step * 3
+            model->scroll_chart(delta, cap)
+            app.form->invalidate()
+        }
+        elif (prof_rect_hit(lay.bottom_left, ax, ay) && model.trace != null)
+        {
+            let ns: int = model.hot_scroll - step
+            let max_h: int = model.trace.hot_funcs->len() - 1
+            if (max_h < 0) { max_h = 0 }
+            if (ns < 0) { ns = 0 }
+            if (ns > max_h) { ns = max_h }
+            model.hot_scroll = ns
+            app.form->invalidate()
+        }
+        elif (prof_rect_hit(lay.bottom_right, ax, ay) && model.trace != null)
+        {
+            let nright: int = model.worst_frames->len()
+            if (model->right_shows_spans()) { nright = model.trace.span_stats->len() }
+            let ns: int = model.right_scroll - step
+            let max_r: int = nright - 1
+            if (max_r < 0) { max_r = 0 }
+            if (ns < 0) { ns = 0 }
+            if (ns > max_r) { ns = max_r }
+            model.right_scroll = ns
+            app.form->invalidate()
+        }
+        return
+    }
+
+    let btn: int = prof_hit_button(lay, ax, ay)
+    let h_frame: int = prof_hit_frame(model, lay, cv, ax, ay)
+    let hot_n: int = 0
+    if (model.trace != null) { hot_n = model.trace.hot_funcs->len() }
+    let h_hot: int = prof_hit_table_row(lay.bottom_left, lay.table_header_h, lay.table_row_h, model.hot_scroll, hot_n, ax, ay)
+    let right_n: int = model.worst_frames->len()
+    if (model->right_shows_spans()) { right_n = model.trace.span_stats->len() }
+    let h_right: int = prof_hit_table_row(lay.bottom_right, lay.table_header_h, lay.table_row_h, model.right_scroll, right_n, ax, ay)
+
+    if (ev.value == gui::MouseAction.MOVE)
+    {
+        if (btn != model.hover_btn || h_frame != model.hover_frame || h_hot != model.hover_hot || h_right != model.hover_right)
+        {
+            model.hover_btn = btn
+            model.hover_frame = h_frame
+            model.hover_hot = h_hot
+            model.hover_right = h_right
+            app.form->invalidate()
+        }
+        return
+    }
+
+    if (ev.value == gui::MouseAction.UP && ev.key == gfx::MOUSE_LEFT)
+    {
+        if (btn == ProfBtn.RECORD)
+        {
+            if (is_profiling(app)) { prof_stop(app) }
+            else { prof_start(app) }
+            refresh_commands(app)
+            return
+        }
+        if (btn == ProfBtn.BUDGET)
+        {
+            model->cycle_budget()
+            app.form->invalidate()
+            return
+        }
+        if (btn == ProfBtn.JANK_ONLY)
+        {
+            model->toggle_jank_only()
+            app.form->invalidate()
+            return
+        }
+        if (btn == ProfBtn.WORST)
+        {
+            model->select_worst(cap)
+            app.form->invalidate()
+            return
+        }
+        if (btn == ProfBtn.CLOSE)
+        {
+            prof_show(app, false)
+            return
+        }
+        if (h_frame >= 0)
+        {
+            model->select_frame(h_frame, cap)
+            app.form->invalidate()
+            return
+        }
+        if (h_hot >= 0 && model.trace != null && h_hot < model.trace.hot_funcs->len())
+        {
+            let hf: profile::HotFunc = model.trace.hot_funcs->get(h_hot)
+            if (hf.file.length() > 0 && hf.line > 0)
+            {
+                let fpath: string = hf.file
+                if (!path::is_absolute(fpath)) { fpath = path::join(app.project.root_dir, fpath) }
+                if (os::exists(fpath))
+                {
+                    prof_show(app, false)
+                    jump_to_pos(app, fpath, hf.line - 1, 0, StatusKind.INFO, $"Hotspot: {hf.name} ({profile::format_pct_tenths(hf.self_pct_tenths)} self)")
+                }
+                else
+                {
+                    set_status(app, StatusKind.INFO, $"Hotspot: {hf.name} ({hf.file}:{hf.line})")
+                }
+            }
+            return
+        }
+        if (h_right >= 0 && !model->right_shows_spans() && h_right < model.worst_frames->len())
+        {
+            let fidx: int = model.worst_frames->get(h_right)
+            model->select_frame(fidx, cap)
+            app.form->invalidate()
+        }
+    }
+}

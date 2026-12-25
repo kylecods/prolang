@@ -145,6 +145,7 @@ try {
             "tests\types",
             "tests\json",
             "tests\markdown",
+            "tests\profile",
             "tests\runtime",
             "tests\web",
             "tests\compress",
@@ -160,13 +161,16 @@ try {
         $testRuns = @($testPkgs | ForEach-Object { @{ Package = $_; Platform = "windows" } })
         $testRuns += @{ Package = "tests\gfx"; Platform = "headless" }
         $testRuns += @{ Package = "tests\gui"; Platform = "headless" }
+        $testRuns += @{ Package = "tests\profile"; Platform = "headless" }
         foreach ($run in $testRuns) {
             $pkgPath = Join-Path $repoRoot $run.Package
             $pkg = $run.Package
             if ($run.Platform -ne "windows") { $pkg = "$pkg --platform $($run.Platform)" }
             $binName = ($pkg -replace "[^A-Za-z0-9]+", "_") + ".exe"
             $outExe = Join-Path $workDir $binName
-            $buildOut = & $prolangc build $pkgPath --platform $run.Platform -o $outExe 2>&1
+            $extraBuildFlags = @()
+            if ($run.Package -eq "tests\profile" -and $run.Platform -eq "windows") { $extraBuildFlags = @("--listing") }
+            $buildOut = & $prolangc build $pkgPath --platform $run.Platform @extraBuildFlags -o $outExe 2>&1
             if ($LASTEXITCODE -ne 0) {
                 Record-Fail "$pkg (build)" (($buildOut | Select-Object -First 4) -join " | ")
                 continue
@@ -317,7 +321,9 @@ try {
             @{ Path = "examples\33-native-gui"; Name = "ex_33_gui.exe"; Args = @("--self-test") },
             @{ Path = "examples\33-native-gui"; Name = "ex_33_gui_headless.exe"; Args = @("--self-test"); Platform = "headless" },
             @{ Path = "examples\46-web-widget-showcase"; Name = "ex_46_showcase.exe"; Args = @("--self-test") },
-            @{ Path = "examples\46-web-widget-showcase"; Name = "ex_46_showcase_headless.exe"; Args = @("--self-test"); Platform = "headless" }
+            @{ Path = "examples\46-web-widget-showcase"; Name = "ex_46_showcase_headless.exe"; Args = @("--self-test"); Platform = "headless" },
+            @{ Path = "examples\49-profiler-jank-demo"; Name = "ex_49_prof.exe"; Args = @("--self-test") },
+            @{ Path = "examples\49-profiler-jank-demo"; Name = "ex_49_prof_headless.exe"; Args = @("--self-test"); Platform = "headless" }
         )
         foreach ($pe in $pkgExamples) {
             $outExe = Join-Path $workDir $pe.Name
@@ -477,6 +483,7 @@ WebAssembly.instantiate(bytes, imports).then(({ instance }) => {
         $wasmSuites = @(
             @{ Package = "tests\wasm"; Platform = "headless"; Mode = "gc-check" },
             @{ Package = "tests\markdown"; Platform = "headless"; Mode = "" },
+            @{ Package = "tests\profile"; Platform = "headless"; Mode = "" },
             @{ Package = "tests\edit"; Platform = "headless"; Mode = "" },
             @{ Package = "tests\gfx"; Platform = "headless"; Mode = "" },
             @{ Package = "tests\gui"; Platform = "headless"; Mode = "" }

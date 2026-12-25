@@ -450,6 +450,70 @@ func fs_read_file(path: string) : string
     return res as string
 }
 
+// Reads bytes appended to `path` starting at byte `offset` without failing if the file does not
+// exist yet or is currently open by another writer. Updates `out_next` with the new byte offset
+// (resets to 0 first if the file shrank due to truncation).
+func fs_read_file_from(path: string, offset: int64, out_next: *mut int64) : string
+{
+    out_next.* = offset
+    if (path.length() == 0) { return "" }
+    let w: mut [uint16] = to_wstr(path)
+    let h: uint64 = create_file(
+        &w[0],
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        0 as *uint8,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        0)
+    if (h == invalid_handle_value() || h == 0) { return "" }
+    let fsize: int64 = 0
+    if (get_file_size(h, &mut fsize) == 0 || fsize <= 0 || fsize > 0x7FFFFFFE)
+    {
+        close_handle(h)
+        if (fsize == 0) { out_next.* = 0 }
+        return ""
+    }
+    let start: int64 = offset
+    if (start < 0 || start > fsize) { start = 0 }
+    if (start == fsize)
+    {
+        close_handle(h)
+        out_next.* = fsize
+        return ""
+    }
+    let moved: int64 = 0
+    if (start > 0 && set_file_pointer_ex(h, start, &mut moved, 0) == 0)
+    {
+        close_handle(h)
+        return ""
+    }
+    let want: int64 = fsize - start
+    if (want > 4194304) { want = 4194304 }
+    let res: uint64 = __prl_rt_str_new(want as uint64)
+    let total: int64 = 0
+    let got: uint32 = 0
+    while (total < want)
+    {
+        let rem: int64 = want - total
+        got = 0
+        let dst: *mut uint8 = (res + (total as uint64)) as *mut uint8
+        if (read_file(h, dst, rem as uint32, &mut got, 0 as *uint8) == 0) { break }
+        if (got == 0) { break }
+        total = total + (got as int64)
+    }
+    close_handle(h)
+    if (total < want)
+    {
+        let hdr: *mut uint64 = (res - 8) as *mut uint64
+        hdr.* = total as uint64
+        let tail: *mut uint8 = (res + (total as uint64)) as *mut uint8
+        tail.* = 0
+    }
+    out_next.* = start + total
+    return res as string
+}
+
 func fs_write_handle(handle: uint64, bytes: [uint8]) : bool
 {
     if (handle == 0 || handle == invalid_handle_value())

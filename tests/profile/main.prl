@@ -1,0 +1,254 @@
+/*
+ * Pure-ProLang tests for `std/profile` (`tests/profile`)
+ *
+ * Shared tests run identically on native Windows x86-64, `--platform headless`, and Node.js
+ * WebAssembly (`--target wasm --platform headless`). Platform-specific tests (Windows real GC
+ * pause telemetry, `PROLANG_PROFILE` file tailing, and external x86-64 CPU call-stack sampling)
+ * live in `native.windows.prl` and `native.headless.prl`.
+ */
+
+import "io"
+import "testing"
+import "collections/list"
+import "profile"
+import "native.prl"
+
+func make_frame(idx: int, start_us: int64, step_us: int64, lay_us: int64, pnt_us: int64, prs_us: int64, gc_us: int64, gc_cnt: int, heap_kb: int64) : profile::FrameRecord
+{
+    return profile::FrameRecord {
+        index: idx,
+        start_us: start_us,
+        total_us: step_us + lay_us + pnt_us + prs_us,
+        step_us: step_us,
+        layout_us: lay_us,
+        paint_us: pnt_us,
+        present_us: prs_us,
+        gc_us: gc_us,
+        gc_count: gc_cnt,
+        heap_kb: heap_kb,
+        jank: profile::JankLevel.OK,
+        cause: profile::JankCause.NONE,
+        dropped_frames: 0
+    }
+}
+
+func test_formatting_and_budget()
+{
+    t_eq_int("60fps budget us", profile::budget_us_for_fps(60) as int, 16667)
+    t_eq_int("120fps budget us", profile::budget_us_for_fps(120) as int, 8333)
+    t_eq_int("30fps budget us", profile::budget_us_for_fps(30) as int, 33333)
+    t_eq_str("format sub-ms", profile::format_ms(420), "0.42ms")
+    t_eq_str("format 0.05ms", profile::format_ms(50), "0.05ms")
+    t_eq_str("format 16.7ms", profile::format_ms(16667), "16.7ms")
+    t_eq_str("format 142.3ms", profile::format_ms(142310), "142.3ms")
+    t_eq_str("format pct", profile::format_pct_tenths(125), "12.5%")
+    t_eq_str("format kb", profile::format_kb(512), "512 KB")
+    t_eq_str("format mb", profile::format_kb(2560), "2.5 MB")
+}
+
+func test_jank_classification_and_causes()
+{
+    let b60: int64 = profile::budget_us_for_fps(60)
+
+    let f_ok: profile::FrameRecord = make_frame(0, 0, 2000, 1000, 4000, 1000, 0, 0, 500)
+    profile::classify_frame(f_ok, b60)
+    t_eq_int("ok level", f_ok.jank, profile::JankLevel.OK)
+    t_eq_int("ok cause", f_ok.cause, profile::JankCause.NONE)
+    t_eq_int("ok dropped", f_ok.dropped_frames, 0)
+
+    let f_gc: profile::FrameRecord = make_frame(1, 20000, 14000, 1000, 4000, 1000, 9000, 1, 2048)
+    profile::classify_frame(f_gc, b60)
+    t_eq_int("gc jank level", f_gc.jank, profile::JankLevel.JANK)
+    t_eq_int("gc cause", f_gc.cause, profile::JankCause.GC_PAUSE)
+    t_eq_int("gc dropped", f_gc.dropped_frames, 1)
+
+    let f_lay: profile::FrameRecord = make_frame(2, 50000, 2000, 18000, 3000, 1000, 0, 0, 600)
+    profile::classify_frame(f_lay, b60)
+    t_eq_int("layout cause", f_lay.cause, profile::JankCause.LAYOUT)
+
+    let f_pnt: profile::FrameRecord = make_frame(3, 80000, 2000, 1000, 35000, 2000, 0, 0, 700)
+    profile::classify_frame(f_pnt, b60)
+    t_eq_int("severe level", f_pnt.jank, profile::JankLevel.SEVERE)
+    t_eq_int("paint cause", f_pnt.cause, profile::JankCause.PAINT)
+    t_eq_int("severe dropped", f_pnt.dropped_frames, 2)
+
+    let f_prs: profile::FrameRecord = make_frame(4, 130000, 1000, 500, 1500, 22000, 0, 0, 700)
+    profile::classify_frame(f_prs, b60)
+    t_eq_int("present cause", f_prs.cause, profile::JankCause.PRESENT)
+
+    let f_app: profile::FrameRecord = make_frame(5, 160000, 24000, 1000, 2000, 1000, 0, 0, 700)
+    profile::classify_frame(f_app, b60)
+    t_eq_int("app cause", f_app.cause, profile::JankCause.APP_LOGIC)
+
+    let f_mix: profile::FrameRecord = make_frame(6, 200000, 6000, 6000, 6000, 6000, 0, 0, 700)
+    profile::classify_frame(f_mix, b60)
+    t_eq_int("mixed cause", f_mix.cause, profile::JankCause.MIXED)
+}
+
+func test_trace_analysis_percentiles_and_hotspots()
+{
+    let tr: profile::Trace = profile::Trace->new("demo", 60)
+    // 10 frames: 7 smooth (~8ms..14ms), 2 jank streak (20ms, 25ms), 1 severe (45ms with GC)
+    let totals: [int64; 10] = [8000, 9000, 10000, 11000, 12000, 20000, 25000, 13000, 14000, 45000]
+    let t: int64 = 0
+    let i: int = 0
+    while (i < 10)
+    {
+        let tot: int64 = totals[i]
+        let gc: int64 = 0
+        let gcc: int = 0
+        if (i == 9) { gc = 20000; gcc = 1 }
+        tr->add_frame(make_frame(i, t, tot - 3000, 1000, 1500, 500, gc, gcc, 1024 + (i as int64) * 128))
+        t = t + tot + 500
+        i = i + 1
+    }
+
+    // Add nested spans inside frame 9 (worst frame)
+    let f9: profile::FrameRecord = tr.frames->get(9)
+    tr->add_span(profile::SpanRecord { name: "render_world", category: "app", start_us: f9.start_us + 100, dur_us: 18000, depth: 0, frame: 9 })
+    tr->add_span(profile::SpanRecord { name: "build_mesh", category: "app", start_us: f9.start_us + 500, dur_us: 12000, depth: 1, frame: 9 })
+    tr->add_span(profile::SpanRecord { name: "build_mesh", category: "app", start_us: 100, dur_us: 2000, depth: 0, frame: 0 })
+
+    // Add CPU samples: 3 inside jank frame #9, 1 inside smooth frame #0
+    let st_jank: List<string> = List<string>->new()
+    st_jank->push("app::heavy_loop")
+    st_jank->push("app::update")
+    st_jank->push("main")
+    tr->add_sample(profile::CpuSample { time_us: f9.start_us + 1000, func_name: "app::heavy_loop", file: "main.prl", line: 42, stack: st_jank })
+    tr->add_sample(profile::CpuSample { time_us: f9.start_us + 5000, func_name: "app::heavy_loop", file: "main.prl", line: 42, stack: st_jank })
+    tr->add_sample(profile::CpuSample { time_us: f9.start_us + 9000, func_name: "app::heavy_loop", file: "main.prl", line: 42, stack: st_jank })
+    let st_ok: List<string> = List<string>->new()
+    st_ok->push("app::idle")
+    st_ok->push("main")
+    tr->add_sample(profile::CpuSample { time_us: 500, func_name: "app::idle", file: "main.prl", line: 10, stack: st_ok })
+
+    tr->analyze()
+    let s: profile::Summary = tr.summary
+    t_eq_int("frame count", s.frame_count, 10)
+    t_eq_int("jank frames", s.jank_frames, 3)
+    t_eq_int("severe frames", s.severe_frames, 1)
+    t_eq_int("jank pct tenths", s.jank_pct_tenths, 300)
+    t_eq_int("longest streak", s.longest_jank_streak, 2)
+    t_eq_int("worst frame", s.worst_frame, 9)
+    t_eq_int("max us", s.max_us as int, 45000)
+    t_eq_int("p50 us", s.p50_us as int, 12000)
+    t_eq_int("p90 us", s.p90_us as int, 25000)
+    t_eq_int("gc count", s.gc_count, 1)
+    t_eq_int("gc total us", s.gc_total_us as int, 20000)
+    t_eq_int("peak heap kb", s.peak_heap_kb as int, 1024 + 9 * 128)
+    t_eq_int("cpu samples", s.cpu_sample_count, 4)
+
+    // Hot functions ranked by self_samples with jank correlation
+    t_true("hot funcs non-empty", tr.hot_funcs->len() >= 2)
+    let top: profile::HotFunc = tr.hot_funcs->get(0)
+    t_eq_str("top hot func", top.name, "app::heavy_loop")
+    t_eq_int("top self samples", top.self_samples, 3)
+    t_eq_int("top jank samples", top.jank_samples, 3)
+    t_eq_int("top self pct", top.self_pct_tenths, 750)
+    t_eq_str("top file", top.file, "main.prl")
+    t_eq_int("top line", top.line, 42)
+
+    // Span rollups
+    t_eq_int("span stats count", tr.span_stats->len(), 2)
+    t_eq_str("top span name", tr.span_stats->get(0).name, "render_world")
+    t_eq_str("second span name", tr.span_stats->get(1).name, "build_mesh")
+    t_eq_int("build_mesh calls", tr.span_stats->get(1).calls, 2)
+    t_eq_int("build_mesh max", tr.span_stats->get(1).max_us as int, 12000)
+    t_eq_int("spans for frame 9", tr->spans_for_frame(9)->len(), 2)
+
+    // Switching budget to 120 FPS (8.33ms) increases jank count (all except 8000us become jank!)
+    tr->set_target_fps(120)
+    t_eq_int("120fps jank frames", tr.summary.jank_frames, 9)
+    // Switching budget to 30 FPS (33.33ms) leaves only frame 9 (45ms) janky
+    tr->set_target_fps(30)
+    t_eq_int("30fps jank frames", tr.summary.jank_frames, 1)
+}
+
+func test_ndjson_roundtrip()
+{
+    let tr: profile::Trace = profile::Trace->new("roundtrip-app", 60)
+    tr->add_frame(make_frame(0, 1000, 4000, 1200, 3000, 800, 0, 0, 512))
+    tr->add_frame(make_frame(1, 20000, 15000, 2000, 6000, 1000, 8000, 1, 1536))
+    tr->add_span(profile::SpanRecord { name: "load \"level\"", category: "io", start_us: 20100, dur_us: 14500, depth: 0, frame: 1 })
+    let st: List<string> = List<string>->new()
+    st->push("game::tick")
+    st->push("main")
+    tr->add_sample(profile::CpuSample { time_us: 22000, func_name: "game::tick", file: "src/game.prl", line: 88, stack: st })
+    tr->add_marker(profile::MarkerRecord { time_us: 25000, name: "gc_spike", kind: "gc" })
+    tr->analyze()
+
+    let text: string = tr->to_text()
+    let parsed: profile::Trace = profile::Trace->new("", 60)
+    let records: int = parsed->parse_text(text)
+    t_eq_int("parsed record count", records, 6)
+    t_eq_str("parsed app name", parsed.app_name, "roundtrip-app")
+    t_eq_int("parsed frames", parsed.frames->len(), 2)
+    t_eq_int("parsed frame 1 gc_us", parsed.frames->get(1).gc_us as int, 8000)
+    t_eq_int("parsed frame 1 cause", parsed.frames->get(1).cause, profile::JankCause.GC_PAUSE)
+    t_eq_int("parsed spans", parsed.spans->len(), 1)
+    t_eq_str("parsed escaped span name", parsed.spans->get(0).name, "load \"level\"")
+    t_eq_int("parsed samples", parsed.samples->len(), 1)
+    t_eq_str("parsed sample fn", parsed.samples->get(0).func_name, "game::tick")
+    t_eq_int("parsed sample stack len", parsed.samples->get(0).stack->len(), 2)
+    t_eq_int("parsed markers", parsed.markers->len(), 1)
+    t_eq_str("parsed marker name", parsed.markers->get(0).name, "gc_spike")
+}
+
+func test_memory_runtime()
+{
+    profile::start_memory("mem-test", 60)
+    t_true("active after start_memory", profile::is_active())
+    profile::begin_frame()
+    let s0: int = profile::begin("outer")
+    let s1: int = profile::begin_cat("inner", "render")
+    profile::mark("mid")
+    profile::end(s1)
+    profile::end(s0)
+    profile::end_frame()
+    profile::record_frame(50000, 38000, 30000, 2000, 4000, 2000, 0, 0, 2048)
+    profile::stop()
+    t_false("inactive after stop", profile::is_active())
+
+    let tr: profile::Trace = profile::memory_trace()
+    t_true("memory trace non-null", tr != null)
+    t_eq_int("memory frames", tr.frames->len(), 2)
+    t_eq_int("memory spans", tr.spans->len(), 2)
+    t_eq_int("inner depth", tr.spans->get(0).depth, 1)
+    t_eq_int("outer depth", tr.spans->get(1).depth, 0)
+    t_eq_int("inner attached to frame 0", tr.spans->get(0).frame, 0)
+    t_eq_int("memory markers", tr.markers->len(), 1)
+    t_eq_int("frame 1 severe jank", tr.frames->get(1).jank, profile::JankLevel.SEVERE)
+}
+
+func main(args: [string])
+{
+    if (native_handle_args(args)) { return }
+
+    t_reset()
+
+    t_begin_module()
+    test_formatting_and_budget()
+    t_end_module("profile/format")
+
+    t_begin_module()
+    test_jank_classification_and_causes()
+    t_end_module("profile/jank")
+
+    t_begin_module()
+    test_trace_analysis_percentiles_and_hotspots()
+    t_end_module("profile/analyze")
+
+    t_begin_module()
+    test_ndjson_roundtrip()
+    t_end_module("profile/codec")
+
+    t_begin_module()
+    test_memory_runtime()
+    t_end_module("profile/runtime")
+
+    t_begin_module()
+    test_platform_profile()
+    t_end_module("profile/platform")
+
+    t_report()
+}

@@ -1,0 +1,121 @@
+/*
+ * Window-free tests for the IDE Profiler & Jank Visualizer model, layout, hit-testing,
+ * and command state (`tests/ide/profiler.prl`).
+ */
+
+import "testing"
+import "collections/list"
+import "profile/trace"
+import "ide/commands"
+import "ide/profiler_model"
+
+namespace profiler_tests
+
+func make_sample_trace() : profile::Trace
+{
+    let tr: profile::Trace = profile::Trace->new("ide-prof-test", 60)
+    let i: int = 0
+    let t: int64 = 0
+    while (i < 12)
+    {
+        let step: int64 = 5000
+        let gc: int64 = 0
+        let gcc: int = 0
+        if (i == 4) { step = 22000 }
+        elif (i == 9) { step = 42000; gc = 18000; gcc = 1 }
+        tr->add_frame(profile::FrameRecord {
+            index: i, start_us: t, total_us: step + 3000,
+            step_us: step, layout_us: 1000, paint_us: 1500, present_us: 500,
+            gc_us: gc, gc_count: gcc, heap_kb: 1024,
+            jank: profile::JankLevel.OK, cause: profile::JankCause.NONE, dropped_frames: 0
+        })
+        t = t + step + 3500
+        i = i + 1
+    }
+    let st: List<string> = List<string>->new()
+    st->push("demo::heavy")
+    st->push("main")
+    tr->add_sample(profile::CpuSample { time_us: tr.frames->get(9).start_us + 2000, func_name: "demo::heavy", file: "main.prl", line: 25, stack: st })
+    tr->analyze()
+    return tr
+}
+
+func test_profiler()
+{
+    let m: ide::ProfModel = ide::ProfModel->new()
+    t_false("empty model has_data false", m->has_data())
+
+    let tr: profile::Trace = make_sample_trace()
+    m->set_trace(tr)
+    t_true("populated model has_data", m->has_data())
+    t_eq_int("all 12 visible initially", m.visible_frames->len(), 12)
+    t_eq_int("worst_frames count 2", m.worst_frames->len(), 2)
+    t_eq_int("worst frame first is #9", m.worst_frames->get(0), 9)
+    t_eq_int("second worst is #4", m.worst_frames->get(1), 4)
+    t_eq_int("auto-selected worst #9", m.selected_frame, 9)
+
+    // Jank Only filter
+    m->toggle_jank_only()
+    t_true("jank_only on", m.jank_only)
+    t_eq_int("only 2 visible when jank_only", m.visible_frames->len(), 2)
+    t_eq_int("first visible jank is #4", m.visible_frames->get(0), 4)
+    t_eq_int("second visible jank is #9", m.visible_frames->get(1), 9)
+    m->toggle_jank_only()
+    t_eq_int("restored all 12 visible", m.visible_frames->len(), 12)
+
+    // Budget cycle: 60 -> 120 -> 30 -> 60
+    m->cycle_budget()
+    t_eq_int("budget cycled to 120", m.trace.target_fps, 120)
+    t_true("120fps finds more jank than 60fps", m.worst_frames->len() <= 2)
+    m->cycle_budget()
+    t_eq_int("budget cycled to 30", m.trace.target_fps, 30)
+    t_eq_int("30fps leaves only #9 janky", m.worst_frames->len(), 1)
+    m->cycle_budget()
+    t_eq_int("budget cycled back to 60", m.trace.target_fps, 60)
+
+    // Layout & hit-testing
+    let lay: ide::ProfLayout = ide::prof_compute_layout(0, 0, 1000, 650, 96, 24)
+    t_true("chart rect positive", lay.chart.w > 200 && lay.chart.h > 80)
+    t_true("plot inside chart", lay.plot.x >= lay.chart.x && lay.plot.w < lay.chart.w)
+    t_true("detail below chart", lay.detail.y >= lay.chart.y + lay.chart.h)
+    t_true("bottom tables split side by side", lay.bottom_right.x > lay.bottom_left.x + lay.bottom_left.w)
+
+    t_eq_int("hit record btn", ide::prof_hit_button(lay, lay.btn_record.x + 4, lay.btn_record.y + 4), ide::ProfBtn.RECORD)
+    t_eq_int("hit budget btn", ide::prof_hit_button(lay, lay.btn_budget.x + 4, lay.btn_budget.y + 4), ide::ProfBtn.BUDGET)
+    t_eq_int("hit jank btn", ide::prof_hit_button(lay, lay.btn_jank.x + 4, lay.btn_jank.y + 4), ide::ProfBtn.JANK_ONLY)
+    t_eq_int("hit worst btn", ide::prof_hit_button(lay, lay.btn_worst.x + 4, lay.btn_worst.y + 4), ide::ProfBtn.WORST)
+    t_eq_int("hit close btn", ide::prof_hit_button(lay, lay.btn_close.x + 4, lay.btn_close.y + 4), ide::ProfBtn.CLOSE)
+    t_eq_int("miss buttons", ide::prof_hit_button(lay, 0, 0), ide::ProfBtn.NONE)
+
+    let cv: ide::ProfChartView = ide::prof_chart_view(m, lay, 96)
+    t_eq_int("all 12 bars fit in 1000px", cv.vis_count, 12)
+    let hit0: int = ide::prof_hit_frame(m, lay, cv, lay.plot.x + 2, lay.plot.y + 20)
+    t_eq_int("hit first bar -> frame 0", hit0, 0)
+    let hit4: int = ide::prof_hit_frame(m, lay, cv, lay.plot.x + 4 * cv.bar_pitch + 2, lay.plot.y + 20)
+    t_eq_int("hit 5th bar -> frame 4", hit4, 4)
+
+    let hot_row: int = ide::prof_hit_table_row(lay.bottom_left, lay.table_header_h, lay.table_row_h, 0, 1, lay.bottom_left.x + 10, lay.bottom_left.y + lay.table_header_h + 4)
+    t_eq_int("hit hot func row 0", hot_row, 0)
+
+    // Command rules while profiling
+    let st: ide::CmdState = ide::CmdState {
+        has_folder: true, has_doc: true, doc_modified: false, any_modified: false,
+        doc_is_prl: true, listing: 0 - 1, has_listing: false, is_library: false,
+        running: false, profiling: false, debugging: false, debug_running: false,
+        debug_stopped: false, debug_can_step: false, on_disk: false, can_break: false,
+        has_breakpoints: false, problem_count: 0, multi_project: true,
+        can_undo: false, can_redo: false, has_selection: false, focus_is_text: true,
+        can_nav_back: false, can_nav_forward: false
+    }
+    t_true("profile enabled when idle", ide::cmd_enabled(ide::Cmd.PROFILE, st))
+    t_true("view profiler always enabled", ide::cmd_enabled(ide::Cmd.VIEW_PROFILER, st))
+    st.is_library = true
+    t_false("profile disabled for library", ide::cmd_enabled(ide::Cmd.PROFILE, st))
+    st.is_library = false
+    st.profiling = true
+    t_false("profile disabled while profiling", ide::cmd_enabled(ide::Cmd.PROFILE, st))
+    t_false("build disabled while profiling", ide::cmd_enabled(ide::Cmd.BUILD, st))
+    t_false("run disabled while profiling", ide::cmd_enabled(ide::Cmd.RUN, st))
+    t_false("debug disabled while profiling", ide::cmd_enabled(ide::Cmd.DEBUG, st))
+    t_true("stop enabled while profiling", ide::cmd_enabled(ide::Cmd.STOP, st))
+}
