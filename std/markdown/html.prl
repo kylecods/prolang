@@ -1,0 +1,460 @@
+/*
+ * XSS-Safe Markdown-to-HTML Renderer (`markdown/html`)
+ *
+ * Pure ProLang (zero OS or HTTP dependencies; runs identically on native x86-64, WebAssembly,
+ * and headless). Escapes all untrusted text and attribute values, blocks dangerous URL schemes
+ * (`javascript:`, `vbscript:`, unsafe `data:`) unless `opts.allow_unsafe_urls` is set, and
+ * escapes raw HTML blocks/tags unless `opts.allow_raw_html` is set.
+ */
+
+import "collections/list"
+import "text/builder"
+import "path"
+import "markdown/ast"
+import "markdown/parser"
+
+namespace markdown
+
+// Appends `text` to `sb` with HTML special characters (`&`, `<`, `>`, `"`, `'`) escaped.
+func append_escaped_html(sb: StringBuilder, text: string)
+{
+    let n: int = text.length()
+    let start: int = 0
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = text.charCode(i)
+        let esc: string = switch (c)
+        {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#39;"
+            _ => ""
+        }
+        if (esc.length() > 0)
+        {
+            if (i > start) { sb->append(text.substring(start, i)) }
+            sb->append(esc)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if (start < n) { sb->append(text.substring(start, n)) }
+}
+
+func escape_html(text: string) : string
+{
+    let sb: StringBuilder = StringBuilder->with_capacity(text.length() + 16)
+    append_escaped_html(sb, text)
+    return sb->to_string()
+}
+
+// Returns true when `url` is safe for use in `<a href>` / `<img src>`. Blocks `javascript:`,
+// `vbscript:`, `file:`, and non-raster `data:` URIs (including whitespace/control-char obfuscations).
+func is_safe_url(url: string) : bool
+{
+    // Strip ASCII whitespace and control characters before inspecting scheme
+    let sb: StringBuilder = StringBuilder->with_capacity(url.length())
+    let i: int = 0
+    while (i < url.length())
+    {
+        let c: int = url.charCode(i)
+        if (c > 32) { sb->append(url.substring(i, i + 1)) }
+        i = i + 1
+    }
+    let clean: string = path::ascii_lower(sb->to_string())
+    if (clean.length() == 0) { return true }
+
+    // Find scheme separator `:` occurring before any `/`, `?`, or `#`
+    let colon: int = 0 - 1
+    i = 0
+    while (i < clean.length())
+    {
+        let c: int = clean.charCode(i)
+        if (c == ':') { colon = i; break }
+        if (c == '/' || c == '?' || c == '#') { break }
+        i = i + 1
+    }
+    if (colon < 0) { return true }
+
+    let scheme: string = clean.substring(0, colon)
+    if (scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" || scheme == "ftp" || scheme == "irc")
+    {
+        return true
+    }
+    if (scheme == "data")
+    {
+        let rest: string = clean.substring(colon + 1, clean.length())
+        return (rest.length() >= 10 && rest.substring(0, 10) == "image/png;")
+            || (rest.length() >= 11 && rest.substring(0, 11) == "image/jpeg;")
+            || (rest.length() >= 10 && rest.substring(0, 10) == "image/gif;")
+            || (rest.length() >= 11 && rest.substring(0, 11) == "image/webp;")
+    }
+    return false
+}
+
+// Appends a URL safely encoded for an HTML double-quoted attribute value.
+func append_escaped_url(sb: StringBuilder, url: string)
+{
+    let n: int = url.length()
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = url.charCode(i)
+        switch (c)
+        {
+            ' ' => sb->append("%20")
+            '"' => sb->append("%22")
+            '<' => sb->append("%3C")
+            '>' => sb->append("%3E")
+            '&' => sb->append("&amp;")
+            '\'' => sb->append("&#39;")
+            _ => sb->append(url.substring(i, i + 1))
+        }
+        i = i + 1
+    }
+}
+
+// Extracts the first whitespace-delimited token of a fenced code block info string for `language-*`.
+func code_language_token(info: string) : string
+{
+    let n: int = info.length()
+    let i: int = 0
+    while (i < n && is_whitespace(info.charCode(i))) { i = i + 1 }
+    let start: int = i
+    while (i < n && !is_whitespace(info.charCode(i))) { i = i + 1 }
+    return info.substring(start, i)
+}
+
+func render_children(node: Node, sb: StringBuilder, opts: Options)
+{
+    let i: int = 0
+    while (i < node.children->len())
+    {
+        render_node_into(node.children->get(i), sb, opts, false)
+        i = i + 1
+    }
+}
+
+func render_node_into(node: Node, sb: StringBuilder, opts: Options, in_tight_list: bool)
+{
+    switch (node.kind)
+    {
+        NodeKind.DOCUMENT => render_children(node, sb, opts)
+
+        NodeKind.HEADING =>
+        {
+            let lvl: int = node.level
+            if (lvl < 1) { lvl = 1 }
+            if (lvl > 6) { lvl = 6 }
+            sb->append($"<h{lvl}")
+            if (opts.heading_ids && node.info.length() > 0)
+            {
+                sb->append(" id=\"")
+                append_escaped_html(sb, node.info)
+                sb->append("\"")
+            }
+            sb->append(">")
+            render_children(node, sb, opts)
+            sb->append($"</h{lvl}>\n")
+        }
+
+        NodeKind.PARAGRAPH =>
+        {
+            if (in_tight_list)
+            {
+                render_children(node, sb, opts)
+            }
+            else
+            {
+                sb->append("<p>")
+                render_children(node, sb, opts)
+                sb->append("</p>\n")
+            }
+        }
+
+        NodeKind.BLOCKQUOTE =>
+        {
+            sb->append("<blockquote>\n")
+            render_children(node, sb, opts)
+            sb->append("</blockquote>\n")
+        }
+
+        NodeKind.CODE_BLOCK =>
+        {
+            let lang: string = code_language_token(node.info)
+            if (lang.length() > 0)
+            {
+                sb->append("<pre><code class=\"language-")
+                append_escaped_html(sb, lang)
+                sb->append("\">")
+            }
+            else
+            {
+                sb->append("<pre><code>")
+            }
+            append_escaped_html(sb, node.text)
+            sb->append("</code></pre>\n")
+        }
+
+        NodeKind.THEMATIC_BREAK => sb->append("<hr />\n")
+
+        NodeKind.LIST =>
+        {
+            if (node.ordered)
+            {
+                if (node.start != 1) { sb->append($"<ol start=\"{node.start}\">\n") }
+                else { sb->append("<ol>\n") }
+            }
+            else
+            {
+                sb->append("<ul>\n")
+            }
+            let i: int = 0
+            while (i < node.children->len())
+            {
+                render_list_item(node.children->get(i), sb, opts, node.tight)
+                i = i + 1
+            }
+            if (node.ordered) { sb->append("</ol>\n") }
+            else { sb->append("</ul>\n") }
+        }
+
+        NodeKind.LIST_ITEM => render_list_item(node, sb, opts, false)
+
+        NodeKind.TABLE =>
+        {
+            sb->append("<table>\n")
+            render_children(node, sb, opts)
+            sb->append("</table>\n")
+        }
+
+        NodeKind.TABLE_HEAD =>
+        {
+            sb->append("<thead>\n")
+            render_children(node, sb, opts)
+            sb->append("</thead>\n")
+        }
+
+        NodeKind.TABLE_BODY =>
+        {
+            sb->append("<tbody>\n")
+            render_children(node, sb, opts)
+            sb->append("</tbody>\n")
+        }
+
+        NodeKind.TABLE_ROW =>
+        {
+            sb->append("<tr>\n")
+            render_children(node, sb, opts)
+            sb->append("</tr>\n")
+        }
+
+        NodeKind.TABLE_CELL =>
+        {
+            let tag: string = "td"
+            if (node.is_header) { tag = "th" }
+            let an: string = align_name(node.align)
+            if (an.length() > 0) { sb->append($"<{tag} align=\"{an}\">") }
+            else { sb->append($"<{tag}>") }
+            render_children(node, sb, opts)
+            sb->append($"</{tag}>\n")
+        }
+
+        NodeKind.HTML_BLOCK =>
+        {
+            if (opts.allow_raw_html)
+            {
+                sb->append(node.text)
+                sb->append("\n")
+            }
+            else
+            {
+                sb->append("<p>")
+                append_escaped_html(sb, node.text)
+                sb->append("</p>\n")
+            }
+        }
+
+        NodeKind.TEXT => append_escaped_html(sb, node.text)
+
+        NodeKind.SOFT_BREAK =>
+        {
+            if (opts.hard_breaks) { sb->append("<br />\n") }
+            else { sb->append("\n") }
+        }
+
+        NodeKind.HARD_BREAK => sb->append("<br />\n")
+
+        NodeKind.CODE_SPAN =>
+        {
+            sb->append("<code>")
+            append_escaped_html(sb, node.text)
+            sb->append("</code>")
+        }
+
+        NodeKind.EMPHASIS =>
+        {
+            sb->append("<em>")
+            render_children(node, sb, opts)
+            sb->append("</em>")
+        }
+
+        NodeKind.STRONG =>
+        {
+            sb->append("<strong>")
+            render_children(node, sb, opts)
+            sb->append("</strong>")
+        }
+
+        NodeKind.STRIKETHROUGH =>
+        {
+            sb->append("<del>")
+            render_children(node, sb, opts)
+            sb->append("</del>")
+        }
+
+        NodeKind.LINK =>
+        {
+            let safe: bool = opts.allow_unsafe_urls || is_safe_url(node.url)
+            sb->append("<a href=\"")
+            if (safe) { append_escaped_url(sb, node.url) }
+            sb->append("\"")
+            if (node.title.length() > 0)
+            {
+                sb->append(" title=\"")
+                append_escaped_html(sb, node.title)
+                sb->append("\"")
+            }
+            sb->append(">")
+            render_children(node, sb, opts)
+            sb->append("</a>")
+        }
+
+        NodeKind.IMAGE =>
+        {
+            let safe: bool = opts.allow_unsafe_urls || is_safe_url(node.url)
+            sb->append("<img src=\"")
+            if (safe) { append_escaped_url(sb, node.url) }
+            sb->append("\" alt=\"")
+            append_escaped_html(sb, node->plain_text())
+            sb->append("\"")
+            if (node.title.length() > 0)
+            {
+                sb->append(" title=\"")
+                append_escaped_html(sb, node.title)
+                sb->append("\"")
+            }
+            sb->append(" />")
+        }
+
+        NodeKind.AUTOLINK =>
+        {
+            let safe: bool = opts.allow_unsafe_urls || is_safe_url(node.url)
+            sb->append("<a href=\"")
+            if (safe) { append_escaped_url(sb, node.url) }
+            sb->append("\">")
+            let label: string = node.text
+            if (label.length() == 0) { label = node.url }
+            append_escaped_html(sb, label)
+            sb->append("</a>")
+        }
+
+        NodeKind.HTML_INLINE =>
+        {
+            if (opts.allow_raw_html) { sb->append(node.text) }
+            else { append_escaped_html(sb, node.text) }
+        }
+
+        _ => {}
+    }
+}
+
+func render_list_item(item: Node, sb: StringBuilder, opts: Options, tight: bool)
+{
+    if (item.checked >= 0) { sb->append("<li class=\"task-list-item\">") }
+    else { sb->append("<li>") }
+
+    let has_kids: bool = item.children->len() > 0
+    if (!tight && has_kids) { sb->append("\n") }
+
+    let i: int = 0
+    while (i < item.children->len())
+    {
+        let child: Node = item.children->get(i)
+        if (i == 0 && item.checked >= 0 && child.kind == NodeKind.PARAGRAPH)
+        {
+            if (!tight) { sb->append("<p>") }
+            if (item.checked == 1) { sb->append("<input type=\"checkbox\" checked disabled /> ") }
+            else { sb->append("<input type=\"checkbox\" disabled /> ") }
+            render_children(child, sb, opts)
+            if (!tight) { sb->append("</p>\n") }
+            elif (item.children->len() > 1) { sb->append("\n") }
+        }
+        else
+        {
+            if (tight && i > 0 && child.kind == NodeKind.LIST)
+            {
+                // Ensure nested list starts on a new line after tight inline text
+                if (item.children->get(i - 1).kind == NodeKind.PARAGRAPH) { sb->append("\n") }
+            }
+            render_node_into(child, sb, opts, tight)
+        }
+        i = i + 1
+    }
+
+    if (item.checked >= 0 && !has_kids)
+    {
+        if (item.checked == 1) { sb->append("<input type=\"checkbox\" checked disabled />") }
+        else { sb->append("<input type=\"checkbox\" disabled />") }
+    }
+    sb->append("</li>\n")
+}
+
+// Renders a parsed `Document` to HTML using the default safe options.
+func render_html(doc: Document) : string
+{
+    return render_html_with(doc, Options->defaults())
+}
+
+// Renders a parsed `Document` to HTML with explicit `Options`.
+func render_html_with(doc: Document, opts: Options) : string
+{
+    if (doc == null || doc.root == null) { return "" }
+    let o: Options = opts
+    if (o == null) { o = Options->defaults() }
+    let sb: StringBuilder = StringBuilder->with_capacity(256)
+    render_node_into(doc.root, sb, o, false)
+    return sb->to_string()
+}
+
+// Renders a single AST node (and its children) to HTML.
+func render_node_html(node: Node, opts: Options) : string
+{
+    if (node == null) { return "" }
+    let o: Options = opts
+    if (o == null) { o = Options->defaults() }
+    let sb: StringBuilder = StringBuilder->with_capacity(128)
+    render_node_into(node, sb, o, false)
+    return sb->to_string()
+}
+
+// Convenience one-liner: parses `source` and renders safe HTML with default GFM options.
+func to_html(source: string) : string
+{
+    return render_html(parse(source))
+}
+
+// Convenience one-liner: parses `source` and renders HTML using `opts`.
+func to_html_with(source: string, opts: Options) : string
+{
+    return render_html_with(parse_with(source, opts), opts)
+}
+
+// Convenience one-liner: parses `source` and returns plain unformatted text.
+func to_plain_text(source: string) : string
+{
+    return parse(source).root->plain_text()
+}

@@ -144,6 +144,7 @@ try {
             "tests\console",
             "tests\types",
             "tests\json",
+            "tests\markdown",
             "tests\runtime",
             "tests\web",
             "tests\compress",
@@ -273,7 +274,8 @@ try {
             @{ Path = "examples\43-web-workers\web_workers.prl"; Args = @("--self-test"); Interactive = $false },
             @{ Path = "examples\44-switch-and-namespaces\main.prl"; Args = @(); Interactive = $false },
             @{ Path = "examples\45-logging-and-time\logging_and_time.prl"; Args = @(); Interactive = $false },
-            @{ Path = "examples\46-web-widget-showcase\server.prl"; Args = @("--self-test"); Interactive = $false }
+            @{ Path = "examples\46-web-widget-showcase\server.prl"; Args = @("--self-test"); Interactive = $false },
+            @{ Path = "examples\48-markdown\markdown_demo.prl"; Args = @(); Interactive = $false }
         )
 
         $idx = 0
@@ -474,6 +476,7 @@ WebAssembly.instantiate(bytes, imports).then(({ instance }) => {
 '@
         $wasmSuites = @(
             @{ Package = "tests\wasm"; Platform = "headless"; Mode = "gc-check" },
+            @{ Package = "tests\markdown"; Platform = "headless"; Mode = "" },
             @{ Package = "tests\edit"; Platform = "headless"; Mode = "" },
             @{ Package = "tests\gfx"; Platform = "headless"; Mode = "" },
             @{ Package = "tests\gui"; Platform = "headless"; Mode = "" }

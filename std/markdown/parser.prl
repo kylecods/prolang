@@ -1,0 +1,2374 @@
+/*
+ * CommonMark + GitHub Flavored Markdown (GFM) Parser (`markdown/parser`)
+ *
+ * Pure ProLang (zero OS dependencies; runs identically on native x86-64, WebAssembly, and headless).
+ *
+ * Two-phase architecture:
+ *   Phase 1 — Block parser: optional YAML frontmatter, ATX & Setext headings, fenced & indented
+ *             code blocks, thematic breaks, nested blockquotes, tight/loose ordered & bullet lists,
+ *             GFM task lists, GFM pipe tables, link reference definitions, HTML blocks, paragraphs.
+ *   Phase 2 — Inline parser: backslash escapes, HTML entities & numeric refs, multi-backtick code
+ *             spans, CommonMark flanking emphasis/strong, GFM strikethrough, inline & reference
+ *             links/images, angle-bracket & GFM bare URL autolinks, inline HTML, soft/hard breaks,
+ *             plus deduplicated GitHub-style heading slug IDs and Table of Contents extraction.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "text/builder"
+import "text/utf8"
+import "path"
+import "markdown/token"
+import "markdown/ast"
+
+namespace markdown
+
+class Options
+{
+    gfm_tables: bool;
+    gfm_strikethrough: bool;
+    gfm_task_lists: bool;
+    gfm_autolinks: bool;
+    frontmatter: bool;
+    heading_ids: bool;
+    allow_raw_html: bool;
+    allow_unsafe_urls: bool;
+    hard_breaks: bool;
+    max_depth: int;
+}
+
+imp Options
+{
+    // Safe, batteries-included CommonMark + GFM defaults (raw HTML and unsafe URLs disabled).
+    func defaults() : Options
+    {
+        return Options {
+            gfm_tables: true,
+            gfm_strikethrough: true,
+            gfm_task_lists: true,
+            gfm_autolinks: true,
+            frontmatter: true,
+            heading_ids: true,
+            allow_raw_html: false,
+            allow_unsafe_urls: false,
+            hard_breaks: false,
+            max_depth: 64
+        }
+    }
+
+    // Core CommonMark without GFM extensions or frontmatter.
+    func commonmark() : Options
+    {
+        return Options {
+            gfm_tables: false,
+            gfm_strikethrough: false,
+            gfm_task_lists: false,
+            gfm_autolinks: false,
+            frontmatter: false,
+            heading_ids: false,
+            allow_raw_html: false,
+            allow_unsafe_urls: false,
+            hard_breaks: false,
+            max_depth: 64
+        }
+    }
+}
+
+// ── Character & line utilities ────────────────────────────────────────────────
+
+func is_ascii_space(c: int) : bool
+{
+    return c == ' ' || c == '\t'
+}
+
+func is_whitespace(c: int) : bool
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+}
+
+func is_digit(c: int) : bool
+{
+    return c >= '0' && c <= '9'
+}
+
+func is_alpha(c: int) : bool
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func is_alnum(c: int) : bool
+{
+    return is_alpha(c) || is_digit(c)
+}
+
+func is_ascii_punct(c: int) : bool
+{
+    return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+func hex_digit(c: int) : int
+{
+    if (c >= '0' && c <= '9') { return c - '0' }
+    if (c >= 'a' && c <= 'f') { return c - 'a' + 10 }
+    if (c >= 'A' && c <= 'F') { return c - 'A' + 10 }
+    return 0 - 1
+}
+
+func trim_spaces(s: string) : string
+{
+    let lo: int = 0
+    let hi: int = s.length()
+    while (lo < hi && is_whitespace(s.charCode(lo))) { lo = lo + 1 }
+    while (hi > lo && is_whitespace(s.charCode(hi - 1))) { hi = hi - 1 }
+    return s.substring(lo, hi)
+}
+
+func trim_leading_spaces(s: string) : string
+{
+    let lo: int = 0
+    let hi: int = s.length()
+    while (lo < hi && is_ascii_space(s.charCode(lo))) { lo = lo + 1 }
+    return s.substring(lo, hi)
+}
+
+func trim_trailing_spaces(s: string) : string
+{
+    let hi: int = s.length()
+    while (hi > 0 && is_ascii_space(s.charCode(hi - 1))) { hi = hi - 1 }
+    return s.substring(0, hi)
+}
+
+func is_blank_line(s: string) : bool
+{
+    let i: int = 0
+    while (i < s.length())
+    {
+        if (!is_ascii_space(s.charCode(i))) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Counts leading visual columns (tabs expand to 4-column tab stops) and writes the byte index of
+// the first non-space character into `out_idx`.
+func leading_indent(line: string, out_idx: *mut int) : int
+{
+    let cols: int = 0
+    let i: int = 0
+    let n: int = line.length()
+    while (i < n)
+    {
+        let c: int = line.charCode(i)
+        if (c == ' ')
+        {
+            cols = cols + 1
+            i = i + 1
+        }
+        elif (c == '\t')
+        {
+            cols = cols + (4 - (cols % 4))
+            i = i + 1
+        }
+        else { break }
+    }
+    out_idx.* = i
+    return cols
+}
+
+// Removes up to `max_cols` leading visual columns from `line` (expanding partial tabs cleanly).
+func strip_indent(line: string, max_cols: int) : string
+{
+    let cols: int = 0
+    let i: int = 0
+    let n: int = line.length()
+    while (i < n && cols < max_cols)
+    {
+        let c: int = line.charCode(i)
+        if (c == ' ')
+        {
+            cols = cols + 1
+            i = i + 1
+        }
+        elif (c == '\t')
+        {
+            let tab_w: int = 4 - (cols % 4)
+            if (cols + tab_w <= max_cols)
+            {
+                cols = cols + tab_w
+                i = i + 1
+            }
+            else
+            {
+                let rem: int = (cols + tab_w) - max_cols
+                let sb: StringBuilder = StringBuilder->with_capacity(n - i + rem)
+                let k: int = 0
+                while (k < rem) { sb->append_char(' '); k = k + 1 }
+                sb->append(line.substring(i + 1, n))
+                return sb->to_string()
+            }
+        }
+        else { break }
+    }
+    return line.substring(i, n)
+}
+
+func split_source_lines(src: string) : List<string>
+{
+    let out: List<string> = List<string>->new()
+    let n: int = src.length()
+    if (n == 0) { return out }
+    let start: int = 0
+    let i: int = 0
+    while (i < n)
+    {
+        if (src.charCode(i) == '\n')
+        {
+            out->push(src.substring(start, i))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if (start < n)
+    {
+        out->push(src.substring(start, n))
+    }
+    return out
+}
+
+// Normalizes a link reference label per CommonMark: trim, collapse whitespace runs to ' ', lowercase.
+func normalize_ref_label(raw: string) : string
+{
+    let t: string = trim_spaces(raw)
+    let sb: StringBuilder = StringBuilder->with_capacity(t.length())
+    let in_ws: bool = false
+    let i: int = 0
+    while (i < t.length())
+    {
+        let c: int = t.charCode(i)
+        if (is_whitespace(c))
+        {
+            if (!in_ws) { sb->append_char(' '); in_ws = true }
+        }
+        else
+        {
+            in_ws = false
+            if (c >= 'A' && c <= 'Z') { sb->append_char((c + 32) as uint8 as char) }
+            else { sb->append(t.substring(i, i + 1)) }
+        }
+        i = i + 1
+    }
+    return sb->to_string()
+}
+
+// Unescapes CommonMark backslash punctuation escapes and HTML entities in link destinations/titles.
+func unescape_string(s: string) : string
+{
+    let n: int = s.length()
+    let sb: StringBuilder = StringBuilder->with_capacity(n)
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = s.charCode(i)
+        if (c == '\\' && i + 1 < n && is_ascii_punct(s.charCode(i + 1)))
+        {
+            sb->append(s.substring(i + 1, i + 2))
+            i = i + 2
+            continue
+        }
+        if (c == '&')
+        {
+            let next_i: int = 0
+            let decoded: string = decode_entity(s, i, &mut next_i)
+            if (next_i > i)
+            {
+                sb->append(decoded)
+                i = next_i
+                continue
+            }
+        }
+        let step: int = utf8::step(s, i)
+        if (step <= 0) { step = 1 }
+        sb->append(s.substring(i, i + step))
+        i = i + step
+    }
+    return sb->to_string()
+}
+
+// ── Block recognition helpers ─────────────────────────────────────────────────
+
+// Checks whether `line` is a thematic break (`---`, `***`, `___` with optional spaces, >= 3 chars).
+func is_thematic_break(line: string) : bool
+{
+    let idx: int = 0
+    let ind: int = leading_indent(line, &mut idx)
+    if (ind > 3 || idx >= line.length()) { return false }
+    let marker: int = line.charCode(idx)
+    if (marker != '-' && marker != '*' && marker != '_') { return false }
+    let count: int = 0
+    let i: int = idx
+    while (i < line.length())
+    {
+        let c: int = line.charCode(i)
+        if (c == marker) { count = count + 1 }
+        elif (!is_ascii_space(c)) { return false }
+        i = i + 1
+    }
+    return count >= 3
+}
+
+// Checks ATX heading (`#`..`######` + space/tab/EOL). Returns level 1..6 or 0, and writes content.
+func parse_atx_heading(line: string, out_text: *mut string) : int
+{
+    let idx: int = 0
+    let ind: int = leading_indent(line, &mut idx)
+    if (ind > 3 || idx >= line.length()) { return 0 }
+    if (line.charCode(idx) != '#') { return 0 }
+    let i: int = idx
+    while (i < line.length() && line.charCode(i) == '#') { i = i + 1 }
+    let level: int = i - idx
+    if (level < 1 || level > 6) { return 0 }
+    if (i < line.length() && !is_ascii_space(line.charCode(i))) { return 0 }
+
+    let content: string = trim_spaces(line.substring(i, line.length()))
+    // Strip optional closing `#` run preceded by space/tab (or empty content of all `#`)
+    let hi: int = content.length()
+    let k: int = hi
+    while (k > 0 && content.charCode(k - 1) == '#') { k = k - 1 }
+    if (k < hi)
+    {
+        if (k == 0)
+        {
+            content = ""
+        }
+        elif (is_ascii_space(content.charCode(k - 1)))
+        {
+            content = trim_spaces(content.substring(0, k))
+        }
+    }
+    out_text.* = content
+    return level
+}
+
+// Checks Setext heading underline (`===` -> 1, `---` -> 2, otherwise 0).
+func parse_setext_underline(line: string) : int
+{
+    let idx: int = 0
+    let ind: int = leading_indent(line, &mut idx)
+    if (ind > 3 || idx >= line.length()) { return 0 }
+    let marker: int = line.charCode(idx)
+    if (marker != '=' && marker != '-') { return 0 }
+    let i: int = idx
+    while (i < line.length() && line.charCode(i) == marker) { i = i + 1 }
+    while (i < line.length())
+    {
+        if (!is_ascii_space(line.charCode(i))) { return 0 }
+        i = i + 1
+    }
+    if (marker == '=') { return 1 }
+    return 2
+}
+
+struct FenceOpen
+{
+    ok: bool;
+    marker: int;
+    len: int;
+    indent: int;
+    info: string;
+}
+
+func parse_fence_open(line: string) : FenceOpen
+{
+    let none: FenceOpen = FenceOpen { ok: false, marker: 0, len: 0, indent: 0, info: "" }
+    let idx: int = 0
+    let ind: int = leading_indent(line, &mut idx)
+    if (ind > 3 || idx >= line.length()) { return none }
+    let m: int = line.charCode(idx)
+    if (m != '`' && m != '~') { return none }
+    let i: int = idx
+    while (i < line.length() && line.charCode(i) == m) { i = i + 1 }
+    let flen: int = i - idx
+    if (flen < 3) { return none }
+    let info: string = trim_spaces(line.substring(i, line.length()))
+    // Per CommonMark, info strings for backtick code fences cannot contain backticks.
+    if (m == '`' && info.indexOf("`") >= 0) { return none }
+    return FenceOpen { ok: true, marker: m, len: flen, indent: ind, info: unescape_string(info) }
+}
+
+func is_fence_close(line: string, marker: int, min_len: int) : bool
+{
+    let idx: int = 0
+    let ind: int = leading_indent(line, &mut idx)
+    if (ind > 3 || idx >= line.length()) { return false }
+    if (line.charCode(idx) != marker) { return false }
+    let i: int = idx
+    while (i < line.length() && line.charCode(i) == marker) { i = i + 1 }
+    if (i - idx < min_len) { return false }
+    while (i < line.length())
+    {
+        if (!is_ascii_space(line.charCode(i))) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+func is_blockquote_line(line: string) : bool
+{
+    let idx: int = 0
+    let ind: int = leading_indent(line, &mut idx)
+    return ind <= 3 && idx < line.length() && line.charCode(idx) == '>'
+}
+
+func strip_blockquote_prefix(line: string) : string
+{
+    let idx: int = 0
+    let ind: int = leading_indent(line, &mut idx)
+    if (ind > 3 || idx >= line.length() || line.charCode(idx) != '>') { return line }
+    let after: int = idx + 1
+    if (after < line.length() && line.charCode(after) == ' ')
+    {
+        return line.substring(after + 1, line.length())
+    }
+    if (after < line.length() && line.charCode(after) == '\t')
+    {
+        // Consume 1 space worth of tab (leaving 3 spaces for indentation)
+        return "   " + line.substring(after + 1, line.length())
+    }
+    return line.substring(after, line.length())
+}
+
+struct ListMarker
+{
+    ok: bool;
+    ordered: bool;
+    bullet: int;       // '-', '*', '+' or '.', ')'
+    start: int;
+    content_col: int;  // visual column where item content starts
+    first_rest: string;
+}
+
+func parse_list_marker(line: string) : ListMarker
+{
+    let none: ListMarker = ListMarker { ok: false, ordered: false, bullet: 0, start: 1, content_col: 0, first_rest: "" }
+    let idx: int = 0
+    let ind: int = leading_indent(line, &mut idx)
+    if (ind > 3 || idx >= line.length()) { return none }
+    let n: int = line.length()
+    let c: int = line.charCode(idx)
+
+    // Unordered list marker: '-', '*', '+' followed by space/tab or EOL
+    if (c == '-' || c == '*' || c == '+')
+    {
+        if (is_thematic_break(line)) { return none }
+        let after: int = idx + 1
+        if (after < n && !is_ascii_space(line.charCode(after))) { return none }
+        let rest_raw: string = ""
+        let col: int = ind + 1
+        if (after < n)
+        {
+            let sp_i: int = after
+            let sp_cols: int = 0
+            while (sp_i < n && is_ascii_space(line.charCode(sp_i)))
+            {
+                if (line.charCode(sp_i) == '\t') { sp_cols = sp_cols + (4 - ((col + sp_cols) % 4)) }
+                else { sp_cols = sp_cols + 1 }
+                sp_i = sp_i + 1
+            }
+            if (sp_i >= n)
+            {
+                // Empty list item line
+                col = ind + 2
+                rest_raw = ""
+            }
+            elif (sp_cols >= 5)
+            {
+                // Indented code block inside list item: consume 1 column of space
+                col = ind + 2
+                rest_raw = strip_indent(line.substring(after, n), 1)
+            }
+            else
+            {
+                col = col + sp_cols
+                rest_raw = line.substring(sp_i, n)
+            }
+        }
+        else
+        {
+            col = ind + 2
+        }
+        return ListMarker { ok: true, ordered: false, bullet: c, start: 1, content_col: col, first_rest: rest_raw }
+    }
+
+    // Ordered list marker: 1..9 digits followed by '.' or ')' and space/tab/EOL
+    if (is_digit(c))
+    {
+        let i: int = idx
+        let num: int = 0
+        let digits: int = 0
+        while (i < n && is_digit(line.charCode(i)) && digits < 9)
+        {
+            num = num * 10 + (line.charCode(i) - '0')
+            digits = digits + 1
+            i = i + 1
+        }
+        if (i >= n) { return none }
+        let delim: int = line.charCode(i)
+        if (delim != '.' && delim != ')') { return none }
+        let after: int = i + 1
+        if (after < n && !is_ascii_space(line.charCode(after))) { return none }
+        let marker_w: int = (i - idx) + 1
+        let col: int = ind + marker_w
+        let rest_raw: string = ""
+        if (after < n)
+        {
+            let sp_i: int = after
+            let sp_cols: int = 0
+            while (sp_i < n && is_ascii_space(line.charCode(sp_i)))
+            {
+                if (line.charCode(sp_i) == '\t') { sp_cols = sp_cols + (4 - ((col + sp_cols) % 4)) }
+                else { sp_cols = sp_cols + 1 }
+                sp_i = sp_i + 1
+            }
+            if (sp_i >= n)
+            {
+                col = col + 1
+                rest_raw = ""
+            }
+            elif (sp_cols >= 5)
+            {
+                col = col + 1
+                rest_raw = strip_indent(line.substring(after, n), 1)
+            }
+            else
+            {
+                col = col + sp_cols
+                rest_raw = line.substring(sp_i, n)
+            }
+        }
+        else
+        {
+            col = col + 1
+        }
+        return ListMarker { ok: true, ordered: true, bullet: delim, start: num, content_col: col, first_rest: rest_raw }
+    }
+    return none
+}
+
+// ── HTML block detection (CommonMark types 1-6) ───────────────────────────────
+
+func is_html_block_tag_name(name: string) : bool
+{
+    return switch (name)
+    {
+        "address" | "article" | "aside" | "base" | "basefont" | "blockquote" | "body"
+            | "caption" | "center" | "col" | "colgroup" | "dd" | "details" | "dialog" | "dir"
+            | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure" | "footer" | "form"
+            | "frame" | "frameset" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head"
+            | "header" | "hr" | "html" | "iframe" | "legend" | "li" | "link" | "main"
+            | "menu" | "menuitem" | "nav" | "noframes" | "ol" | "optgroup" | "option" | "p"
+            | "param" | "pre" | "script" | "search" | "section" | "style" | "summary"
+            | "table" | "tbody" | "td" | "textarea" | "tfoot" | "th" | "thead" | "title"
+            | "tr" | "track" | "ul" => true
+        _ => false
+    }
+}
+
+// Returns HTML block type: 0 = not HTML block, 1 = raw tag (script/pre/style/textarea),
+// 2 = comment (<!--), 3 = PI (<?), 4 = declaration (<!A), 5 = CDATA (<![CDATA[), 6 = standard block tag.
+func html_block_type(line: string) : int
+{
+    let idx: int = 0
+    let ind: int = leading_indent(line, &mut idx)
+    if (ind > 3 || idx + 1 >= line.length()) { return 0 }
+    if (line.charCode(idx) != '<') { return 0 }
+    let rest: string = line.substring(idx, line.length())
+    if (rest.length() >= 4 && rest.substring(0, 4) == "<!--") { return 2 }
+    if (rest.length() >= 2 && rest.substring(0, 2) == "<?") { return 3 }
+    if (rest.length() >= 9 && rest.substring(0, 9) == "<![CDATA[") { return 5 }
+    if (rest.length() >= 3 && rest.charCode(1) == '!' && is_alpha(rest.charCode(2))) { return 4 }
+
+    let p: int = 1
+    if (p < rest.length() && rest.charCode(p) == '/') { p = p + 1 }
+    let start: int = p
+    while (p < rest.length() && is_alnum(rest.charCode(p))) { p = p + 1 }
+    if (p == start) { return 0 }
+    let tag: string = path::ascii_lower(rest.substring(start, p))
+    if (p < rest.length())
+    {
+        let after: int = rest.charCode(p)
+        if (after != '>' && after != ' ' && after != '\t' && after != '/') { return 0 }
+        if (after == '/' && (p + 1 >= rest.length() || rest.charCode(p + 1) != '>')) { return 0 }
+    }
+    if (rest.charCode(1) != '/' && (tag == "script" || tag == "pre" || tag == "style" || tag == "textarea"))
+    {
+        return 1
+    }
+    if (is_html_block_tag_name(tag)) { return 6 }
+    return 0
+}
+
+func html_block_ends_on(line: string, htype: int) : bool
+{
+    let low: string = path::ascii_lower(line)
+    return switch (htype)
+    {
+        1 => low.indexOf("</script>") >= 0 || low.indexOf("</pre>") >= 0 || low.indexOf("</style>") >= 0 || low.indexOf("</textarea>") >= 0
+        2 => line.indexOf("-->") >= 0
+        3 => line.indexOf("?>") >= 0
+        4 => line.indexOf(">") >= 0
+        5 => line.indexOf("]]>") >= 0
+        _ => false
+    }
+}
+
+// ── GFM Pipe Table parsing helpers ────────────────────────────────────────────
+
+// Splits a pipe table row into trimmed cell texts, respecting backslash escapes `\|` and inline
+// backtick code spans so pipes inside `` `a | b` `` do not split columns.
+func split_table_row(line: string) : List<string>
+{
+    let cells: List<string> = List<string>->new()
+    let trimmed: string = trim_spaces(line)
+    let lo: int = 0
+    let hi: int = trimmed.length()
+    if (lo < hi && trimmed.charCode(lo) == '|') { lo = lo + 1 }
+    if (hi > lo && trimmed.charCode(hi - 1) == '|')
+    {
+        // Only strip trailing pipe if it is not escaped (`\|`)
+        let bs: int = 0
+        let k: int = hi - 2
+        while (k >= lo && trimmed.charCode(k) == '\\') { bs = bs + 1; k = k - 1 }
+        if ((bs & 1) == 0) { hi = hi - 1 }
+    }
+
+    let sb: StringBuilder = StringBuilder->new()
+    let i: int = lo
+    while (i < hi)
+    {
+        let c: int = trimmed.charCode(i)
+        if (c == '\\' && i + 1 < hi && trimmed.charCode(i + 1) == '|')
+        {
+            sb->append_char('|')
+            i = i + 2
+            continue
+        }
+        if (c == '`')
+        {
+            let tick_start: int = i
+            while (i < hi && trimmed.charCode(i) == '`') { i = i + 1 }
+            let ticks: int = i - tick_start
+            // Scan for matching closing backtick run
+            let close_at: int = 0 - 1
+            let j: int = i
+            while (j < hi)
+            {
+                if (trimmed.charCode(j) == '`')
+                {
+                    let cs: int = j
+                    while (j < hi && trimmed.charCode(j) == '`') { j = j + 1 }
+                    if (j - cs == ticks)
+                    {
+                        close_at = j
+                        break
+                    }
+                }
+                else { j = j + 1 }
+            }
+            if (close_at > 0)
+            {
+                // Per GFM tables spec, `\|` inside a table cell unescapes to `|` even in code spans.
+                let k: int = tick_start
+                while (k < close_at)
+                {
+                    if (trimmed.charCode(k) == '\\' && k + 1 < close_at && trimmed.charCode(k + 1) == '|')
+                    {
+                        sb->append_char('|')
+                        k = k + 2
+                    }
+                    else
+                    {
+                        sb->append(trimmed.substring(k, k + 1))
+                        k = k + 1
+                    }
+                }
+                i = close_at
+            }
+            else
+            {
+                sb->append(trimmed.substring(tick_start, i))
+            }
+            continue
+        }
+        if (c == '|')
+        {
+            cells->push(trim_spaces(sb->to_string()))
+            sb = StringBuilder->new()
+            i = i + 1
+            continue
+        }
+        sb->append(trimmed.substring(i, i + 1))
+        i = i + 1
+    }
+    cells->push(trim_spaces(sb->to_string()))
+    return cells
+}
+
+// Validates a GFM table delimiter row (`| :--- | :---: | ---: |`) and returns column alignments,
+// or null if the line is not a valid table delimiter row.
+func parse_table_delimiter(line: string) : List<int>
+{
+    let idx: int = 0
+    if (leading_indent(line, &mut idx) > 3) { return null }
+    if (line.indexOf("|") < 0 && line.indexOf("-") < 0) { return null }
+    let cells: List<string> = split_table_row(line)
+    if (cells->len() == 0) { return null }
+    let aligns: List<int> = List<int>->new()
+    let i: int = 0
+    while (i < cells->len())
+    {
+        let cell: string = cells->get(i)
+        let n: int = cell.length()
+        if (n == 0) { return null }
+        let left: bool = cell.charCode(0) == ':'
+        let right: bool = cell.charCode(n - 1) == ':'
+        let start: int = 0
+        if (left) { start = 1 }
+        let stop: int = n
+        if (right && stop > start) { stop = stop - 1 }
+        if (stop <= start) { return null }
+        let k: int = start
+        while (k < stop)
+        {
+            if (cell.charCode(k) != '-') { return null }
+            k = k + 1
+        }
+        let a: int = Align.NONE
+        if (left && right) { a = Align.CENTER }
+        elif (left) { a = Align.LEFT }
+        elif (right) { a = Align.RIGHT }
+        aligns->push(a)
+        i = i + 1
+    }
+    return aligns
+}
+
+// ── Link reference definition parsing (`[label]: url "title"`) ────────────────
+
+// Attempts to parse a link reference definition starting at `lines[idx]`. Returns how many lines
+// were consumed (0 if not a valid link reference definition).
+func try_parse_link_ref(lines: List<string>, idx: int, end: int, doc: Document) : int
+{
+    let line: string = lines->get(idx)
+    let pos: int = 0
+    if (leading_indent(line, &mut pos) > 3) { return 0 }
+    if (pos >= line.length() || line.charCode(pos) != '[') { return 0 }
+
+    // Find closing `]:` on the same line
+    let i: int = pos + 1
+    let close_b: int = 0 - 1
+    while (i < line.length())
+    {
+        let c: int = line.charCode(i)
+        if (c == '\\' && i + 1 < line.length()) { i = i + 2; continue }
+        if (c == '[') { return 0 }
+        if (c == ']')
+        {
+            close_b = i
+            break
+        }
+        i = i + 1
+    }
+    if (close_b <= pos + 1 || close_b + 1 >= line.length() || line.charCode(close_b + 1) != ':')
+    {
+        return 0
+    }
+    let label: string = normalize_ref_label(line.substring(pos + 1, close_b))
+    if (label.length() == 0) { return 0 }
+
+    let rest: string = trim_spaces(line.substring(close_b + 2, line.length()))
+    let consumed: int = 1
+    if (rest.length() == 0)
+    {
+        if (idx + 1 >= end) { return 0 }
+        rest = trim_spaces(lines->get(idx + 1))
+        if (rest.length() == 0) { return 0 }
+        consumed = 2
+    }
+
+    // Parse destination: either `<...>` or non-whitespace run
+    let url: string = ""
+    let after_url: int = 0
+    if (rest.charCode(0) == '<')
+    {
+        let j: int = 1
+        while (j < rest.length() && rest.charCode(j) != '>')
+        {
+            if (rest.charCode(j) == '\\' && j + 1 < rest.length()) { j = j + 2; continue }
+            if (rest.charCode(j) == '<') { return 0 }
+            j = j + 1
+        }
+        if (j >= rest.length()) { return 0 }
+        url = unescape_string(rest.substring(1, j))
+        after_url = j + 1
+    }
+    else
+    {
+        let j: int = 0
+        while (j < rest.length() && !is_whitespace(rest.charCode(j))) { j = j + 1 }
+        if (j == 0) { return 0 }
+        url = unescape_string(rest.substring(0, j))
+        after_url = j
+    }
+
+    let title: string = ""
+    let tail: string = trim_spaces(rest.substring(after_url, rest.length()))
+    if (tail.length() > 0)
+    {
+        let q: int = tail.charCode(0)
+        let close_q: int = q
+        if (q == '(') { close_q = ')' }
+        if (q != '"' && q != '\'' && q != '(') { return 0 }
+        let j: int = 1
+        let found: int = 0 - 1
+        while (j < tail.length())
+        {
+            if (tail.charCode(j) == '\\' && j + 1 < tail.length()) { j = j + 2; continue }
+            if (tail.charCode(j) == close_q) { found = j; break }
+            j = j + 1
+        }
+        if (found < 0 || trim_spaces(tail.substring(found + 1, tail.length())).length() > 0)
+        {
+            return 0
+        }
+        title = unescape_string(tail.substring(1, found))
+    }
+    elif (idx + consumed < end)
+    {
+        // Optional title on the following line
+        let next_t: string = trim_spaces(lines->get(idx + consumed))
+        if (next_t.length() >= 2)
+        {
+            let q: int = next_t.charCode(0)
+            let close_q: int = q
+            if (q == '(') { close_q = ')' }
+            if (q == '"' || q == '\'' || q == '(')
+            {
+                let j: int = 1
+                let found: int = 0 - 1
+                while (j < next_t.length())
+                {
+                    if (next_t.charCode(j) == '\\' && j + 1 < next_t.length()) { j = j + 2; continue }
+                    if (next_t.charCode(j) == close_q) { found = j; break }
+                    j = j + 1
+                }
+                if (found > 0 && trim_spaces(next_t.substring(found + 1, next_t.length())).length() == 0)
+                {
+                    title = unescape_string(next_t.substring(1, found))
+                    consumed = consumed + 1
+                }
+            }
+        }
+    }
+
+    // Per CommonMark, the first definition for a label wins.
+    if (!doc.refs->contains(label))
+    {
+        doc.refs->set(label, LinkRef { url: url, title: title })
+    }
+    return consumed
+}
+
+// ── Frontmatter parsing (`---` ... `---`) ─────────────────────────────────────
+
+func try_parse_frontmatter(lines: List<string>, doc: Document) : int
+{
+    if (lines->len() < 2) { return 0 }
+    if (trim_spaces(lines->get(0)) != "---") { return 0 }
+    let close_at: int = 0 - 1
+    let i: int = 1
+    while (i < lines->len())
+    {
+        let t: string = trim_spaces(lines->get(i))
+        if (t == "---" || t == "...")
+        {
+            close_at = i
+            break
+        }
+        i = i + 1
+    }
+    if (close_at < 0) { return 0 }
+
+    let raw_sb: StringBuilder = StringBuilder->new()
+    i = 1
+    while (i < close_at)
+    {
+        let ln: string = lines->get(i)
+        if (i > 1) { raw_sb->append("\n") }
+        raw_sb->append(ln)
+        let t: string = trim_spaces(ln)
+        if (t.length() > 0 && t.charCode(0) != '#')
+        {
+            let colon: int = t.indexOf(":")
+            if (colon > 0)
+            {
+                let key: string = trim_spaces(t.substring(0, colon))
+                let val: string = trim_spaces(t.substring(colon + 1, t.length()))
+                if (val.length() >= 2)
+                {
+                    let f: int = val.charCode(0)
+                    let l: int = val.charCode(val.length() - 1)
+                    if ((f == '"' && l == '"') || (f == '\'' && l == '\''))
+                    {
+                        val = val.substring(1, val.length() - 1)
+                    }
+                }
+                if (key.length() > 0)
+                {
+                    doc.frontmatter->set(key, val)
+                }
+            }
+        }
+        i = i + 1
+    }
+    doc.frontmatter_raw = raw_sb->to_string()
+    return close_at + 1
+}
+
+// ── Phase 1: Block Parser ─────────────────────────────────────────────────────
+
+func starts_paragraph_interrupt(lines: List<string>, idx: int, end: int, opts: Options) : bool
+{
+    let line: string = lines->get(idx)
+    if (is_blank_line(line)) { return true }
+    let dummy: string = ""
+    if (parse_atx_heading(line, &mut dummy) > 0) { return true }
+    if (parse_fence_open(line).ok) { return true }
+    if (is_thematic_break(line)) { return true }
+    if (is_blockquote_line(line)) { return true }
+    let ht: int = html_block_type(line)
+    if (ht > 0) { return true }
+    let lm: ListMarker = parse_list_marker(line)
+    if (lm.ok)
+    {
+        // Per CommonMark, an ordered list can interrupt a paragraph only if start == 1, and not empty.
+        if (lm.first_rest.length() > 0 && (!lm.ordered || lm.start == 1))
+        {
+            return true
+        }
+    }
+    if (opts.gfm_tables && idx + 1 < end && line.indexOf("|") >= 0)
+    {
+        let aligns: List<int> = parse_table_delimiter(lines->get(idx + 1))
+        if (aligns != null && split_table_row(line)->len() == aligns->len())
+        {
+            return true
+        }
+    }
+    return false
+}
+
+func parse_blocks(lines: List<string>, start: int, end: int, line_offset: int, parent: Node, doc: Document, opts: Options, depth: int)
+{
+    if (depth >= opts.max_depth)
+    {
+        // Nesting cap reached: emit remaining non-blank text safely as a paragraph.
+        let sb: StringBuilder = StringBuilder->new()
+        let k: int = start
+        let first_line: int = line_offset + start
+        while (k < end)
+        {
+            if (sb->len() > 0) { sb->append("\n") }
+            sb->append(trim_spaces(lines->get(k)))
+            k = k + 1
+        }
+        let txt: string = trim_spaces(sb->to_string())
+        if (txt.length() > 0)
+        {
+            let p: Node = Node->new(NodeKind.PARAGRAPH, first_line)
+            p.text = txt
+            parent->add(p)
+        }
+        return
+    }
+
+    let i: int = start
+    while (i < end)
+    {
+        let line: string = lines->get(i)
+        let cur_line: int = line_offset + i
+        if (is_blank_line(line))
+        {
+            i = i + 1
+            continue
+        }
+
+        // 1. Indented code block (>= 4 columns of indentation)
+        let non_ws: int = 0
+        let ind: int = leading_indent(line, &mut non_ws)
+        if (ind >= 4)
+        {
+            let code_lines: List<string> = List<string>->new()
+            let j: int = i
+            while (j < end)
+            {
+                let ln: string = lines->get(j)
+                if (is_blank_line(ln))
+                {
+                    code_lines->push(strip_indent(ln, 4))
+                    j = j + 1
+                    continue
+                }
+                let nw2: int = 0
+                if (leading_indent(ln, &mut nw2) >= 4)
+                {
+                    code_lines->push(strip_indent(ln, 4))
+                    j = j + 1
+                }
+                else { break }
+            }
+            // Trim trailing blank lines
+            let last_non_blank: int = code_lines->len() - 1
+            while (last_non_blank >= 0 && is_blank_line(code_lines->get(last_non_blank)))
+            {
+                last_non_blank = last_non_blank - 1
+            }
+            let sb: StringBuilder = StringBuilder->new()
+            let k: int = 0
+            while (k <= last_non_blank)
+            {
+                sb->append(code_lines->get(k))
+                sb->append("\n")
+                k = k + 1
+            }
+            let cb: Node = Node->new(NodeKind.CODE_BLOCK, cur_line)
+            cb.fenced = false
+            cb.text = sb->to_string()
+            parent->add(cb)
+            i = j
+            continue
+        }
+
+        // 2. Fenced code block (``` or ~~~)
+        let fo: FenceOpen = parse_fence_open(line)
+        if (fo.ok)
+        {
+            let sb: StringBuilder = StringBuilder->new()
+            let j: int = i + 1
+            while (j < end)
+            {
+                let ln: string = lines->get(j)
+                if (is_fence_close(ln, fo.marker, fo.len))
+                {
+                    j = j + 1
+                    break
+                }
+                sb->append(strip_indent(ln, fo.indent))
+                sb->append("\n")
+                j = j + 1
+            }
+            let cb: Node = Node->new(NodeKind.CODE_BLOCK, cur_line)
+            cb.fenced = true
+            cb.info = fo.info
+            cb.text = sb->to_string()
+            parent->add(cb)
+            i = j
+            continue
+        }
+
+        // 3. ATX Heading (#..######)
+        let h_text: string = ""
+        let h_level: int = parse_atx_heading(line, &mut h_text)
+        if (h_level > 0)
+        {
+            let h: Node = Node->new(NodeKind.HEADING, cur_line)
+            h.level = h_level
+            h.text = h_text
+            parent->add(h)
+            i = i + 1
+            continue
+        }
+
+        // 4. Thematic Break (---, ***, ___)
+        if (is_thematic_break(line))
+        {
+            parent->add(Node->new(NodeKind.THEMATIC_BREAK, cur_line))
+            i = i + 1
+            continue
+        }
+
+        // 5. Blockquote (> ...)
+        if (is_blockquote_line(line))
+        {
+            let q_lines: List<string> = List<string>->new()
+            let j: int = i
+            while (j < end)
+            {
+                let ln: string = lines->get(j)
+                if (is_blockquote_line(ln))
+                {
+                    q_lines->push(strip_blockquote_prefix(ln))
+                    j = j + 1
+                }
+                elif (!is_blank_line(ln) && !starts_paragraph_interrupt(lines, j, end, opts)
+                    && q_lines->len() > 0 && !is_blank_line(q_lines->get(q_lines->len() - 1)))
+                {
+                    // Lazy blockquote continuation line
+                    q_lines->push(ln)
+                    j = j + 1
+                }
+                else { break }
+            }
+            let bq: Node = Node->new(NodeKind.BLOCKQUOTE, cur_line)
+            parse_blocks(q_lines, 0, q_lines->len(), cur_line, bq, doc, opts, depth + 1)
+            parent->add(bq)
+            i = j
+            continue
+        }
+
+        // 6. HTML Block
+        let htype: int = html_block_type(line)
+        if (htype > 0)
+        {
+            let sb: StringBuilder = StringBuilder->new()
+            let j: int = i
+            while (j < end)
+            {
+                let ln: string = lines->get(j)
+                if (htype == 6 && is_blank_line(ln)) { break }
+                if (sb->len() > 0) { sb->append("\n") }
+                sb->append(ln)
+                j = j + 1
+                if (htype >= 1 && htype <= 5 && html_block_ends_on(ln, htype)) { break }
+            }
+            let hb: Node = Node->new(NodeKind.HTML_BLOCK, cur_line)
+            hb.text = sb->to_string()
+            parent->add(hb)
+            i = j
+            continue
+        }
+
+        // 7. Bullet or Ordered List (with GFM Task List items)
+        let first_lm: ListMarker = parse_list_marker(line)
+        if (first_lm.ok)
+        {
+            let list_node: Node = Node->new(NodeKind.LIST, cur_line)
+            list_node.ordered = first_lm.ordered
+            list_node.start = first_lm.start
+            list_node.tight = true
+
+            let j: int = i
+            let saw_blank_between: bool = false
+            while (j < end)
+            {
+                let item_line_no: int = line_offset + j
+                let lm: ListMarker = parse_list_marker(lines->get(j))
+                if (!lm.ok || lm.ordered != list_node.ordered || lm.bullet != first_lm.bullet)
+                {
+                    break
+                }
+                if (saw_blank_between) { list_node.tight = false }
+
+                let item_lines: List<string> = List<string>->new()
+                item_lines->push(lm.first_rest)
+                j = j + 1
+                let trailing_blanks: int = 0
+                let internal_blank: bool = false
+
+                while (j < end)
+                {
+                    let ln: string = lines->get(j)
+                    if (is_blank_line(ln))
+                    {
+                        item_lines->push("")
+                        trailing_blanks = trailing_blanks + 1
+                        j = j + 1
+                        continue
+                    }
+                    let nw3: int = 0
+                    let ind3: int = leading_indent(ln, &mut nw3)
+                    if (ind3 >= lm.content_col)
+                    {
+                        if (trailing_blanks > 0) { internal_blank = true }
+                        trailing_blanks = 0
+                        item_lines->push(strip_indent(ln, lm.content_col))
+                        j = j + 1
+                        continue
+                    }
+                    if (trailing_blanks > 0)
+                    {
+                        break
+                    }
+                    // Lazy continuation of a paragraph inside this list item
+                    if (!starts_paragraph_interrupt(lines, j, end, opts) && !parse_list_marker(ln).ok)
+                    {
+                        item_lines->push(ln)
+                        j = j + 1
+                        continue
+                    }
+                    break
+                }
+
+                // Trim trailing blank lines from item_lines; remember if blanks separated items
+                let item_end: int = item_lines->len()
+                while (item_end > 0 && is_blank_line(item_lines->get(item_end - 1)))
+                {
+                    item_end = item_end - 1
+                }
+                saw_blank_between = trailing_blanks > 0
+                if (internal_blank) { list_node.tight = false }
+
+                let item_node: Node = Node->new(NodeKind.LIST_ITEM, item_line_no)
+                if (item_end > 0)
+                {
+                    parse_blocks(item_lines, 0, item_end, item_line_no, item_node, doc, opts, depth + 1)
+                }
+                // GFM task list item: `- [ ] ...` or `- [x] ...` / `- [X] ...`
+                if (opts.gfm_task_lists && item_node.children->len() > 0)
+                {
+                    let first_child: Node = item_node.children->get(0)
+                    if (first_child.kind == NodeKind.PARAGRAPH)
+                    {
+                        let pt: string = first_child.text
+                        if (pt.length() >= 3 && pt.charCode(0) == '[' && pt.charCode(2) == ']')
+                        {
+                            let mark: int = pt.charCode(1)
+                            let valid_end: bool = pt.length() == 3 || is_whitespace(pt.charCode(3))
+                            if (valid_end && (mark == ' ' || mark == 'x' || mark == 'X'))
+                            {
+                                if (mark == ' ') { item_node.checked = 0 }
+                                else { item_node.checked = 1 }
+                                if (pt.length() > 3) { first_child.text = trim_spaces(pt.substring(4, pt.length())) }
+                                else { first_child.text = "" }
+                            }
+                        }
+                    }
+                }
+                list_node->add(item_node)
+            }
+            parent->add(list_node)
+            i = j
+            continue
+        }
+
+        // 8. Link reference definition (`[label]: url "title"`)
+        let ref_lines: int = try_parse_link_ref(lines, i, end, doc)
+        if (ref_lines > 0)
+        {
+            i = i + ref_lines
+            continue
+        }
+
+        // 9. GFM Pipe Table (header row + delimiter row)
+        if (opts.gfm_tables && i + 1 < end && line.indexOf("|") >= 0)
+        {
+            let aligns: List<int> = parse_table_delimiter(lines->get(i + 1))
+            if (aligns != null)
+            {
+                let hcells: List<string> = split_table_row(line)
+                if (hcells->len() == aligns->len())
+                {
+                    let ncols: int = aligns->len()
+                    let table: Node = Node->new(NodeKind.TABLE, cur_line)
+                    table.alignments = aligns
+
+                    let thead: Node = Node->new(NodeKind.TABLE_HEAD, cur_line)
+                    let hrow: Node = Node->new(NodeKind.TABLE_ROW, cur_line)
+                    let c: int = 0
+                    while (c < ncols)
+                    {
+                        let cell: Node = Node->new(NodeKind.TABLE_CELL, cur_line)
+                        cell.is_header = true
+                        cell.align = aligns->get(c)
+                        cell.text = hcells->get(c)
+                        hrow->add(cell)
+                        c = c + 1
+                    }
+                    thead->add(hrow)
+                    table->add(thead)
+
+                    let tbody: Node = Node->new(NodeKind.TABLE_BODY, cur_line + 2)
+                    let j: int = i + 2
+                    while (j < end)
+                    {
+                        let rline: string = lines->get(j)
+                        if (is_blank_line(rline)) { break }
+                        let dummy_h: string = ""
+                        if (parse_atx_heading(rline, &mut dummy_h) > 0 || parse_fence_open(rline).ok
+                            || is_thematic_break(rline) || is_blockquote_line(rline)
+                            || parse_list_marker(rline).ok || html_block_type(rline) > 0)
+                        {
+                            break
+                        }
+                        if (rline.indexOf("|") < 0) { break }
+                        let rcells: List<string> = split_table_row(rline)
+                        let brow: Node = Node->new(NodeKind.TABLE_ROW, line_offset + j)
+                        c = 0
+                        while (c < ncols)
+                        {
+                            let cell: Node = Node->new(NodeKind.TABLE_CELL, line_offset + j)
+                            cell.is_header = false
+                            cell.align = aligns->get(c)
+                            if (c < rcells->len()) { cell.text = rcells->get(c) }
+                            brow->add(cell)
+                            c = c + 1
+                        }
+                        tbody->add(brow)
+                        j = j + 1
+                    }
+                    if (tbody.children->len() > 0) { table->add(tbody) }
+                    parent->add(table)
+                    i = j
+                    continue
+                }
+            }
+        }
+
+        // 10. Paragraph (or Setext heading if underlined by === / ---)
+        let p_lines: List<string> = List<string>->new()
+        p_lines->push(trim_leading_spaces(line))
+        let j: int = i + 1
+        let setext_level: int = 0
+        while (j < end)
+        {
+            let ln: string = lines->get(j)
+            if (is_blank_line(ln)) { break }
+            let sl: int = parse_setext_underline(ln)
+            if (sl > 0)
+            {
+                setext_level = sl
+                j = j + 1
+                break
+            }
+            if (starts_paragraph_interrupt(lines, j, end, opts)) { break }
+            p_lines->push(ln)
+            j = j + 1
+        }
+        let pb: StringBuilder = StringBuilder->new()
+        let pk: int = 0
+        while (pk < p_lines->len())
+        {
+            if (pk > 0) { pb->append("\n") }
+            if (pk + 1 == p_lines->len()) { pb->append(trim_trailing_spaces(p_lines->get(pk))) }
+            else { pb->append(p_lines->get(pk)) }
+            pk = pk + 1
+        }
+        if (setext_level > 0)
+        {
+            let h: Node = Node->new(NodeKind.HEADING, cur_line)
+            h.level = setext_level
+            h.text = trim_spaces(pb->to_string())
+            parent->add(h)
+        }
+        else
+        {
+            let p: Node = Node->new(NodeKind.PARAGRAPH, cur_line)
+            p.text = pb->to_string()
+            parent->add(p)
+        }
+        i = j
+    }
+}
+
+// ── Phase 2: Inline Parser, Entities, Links, Emphasis & Heading Slugs ─────────
+
+// Decodes an HTML named entity (`&amp;`, `&mdash;`, ...) or numeric character reference
+// (`&#123;`, `&#x1F600;`) at `s[pos] == '&'`. On match sets `out_next` past `;` and returns UTF-8.
+func decode_entity(s: string, pos: int, out_next: *mut int) : string
+{
+    out_next.* = pos
+    let n: int = s.length()
+    if (pos + 2 >= n || s.charCode(pos) != '&') { return "" }
+
+    let semi: int = 0 - 1
+    let limit: int = pos + 16
+    if (limit > n) { limit = n }
+    let i: int = pos + 1
+    while (i < limit)
+    {
+        let c: int = s.charCode(i)
+        if (c == ';') { semi = i; break }
+        if (is_whitespace(c) || c == '&' || c == '<') { return "" }
+        i = i + 1
+    }
+    if (semi <= pos + 1) { return "" }
+
+    let body: string = s.substring(pos + 1, semi)
+    if (body.charCode(0) == '#')
+    {
+        if (body.length() < 2) { return "" }
+        let cp: int = 0
+        if (body.charCode(1) == 'x' || body.charCode(1) == 'X')
+        {
+            if (body.length() < 3 || body.length() > 8) { return "" }
+            let k: int = 2
+            while (k < body.length())
+            {
+                let d: int = hex_digit(body.charCode(k))
+                if (d < 0) { return "" }
+                cp = (cp << 4) | d
+                k = k + 1
+            }
+        }
+        else
+        {
+            if (body.length() > 8) { return "" }
+            let k: int = 1
+            while (k < body.length())
+            {
+                let c: int = body.charCode(k)
+                if (!is_digit(c)) { return "" }
+                cp = cp * 10 + (c - '0')
+                k = k + 1
+            }
+        }
+        // Per CommonMark: 0, surrogates, or > 0x10FFFF decode to U+FFFD.
+        if (cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+        {
+            cp = utf8::replacement()
+        }
+        let sb: StringBuilder = StringBuilder->new()
+        utf8::append(sb, cp)
+        out_next.* = semi + 1
+        return sb->to_string()
+    }
+
+    let named: string = switch (body)
+    {
+        "amp" => "&"
+        "lt" => "<"
+        "gt" => ">"
+        "quot" => "\""
+        "apos" => "'"
+        _ => ""
+    }
+    if (named.length() > 0)
+    {
+        out_next.* = semi + 1
+        return named
+    }
+    let cp_named: int = switch (body)
+    {
+        "nbsp" => 0x00A0
+        "copy" => 0x00A9
+        "reg" => 0x00AE
+        "trade" => 0x2122
+        "mdash" => 0x2014
+        "ndash" => 0x2013
+        "hellip" => 0x2026
+        "laquo" => 0x00AB
+        "raquo" => 0x00BB
+        "bull" => 0x2022
+        "middot" => 0x00B7
+        "times" => 0x00D7
+        "divide" => 0x00F7
+        "plusmn" => 0x00B1
+        "larr" => 0x2190
+        "rarr" => 0x2192
+        "uarr" => 0x2191
+        "darr" => 0x2193
+        "deg" => 0x00B0
+        "euro" => 0x20AC
+        "pound" => 0x00A3
+        "yen" => 0x00A5
+        "cent" => 0x00A2
+        "sect" => 0x00A7
+        "para" => 0x00B6
+        _ => 0
+    }
+    if (cp_named > 0)
+    {
+        let sb: StringBuilder = StringBuilder->new()
+        utf8::append(sb, cp_named)
+        out_next.* = semi + 1
+        return sb->to_string()
+    }
+    return ""
+}
+
+func push_inline_text(out: List<Node>, text: string, line: int)
+{
+    if (text.length() == 0) { return }
+    if (out->len() > 0)
+    {
+        let prev: Node = out->get(out->len() - 1)
+        if (prev.kind == NodeKind.TEXT)
+        {
+            prev.text = prev.text + text
+            return
+        }
+    }
+    out->push(Node->text_node(text, line))
+}
+
+func char_before_is_ws(s: string, pos: int) : bool
+{
+    if (pos <= 0) { return true }
+    return is_whitespace(s.charCode(pos - 1))
+}
+
+func char_after_is_ws(s: string, pos: int) : bool
+{
+    if (pos >= s.length()) { return true }
+    return is_whitespace(s.charCode(pos))
+}
+
+func char_before_is_punct(s: string, pos: int) : bool
+{
+    if (pos <= 0) { return false }
+    return is_ascii_punct(s.charCode(pos - 1))
+}
+
+func char_after_is_punct(s: string, pos: int) : bool
+{
+    if (pos >= s.length()) { return false }
+    return is_ascii_punct(s.charCode(pos))
+}
+
+// CommonMark left-flanking delimiter run predicate.
+func is_left_flanking(s: string, start: int, end: int) : bool
+{
+    if (char_after_is_ws(s, end)) { return false }
+    if (!char_after_is_punct(s, end)) { return true }
+    return char_before_is_ws(s, start) || char_before_is_punct(s, start)
+}
+
+// CommonMark right-flanking delimiter run predicate.
+func is_right_flanking(s: string, start: int, end: int) : bool
+{
+    if (char_before_is_ws(s, start)) { return false }
+    if (!char_before_is_punct(s, start)) { return true }
+    return char_after_is_ws(s, end) || char_after_is_punct(s, end)
+}
+
+func can_open_delim(marker: int, s: string, start: int, end: int) : bool
+{
+    let lf: bool = is_left_flanking(s, start, end)
+    if (!lf) { return false }
+    if (marker == '_')
+    {
+        let rf: bool = is_right_flanking(s, start, end)
+        return !rf || char_before_is_punct(s, start)
+    }
+    return true
+}
+
+func can_close_delim(marker: int, s: string, start: int, end: int) : bool
+{
+    let rf: bool = is_right_flanking(s, start, end)
+    if (!rf) { return false }
+    if (marker == '_')
+    {
+        let lf: bool = is_left_flanking(s, start, end)
+        return !lf || char_after_is_punct(s, end)
+    }
+    return true
+}
+
+// Finds a matching closing delimiter run of `marker` (`*`, `_`, `~`) of length >= `want_len`
+// starting from `from`, skipping backslash escapes and backtick code spans.
+func find_closing_delim(s: string, from: int, marker: int, want_len: int) : int
+{
+    let n: int = s.length()
+    let i: int = from
+    while (i < n)
+    {
+        let c: int = s.charCode(i)
+        if (c == '\\' && i + 1 < n) { i = i + 2; continue }
+        if (c == '`')
+        {
+            let ts: int = i
+            while (i < n && s.charCode(i) == '`') { i = i + 1 }
+            let tl: int = i - ts
+            let j: int = i
+            while (j < n)
+            {
+                if (s.charCode(j) == '`')
+                {
+                    let cs: int = j
+                    while (j < n && s.charCode(j) == '`') { j = j + 1 }
+                    if (j - cs == tl) { i = j; break }
+                }
+                else { j = j + 1 }
+            }
+            continue
+        }
+        if (c == marker)
+        {
+            let rs: int = i
+            while (i < n && s.charCode(i) == marker) { i = i + 1 }
+            let rlen: int = i - rs
+            if (rlen >= want_len && can_close_delim(marker, s, rs, i))
+            {
+                if (marker == '~' && rlen != want_len) { continue }
+                return rs
+            }
+            continue
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// Finds the matching `]` for a `[` at `s[open_pos]`, skipping escapes, code spans, and nested `[...]`.
+func find_matching_bracket(s: string, open_pos: int) : int
+{
+    let n: int = s.length()
+    let depth: int = 1
+    let i: int = open_pos + 1
+    while (i < n)
+    {
+        let c: int = s.charCode(i)
+        if (c == '\\' && i + 1 < n) { i = i + 2; continue }
+        if (c == '`')
+        {
+            let ts: int = i
+            while (i < n && s.charCode(i) == '`') { i = i + 1 }
+            let tl: int = i - ts
+            let j: int = i
+            while (j < n)
+            {
+                if (s.charCode(j) == '`')
+                {
+                    let cs: int = j
+                    while (j < n && s.charCode(j) == '`') { j = j + 1 }
+                    if (j - cs == tl) { i = j; break }
+                }
+                else { j = j + 1 }
+            }
+            continue
+        }
+        if (c == '[') { depth = depth + 1 }
+        elif (c == ']')
+        {
+            depth = depth - 1
+            if (depth == 0) { return i }
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+struct LinkDest
+{
+    ok: bool;
+    url: string;
+    title: string;
+    end_pos: int;
+}
+
+// Parses `(destination "optional title")` starting at `s[pos] == '('`.
+func parse_inline_link_dest(s: string, pos: int) : LinkDest
+{
+    let fail: LinkDest = LinkDest { ok: false, url: "", title: "", end_pos: pos }
+    let n: int = s.length()
+    if (pos >= n || s.charCode(pos) != '(') { return fail }
+    let i: int = pos + 1
+    while (i < n && is_whitespace(s.charCode(i))) { i = i + 1 }
+    if (i < n && s.charCode(i) == ')')
+    {
+        return LinkDest { ok: true, url: "", title: "", end_pos: i + 1 }
+    }
+
+    let url: string = ""
+    if (i < n && s.charCode(i) == '<')
+    {
+        let start: int = i + 1
+        i = start
+        while (i < n && s.charCode(i) != '>')
+        {
+            if (s.charCode(i) == '\\' && i + 1 < n) { i = i + 2; continue }
+            if (s.charCode(i) == '\n' || s.charCode(i) == '<') { return fail }
+            i = i + 1
+        }
+        if (i >= n) { return fail }
+        url = unescape_string(s.substring(start, i))
+        i = i + 1
+    }
+    else
+    {
+        let start: int = i
+        let parens: int = 0
+        while (i < n)
+        {
+            let c: int = s.charCode(i)
+            if (c == '\\' && i + 1 < n && is_ascii_punct(s.charCode(i + 1))) { i = i + 2; continue }
+            if (is_whitespace(c)) { break }
+            if (c == '(') { parens = parens + 1 }
+            elif (c == ')')
+            {
+                if (parens == 0) { break }
+                parens = parens - 1
+            }
+            i = i + 1
+        }
+        if (parens != 0) { return fail }
+        url = unescape_string(s.substring(start, i))
+    }
+
+    while (i < n && is_whitespace(s.charCode(i))) { i = i + 1 }
+    let title: string = ""
+    if (i < n && s.charCode(i) != ')')
+    {
+        let q: int = s.charCode(i)
+        let close_q: int = q
+        if (q == '(') { close_q = ')' }
+        if (q != '"' && q != '\'' && q != '(') { return fail }
+        let ts: int = i + 1
+        i = ts
+        let found: int = 0 - 1
+        while (i < n)
+        {
+            if (s.charCode(i) == '\\' && i + 1 < n) { i = i + 2; continue }
+            if (s.charCode(i) == close_q) { found = i; break }
+            i = i + 1
+        }
+        if (found < 0) { return fail }
+        title = unescape_string(s.substring(ts, found))
+        i = found + 1
+        while (i < n && is_whitespace(s.charCode(i))) { i = i + 1 }
+    }
+    if (i >= n || s.charCode(i) != ')') { return fail }
+    return LinkDest { ok: true, url: url, title: title, end_pos: i + 1 }
+}
+
+// Parses `<https://...>` or `<user@host.tld>` autolink at `s[pos] == '<'`.
+func try_parse_autolink(s: string, pos: int, line: int, out_next: *mut int) : Node
+{
+    let n: int = s.length()
+    let gt: int = 0 - 1
+    let i: int = pos + 1
+    while (i < n)
+    {
+        let c: int = s.charCode(i)
+        if (c == '>') { gt = i; break }
+        if (c == '<' || is_whitespace(c) || c < 32) { return null }
+        i = i + 1
+    }
+    if (gt <= pos + 2) { return null }
+    let inner: string = s.substring(pos + 1, gt)
+
+    // URI autolink: scheme (alpha + 1..31 alnum/+/./-) followed by ':'
+    let colon: int = inner.indexOf(":")
+    if (colon >= 2 && colon <= 32 && is_alpha(inner.charCode(0)))
+    {
+        let ok_scheme: bool = true
+        let k: int = 1
+        while (k < colon)
+        {
+            let sc: int = inner.charCode(k)
+            if (!is_alnum(sc) && sc != '+' && sc != '.' && sc != '-') { ok_scheme = false; break }
+            k = k + 1
+        }
+        if (ok_scheme)
+        {
+            let nd: Node = Node->new(NodeKind.AUTOLINK, line)
+            nd.url = inner
+            nd.text = inner
+            out_next.* = gt + 1
+            return nd
+        }
+    }
+
+    // Email autolink: local@domain.tld
+    let at: int = inner.indexOf("@")
+    if (at > 0 && at + 3 < inner.length() && inner.indexOf(".") > at + 1 && inner.indexOf("/") < 0)
+    {
+        let nd: Node = Node->new(NodeKind.AUTOLINK, line)
+        nd.url = $"mailto:{inner}"
+        nd.text = inner
+        out_next.* = gt + 1
+        return nd
+    }
+    return null
+}
+
+// Parses an inline HTML tag (`<tag ...>`, `</tag>`) or comment (`<!-- ... -->`) at `s[pos] == '<'`.
+func try_parse_html_inline(s: string, pos: int, line: int, out_next: *mut int) : Node
+{
+    let n: int = s.length()
+    if (pos + 2 >= n || s.charCode(pos) != '<') { return null }
+    if (pos + 6 < n && s.substring(pos, pos + 4) == "<!--")
+    {
+        let close: int = s.substring(pos + 4, n).indexOf("-->")
+        if (close >= 0)
+        {
+            let end_p: int = pos + 4 + close + 3
+            let nd: Node = Node->new(NodeKind.HTML_INLINE, line)
+            nd.text = s.substring(pos, end_p)
+            out_next.* = end_p
+            return nd
+        }
+        return null
+    }
+    let p: int = pos + 1
+    let is_close: bool = s.charCode(p) == '/'
+    if (is_close) { p = p + 1 }
+    if (p >= n || !is_alpha(s.charCode(p))) { return null }
+    while (p < n && (is_alnum(s.charCode(p)) || s.charCode(p) == '-')) { p = p + 1 }
+    if (p < n && !is_whitespace(s.charCode(p)) && s.charCode(p) != '>' && s.charCode(p) != '/')
+    {
+        return null
+    }
+    let in_q: int = 0
+    while (p < n)
+    {
+        let c: int = s.charCode(p)
+        if (in_q != 0)
+        {
+            if (c == in_q) { in_q = 0 }
+        }
+        else
+        {
+            if (c == '"' || c == '\'') { in_q = c }
+            elif (c == '<') { return null }
+            elif (c == '>')
+            {
+                let nd: Node = Node->new(NodeKind.HTML_INLINE, line)
+                nd.text = s.substring(pos, p + 1)
+                out_next.* = p + 1
+                return nd
+            }
+        }
+        p = p + 1
+    }
+    return null
+}
+
+// Parses a GFM bare URL (`https://...`, `http://...`, `www....`) at `s[pos]`.
+func try_parse_gfm_autolink(s: string, pos: int, line: int, out_next: *mut int) : Node
+{
+    let n: int = s.length()
+    if (pos > 0)
+    {
+        let prev: int = s.charCode(pos - 1)
+        if (!is_whitespace(prev) && prev != '(' && prev != '[' && prev != '*' && prev != '_' && prev != '~')
+        {
+            return null
+        }
+    }
+    let prefix_len: int = 0
+    let is_www: bool = false
+    if (pos + 8 < n && s.substring(pos, pos + 8) == "https://") { prefix_len = 8 }
+    elif (pos + 7 < n && s.substring(pos, pos + 7) == "http://") { prefix_len = 7 }
+    elif (pos + 4 < n && s.substring(pos, pos + 4) == "www.") { prefix_len = 4; is_www = true }
+    else { return null }
+
+    let i: int = pos + prefix_len
+    while (i < n)
+    {
+        let c: int = s.charCode(i)
+        if (is_whitespace(c) || c == '<' || c == '>' || c == '"' || c == '\'') { break }
+        i = i + 1
+    }
+    // Strip trailing sentence punctuation per GFM extended autolinks
+    while (i > pos + prefix_len)
+    {
+        let last: int = s.charCode(i - 1)
+        if (last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' || last == '*' || last == '_' || last == '~')
+        {
+            i = i - 1
+        }
+        elif (last == ')')
+        {
+            // Keep ')' only if parens inside the URL are balanced
+            let opens: int = 0
+            let closes: int = 0
+            let k: int = pos
+            while (k < i)
+            {
+                if (s.charCode(k) == '(') { opens = opens + 1 }
+                elif (s.charCode(k) == ')') { closes = closes + 1 }
+                k = k + 1
+            }
+            if (closes > opens) { i = i - 1 }
+            else { break }
+        }
+        else { break }
+    }
+    let raw: string = s.substring(pos, i)
+    let after_p: string = raw.substring(prefix_len, raw.length())
+    if (after_p.length() < 3 || after_p.indexOf(".") < 1) { return null }
+
+    let nd: Node = Node->new(NodeKind.AUTOLINK, line)
+    nd.text = raw
+    if (is_www) { nd.url = $"http://{raw}" }
+    else { nd.url = raw }
+    out_next.* = i
+    return nd
+}
+
+func parse_inlines(s: string, line: int, doc: Document, opts: Options, in_link: bool, depth: int) : List<Node>
+{
+    let out: List<Node> = List<Node>->new()
+    let n: int = s.length()
+    if (n == 0) { return out }
+    if (depth >= opts.max_depth)
+    {
+        push_inline_text(out, s, line)
+        return out
+    }
+
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = s.charCode(i)
+
+        // 1. Backslash escape or hard line break (`\\\n`)
+        if (c == '\\' && i + 1 < n)
+        {
+            let next: int = s.charCode(i + 1)
+            if (next == '\n')
+            {
+                out->push(Node->new(NodeKind.HARD_BREAK, line))
+                i = i + 2
+                while (i < n && is_ascii_space(s.charCode(i))) { i = i + 1 }
+                continue
+            }
+            if (is_ascii_punct(next))
+            {
+                push_inline_text(out, s.substring(i + 1, i + 2), line)
+                i = i + 2
+                continue
+            }
+        }
+
+        // 2. Line breaks (`  \n` -> HARD_BREAK, `\n` -> SOFT_BREAK)
+        if (c == '\n')
+        {
+            let hard: bool = false
+            if (out->len() > 0)
+            {
+                let prev: Node = out->get(out->len() - 1)
+                if (prev.kind == NodeKind.TEXT)
+                {
+                    let sp: int = 0
+                    let k: int = prev.text.length()
+                    while (k > 0 && prev.text.charCode(k - 1) == ' ')
+                    {
+                        sp = sp + 1
+                        k = k - 1
+                    }
+                    if (sp >= 2)
+                    {
+                        hard = true
+                        prev.text = prev.text.substring(0, k)
+                        if (prev.text.length() == 0) { out->pop() }
+                    }
+                    elif (sp == 1)
+                    {
+                        prev.text = prev.text.substring(0, k)
+                        if (prev.text.length() == 0) { out->pop() }
+                    }
+                }
+            }
+            if (hard) { out->push(Node->new(NodeKind.HARD_BREAK, line)) }
+            else { out->push(Node->new(NodeKind.SOFT_BREAK, line)) }
+            i = i + 1
+            while (i < n && is_ascii_space(s.charCode(i))) { i = i + 1 }
+            continue
+        }
+
+        // 3. Code span (matching run of N backticks)
+        if (c == '`')
+        {
+            let start: int = i
+            while (i < n && s.charCode(i) == '`') { i = i + 1 }
+            let ticks: int = i - start
+            let close_start: int = 0 - 1
+            let close_end: int = 0 - 1
+            let j: int = i
+            while (j < n)
+            {
+                if (s.charCode(j) == '`')
+                {
+                    let cs: int = j
+                    while (j < n && s.charCode(j) == '`') { j = j + 1 }
+                    if (j - cs == ticks)
+                    {
+                        close_start = cs
+                        close_end = j
+                        break
+                    }
+                }
+                else { j = j + 1 }
+            }
+            if (close_start >= 0)
+            {
+                let raw_code: string = s.substring(i, close_start)
+                // Collapse newlines to spaces per CommonMark
+                let sb: StringBuilder = StringBuilder->with_capacity(raw_code.length())
+                let all_spaces: bool = true
+                let k: int = 0
+                while (k < raw_code.length())
+                {
+                    let ch: int = raw_code.charCode(k)
+                    if (ch == '\n') { sb->append_char(' ') }
+                    else
+                    {
+                        if (ch != ' ') { all_spaces = false }
+                        sb->append(raw_code.substring(k, k + 1))
+                    }
+                    k = k + 1
+                }
+                let code_txt: string = sb->to_string()
+                // Strip one matching leading and trailing space when non-blank
+                if (!all_spaces && code_txt.length() >= 2 && code_txt.charCode(0) == ' ' && code_txt.charCode(code_txt.length() - 1) == ' ')
+                {
+                    code_txt = code_txt.substring(1, code_txt.length() - 1)
+                }
+                let cs_node: Node = Node->new(NodeKind.CODE_SPAN, line)
+                cs_node.text = code_txt
+                out->push(cs_node)
+                i = close_end
+                continue
+            }
+            push_inline_text(out, s.substring(start, i), line)
+            continue
+        }
+
+        // 4. HTML entities & numeric character references
+        if (c == '&')
+        {
+            let next_i: int = i
+            let decoded: string = decode_entity(s, i, &mut next_i)
+            if (next_i > i)
+            {
+                push_inline_text(out, decoded, line)
+                i = next_i
+                continue
+            }
+        }
+
+        // 5. Angle-bracket autolinks & inline HTML
+        if (c == '<')
+        {
+            let next_i: int = i
+            let al: Node = try_parse_autolink(s, i, line, &mut next_i)
+            if (al != null)
+            {
+                out->push(al)
+                i = next_i
+                continue
+            }
+            let hi_node: Node = try_parse_html_inline(s, i, line, &mut next_i)
+            if (hi_node != null)
+            {
+                out->push(hi_node)
+                i = next_i
+                continue
+            }
+        }
+
+        // 6. GFM extended bare URL autolinks (`https://...`, `http://...`, `www....`)
+        if (opts.gfm_autolinks && !in_link && (c == 'h' || c == 'w'))
+        {
+            let next_i: int = i
+            let gal: Node = try_parse_gfm_autolink(s, i, line, &mut next_i)
+            if (gal != null)
+            {
+                out->push(gal)
+                i = next_i
+                continue
+            }
+        }
+
+        // 7. Image `![alt](...)` or Link `[label](...)` / reference forms
+        let is_img: bool = c == '!' && i + 1 < n && s.charCode(i + 1) == '['
+        if (is_img || (c == '[' && !in_link))
+        {
+            let b_open: int = i
+            if (is_img) { b_open = i + 1 }
+            let b_close: int = find_matching_bracket(s, b_open)
+            if (b_close > b_open)
+            {
+                let label_raw: string = s.substring(b_open + 1, b_close)
+                let resolved: bool = false
+                let url: string = ""
+                let title: string = ""
+                let end_pos: int = b_close + 1
+
+                if (b_close + 1 < n && s.charCode(b_close + 1) == '(')
+                {
+                    let ld: LinkDest = parse_inline_link_dest(s, b_close + 1)
+                    if (ld.ok)
+                    {
+                        resolved = true
+                        url = ld.url
+                        title = ld.title
+                        end_pos = ld.end_pos
+                    }
+                }
+                elif (b_close + 1 < n && s.charCode(b_close + 1) == '[')
+                {
+                    let r_close: int = find_matching_bracket(s, b_close + 1)
+                    if (r_close > b_close + 1)
+                    {
+                        let rkey: string = normalize_ref_label(s.substring(b_close + 2, r_close))
+                        if (rkey.length() == 0) { rkey = normalize_ref_label(label_raw) }
+                        if (doc.refs->contains(rkey))
+                        {
+                            let lr: LinkRef = doc.refs->get_or(rkey, null)
+                            resolved = true
+                            url = lr.url
+                            title = lr.title
+                            end_pos = r_close + 1
+                        }
+                    }
+                }
+
+                // Shortcut reference link: `[label]`
+                if (!resolved)
+                {
+                    let skey: string = normalize_ref_label(label_raw)
+                    if (skey.length() > 0 && doc.refs->contains(skey))
+                    {
+                        let lr: LinkRef = doc.refs->get_or(skey, null)
+                        resolved = true
+                        url = lr.url
+                        title = lr.title
+                        end_pos = b_close + 1
+                    }
+                }
+
+                if (resolved)
+                {
+                    let nd: Node = Node->new(NodeKind.LINK, line)
+                    if (is_img) { nd.kind = NodeKind.IMAGE }
+                    nd.url = url
+                    nd.title = title
+                    let child_in_link: bool = !is_img
+                    let kids: List<Node> = parse_inlines(label_raw, line, doc, opts, child_in_link, depth + 1)
+                    let ki: int = 0
+                    while (ki < kids->len()) { nd->add(kids->get(ki)); ki = ki + 1 }
+                    out->push(nd)
+                    i = end_pos
+                    continue
+                }
+            }
+        }
+
+        // 8. Emphasis (`*`, `_`), Strong (`**`, `__`), Combined (`***`, `___`), Strikethrough (`~~`)
+        if (c == '*' || c == '_' || (opts.gfm_strikethrough && c == '~'))
+        {
+            let rs: int = i
+            while (i < n && s.charCode(i) == c) { i = i + 1 }
+            let rlen: int = i - rs
+
+            if (c == '~')
+            {
+                if ((rlen == 1 || rlen == 2) && can_open_delim(c, s, rs, i))
+                {
+                    let close_pos: int = find_closing_delim(s, i, c, rlen)
+                    if (close_pos > i)
+                    {
+                        let del_node: Node = Node->new(NodeKind.STRIKETHROUGH, line)
+                        let kids: List<Node> = parse_inlines(s.substring(i, close_pos), line, doc, opts, in_link, depth + 1)
+                        let ki: int = 0
+                        while (ki < kids->len()) { del_node->add(kids->get(ki)); ki = ki + 1 }
+                        out->push(del_node)
+                        i = close_pos + rlen
+                        continue
+                    }
+                }
+                push_inline_text(out, s.substring(rs, i), line)
+                continue
+            }
+
+            if (can_open_delim(c, s, rs, i))
+            {
+                // Try combined strong+em (3), then strong (2), then emphasis (1)
+                if (rlen >= 3)
+                {
+                    let close3: int = find_closing_delim(s, i, c, 3)
+                    if (close3 > i)
+                    {
+                        let extra: int = rlen - 3
+                        if (extra > 0) { push_inline_text(out, s.substring(rs, rs + extra), line) }
+                        let strong_n: Node = Node->new(NodeKind.STRONG, line)
+                        let em_n: Node = Node->new(NodeKind.EMPHASIS, line)
+                        let kids: List<Node> = parse_inlines(s.substring(i, close3), line, doc, opts, in_link, depth + 1)
+                        let ki: int = 0
+                        while (ki < kids->len()) { em_n->add(kids->get(ki)); ki = ki + 1 }
+                        strong_n->add(em_n)
+                        out->push(strong_n)
+                        i = close3 + 3
+                        continue
+                    }
+                }
+                if (rlen >= 2)
+                {
+                    let close2: int = find_closing_delim(s, i, c, 2)
+                    if (close2 > i)
+                    {
+                        let extra: int = rlen - 2
+                        if (extra > 0) { push_inline_text(out, s.substring(rs, rs + extra), line) }
+                        let strong_n: Node = Node->new(NodeKind.STRONG, line)
+                        let kids: List<Node> = parse_inlines(s.substring(i, close2), line, doc, opts, in_link, depth + 1)
+                        let ki: int = 0
+                        while (ki < kids->len()) { strong_n->add(kids->get(ki)); ki = ki + 1 }
+                        out->push(strong_n)
+                        i = close2 + 2
+                        continue
+                    }
+                }
+                let close1: int = find_closing_delim(s, i, c, 1)
+                if (close1 > i)
+                {
+                    let extra: int = rlen - 1
+                    if (extra > 0) { push_inline_text(out, s.substring(rs, rs + extra), line) }
+                    let em_n: Node = Node->new(NodeKind.EMPHASIS, line)
+                    let kids: List<Node> = parse_inlines(s.substring(i, close1), line, doc, opts, in_link, depth + 1)
+                    let ki: int = 0
+                    while (ki < kids->len()) { em_n->add(kids->get(ki)); ki = ki + 1 }
+                    out->push(em_n)
+                    i = close1 + 1
+                    continue
+                }
+            }
+            push_inline_text(out, s.substring(rs, i), line)
+            continue
+        }
+
+        // 9. Plain character run up to next inline trigger
+        let start: int = i
+        i = i + 1
+        while (i < n)
+        {
+            let d: int = s.charCode(i)
+            if (d == '\\' || d == '\n' || d == '`' || d == '&' || d == '<' || d == '['
+                || d == '!' || d == '*' || d == '_' || d == '~')
+            {
+                break
+            }
+            if (opts.gfm_autolinks && !in_link && (d == 'h' || d == 'w'))
+            {
+                let prev: int = s.charCode(i - 1)
+                if (is_whitespace(prev) || prev == '(' || prev == '[') { break }
+            }
+            i = i + 1
+        }
+        push_inline_text(out, s.substring(start, i), line)
+    }
+
+    return out
+}
+
+// Generates a GitHub-style heading slug ID (`"Hello, World!"` -> `"hello-world"`).
+func make_heading_slug(text: string, seen: HashMap<string, int>) : string
+{
+    let sb: StringBuilder = StringBuilder->with_capacity(text.length())
+    let i: int = 0
+    while (i < text.length())
+    {
+        let c: int = text.charCode(i)
+        if (c >= 'A' && c <= 'Z')
+        {
+            sb->append_char((c + 32) as uint8 as char)
+            i = i + 1
+        }
+        elif ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+        {
+            sb->append_char(c as uint8 as char)
+            i = i + 1
+        }
+        elif (c == ' ' || c == '\t')
+        {
+            sb->append_char('-')
+            i = i + 1
+        }
+        elif (c >= 128)
+        {
+            let step: int = utf8::step(text, i)
+            if (step <= 0) { step = 1 }
+            sb->append(text.substring(i, i + step))
+            i = i + step
+        }
+        else
+        {
+            i = i + 1
+        }
+    }
+    let base: string = sb->to_string()
+    if (base.length() == 0) { base = "section" }
+    if (!seen->contains(base))
+    {
+        seen->set(base, 1)
+        return base
+    }
+    let n: int = seen->get_or(base, 1)
+    let cand: string = $"{base}-{n}"
+    while (seen->contains(cand))
+    {
+        n = n + 1
+        cand = $"{base}-{n}"
+    }
+    seen->set(base, n + 1)
+    seen->set(cand, 1)
+    return cand
+}
+
+func resolve_inlines_tree(node: Node, doc: Document, opts: Options, slug_counts: HashMap<string, int>)
+{
+    if (node.kind == NodeKind.HEADING || node.kind == NodeKind.PARAGRAPH || node.kind == NodeKind.TABLE_CELL)
+    {
+        let raw: string = node.text
+        node.text = ""
+        let kids: List<Node> = parse_inlines(raw, node.line, doc, opts, false, 0)
+        let k: int = 0
+        while (k < kids->len())
+        {
+            node->add(kids->get(k))
+            k = k + 1
+        }
+        if (node.kind == NodeKind.HEADING)
+        {
+            let plain: string = trim_spaces(node->plain_text())
+            let id: string = ""
+            if (opts.heading_ids)
+            {
+                id = make_heading_slug(plain, slug_counts)
+                node.info = id
+            }
+            doc.headings->push(HeadingEntry { level: node.level, id: id, text: plain, line: node.line })
+        }
+        return
+    }
+    let i: int = 0
+    while (i < node.children->len())
+    {
+        resolve_inlines_tree(node.children->get(i), doc, opts, slug_counts)
+        i = i + 1
+    }
+}
+
+// ── Public parser entry points ────────────────────────────────────────────────
+
+// Parses `source` into a `Document` AST using the default CommonMark + GFM options.
+func parse(source: string) : Document
+{
+    return parse_with(source, Options->defaults())
+}
+
+// Parses `source` into a `Document` AST with explicit `Options`.
+func parse_with(source: string, opts: Options) : Document
+{
+    let o: Options = opts
+    if (o == null) { o = Options->defaults() }
+    let doc: Document = Document->new()
+    let norm: string = normalize_source(source)
+    let lines: List<string> = split_source_lines(norm)
+
+    let start: int = 0
+    if (o.frontmatter)
+    {
+        start = try_parse_frontmatter(lines, doc)
+    }
+
+    // Phase 1: parse all block structure and collect link reference definitions
+    parse_blocks(lines, start, lines->len(), 1, doc.root, doc, o, 0)
+
+    // Phase 2: resolve all inline elements, links, emphasis, and heading IDs / TOC
+    let slug_counts: HashMap<string, int> = HashMap<string, int>->new()
+    resolve_inlines_tree(doc.root, doc, o, slug_counts)
+    return doc
+}

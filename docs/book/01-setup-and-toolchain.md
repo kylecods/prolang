@@ -122,7 +122,7 @@ For example, the compiler's own manifest (`compiler/prolang.json`):
   "entry": "cli.prl",
   "target": "x86_64",
   "dependencies": {
-    "std": { "path": "../std", "version": "^0.5.0" }
+    "std": { "path": "../std", "version": "^0.6.0" }
   }
 }
 ```

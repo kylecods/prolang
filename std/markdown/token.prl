@@ -1,0 +1,265 @@
+/*
+ * Markdown lexical scanner (`markdown/token`)
+ *
+ * Pure ProLang (zero OS dependencies; runs identically on native x86-64, WebAssembly, and headless).
+ * Tokenizes UTF-8 Markdown input into positioned tokens with run-length collapsing for structural
+ * and delimiter punctuation (`#`, `*`, `_`, `~`, `` ` ``, `-`, `=`, ` `) and exact 1-based line
+ * and column tracking.
+ */
+
+import "collections/list"
+import "text/builder"
+import "text/utf8"
+
+namespace markdown
+
+enum TokenType
+{
+    HASH = 0,
+    STAR = 1,
+    UNDERSCORE = 2,
+    TILDE = 3,
+    BACKTICK = 4,
+    LBRACKET = 5,
+    RBRACKET = 6,
+    LPAREN = 7,
+    RPAREN = 8,
+    BANG = 9,
+    LT = 10,
+    GT = 11,
+    PIPE = 12,
+    DASH = 13,
+    PLUS = 14,
+    EQUALS = 15,
+    DOT = 16,
+    COLON = 17,
+    BACKSLASH = 18,
+    NEWLINE = 19,
+    SPACE = 20,
+    TEXT = 21,
+    EOF = 22
+}
+
+struct Token
+{
+    kind: int;
+    text: string;
+    count: int;
+    line: int;
+    col: int;
+    offset: int;
+    end: int;
+}
+
+func token_type_name(kind: int) : string
+{
+    return switch (kind)
+    {
+        TokenType.HASH => "HASH"
+        TokenType.STAR => "STAR"
+        TokenType.UNDERSCORE => "UNDERSCORE"
+        TokenType.TILDE => "TILDE"
+        TokenType.BACKTICK => "BACKTICK"
+        TokenType.LBRACKET => "LBRACKET"
+        TokenType.RBRACKET => "RBRACKET"
+        TokenType.LPAREN => "LPAREN"
+        TokenType.RPAREN => "RPAREN"
+        TokenType.BANG => "BANG"
+        TokenType.LT => "LT"
+        TokenType.GT => "GT"
+        TokenType.PIPE => "PIPE"
+        TokenType.DASH => "DASH"
+        TokenType.PLUS => "PLUS"
+        TokenType.EQUALS => "EQUALS"
+        TokenType.DOT => "DOT"
+        TokenType.COLON => "COLON"
+        TokenType.BACKSLASH => "BACKSLASH"
+        TokenType.NEWLINE => "NEWLINE"
+        TokenType.SPACE => "SPACE"
+        TokenType.TEXT => "TEXT"
+        TokenType.EOF => "EOF"
+        _ => "UNKNOWN"
+    }
+}
+
+// Normalizes CRLF and lone CR line endings to LF, and replaces NUL bytes with U+FFFD per CommonMark.
+func normalize_source(src: string) : string
+{
+    let n: int = src.length()
+    let needs: bool = false
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = src.charCode(i)
+        if (c == '\r' || c == 0)
+        {
+            needs = true
+            break
+        }
+        i = i + 1
+    }
+    if (!needs) { return src }
+
+    let sb: StringBuilder = StringBuilder->with_capacity(n)
+    i = 0
+    while (i < n)
+    {
+        let c: int = src.charCode(i)
+        if (c == '\r')
+        {
+            sb->append_char('\n')
+            if (i + 1 < n && src.charCode(i + 1) == '\n') { i = i + 1 }
+        }
+        elif (c == 0)
+        {
+            utf8::append(sb, utf8::replacement())
+        }
+        else
+        {
+            let start: int = i
+            while (i < n)
+            {
+                let d: int = src.charCode(i)
+                if (d == '\r' || d == 0) { break }
+                i = i + 1
+            }
+            sb->append(src.substring(start, i))
+            continue
+        }
+        i = i + 1
+    }
+    return sb->to_string()
+}
+
+func is_special_byte(c: int) : bool
+{
+    return switch (c)
+    {
+        '#' | '*' | '_' | '~' | '`' | '[' | ']' | '(' | ')' | '!' | '<' | '>' | '|' | '-' | '+' | '=' | '.' | ':' | '\\' | '\n' | ' ' | '\t' => true
+        _ => false
+    }
+}
+
+func run_kind(c: int) : int
+{
+    return switch (c)
+    {
+        '#' => TokenType.HASH
+        '*' => TokenType.STAR
+        '_' => TokenType.UNDERSCORE
+        '~' => TokenType.TILDE
+        '`' => TokenType.BACKTICK
+        '-' => TokenType.DASH
+        '=' => TokenType.EQUALS
+        ' ' => TokenType.SPACE
+        _ => 0 - 1
+    }
+}
+
+func single_kind(c: int) : int
+{
+    return switch (c)
+    {
+        '[' => TokenType.LBRACKET
+        ']' => TokenType.RBRACKET
+        '(' => TokenType.LPAREN
+        ')' => TokenType.RPAREN
+        '!' => TokenType.BANG
+        '<' => TokenType.LT
+        '>' => TokenType.GT
+        '|' => TokenType.PIPE
+        '+' => TokenType.PLUS
+        '.' => TokenType.DOT
+        ':' => TokenType.COLON
+        '\\' => TokenType.BACKSLASH
+        _ => 0 - 1
+    }
+}
+
+// Tokenizes `source` into a flat list of positioned tokens ending with `TokenType.EOF`.
+func tokenize(source: string) : List<Token>
+{
+    let src: string = normalize_source(source)
+    let n: int = src.length()
+    let out: List<Token> = List<Token>->new()
+    let i: int = 0
+    let line: int = 1
+    let col: int = 1
+
+    while (i < n)
+    {
+        let start: int = i
+        let start_line: int = line
+        let start_col: int = col
+        let c: int = src.charCode(i)
+
+        if (c == '\n')
+        {
+            i = i + 1
+            out->push(Token {
+                kind: TokenType.NEWLINE, text: "\n", count: 1,
+                line: start_line, col: start_col, offset: start, end: i
+            })
+            line = line + 1
+            col = 1
+            continue
+        }
+
+        if (c == '\t')
+        {
+            i = i + 1
+            col = col + 1
+            out->push(Token {
+                kind: TokenType.SPACE, text: "\t", count: 1,
+                line: start_line, col: start_col, offset: start, end: i
+            })
+            continue
+        }
+
+        let rk: int = run_kind(c)
+        if (rk >= 0)
+        {
+            while (i < n && src.charCode(i) == c)
+            {
+                i = i + 1
+            }
+            let cnt: int = i - start
+            col = col + cnt
+            out->push(Token {
+                kind: rk, text: src.substring(start, i), count: cnt,
+                line: start_line, col: start_col, offset: start, end: i
+            })
+            continue
+        }
+
+        let sk: int = single_kind(c)
+        if (sk >= 0)
+        {
+            i = i + 1
+            col = col + 1
+            out->push(Token {
+                kind: sk, text: src.substring(start, i), count: 1,
+                line: start_line, col: start_col, offset: start, end: i
+            })
+            continue
+        }
+
+        // Plain text run up to the next special character
+        while (i < n && !is_special_byte(src.charCode(i)))
+        {
+            i = i + 1
+        }
+        let len: int = i - start
+        col = col + len
+        out->push(Token {
+            kind: TokenType.TEXT, text: src.substring(start, i), count: len,
+            line: start_line, col: start_col, offset: start, end: i
+        })
+    }
+
+    out->push(Token {
+        kind: TokenType.EOF, text: "", count: 0,
+        line: line, col: col, offset: n, end: n
+    })
+    return out
+}
