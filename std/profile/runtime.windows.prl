@@ -1,0 +1,355 @@
+/*
+ * Windows x86-64 profiling runtime (`profile/runtime`)
+ *
+ * Platform-specific module for `--platform windows`.
+ * Automatically activates when the `PROLANG_PROFILE` environment variable points to a `.prlprof`
+ * output path (used by the IDE Profiler and CLI runs), or explicitly via `profile::start_file(...)`
+ * / `profile::start_memory(...)`.
+ *
+ * When inactive, `profile::is_active()` is a single boolean check after one-time env inspection.
+ * Captures high-resolution QPC timestamps (`time::clock`), live GC pause telemetry from
+ * `runtime/gc`, nested user spans, markers, and per-frame phase breakdowns.
+ */
+
+import "collections/list"
+import "text/builder"
+import "path"
+import "os/fs"
+import "os/console"
+import "time/stopwatch"
+import "runtime/gc"
+import "profile/trace"
+
+namespace profile
+
+global rt_checked_env: bool = false
+global rt_active: bool = false
+global rt_epoch_us: int64 = 0
+global rt_target_fps: int = 60
+global rt_frame_index: int = 0
+global rt_in_frame: bool = false
+global rt_file: os::File = null
+global rt_trace: Trace = null
+global rt_buf: StringBuilder = null
+global rt_buf_lines: int = 0
+global rt_manual_start_us: int64 = 0
+global rt_manual_gc_count: int64 = 0
+global rt_manual_gc_pause_us: int64 = 0
+
+global rt_span_names: List<string> = null
+global rt_span_cats: List<string> = null
+global rt_span_starts: List<int64> = null
+global rt_span_frames: List<int> = null
+
+func rt_clock_raw_us() : int64
+{
+    return time::clock().ticks / 10
+}
+
+func rt_parse_pos_int(s: string, fallback: int) : int
+{
+    let n: int = s.length()
+    if (n == 0) { return fallback }
+    let acc: int = 0
+    let i: int = 0
+    while (i < n)
+    {
+        let c: int = s.charCode(i)
+        if (c < '0' || c > '9') { return fallback }
+        acc = acc * 10 + (c - '0')
+        if (acc > 10000) { return fallback }
+        i = i + 1
+    }
+    if (acc <= 0) { return fallback }
+    return acc
+}
+
+func rt_str_bytes(s: string) : mut [uint8]
+{
+    let n: int = s.length()
+    let buf: mut [uint8] = [0; n]
+    let i: int = 0
+    while (i < n)
+    {
+        buf[i] = s.charCode(i) as uint8
+        i = i + 1
+    }
+    return buf
+}
+
+func rt_reset_stacks()
+{
+    if (rt_span_names == null)
+    {
+        rt_span_names = List<string>->new()
+        rt_span_cats = List<string>->new()
+        rt_span_starts = List<int64>->new()
+        rt_span_frames = List<int>->new()
+    }
+    else
+    {
+        rt_span_names->clear()
+        rt_span_cats->clear()
+        rt_span_starts->clear()
+        rt_span_frames->clear()
+    }
+    if (rt_buf == null) { rt_buf = StringBuilder->with_capacity(2048) }
+    else { rt_buf->clear() }
+    rt_buf_lines = 0
+}
+
+func rt_emit_line(line: string, flush_now: bool)
+{
+    if (rt_file == null || !rt_file->is_open()) { return }
+    if (rt_buf == null) { rt_buf = StringBuilder->with_capacity(2048) }
+    rt_buf->append(line)
+    rt_buf->append("\n")
+    rt_buf_lines = rt_buf_lines + 1
+    if (flush_now || rt_buf_lines >= 32)
+    {
+        flush()
+    }
+}
+
+func rt_check_env()
+{
+    rt_checked_env = true
+    let out_path: string = os::env("PROLANG_PROFILE")
+    if (out_path.length() == 0) { return }
+    let fps: int = rt_parse_pos_int(os::env("PROLANG_PROFILE_FPS"), 60)
+    let exe: string = os::exe_path()
+    let app: string = "app"
+    if (exe.length() > 0) { app = path::file_name(exe) }
+    start_file(out_path, app, fps)
+}
+
+func is_active() : bool
+{
+    if (!rt_checked_env) { rt_check_env() }
+    return rt_active
+}
+
+func now_us() : int64
+{
+    let raw: int64 = rt_clock_raw_us()
+    if (rt_epoch_us == 0) { rt_epoch_us = raw }
+    return raw - rt_epoch_us
+}
+
+func gc_stats(out_count: *mut int64, out_pause_us: *mut int64, out_live_kb: *mut int64)
+{
+    out_count.* = __prl_rt_gc_count as int64
+    out_pause_us.* = __prl_rt_gc_pause_us as int64
+    out_live_kb.* = (__prl_rt_gc_live_bytes / 1024) as int64
+}
+
+func start_file(file_path: string, app_name: string, target_fps: int) : bool
+{
+    stop()
+    rt_checked_env = true
+    if (file_path.length() == 0) { return false }
+    let dir: string = path::dir_of(file_path)
+    if (dir.length() > 0 && dir != ".") { os::create_dirs(dir) }
+    let empty: [uint8; 0] = []
+    os::write_file(file_path, empty)
+    let f: os::File = os::File->open_append(file_path)
+    if (!f->is_open()) { return false }
+
+    rt_file = f
+    rt_trace = null
+    rt_target_fps = target_fps
+    if (rt_target_fps <= 0) { rt_target_fps = 60 }
+    rt_epoch_us = rt_clock_raw_us()
+    rt_frame_index = 0
+    rt_in_frame = false
+    rt_reset_stacks()
+    rt_active = true
+    let name: string = app_name
+    if (name.length() == 0) { name = "app" }
+    rt_emit_line(format_meta_line_epoch(name, rt_target_fps, rt_epoch_us), true)
+    return true
+}
+
+func start_memory(app_name: string, target_fps: int)
+{
+    stop()
+    rt_checked_env = true
+    let fps: int = target_fps
+    if (fps <= 0) { fps = 60 }
+    let name: string = app_name
+    if (name.length() == 0) { name = "app" }
+    rt_file = null
+    rt_trace = Trace->new(name, fps)
+    rt_target_fps = fps
+    rt_epoch_us = rt_clock_raw_us()
+    rt_frame_index = 0
+    rt_in_frame = false
+    rt_reset_stacks()
+    rt_active = true
+}
+
+func flush()
+{
+    if (rt_file == null || !rt_file->is_open() || rt_buf == null || rt_buf->len() == 0)
+    {
+        rt_buf_lines = 0
+        return
+    }
+    let txt: string = rt_buf->to_string()
+    rt_buf->clear()
+    rt_buf_lines = 0
+    let bytes: mut [uint8] = rt_str_bytes(txt)
+    rt_file->write(bytes)
+}
+
+func stop()
+{
+    if (!rt_active) { return }
+    flush()
+    if (rt_file != null && rt_file->is_open())
+    {
+        rt_file->close()
+    }
+    rt_file = null
+    rt_active = false
+    rt_in_frame = false
+    if (rt_trace != null) { rt_trace->analyze() }
+}
+
+func memory_trace() : Trace
+{
+    if (rt_trace != null && rt_trace.dirty) { rt_trace->analyze() }
+    return rt_trace
+}
+
+func set_target_fps(fps: int)
+{
+    if (fps <= 0) { return }
+    rt_target_fps = fps
+    if (rt_trace != null) { rt_trace->set_target_fps(fps) }
+    if (rt_active && rt_file != null && rt_file->is_open())
+    {
+        rt_emit_line(format_meta_line("", fps), true)
+    }
+}
+
+func enter_frame()
+{
+    if (!is_active()) { return }
+    rt_in_frame = true
+}
+
+func begin_frame()
+{
+    if (!is_active()) { return }
+    rt_in_frame = true
+    rt_manual_start_us = now_us()
+    let live_kb: int64 = 0
+    gc_stats(&mut rt_manual_gc_count, &mut rt_manual_gc_pause_us, &mut live_kb)
+}
+
+func end_frame()
+{
+    if (!rt_active || !rt_in_frame) { return }
+    let end_us: int64 = now_us()
+    let total_us: int64 = end_us - rt_manual_start_us
+    if (total_us < 0) { total_us = 0 }
+    let gc_cnt: int64 = 0
+    let gc_pause: int64 = 0
+    let live_kb: int64 = 0
+    gc_stats(&mut gc_cnt, &mut gc_pause, &mut live_kb)
+    let d_cnt: int = (gc_cnt - rt_manual_gc_count) as int
+    let d_pause: int64 = gc_pause - rt_manual_gc_pause_us
+    if (d_cnt < 0) { d_cnt = 0 }
+    if (d_pause < 0) { d_pause = 0 }
+    record_frame(rt_manual_start_us, total_us, total_us, 0, 0, 0, d_pause, d_cnt, live_kb)
+}
+
+func record_frame(
+    start_us: int64,
+    total_us: int64,
+    step_us: int64,
+    layout_us: int64,
+    paint_us: int64,
+    present_us: int64,
+    gc_us: int64,
+    gc_count: int,
+    heap_kb: int64)
+{
+    if (!is_active()) { return }
+    let f: FrameRecord = FrameRecord {
+        index: rt_frame_index,
+        start_us: start_us,
+        total_us: total_us,
+        step_us: step_us,
+        layout_us: layout_us,
+        paint_us: paint_us,
+        present_us: present_us,
+        gc_us: gc_us,
+        gc_count: gc_count,
+        heap_kb: heap_kb,
+        jank: JankLevel.OK,
+        cause: JankCause.NONE,
+        dropped_frames: 0
+    }
+    rt_frame_index = rt_frame_index + 1
+    rt_in_frame = false
+    if (rt_trace != null) { rt_trace->add_frame(f) }
+    if (rt_file != null && rt_file->is_open())
+    {
+        rt_emit_line(format_frame_line(f), true)
+    }
+}
+
+func begin_cat(name: string, category: string) : int
+{
+    if (!is_active()) { return 0 - 1 }
+    if (rt_span_names == null) { rt_reset_stacks() }
+    let depth: int = rt_span_names->len()
+    rt_span_names->push(name)
+    rt_span_cats->push(category)
+    rt_span_starts->push(now_us())
+    let fidx: int = 0 - 1
+    if (rt_in_frame) { fidx = rt_frame_index }
+    rt_span_frames->push(fidx)
+    return depth
+}
+
+func begin(name: string) : int
+{
+    return begin_cat(name, "app")
+}
+
+func end(token: int)
+{
+    if (!rt_active || token < 0 || rt_span_names == null || token >= rt_span_names->len()) { return }
+    let end_us: int64 = now_us()
+    while (rt_span_names->len() > token)
+    {
+        let idx: int = rt_span_names->len() - 1
+        let name: string = rt_span_names->pop()
+        let cat: string = rt_span_cats->pop()
+        let start_us: int64 = rt_span_starts->pop()
+        let fidx: int = rt_span_frames->pop()
+        let dur: int64 = end_us - start_us
+        if (dur < 0) { dur = 0 }
+        let sp: SpanRecord = SpanRecord {
+            name: name, category: cat, start_us: start_us, dur_us: dur, depth: idx, frame: fidx
+        }
+        if (rt_trace != null) { rt_trace->add_span(sp) }
+        if (rt_file != null && rt_file->is_open()) { rt_emit_line(format_span_line(sp), false) }
+    }
+}
+
+func mark_kind(name: string, kind: string)
+{
+    if (!is_active()) { return }
+    let m: MarkerRecord = MarkerRecord { time_us: now_us(), name: name, kind: kind }
+    if (rt_trace != null) { rt_trace->add_marker(m) }
+    if (rt_file != null && rt_file->is_open()) { rt_emit_line(format_marker_line(m), false) }
+}
+
+func mark(name: string)
+{
+    mark_kind(name, "mark")
+}

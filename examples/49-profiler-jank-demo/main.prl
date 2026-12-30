@@ -1,0 +1,279 @@
+/*
+ * Example 49: Interactive Profiler & Jank Demo (`examples/49-profiler-jank-demo`)
+ *
+ * Open this package in the ProLang IDE (`ide/ide.exe examples/49-profiler-jank-demo`) and click
+ * `Profile` (`Ctrl+Alt+F5`) to see live 60 FPS frame bars, jank root-cause attribution, GC pause
+ * overlays, nested span waterfalls, and clickable CPU hotspots in real time!
+ *
+ * Run with `--self-test` for automated verification of automatic `gui::Form` frame recording,
+ * span attachment, and jank detection (works on both Windows and `--platform headless`).
+ */
+
+import "io"
+import "gfx/event"
+import "gfx/canvas"
+import "gfx/font"
+import "gfx/platform"
+import "gui/theme"
+import "gui/widget"
+import "gui/form"
+import "profile"
+
+enum WorkMode
+{
+    SMOOTH = 0,
+    JANK_ONCE = 1,
+    GC_CHURN = 2,
+    JANK_BURST = 3
+}
+
+class DemoState
+{
+    tick: int;
+    mode: int;
+    burst_left: int;
+    sink: int64;
+    canvas_widget: gui::Widget;
+    status_lbl: gui::Widget;
+    btn_smooth: gui::Widget;
+    btn_jank: gui::Widget;
+    btn_gc: gui::Widget;
+    btn_burst: gui::Widget;
+}
+
+// Deliberate CPU-heavy loop so the IDE Profiler's CPU sampler & jank detector flag it clearly.
+func simulate_heavy_physics(iters: int) : int64
+{
+    let sp: int = profile::begin("simulate_heavy_physics")
+    let acc: int64 = 17
+    let i: int = 0
+    while (i < iters)
+    {
+        acc = (acc * 1103515245 + 12345) & 0x7FFFFFFF
+        i = i + 1
+    }
+    profile::end(sp)
+    return acc
+}
+
+// Deliberate short-lived heap churn to provoke a measurable GC pause.
+func simulate_gc_churn(blocks: int) : int64
+{
+    let sp: int = profile::begin_cat("simulate_gc_churn", "gc")
+    let sum: int64 = 0
+    let i: int = 0
+    while (i < blocks)
+    {
+        let buf: mut [uint8] = [0; 4096]
+        buf[0] = (i & 255) as uint8
+        buf[4095] = ((i * 7) & 255) as uint8
+        sum = sum + (buf[0] as int64) + (buf[4095] as int64)
+        i = i + 1
+    }
+    gc_collect()
+    profile::end(sp)
+    return sum
+}
+
+func paint_demo_stage(form: gui::Form, w: gui::Widget, st: DemoState)
+{
+    let sp: int = profile::begin_cat("paint_demo_stage", "paint")
+    let c: gfx::Canvas = form->canvas()
+    let theme: gui::Theme = form->theme()
+    c->fill_rect(w.abs_x, w.abs_y, w.abs_w, w.abs_h, theme.bg_editor)
+
+    let pad: int = 20
+    let cols: int = 24
+    let gap: int = 6
+    let usable_w: int = w.abs_w - pad * 2
+    let bw: int = (usable_w - gap * (cols - 1)) / cols
+    if (bw < 6) { bw = 6 }
+    let base_y: int = w.abs_y + w.abs_h - 36
+    let max_h: int = w.abs_h - 90
+    if (max_h < 40) { max_h = 40 }
+
+    let i: int = 0
+    while (i < cols)
+    {
+        let phase: int = (st.tick * 5 + i * 17) % 100
+        let amp: int = phase
+        if (amp > 50) { amp = 100 - amp }
+        let bh: int = 18 + (amp * (max_h - 18)) / 50
+        let bx: int = w.abs_x + pad + i * (bw + gap)
+        let col: uint32 = theme.accent
+        if (st.burst_left > 0) { col = 0xFFEC5F6E }
+        elif (st.mode == WorkMode.GC_CHURN) { col = 0xFFC678DD }
+        c->fill_round_rect(bx, base_y - bh, bw, bh, 4, col)
+        i = i + 1
+    }
+
+    let info: string = $"Frame #{st.tick}  |  Trigger jank or GC churn above while profiling in the IDE (Ctrl+Alt+F5)"
+    c->draw_text(theme.ui_font, w.abs_x + pad, w.abs_y + 14, info, theme.text_dim)
+    profile::end(sp)
+}
+
+func run_self_test()
+{
+    profile::start_memory("profiler-jank-demo", 60)
+    let form: gui::Form = gui::Form->create_hidden("Profiler Demo Self-Test", 640, 420)
+    assert(form->is_open(), "hidden form opened")
+
+    let root: gui::Widget = form->root()
+    let stage: gui::Widget = form->add_custom(root, gui::Dock.FILL)
+    let st: DemoState = DemoState {
+        tick: 0, mode: WorkMode.SMOOTH, burst_left: 0, sink: 0,
+        canvas_widget: stage, status_lbl: null,
+        btn_smooth: null, btn_jank: null, btn_gc: null, btn_burst: null
+    }
+
+    // Paint 4 frames through gui::Form (automatic zero-code-change frame recording!)
+    let f: int = 0
+    while (f < 4)
+    {
+        st.tick = f
+        form->step()
+        let sp: int = profile::begin("frame_logic")
+        if (f == 2)
+        {
+            st.sink = st.sink + simulate_heavy_physics(250000)
+        }
+        profile::end(sp)
+        form->invalidate()
+        if (form->begin_paint())
+        {
+            while (form->next_custom())
+            {
+                if (form->custom_widget().id == stage.id) { paint_demo_stage(form, stage, st) }
+            }
+            form->end_paint()
+        }
+        f = f + 1
+    }
+
+    // Inject deterministic jank & GC frames to test summary & classification end-to-end
+    profile::record_frame(100000, 36000, 28000, 1500, 4500, 2000, 0, 0, 1280)
+    profile::record_frame(150000, 24000, 14000, 1000, 7000, 2000, 12000, 1, 2560)
+    profile::stop()
+
+    let tr: profile::Trace = profile::memory_trace()
+    assert(tr != null, "trace captured")
+    assert(tr.frames->len() == 6, "4 gui::Form frames + 2 injected frames")
+    assert(tr.spans->len() >= 9, "frame_logic + simulate_heavy_physics + paint_demo_stage spans")
+    assert(tr.summary.jank_frames >= 2, "detected jank frames")
+    assert(tr.summary.severe_frames >= 1, "detected severe jank")
+    assert(tr.frames->get(4).cause == profile::JankCause.APP_LOGIC, "app logic root cause")
+    assert(tr.frames->get(5).cause == profile::JankCause.GC_PAUSE, "gc pause root cause")
+
+    form->close()
+    print($"profiler-jank-demo self-test OK: {tr.summary.frame_count} frames, {tr.summary.jank_frames} jank, {tr.spans->len()} spans")
+}
+
+func main(args: [string])
+{
+    if (args.len > 0 && args[0] == "--self-test")
+    {
+        run_self_test()
+        return
+    }
+
+    let form: gui::Form = gui::Form->create("ProLang Profiler & Jank Demo", 820, 500)
+    if (!form->is_open())
+    {
+        print($"failed to create window: {form->error()}")
+        return
+    }
+    let theme: gui::Theme = form->theme()
+    let root: gui::Widget = form->root()
+
+    let bar: gui::Widget = form->add_panel(root, gui::Dock.TOP)
+    bar.surface = gui::Surface.CHROME
+    bar.separators = gui::Sep.BOTTOM
+    bar.h = theme.control_height + 16
+    bar.pad_left = 12
+    bar.pad_right = 12
+    bar.pad_top = 8
+    bar.pad_bottom = 8
+    bar.gap = 8
+
+    let btn_smooth: gui::Widget = form->add_button(bar, "Smooth 60 FPS", gui::Dock.LEFT)
+    btn_smooth.w = btn_smooth->preferred_width(theme) + 8
+    let btn_jank: gui::Widget = form->add_button(bar, "Trigger Jank (Busy Loop)", gui::Dock.LEFT)
+    btn_jank.w = btn_jank->preferred_width(theme) + 8
+    let btn_gc: gui::Widget = form->add_button(bar, "Trigger GC Churn", gui::Dock.LEFT)
+    btn_gc.w = btn_gc->preferred_width(theme) + 8
+    let btn_burst: gui::Widget = form->add_button(bar, "Jank Burst (5 Frames)", gui::Dock.LEFT)
+    btn_burst.w = btn_burst->preferred_width(theme) + 8
+
+    let status_lbl: gui::Widget = form->add_label(root, "Mode: Smooth 60 FPS", gui::Dock.BOTTOM)
+    status_lbl.h = 28
+    status_lbl.pad_left = 12
+    let stage: gui::Widget = form->add_custom(root, gui::Dock.FILL)
+
+    let st: DemoState = DemoState {
+        tick: 0, mode: WorkMode.SMOOTH, burst_left: 0, sink: 0,
+        canvas_widget: stage, status_lbl: status_lbl,
+        btn_smooth: btn_smooth, btn_jank: btn_jank, btn_gc: btn_gc, btn_burst: btn_burst
+    }
+
+    while (form->is_open())
+    {
+        form->wake_in(16)
+        form->update()
+        while (form->has_event())
+        {
+            let ev: gui::Event = form->take_event()
+            if (ev.kind == gui::EventKind.CLICK)
+            {
+                if (ev.widget == btn_smooth.id)
+                {
+                    st.mode = WorkMode.SMOOTH
+                    st.burst_left = 0
+                    form->set_text(status_lbl, "Mode: Smooth 60 FPS")
+                }
+                elif (ev.widget == btn_jank.id)
+                {
+                    st.mode = WorkMode.JANK_ONCE
+                    form->set_text(status_lbl, "Triggered 1 heavy CPU jank frame")
+                }
+                elif (ev.widget == btn_gc.id)
+                {
+                    st.mode = WorkMode.GC_CHURN
+                    form->set_text(status_lbl, "Triggered GC churn spike")
+                }
+                elif (ev.widget == btn_burst.id)
+                {
+                    st.burst_left = 5
+                    form->set_text(status_lbl, "Triggered 5-frame jank burst")
+                }
+            }
+        }
+
+        if (st.mode == WorkMode.JANK_ONCE)
+        {
+            st.sink = st.sink + simulate_heavy_physics(16000000)
+            st.mode = WorkMode.SMOOTH
+        }
+        elif (st.mode == WorkMode.GC_CHURN)
+        {
+            st.sink = st.sink + simulate_gc_churn(1200)
+            st.mode = WorkMode.SMOOTH
+        }
+        elif (st.burst_left > 0)
+        {
+            st.sink = st.sink + simulate_heavy_physics(12000000)
+            st.burst_left = st.burst_left - 1
+        }
+
+        st.tick = st.tick + 1
+        form->invalidate()
+        if (form->begin_paint())
+        {
+            while (form->next_custom())
+            {
+                if (form->custom_widget().id == stage.id) { paint_demo_stage(form, stage, st) }
+            }
+            form->end_paint()
+        }
+    }
+    form->close()
+}

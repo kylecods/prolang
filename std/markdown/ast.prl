@@ -1,0 +1,327 @@
+/*
+ * Markdown Abstract Syntax Tree (`markdown/ast`)
+ *
+ * Pure ProLang (zero OS dependencies). Represents CommonMark + GitHub Flavored Markdown (GFM)
+ * block and inline nodes, link reference definitions, optional frontmatter metadata, and an
+ * extracted heading table of contents.
+ */
+
+import "collections/list"
+import "collections/hashmap"
+import "text/builder"
+
+namespace markdown
+
+enum NodeKind
+{
+    // Block nodes
+    DOCUMENT = 0,
+    HEADING = 1,
+    PARAGRAPH = 2,
+    BLOCKQUOTE = 3,
+    CODE_BLOCK = 4,
+    THEMATIC_BREAK = 5,
+    LIST = 6,
+    LIST_ITEM = 7,
+    TABLE = 8,
+    TABLE_HEAD = 9,
+    TABLE_BODY = 10,
+    TABLE_ROW = 11,
+    TABLE_CELL = 12,
+    HTML_BLOCK = 13,
+
+    // Inline nodes
+    TEXT = 14,
+    SOFT_BREAK = 15,
+    HARD_BREAK = 16,
+    CODE_SPAN = 17,
+    EMPHASIS = 18,
+    STRONG = 19,
+    STRIKETHROUGH = 20,
+    LINK = 21,
+    IMAGE = 22,
+    AUTOLINK = 23,
+    HTML_INLINE = 24
+}
+
+enum Align
+{
+    NONE = 0,
+    LEFT = 1,
+    CENTER = 2,
+    RIGHT = 3
+}
+
+class LinkRef
+{
+    url: string;
+    title: string;
+}
+
+class HeadingEntry
+{
+    level: int;
+    id: string;
+    text: string;
+    line: int;
+}
+
+class Node
+{
+    kind: int;
+    line: int;
+    text: string;           // TEXT, CODE_SPAN, CODE_BLOCK body, HTML_BLOCK, HTML_INLINE
+    info: string;           // CODE_BLOCK info string (language), HEADING slug id
+    url: string;            // LINK, IMAGE, AUTOLINK destination
+    title: string;          // LINK, IMAGE optional title
+    level: int;             // HEADING 1..6
+    ordered: bool;          // LIST ordered vs unordered
+    start: int;             // LIST starting number (default 1)
+    tight: bool;            // LIST tight vs loose
+    fenced: bool;           // CODE_BLOCK fenced vs indented
+    checked: int;           // LIST_ITEM task status: -1 none, 0 unchecked, 1 checked
+    is_header: bool;        // TABLE_CELL header cell
+    align: int;             // TABLE_CELL alignment (`Align.*`)
+    alignments: List<int>;  // TABLE per-column alignments
+    children: List<Node>;
+}
+
+class Document
+{
+    root: Node;
+    frontmatter: HashMap<string, string>;
+    frontmatter_raw: string;
+    refs: HashMap<string, LinkRef>;
+    headings: List<HeadingEntry>;
+}
+
+func node_kind_name(kind: int) : string
+{
+    return switch (kind)
+    {
+        NodeKind.DOCUMENT => "Document"
+        NodeKind.HEADING => "Heading"
+        NodeKind.PARAGRAPH => "Paragraph"
+        NodeKind.BLOCKQUOTE => "Blockquote"
+        NodeKind.CODE_BLOCK => "CodeBlock"
+        NodeKind.THEMATIC_BREAK => "ThematicBreak"
+        NodeKind.LIST => "List"
+        NodeKind.LIST_ITEM => "ListItem"
+        NodeKind.TABLE => "Table"
+        NodeKind.TABLE_HEAD => "TableHead"
+        NodeKind.TABLE_BODY => "TableBody"
+        NodeKind.TABLE_ROW => "TableRow"
+        NodeKind.TABLE_CELL => "TableCell"
+        NodeKind.HTML_BLOCK => "HtmlBlock"
+        NodeKind.TEXT => "Text"
+        NodeKind.SOFT_BREAK => "SoftBreak"
+        NodeKind.HARD_BREAK => "HardBreak"
+        NodeKind.CODE_SPAN => "CodeSpan"
+        NodeKind.EMPHASIS => "Emphasis"
+        NodeKind.STRONG => "Strong"
+        NodeKind.STRIKETHROUGH => "Strikethrough"
+        NodeKind.LINK => "Link"
+        NodeKind.IMAGE => "Image"
+        NodeKind.AUTOLINK => "Autolink"
+        NodeKind.HTML_INLINE => "HtmlInline"
+        _ => "Unknown"
+    }
+}
+
+func align_name(a: int) : string
+{
+    return switch (a)
+    {
+        Align.LEFT => "left"
+        Align.CENTER => "center"
+        Align.RIGHT => "right"
+        _ => ""
+    }
+}
+
+imp Node
+{
+    func new(kind: int, line: int) : Node
+    {
+        return Node {
+            kind: kind, line: line, text: "", info: "", url: "", title: "",
+            level: 0, ordered: false, start: 1, tight: true, fenced: false,
+            checked: 0 - 1, is_header: false, align: Align.NONE,
+            alignments: null, children: List<Node>->new()
+        }
+    }
+
+    func text_node(text: string, line: int) : Node
+    {
+        let n: Node = Node->new(NodeKind.TEXT, line)
+        n.text = text
+        return n
+    }
+
+    func add(self: Node, child: Node)
+    {
+        if (child != null) { self.children->push(child) }
+    }
+
+    // Extracts plain unformatted text from this subtree (useful for image alt text, heading slugs,
+    // search indexing, and excerpts).
+    func plain_text(self: Node) : string
+    {
+        let sb: StringBuilder = StringBuilder->new()
+        node_append_plain(self, sb)
+        return sb->to_string()
+    }
+
+    // Returns a human-readable indented debug dump of the AST subtree.
+    func dump(self: Node) : string
+    {
+        let sb: StringBuilder = StringBuilder->new()
+        node_dump_into(self, sb, 0)
+        return sb->to_string()
+    }
+}
+
+imp Document
+{
+    func new() : Document
+    {
+        return Document {
+            root: Node->new(NodeKind.DOCUMENT, 1),
+            frontmatter: HashMap<string, string>->new(),
+            frontmatter_raw: "",
+            refs: HashMap<string, LinkRef>->new(),
+            headings: List<HeadingEntry>->new()
+        }
+    }
+
+    func toc(self: Document) : List<HeadingEntry>
+    {
+        return self.headings
+    }
+
+    func meta(self: Document, key: string) : string
+    {
+        return self.frontmatter->get_or(key, "")
+    }
+
+    func has_meta(self: Document, key: string) : bool
+    {
+        return self.frontmatter->contains(key)
+    }
+
+    func dump(self: Document) : string
+    {
+        return self.root->dump()
+    }
+}
+
+func node_append_plain(node: Node, sb: StringBuilder)
+{
+    switch (node.kind)
+    {
+        NodeKind.TEXT | NodeKind.CODE_SPAN | NodeKind.CODE_BLOCK => sb->append(node.text)
+        NodeKind.AUTOLINK =>
+        {
+            if (node.text.length() > 0) { sb->append(node.text) }
+            else { sb->append(node.url) }
+        }
+        NodeKind.SOFT_BREAK | NodeKind.HARD_BREAK => sb->append(" ")
+        NodeKind.HTML_BLOCK | NodeKind.HTML_INLINE => {}
+        _ =>
+        {
+            let i: int = 0
+            while (i < node.children->len())
+            {
+                let child: Node = node.children->get(i)
+                node_append_plain(child, sb)
+                let is_block: bool = child.kind == NodeKind.PARAGRAPH || child.kind == NodeKind.HEADING
+                    || child.kind == NodeKind.CODE_BLOCK || child.kind == NodeKind.LIST_ITEM
+                    || child.kind == NodeKind.TABLE_ROW || child.kind == NodeKind.BLOCKQUOTE
+                if (is_block && i + 1 < node.children->len()) { sb->append("\n") }
+                elif (child.kind == NodeKind.TABLE_CELL && i + 1 < node.children->len()) { sb->append(" ") }
+                i = i + 1
+            }
+        }
+    }
+}
+
+func node_dump_into(node: Node, sb: StringBuilder, depth: int)
+{
+    let d: int = 0
+    while (d < depth)
+    {
+        sb->append("  ")
+        d = d + 1
+    }
+    sb->append(node_kind_name(node.kind))
+    switch (node.kind)
+    {
+        NodeKind.HEADING =>
+        {
+            sb->append($"(h{node.level}")
+            if (node.info.length() > 0) { sb->append($" id={node.info}") }
+            sb->append(")")
+        }
+        NodeKind.CODE_BLOCK =>
+        {
+            if (node.info.length() > 0) { sb->append($"(lang={node.info})") }
+            sb->append($" {dump_quote(node.text)}")
+        }
+        NodeKind.LIST =>
+        {
+            if (node.ordered) { sb->append($"(ordered start={node.start} tight={node.tight})") }
+            else { sb->append($"(bullet tight={node.tight})") }
+        }
+        NodeKind.LIST_ITEM =>
+        {
+            if (node.checked == 0) { sb->append("(task=unchecked)") }
+            elif (node.checked == 1) { sb->append("(task=checked)") }
+        }
+        NodeKind.TABLE_CELL =>
+        {
+            let an: string = align_name(node.align)
+            if (node.is_header) { sb->append("(th") }
+            else { sb->append("(td") }
+            if (an.length() > 0) { sb->append($" align={an}") }
+            sb->append(")")
+        }
+        NodeKind.TEXT | NodeKind.CODE_SPAN | NodeKind.HTML_BLOCK | NodeKind.HTML_INLINE =>
+            sb->append($" {dump_quote(node.text)}")
+        NodeKind.LINK | NodeKind.IMAGE | NodeKind.AUTOLINK =>
+        {
+            sb->append($"(url={node.url}")
+            if (node.title.length() > 0) { sb->append($" title={dump_quote(node.title)}") }
+            sb->append(")")
+        }
+        _ => {}
+    }
+    sb->append("\n")
+    let i: int = 0
+    while (i < node.children->len())
+    {
+        node_dump_into(node.children->get(i), sb, depth + 1)
+        i = i + 1
+    }
+}
+
+func dump_quote(s: string) : string
+{
+    let sb: StringBuilder = StringBuilder->with_capacity(s.length() + 2)
+    sb->append_char('"')
+    let i: int = 0
+    while (i < s.length())
+    {
+        let c: int = s.charCode(i)
+        switch (c)
+        {
+            '"' => sb->append("\\\"")
+            '\\' => sb->append("\\\\")
+            '\n' => sb->append("\\n")
+            '\t' => sb->append("\\t")
+            _ => sb->append(s.substring(i, i + 1))
+        }
+        i = i + 1
+    }
+    sb->append_char('"')
+    return sb->to_string()
+}

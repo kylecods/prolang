@@ -1,0 +1,290 @@
+/*
+ * Native Windows x86-64 external CPU stack sampler and live trace tailer (`profile/sampler`)
+ *
+ * Native x86-64 only (`kernel32.dll`). Samples a running child process at full release speed
+ * (compiled with `--listing` to emit `.prldbg` symbols without debug-event traps) by briefly
+ * suspending its main thread, unwinding its call stack via `debug::walk_stack` (including PE
+ * exception unwind tables of loaded system DLLs discovered via `CreateToolhelp32Snapshot`),
+ * immediately resuming the thread, and aligning timestamps to the child's QPC epoch.
+ */
+
+import "collections/list"
+import "path"
+import "os/fs"
+import "os/process"
+import "os/win32/kernel"
+import "time/stopwatch"
+import "debug/win32"
+import "debug/info"
+import "debug/target"
+import "debug/stack"
+import "profile/trace"
+
+namespace profile
+
+// ── Incremental `.prlprof` file tailer ────────────────────────────────────────
+
+class TraceTailer
+{
+    file_path: string;
+    offset: int64;
+    pending: string;
+}
+
+imp TraceTailer
+{
+    func new(file_path: string) : TraceTailer
+    {
+        return TraceTailer { file_path: file_path, offset: 0, pending: "" }
+    }
+
+    // Reads newly appended bytes and parses every complete NDJSON line into `trace`.
+    // Returns the number of records added.
+    func poll(self: TraceTailer, trace: Trace) : int
+    {
+        if (self.file_path.length() == 0 || trace == null) { return 0 }
+        let next_off: int64 = self.offset
+        let chunk: string = os::read_file_from(self.file_path, self.offset, &mut next_off)
+        if (next_off < self.offset)
+        {
+            self.pending = ""
+        }
+        self.offset = next_off
+        if (chunk.length() == 0) { return 0 }
+
+        let data: string = chunk
+        if (self.pending.length() > 0)
+        {
+            data = self.pending + chunk
+            self.pending = ""
+        }
+
+        let added: int = 0
+        let n: int = data.length()
+        let start: int = 0
+        let i: int = 0
+        while (i < n)
+        {
+            if (data.charCode(i) == '\n')
+            {
+                if (i > start)
+                {
+                    if (trace->parse_line(data.substring(start, i))) { added = added + 1 }
+                }
+                start = i + 1
+            }
+            i = i + 1
+        }
+        if (start < n)
+        {
+            self.pending = data.substring(start, n)
+        }
+        return added
+    }
+
+    // Flushes any trailing line without a newline once the writer has exited.
+    func finish(self: TraceTailer, trace: Trace) : int
+    {
+        let added: int = self->poll(trace)
+        if (self.pending.length() > 0)
+        {
+            if (trace->parse_line(self.pending)) { added = added + 1 }
+            self.pending = ""
+        }
+        return added
+    }
+}
+
+// ── External x86-64 CPU call-stack sampler ────────────────────────────────────
+
+class Sampler
+{
+    proc: os::ChildProcess;
+    exe_name: string;
+    target: debug::Target;
+    ctx: debug::Context;
+    start_us: int64;
+    modules_loaded: bool;
+    sample_count: int;
+    has_symbols: bool;
+    error: string;
+}
+
+func sampler_has_module(target: debug::Target, base: uint64) : bool
+{
+    let i: int = 0
+    while (i < target.modules->len())
+    {
+        if (target.modules->get(i).base == base) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+imp Sampler
+{
+    // Attaches to a running child process launched with `os::start`. Loads `<exe_path>.prldbg`
+    // (produced by `--listing` or `--debug`) for exact function + file:line symbolication.
+    func attach(proc: os::ChildProcess, exe_path: string) : Sampler
+    {
+        let s: Sampler = Sampler {
+            proc: proc,
+            exe_name: path::ascii_lower(path::file_name(exe_path)),
+            target: null,
+            ctx: debug::context_new(),
+            start_us: time::clock().ticks / 10,
+            modules_loaded: false,
+            sample_count: 0,
+            has_symbols: false,
+            error: ""
+        }
+        if (proc == null || !proc.running || proc.h_proc == 0 || proc.h_thread == 0)
+        {
+            s.error = "process is not running"
+            return s
+        }
+        let dbg_path: string = debug::info_path(exe_path)
+        if (!os::exists(dbg_path))
+        {
+            s.error = $"missing symbol file: {dbg_path}"
+            return s
+        }
+        let info: debug::Info = debug::info_load(exe_path)
+        if (info.error.length() > 0)
+        {
+            s.error = info.error
+            return s
+        }
+        let tgt: debug::Target = debug::target_new(info)
+        tgt.process = proc.h_proc
+        tgt.main_tid = proc.tid
+        s.target = tgt
+        s.has_symbols = true
+        s->refresh_modules()
+        return s
+    }
+
+    // Discovers the child executable base address and all loaded DLLs (for PE unwind tables).
+    func refresh_modules(self: Sampler) : bool
+    {
+        if (self.target == null || self.proc == null || !self.proc.running) { return false }
+        let pid: uint32 = self.proc.pid
+        if (pid == 0 && self.proc.h_proc != 0)
+        {
+            pid = win32::get_process_id(self.proc.h_proc)
+            self.proc.pid = pid
+        }
+        if (pid == 0) { return false }
+
+        let snap: uint64 = win32::create_toolhelp32_snapshot(win32::TH32CS_SNAPMODULE | win32::TH32CS_SNAPMODULE32, pid)
+        if (snap == win32::invalid_handle_value() || snap == 0) { return false }
+
+        // MODULEENTRY32W on x64 is 1080 bytes: dwSize @0, modBaseAddr @24, szModule @48
+        let me: mut [uint8] = [0; 1080]
+        win32::write_u32(me, 0, 1080)
+        let ok: int = win32::module32_first(snap, &mut me[0])
+        let first_base: uint64 = 0
+        while (ok != 0)
+        {
+            let base: uint64 = win32::read_u64(me, 24)
+            let name_ptr: *uint16 = ((&me[48]) as uint64) as *uint16
+            let mname: string = path::ascii_lower(win32::from_wstr(name_ptr))
+            if (first_base == 0 && base != 0) { first_base = base }
+            if (base != 0)
+            {
+                if (mname == self.exe_name)
+                {
+                    self.target.base = base
+                }
+                elif (!sampler_has_module(self.target, base))
+                {
+                    self.target->add_module(base)
+                }
+            }
+            win32::write_u32(me, 0, 1080)
+            ok = win32::module32_next(snap, &mut me[0])
+        }
+        win32::close_handle(snap)
+
+        if (self.target.base == 0 && first_base != 0)
+        {
+            self.target.base = first_base
+        }
+        if (self.target.base != 0)
+        {
+            self.modules_loaded = true
+            return true
+        }
+        return false
+    }
+
+    // Captures one call-stack sample from the child's main thread and appends it to `trace`.
+    func sample_once(self: Sampler, trace: Trace) : bool
+    {
+        if (self.target == null || self.proc == null || !self.proc.running || self.proc.h_thread == 0 || trace == null)
+        {
+            return false
+        }
+        if (!self.modules_loaded || self.sample_count == 12 || self.sample_count == 60)
+        {
+            self->refresh_modules()
+        }
+        if (self.target.base == 0) { return false }
+
+        let prev: uint32 = win32::suspend_thread(self.proc.h_thread)
+        if (prev == 0xFFFFFFFF) { return false }
+
+        let frames: List<debug::Frame> = null
+        if (self.ctx->load(self.proc.h_thread))
+        {
+            frames = debug::walk_stack(self.target, self.ctx, 32)
+        }
+        win32::resume_thread(self.proc.h_thread)
+
+        if (frames == null || frames->len() == 0) { return false }
+
+        let raw_now: int64 = time::clock().ticks / 10
+        let t_us: int64 = 0
+        if (trace.epoch_us > 0) { t_us = raw_now - trace.epoch_us }
+        else { t_us = raw_now - self.start_us }
+        if (t_us < 0) { t_us = 0 }
+
+        // Pick the innermost ProLang frame as the primary function (so calls blocked in Win32/GL
+        // attribute cleanly to the ProLang caller), while preserving the full call stack.
+        let top_name: string = ""
+        let top_file: string = ""
+        let top_line: int = 0
+        let stack: List<string> = List<string>->new()
+        let i: int = 0
+        while (i < frames->len())
+        {
+            let fr: debug::Frame = frames->get(i)
+            if (fr.func_idx >= 0 && fr.name.length() > 0)
+            {
+                if (top_name.length() == 0)
+                {
+                    top_name = fr.name
+                    top_file = fr.file
+                    top_line = fr.line
+                }
+                stack->push(fr.name)
+            }
+            i = i + 1
+        }
+        if (top_name.length() == 0)
+        {
+            top_name = frames->get(0).name
+            stack->push(top_name)
+        }
+
+        trace->add_sample(CpuSample {
+            time_us: t_us,
+            func_name: top_name,
+            file: top_file,
+            line: top_line,
+            stack: stack
+        })
+        self.sample_count = self.sample_count + 1
+        return true
+    }
+}

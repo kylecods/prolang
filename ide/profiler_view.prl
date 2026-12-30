@@ -1,0 +1,806 @@
+/*
+ * ProLang IDE GPU-accelerated Profiler & Jank Visualizer renderer (`ide/profiler_view`)
+ *
+ * Pure `gfx::Canvas` renderer (zero Win32 dependencies; renders identically on OpenGL,
+ * headless software canvas, and WebAssembly across all 6 built-in IDE themes).
+ *
+ * Visualizes:
+ *   1. Header toolbar with live recording status, FPS budget switcher (60 / 120 / 30 FPS),
+ *      Jank Only filter, Jump to Worst, and Back to Editor.
+ *   2. 5-card KPI summary strip (FPS, Jank % & dropped frames, p95/p99/max latency,
+ *      GC pause impact & peak heap, CPU sample & span totals).
+ *   3. Interactive stacked Frame-Time & Jank bar chart (App, Layout, Paint, Present, GC)
+ *      with 1x budget and 2x severe threshold lines, hover indicator, and selection ring.
+ *   4. Selected Frame Breakdown & nested Span Waterfall with automatic jank root-cause badge.
+ *   5. Bottom split: Clickable Hot Functions (with jank-correlated sample counts and source
+ *      jump links) beside Slowest Spans (or Worst Jank Frames when no custom spans exist).
+ */
+
+import "collections/list"
+import "path"
+import "text/utf8"
+import "gfx/event"
+import "gfx/canvas"
+import "gfx/font"
+import "gui/theme"
+import "gui/icons"
+import "profile/trace"
+import "profiler_model.prl"
+
+namespace ide
+
+struct ProfPalette
+{
+    ok: uint32;
+    jank: uint32;
+    severe: uint32;
+    gc: uint32;
+    phase_app: uint32;
+    phase_layout: uint32;
+    phase_paint: uint32;
+    phase_present: uint32;
+    span_bar: uint32;
+    card_bg: uint32;
+    card_border: uint32;
+    grid: uint32;
+    is_light: bool;
+}
+
+func prof_palette(theme: gui::Theme) : ProfPalette
+{
+    let is_light: bool = ((theme.bg_editor >> 16) & 0xFF) > 128
+    if (is_light)
+    {
+        return ProfPalette {
+            ok: 0xFF1F8F54,
+            jank: 0xFFC87D12,
+            severe: 0xFFC93040,
+            gc: 0xFF8B3BC0,
+            phase_app: theme.accent,
+            phase_layout: 0xFFD0861A,
+            phase_paint: 0xFF198696,
+            phase_present: 0xFF6B7794,
+            span_bar: 0xFF2B7FD4,
+            card_bg: theme.bg_panel,
+            card_border: theme.separator,
+            grid: gfx::with_alpha(theme.text_dim, 45),
+            is_light: true
+        }
+    }
+    return ProfPalette {
+        ok: 0xFF45C486,
+        jank: 0xFFE8AD3E,
+        severe: 0xFFEC5F6E,
+        gc: 0xFFC678DD,
+        phase_app: theme.accent,
+        phase_layout: 0xFFE8AD3E,
+        phase_paint: 0xFF56B6C2,
+        phase_present: 0xFF7A88A8,
+        span_bar: 0xFF5EA8F0,
+        card_bg: theme.bg_panel,
+        card_border: theme.separator,
+        grid: gfx::with_alpha(theme.text_dim, 50),
+        is_light: false
+    }
+}
+
+func prof_jank_color(pal: ProfPalette, level: int) : uint32
+{
+    return switch (level)
+    {
+        profile::JankLevel.SEVERE => pal.severe
+        profile::JankLevel.JANK => pal.jank
+        _ => pal.ok
+    }
+}
+
+func prof_draw_card(c: gfx::Canvas, r: ProfRect, pal: ProfPalette, radius: int)
+{
+    c->fill_round_rect(r.x, r.y, r.w, r.h, radius, pal.card_bg)
+    c->stroke_round_rect(r.x, r.y, r.w, r.h, radius, 1, pal.card_border)
+}
+
+func prof_draw_pill_btn(
+    c: gfx::Canvas,
+    theme: gui::Theme,
+    r: ProfRect,
+    label: string,
+    active: bool,
+    hovered: bool,
+    accent_color: uint32)
+{
+    let bg: uint32 = theme.bg_control
+    let fg: uint32 = theme.text
+    let bd: uint32 = theme.border
+    if (active)
+    {
+        bg = gfx::with_alpha(accent_color, 55)
+        fg = accent_color
+        bd = accent_color
+    }
+    elif (hovered)
+    {
+        bg = theme.bg_hover
+        bd = theme.accent
+    }
+    c->fill_round_rect(r.x, r.y, r.w, r.h, theme.radius, bg)
+    c->stroke_round_rect(r.x, r.y, r.w, r.h, theme.radius, 1, bd)
+    c->push_clip(r.x + 2, r.y, r.w - 4, r.h)
+    let tw: int = theme.ui_font->measure(label)
+    let lh: int = theme.ui_font->line_height()
+    c->draw_text(theme.ui_font, r.x + (r.w - tw) / 2, r.y + (r.h - lh) / 2, label, fg)
+    c->pop_clip()
+}
+
+func prof_draw_header(c: gfx::Canvas, theme: gui::Theme, lay: ProfLayout, model: ProfModel, pal: ProfPalette)
+{
+    let d: int = theme.dpi
+    let h: ProfRect = lay.header
+    c->fill_rect(h.x, h.y, h.w, h.h, theme.bg_chrome)
+    c->fill_rect(h.x, h.y + h.h - 1, h.w, 1, theme.separator)
+
+    let lh: int = theme.ui_bold->line_height()
+    let isz: int = gfx::scale(16, d)
+    let lx: int = h.x + lay.pad
+    let dot_col: uint32 = theme.accent
+    if (model.recording) { dot_col = pal.severe }
+    gui::draw_icon_tinted(c, gui::Icon.RUNNING, lx, h.y + (h.h - isz) / 2, isz, dot_col)
+    lx = lx + isz + gfx::scale(8, d)
+
+    let title: string = "Performance & Jank Profiler"
+    if (model.trace != null && model.trace.app_name.length() > 0)
+    {
+        title = $"Profiler {utf8::encode(0x00B7)} {model.trace.app_name}"
+    }
+    let title_max_w: int = lay.btn_record.x - lx - gfx::scale(10, d)
+    if (title_max_w > 40)
+    {
+        c->push_clip(lx, h.y, title_max_w, h.h)
+        let tx_end: int = c->draw_text(theme.ui_bold, lx, h.y + (h.h - lh) / 2, title, theme.text)
+        let badge_txt: string = ""
+        let badge_col: uint32 = theme.text_dim
+        if (model.recording)
+        {
+            badge_txt = "  LIVE RECORDING"
+            badge_col = pal.severe
+        }
+        elif (model.status_text.length() > 0)
+        {
+            badge_txt = $"  {model.status_text}"
+        }
+        if (badge_txt.length() > 0)
+        {
+            c->draw_text(theme.ui_font, tx_end + gfx::scale(4, d), h.y + (h.h - theme.ui_font->line_height()) / 2, badge_txt, badge_col)
+        }
+        c->pop_clip()
+    }
+
+    let rec_label: string = "Profile"
+    let rec_col: uint32 = pal.ok
+    if (model.recording)
+    {
+        rec_label = "Stop"
+        rec_col = pal.severe
+    }
+    prof_draw_pill_btn(c, theme, lay.btn_record, rec_label, model.recording, model.hover_btn == ProfBtn.RECORD, rec_col)
+
+    let fps: int = 60
+    if (model.trace != null && model.trace.target_fps > 0) { fps = model.trace.target_fps }
+    let budget_lbl: string = $"{fps} FPS ({profile::format_ms(profile::budget_us_for_fps(fps))})"
+    prof_draw_pill_btn(c, theme, lay.btn_budget, budget_lbl, false, model.hover_btn == ProfBtn.BUDGET, theme.accent)
+
+    prof_draw_pill_btn(c, theme, lay.btn_jank, "Jank Only", model.jank_only, model.hover_btn == ProfBtn.JANK_ONLY, pal.jank)
+    prof_draw_pill_btn(c, theme, lay.btn_worst, "Worst Frame", false, model.hover_btn == ProfBtn.WORST, pal.severe)
+    prof_draw_pill_btn(c, theme, lay.btn_close, "Editor", false, model.hover_btn == ProfBtn.CLOSE, theme.accent)
+}
+
+func prof_draw_kpi_card(
+    c: gfx::Canvas,
+    theme: gui::Theme,
+    pal: ProfPalette,
+    r: ProfRect,
+    title: string,
+    value: string,
+    sub: string,
+    accent: uint32)
+{
+    let d: int = theme.dpi
+    prof_draw_card(c, r, pal, theme.radius)
+    // Colored top accent bar
+    c->fill_rect(r.x + theme.radius, r.y, r.w - theme.radius * 2, gfx::scale(2, d), accent)
+
+    let px: int = r.x + gfx::scale(10, d)
+    let pw: int = r.w - gfx::scale(16, d)
+    let lh: int = theme.ui_font->line_height()
+    c->push_clip(px, r.y + 2, pw, r.h - 4)
+    c->draw_text(theme.ui_font, px, r.y + gfx::scale(6, d), title, theme.text_dim)
+    c->draw_text(theme.ui_bold, px, r.y + gfx::scale(6, d) + lh + gfx::scale(1, d), value, accent)
+    c->draw_text(theme.ui_font, px, r.y + r.h - lh - gfx::scale(5, d), sub, theme.text_dim)
+    c->pop_clip()
+}
+
+func prof_draw_kpis(c: gfx::Canvas, theme: gui::Theme, lay: ProfLayout, model: ProfModel, pal: ProfPalette)
+{
+    let s: profile::Summary = profile::empty_summary()
+    if (model.trace != null)
+    {
+        if (model.trace.dirty) { model.trace->analyze() }
+        s = model.trace.summary
+    }
+    let dot: string = utf8::encode(0x00B7)
+
+    let fps_val: string = "--"
+    let fps_sub: string = "No frames yet"
+    let fps_col: uint32 = theme.text
+    if (s.frame_count > 0)
+    {
+        fps_val = $"{s.avg_fps_tenths / 10}.{s.avg_fps_tenths % 10} FPS"
+        fps_sub = $"avg {profile::format_ms(s.avg_us)} {dot} {s.frame_count} frames"
+        fps_col = pal.ok
+        if (model.trace != null && s.avg_us > model.trace.budget_us) { fps_col = pal.jank }
+        if (model.trace != null && s.avg_us > model.trace.budget_us * 2) { fps_col = pal.severe }
+    }
+
+    let jank_val: string = "0.0%"
+    let jank_sub: string = "0 jank"
+    let jank_col: uint32 = pal.ok
+    if (s.frame_count > 0)
+    {
+        jank_val = profile::format_pct_tenths(s.jank_pct_tenths)
+        jank_sub = $"{s.jank_frames} jank {dot} {s.dropped_frames} drop {dot} {s.longest_jank_streak}x"
+        if (s.severe_frames > 0 || s.jank_pct_tenths >= 100) { jank_col = pal.severe }
+        elif (s.jank_frames > 0) { jank_col = pal.jank }
+    }
+
+    let tail_val: string = "--"
+    let tail_sub: string = "p99 --"
+    let tail_col: uint32 = theme.accent
+    if (s.frame_count > 0)
+    {
+        tail_val = $"p95 {profile::format_ms(s.p95_us)}"
+        tail_sub = $"p99 {profile::format_ms(s.p99_us)} {dot} max {profile::format_ms(s.max_us)}"
+        if (model.trace != null && s.p95_us > model.trace.budget_us * 2) { tail_col = pal.severe }
+        elif (model.trace != null && s.p95_us > model.trace.budget_us) { tail_col = pal.jank }
+        else { tail_col = pal.ok }
+    }
+
+    let gc_val: string = $"{s.gc_count} pauses"
+    let gc_sub: string = $"total {profile::format_ms(s.gc_total_us)} {dot} {profile::format_kb(s.peak_heap_kb)}"
+    let gc_col: uint32 = pal.gc
+    if (s.gc_count == 0) { gc_col = theme.text_dim }
+
+    let cpu_val: string = $"{s.cpu_sample_count} samples"
+    let cpu_sub: string = $"{s.span_count} spans {dot} {profile::format_ms(s.duration_us)}"
+    let cpu_col: uint32 = theme.accent
+
+    let step: int = lay.kpi_w + lay.kpi_gap
+    prof_draw_kpi_card(c, theme, pal, prof_rect(lay.kpi_x, lay.kpi_y, lay.kpi_w, lay.kpi_h), "FRAME RATE", fps_val, fps_sub, fps_col)
+    prof_draw_kpi_card(c, theme, pal, prof_rect(lay.kpi_x + step, lay.kpi_y, lay.kpi_w, lay.kpi_h), "JANK & DROPS", jank_val, jank_sub, jank_col)
+    prof_draw_kpi_card(c, theme, pal, prof_rect(lay.kpi_x + step * 2, lay.kpi_y, lay.kpi_w, lay.kpi_h), "TAIL LATENCY", tail_val, tail_sub, tail_col)
+    prof_draw_kpi_card(c, theme, pal, prof_rect(lay.kpi_x + step * 3, lay.kpi_y, lay.kpi_w, lay.kpi_h), "GC IMPACT", gc_val, gc_sub, gc_col)
+    prof_draw_kpi_card(c, theme, pal, prof_rect(lay.kpi_x + step * 4, lay.kpi_y, lay.kpi_w, lay.kpi_h), "CPU & SPANS", cpu_val, cpu_sub, cpu_col)
+}
+
+func prof_draw_legend_item(c: gfx::Canvas, theme: gui::Theme, x: int, y: int, label: string, color: uint32) : int
+{
+    let d: int = theme.dpi
+    let lh: int = theme.ui_font->line_height()
+    let sw: int = gfx::scale(8, d)
+    c->fill_round_rect(x, y + (lh - sw) / 2, sw, sw, 2, color)
+    let nx: int = c->draw_text(theme.ui_font, x + sw + gfx::scale(4, d), y, label, theme.text_dim)
+    return nx + gfx::scale(10, d)
+}
+
+func prof_draw_chart(c: gfx::Canvas, theme: gui::Theme, lay: ProfLayout, model: ProfModel, cv: ProfChartView, pal: ProfPalette)
+{
+    let d: int = theme.dpi
+    let cr: ProfRect = lay.chart
+    let pr: ProfRect = lay.plot
+    prof_draw_card(c, cr, pal, theme.radius)
+
+    let lh: int = theme.ui_font->line_height()
+    let hdr_y: int = cr.y + gfx::scale(6, d)
+    let title: string = "Frame Time Timeline"
+    if (model.jank_only) { title = "Frame Time Timeline (Jank Only)" }
+    let tx: int = c->draw_text(theme.ui_bold, cr.x + gfx::scale(10, d), hdr_y, title, theme.text)
+
+    // Legend on the top-right of the chart card
+    let leg_x: int = tx + gfx::scale(18, d)
+    if (leg_x + gfx::scale(260, d) < cr.x + cr.w)
+    {
+        c->push_clip(leg_x, cr.y, cr.x + cr.w - leg_x - gfx::scale(8, d), gfx::scale(26, d))
+        leg_x = prof_draw_legend_item(c, theme, leg_x, hdr_y, "App", pal.phase_app)
+        leg_x = prof_draw_legend_item(c, theme, leg_x, hdr_y, "Layout", pal.phase_layout)
+        leg_x = prof_draw_legend_item(c, theme, leg_x, hdr_y, "Paint", pal.phase_paint)
+        leg_x = prof_draw_legend_item(c, theme, leg_x, hdr_y, "Present", pal.phase_present)
+        leg_x = prof_draw_legend_item(c, theme, leg_x, hdr_y, "GC", pal.gc)
+        c->pop_clip()
+    }
+
+    // Plot background
+    c->fill_rect(pr.x, pr.y, pr.w, pr.h, theme.bg_editor)
+    c->stroke_rect(pr.x, pr.y, pr.w, pr.h, 1, pal.card_border)
+
+    let budget_us: int64 = 16667
+    if (model.trace != null && model.trace.budget_us > 0) { budget_us = model.trace.budget_us }
+
+    // Horizontal Y-axis labels & budget / 2x-severe threshold lines
+    let top_lbl: string = profile::format_ms(cv.y_max_us)
+    c->draw_text(theme.ui_font, pr.x - theme.ui_font->measure(top_lbl) - gfx::scale(6, d), pr.y, top_lbl, theme.text_dim)
+    c->draw_text(theme.ui_font, pr.x - theme.ui_font->measure("0ms") - gfx::scale(6, d), pr.y + pr.h - lh, "0ms", theme.text_dim)
+
+    let y_1x: int = pr.y + pr.h - ((budget_us * (pr.h as int64)) / cv.y_max_us) as int
+    if (y_1x > pr.y + 4 && y_1x < pr.y + pr.h - 4)
+    {
+        c->fill_rect(pr.x + 1, y_1x, pr.w - 2, 1, gfx::with_alpha(pal.ok, 180))
+        let b1: string = profile::format_ms(budget_us)
+        c->draw_text(theme.ui_font, pr.x - theme.ui_font->measure(b1) - gfx::scale(6, d), y_1x - lh / 2, b1, pal.ok)
+    }
+    let y_2x: int = pr.y + pr.h - (((budget_us * 2) * (pr.h as int64)) / cv.y_max_us) as int
+    if (y_2x > pr.y + 4 && y_2x < pr.y + pr.h - 4)
+    {
+        c->fill_rect(pr.x + 1, y_2x, pr.w - 2, 1, gfx::with_alpha(pal.severe, 165))
+        let b2: string = profile::format_ms(budget_us * 2)
+        if (y_1x - y_2x > lh)
+        {
+            c->draw_text(theme.ui_font, pr.x - theme.ui_font->measure(b2) - gfx::scale(6, d), y_2x - lh / 2, b2, pal.severe)
+        }
+    }
+
+    if (model.trace == null || cv.vis_count == 0)
+    {
+        let msg: string = "No frames captured yet"
+        if (model.jank_only && model.trace != null && model.trace.frames->len() > 0)
+        {
+            msg = "No janky frames at current budget!"
+        }
+        let mw: int = theme.ui_font->measure(msg)
+        c->draw_text(theme.ui_font, pr.x + (pr.w - mw) / 2, pr.y + (pr.h - lh) / 2, msg, theme.text_dim)
+        return
+    }
+
+    // Stacked bars
+    c->push_clip(pr.x + 1, pr.y + 1, pr.w - 2, pr.h - 2)
+    let i: int = 0
+    while (i < cv.vis_count)
+    {
+        let fidx: int = model.visible_frames->get(cv.first_vis + i)
+        let f: profile::FrameRecord = model.trace.frames->get(fidx)
+        let bx: int = pr.x + i * cv.bar_pitch + 1
+        let bw: int = cv.bar_w
+
+        let tot_h: int = ((f.total_us * (pr.h as int64)) / cv.y_max_us) as int
+        if (tot_h < 2 && f.total_us > 0) { tot_h = 2 }
+        if (tot_h > pr.h - 2) { tot_h = pr.h - 2 }
+
+        // Hover / Selection backdrop column
+        if (fidx == model.selected_frame)
+        {
+            c->fill_rect(bx - 1, pr.y + 1, bw + 2, pr.h - 2, gfx::with_alpha(theme.accent, 45))
+        }
+        elif (fidx == model.hover_frame)
+        {
+            c->fill_rect(bx - 1, pr.y + 1, bw + 2, pr.h - 2, theme.bg_hover)
+        }
+
+        // Stacked phase segments (bottom up: App -> Layout -> Paint -> Present)
+        let denom: int64 = f.total_us
+        if (denom <= 0) { denom = 1 }
+        let h_app: int = ((f.step_us * (tot_h as int64)) / denom) as int
+        let h_lay: int = ((f.layout_us * (tot_h as int64)) / denom) as int
+        let h_pnt: int = ((f.paint_us * (tot_h as int64)) / denom) as int
+        let h_prs: int = tot_h - h_app - h_lay - h_pnt
+        if (h_prs < 0) { h_prs = 0 }
+
+        let by: int = pr.y + pr.h
+        if (h_app > 0) { by = by - h_app; c->fill_rect(bx, by, bw, h_app, pal.phase_app) }
+        if (h_lay > 0) { by = by - h_lay; c->fill_rect(bx, by, bw, h_lay, pal.phase_layout) }
+        if (h_pnt > 0) { by = by - h_pnt; c->fill_rect(bx, by, bw, h_pnt, pal.phase_paint) }
+        if (h_prs > 0) { by = by - h_prs; c->fill_rect(bx, by, bw, h_prs, pal.phase_present) }
+
+        // GC pause overlay cap at top of bar
+        if (f.gc_us > 0)
+        {
+            let h_gc: int = ((f.gc_us * (tot_h as int64)) / denom) as int
+            if (h_gc < 3) { h_gc = 3 }
+            if (h_gc > tot_h) { h_gc = tot_h }
+            c->fill_rect(bx, pr.y + pr.h - tot_h, bw, h_gc, pal.gc)
+        }
+
+        // Severe / Jank top cap border + selection outline
+        if (f.jank == profile::JankLevel.SEVERE)
+        {
+            c->fill_rect(bx, pr.y + pr.h - tot_h, bw, gfx::scale(3, d), pal.severe)
+        }
+        elif (f.jank == profile::JankLevel.JANK)
+        {
+            c->fill_rect(bx, pr.y + pr.h - tot_h, bw, gfx::scale(2, d), pal.jank)
+        }
+
+        if (fidx == model.selected_frame)
+        {
+            c->stroke_rect(bx - 1, pr.y + pr.h - tot_h - 1, bw + 2, tot_h + 2, 1, theme.text)
+        }
+        i = i + 1
+    }
+    c->pop_clip()
+
+    // Bottom status strip under plot: visible range + hover hint
+    let foot_y: int = pr.y + pr.h + gfx::scale(2, d)
+    let first_f: int = model.visible_frames->get(cv.first_vis)
+    let last_f: int = model.visible_frames->get(cv.first_vis + cv.vis_count - 1)
+    let range_txt: string = $"Frames #{first_f}..#{last_f} (wheel to scroll, click bar to inspect)"
+    if (model.hover_frame >= 0 && model.hover_frame < model.trace.frames->len())
+    {
+        let hf: profile::FrameRecord = model.trace.frames->get(model.hover_frame)
+        range_txt = $"Hover #{hf.index}: {profile::format_ms(hf.total_us)} [{profile::jank_level_name(hf.jank)}]  App {profile::format_ms(hf.step_us)}  Lay {profile::format_ms(hf.layout_us)}  Paint {profile::format_ms(hf.paint_us)}  Pres {profile::format_ms(hf.present_us)}"
+        if (hf.gc_us > 0) { range_txt = $"{range_txt}  GC {profile::format_ms(hf.gc_us)}" }
+    }
+    c->push_clip(pr.x, foot_y, pr.w, cr.y + cr.h - foot_y)
+    c->draw_text(theme.ui_font, pr.x, foot_y, range_txt, theme.text_dim)
+    c->pop_clip()
+}
+
+func prof_draw_detail(c: gfx::Canvas, theme: gui::Theme, lay: ProfLayout, model: ProfModel, pal: ProfPalette)
+{
+    let d: int = theme.dpi
+    let dr: ProfRect = lay.detail
+    prof_draw_card(c, dr, pal, theme.radius)
+    let lh: int = theme.ui_font->line_height()
+    let px: int = dr.x + gfx::scale(10, d)
+    let pw: int = dr.w - gfx::scale(20, d)
+
+    if (model.trace == null || model.selected_frame < 0 || model.selected_frame >= model.trace.frames->len())
+    {
+        c->draw_text(theme.ui_bold, px, dr.y + gfx::scale(8, d), "Selected Frame Breakdown", theme.text)
+        c->draw_text(theme.ui_font, px, dr.y + gfx::scale(12, d) + lh, "Click any frame bar above or click Worst Frame to inspect phase breakdown and spans.", theme.text_dim)
+        return
+    }
+
+    let f: profile::FrameRecord = model.trace.frames->get(model.selected_frame)
+    let jcol: uint32 = prof_jank_color(pal, f.jank)
+    let dot: string = utf8::encode(0x00B7)
+
+    c->push_clip(px, dr.y + 2, pw, dr.h - 4)
+    let y0: int = dr.y + gfx::scale(6, d)
+    let x1: int = c->draw_text(theme.ui_bold, px, y0, $"Frame #{f.index}  {profile::format_ms(f.total_us)}", theme.text)
+
+    // Jank status pill
+    let st_lbl: string = profile::jank_level_name(f.jank)
+    let pill_w: int = theme.ui_bold->measure(st_lbl) + gfx::scale(12, d)
+    let pill_x: int = x1 + gfx::scale(10, d)
+    c->fill_round_rect(pill_x, y0 - 1, pill_w, lh + 2, 4, gfx::with_alpha(jcol, 48))
+    c->draw_text(theme.ui_bold, pill_x + gfx::scale(6, d), y0, st_lbl, jcol)
+
+    let info_x: int = pill_x + pill_w + gfx::scale(12, d)
+    let info: string = $"Heap {profile::format_kb(f.heap_kb)}"
+    if (f.jank != profile::JankLevel.OK)
+    {
+        info = $"Cause: {profile::jank_cause_name(f.cause)} {dot} Dropped {f.dropped_frames} {dot} {info}"
+    }
+    if (f.gc_count > 0)
+    {
+        info = $"{info} {dot} GC {f.gc_count}x ({profile::format_ms(f.gc_us)})"
+    }
+    c->draw_text(theme.ui_font, info_x, y0, info, theme.text_dim)
+
+    // Proportional horizontal stacked phase bar
+    let bar_y: int = y0 + lh + gfx::scale(6, d)
+    let bar_h: int = gfx::scale(14, d)
+    c->fill_round_rect(px, bar_y, pw, bar_h, 3, theme.bg_editor)
+    let denom: int64 = f.total_us
+    if (denom <= 0) { denom = 1 }
+    let w_app: int = ((f.step_us * (pw as int64)) / denom) as int
+    let w_lay: int = ((f.layout_us * (pw as int64)) / denom) as int
+    let w_pnt: int = ((f.paint_us * (pw as int64)) / denom) as int
+    let w_prs: int = pw - w_app - w_lay - w_pnt
+    if (w_prs < 0) { w_prs = 0 }
+    let bx: int = px
+    if (w_app > 0) { c->fill_rect(bx, bar_y, w_app, bar_h, pal.phase_app); bx = bx + w_app }
+    if (w_lay > 0) { c->fill_rect(bx, bar_y, w_lay, bar_h, pal.phase_layout); bx = bx + w_lay }
+    if (w_pnt > 0) { c->fill_rect(bx, bar_y, w_pnt, bar_h, pal.phase_paint); bx = bx + w_pnt }
+    if (w_prs > 0) { c->fill_rect(bx, bar_y, w_prs, bar_h, pal.phase_present) }
+    if (f.gc_us > 0)
+    {
+        let w_gc: int = ((f.gc_us * (pw as int64)) / denom) as int
+        if (w_gc < 4) { w_gc = 4 }
+        if (w_gc > pw) { w_gc = pw }
+        c->fill_rect(px + pw - w_gc, bar_y, w_gc, gfx::scale(4, d), pal.gc)
+    }
+
+    // Phase breakdown numbers
+    let num_y: int = bar_y + bar_h + gfx::scale(4, d)
+    let phases: string = $"App {profile::format_ms(f.step_us)}   Layout {profile::format_ms(f.layout_us)}   Paint {profile::format_ms(f.paint_us)}   Present {profile::format_ms(f.present_us)}"
+    if (f.gc_us > 0) { phases = $"{phases}   GC {profile::format_ms(f.gc_us)}" }
+    c->draw_text(theme.code_font, px, num_y, phases, theme.text_dim)
+
+    // Nested Span Waterfall for this frame (if room & spans exist)
+    let wf_y: int = num_y + lh + gfx::scale(4, d)
+    let wf_h: int = (dr.y + dr.h - gfx::scale(6, d)) - wf_y
+    if (wf_h >= gfx::scale(16, d))
+    {
+        let spans: List<profile::SpanRecord> = model.trace->spans_for_frame(model.selected_frame)
+        if (spans->len() > 0)
+        {
+            let lane_h: int = gfx::scale(16, d)
+            let si: int = 0
+            while (si < spans->len())
+            {
+                let sp: profile::SpanRecord = spans->get(si)
+                let sy: int = wf_y + sp.depth * (lane_h + 2)
+                if (sy + lane_h <= dr.y + dr.h - 4)
+                {
+                    let rel_s: int64 = sp.start_us - f.start_us
+                    if (rel_s < 0) { rel_s = 0 }
+                    let sx: int = px + ((rel_s * (pw as int64)) / denom) as int
+                    let sw: int = ((sp.dur_us * (pw as int64)) / denom) as int
+                    if (sw < 6) { sw = 6 }
+                    if (sx + sw > px + pw) { sw = (px + pw) - sx }
+                    if (sw > 0)
+                    {
+                        c->fill_round_rect(sx, sy, sw, lane_h, 3, gfx::with_alpha(pal.span_bar, 190))
+                        if (sw > gfx::scale(40, d))
+                        {
+                            c->push_clip(sx + 3, sy, sw - 6, lane_h)
+                            c->draw_text(theme.ui_font, sx + 4, sy + (lane_h - lh) / 2, $"{sp.name} ({profile::format_ms(sp.dur_us)})", 0xFFFFFFFF)
+                            c->pop_clip()
+                        }
+                    }
+                }
+                si = si + 1
+            }
+        }
+    }
+    c->pop_clip()
+}
+
+func prof_draw_hot_table(c: gfx::Canvas, theme: gui::Theme, lay: ProfLayout, model: ProfModel, pal: ProfPalette)
+{
+    let d: int = theme.dpi
+    let r: ProfRect = lay.bottom_left
+    prof_draw_card(c, r, pal, theme.radius)
+    let lh: int = theme.ui_font->line_height()
+    let px: int = r.x + gfx::scale(10, d)
+
+    // Header
+    c->fill_rect(r.x + 1, r.y + 1, r.w - 2, lay.table_header_h, theme.bg_chrome)
+    c->fill_rect(r.x + 1, r.y + lay.table_header_h, r.w - 2, 1, pal.card_border)
+    c->push_clip(r.x + 2, r.y, r.w - 4, lay.table_header_h)
+    c->draw_text(theme.ui_bold, px, r.y + (lay.table_header_h - lh) / 2, "Hot Functions (CPU Samples — click to jump)", theme.text)
+    c->pop_clip()
+
+    let body_y: int = r.y + lay.table_header_h + 1
+    let body_h: int = r.h - lay.table_header_h - 2
+    if (body_h <= 0) { return }
+    c->push_clip(r.x + 1, body_y, r.w - 2, body_h)
+
+    if (model.trace == null || model.trace.hot_funcs->len() == 0)
+    {
+        c->draw_text(theme.ui_font, px, body_y + gfx::scale(10, d), "No CPU call-stack samples captured.", theme.text_dim)
+        c->pop_clip()
+        return
+    }
+
+    let n: int = model.trace.hot_funcs->len()
+    let row_h: int = lay.table_row_h
+    let vis_rows: int = body_h / row_h + 1
+    let ri: int = 0
+    while (ri < vis_rows)
+    {
+        let idx: int = model.hot_scroll + ri
+        if (idx >= n) { break }
+        let hf: profile::HotFunc = model.trace.hot_funcs->get(idx)
+        let ry: int = body_y + ri * row_h
+
+        if (idx == model.hover_hot)
+        {
+            c->fill_rect(r.x + 2, ry, r.w - 4, row_h, theme.bg_hover)
+        }
+        elif ((idx & 1) == 1)
+        {
+            c->fill_rect(r.x + 2, ry, r.w - 4, row_h, gfx::with_alpha(theme.bg_editor, 90))
+        }
+
+        // Inline heat bar proportional to self_pct_tenths (or muted total_pct_tenths for callers)
+        let pct_bar: int = hf.self_pct_tenths
+        let bar_alpha: int = 44
+        if (pct_bar == 0)
+        {
+            pct_bar = hf.total_pct_tenths
+            bar_alpha = 20
+        }
+        let bar_w: int = ((r.w - 8) * pct_bar) / 1000
+        if (bar_w > 0)
+        {
+            let hcol: uint32 = theme.accent
+            if (hf.jank_samples > 0) { hcol = pal.severe }
+            c->fill_rect(r.x + 4, ry + 2, bar_w, row_h - 4, gfx::with_alpha(hcol, bar_alpha))
+        }
+
+        let ty: int = ry + (row_h - lh) / 2
+        let pct_str: string = profile::format_pct_tenths(hf.self_pct_tenths)
+        let pct_col: uint32 = theme.accent
+        if (hf.self_samples == 0)
+        {
+            pct_str = $"({profile::format_pct_tenths(hf.total_pct_tenths)})"
+            pct_col = theme.text_dim
+        }
+        elif (hf.jank_samples > 0)
+        {
+            pct_col = pal.severe
+        }
+        c->draw_text(theme.code_bold, px, ty, pct_str, pct_col)
+
+        let name_x: int = px + gfx::scale(66, d)
+        let right_text: string = ""
+        if (hf.jank_samples > 0) { right_text = $"{hf.jank_samples} jank  " }
+        if (hf.file.length() > 0 && hf.line > 0)
+        {
+            right_text = $"{right_text}{path::file_name(hf.file)}:{hf.line}"
+        }
+        let rw: int = theme.code_font->measure(right_text)
+        let rx: int = r.x + r.w - gfx::scale(10, d) - rw
+        if (rx > name_x + gfx::scale(40, d))
+        {
+            c->push_clip(name_x, ry, rx - name_x - gfx::scale(6, d), row_h)
+            c->draw_text(theme.code_font, name_x, ty, hf.name, theme.text)
+            c->pop_clip()
+            c->draw_text(theme.code_font, rx, ty, right_text, theme.text_dim)
+        }
+        else
+        {
+            c->draw_text(theme.code_font, name_x, ty, hf.name, theme.text)
+        }
+        ri = ri + 1
+    }
+    c->pop_clip()
+}
+
+func prof_draw_right_table(c: gfx::Canvas, theme: gui::Theme, lay: ProfLayout, model: ProfModel, pal: ProfPalette)
+{
+    let d: int = theme.dpi
+    let r: ProfRect = lay.bottom_right
+    prof_draw_card(c, r, pal, theme.radius)
+    let lh: int = theme.ui_font->line_height()
+    let px: int = r.x + gfx::scale(10, d)
+    let show_spans: bool = model->right_shows_spans()
+
+    c->fill_rect(r.x + 1, r.y + 1, r.w - 2, lay.table_header_h, theme.bg_chrome)
+    c->fill_rect(r.x + 1, r.y + lay.table_header_h, r.w - 2, 1, pal.card_border)
+    let title: string = "Worst Jank Frames (click to inspect)"
+    if (show_spans) { title = "Slowest Spans (profile::begin / end)" }
+    c->push_clip(r.x + 2, r.y, r.w - 4, lay.table_header_h)
+    c->draw_text(theme.ui_bold, px, r.y + (lay.table_header_h - lh) / 2, title, theme.text)
+    c->pop_clip()
+
+    let body_y: int = r.y + lay.table_header_h + 1
+    let body_h: int = r.h - lay.table_header_h - 2
+    if (body_h <= 0) { return }
+    c->push_clip(r.x + 1, body_y, r.w - 2, body_h)
+
+    let row_h: int = lay.table_row_h
+    let vis_rows: int = body_h / row_h + 1
+
+    if (show_spans)
+    {
+        let n: int = model.trace.span_stats->len()
+        let ri: int = 0
+        while (ri < vis_rows)
+        {
+            let idx: int = model.right_scroll + ri
+            if (idx >= n) { break }
+            let st: profile::SpanStats = model.trace.span_stats->get(idx)
+            let ry: int = body_y + ri * row_h
+            if (idx == model.hover_right) { c->fill_rect(r.x + 2, ry, r.w - 4, row_h, theme.bg_hover) }
+            elif ((idx & 1) == 1) { c->fill_rect(r.x + 2, ry, r.w - 4, row_h, gfx::with_alpha(theme.bg_editor, 90)) }
+
+            let ty: int = ry + (row_h - lh) / 2
+            let metrics: string = $"{st.calls}x  avg {profile::format_ms(st.avg_us)}  p95 {profile::format_ms(st.p95_us)}  max {profile::format_ms(st.max_us)}"
+            let mw: int = theme.code_font->measure(metrics)
+            let mx: int = r.x + r.w - gfx::scale(10, d) - mw
+            if (mx > px + gfx::scale(40, d))
+            {
+                c->push_clip(px, ry, mx - px - gfx::scale(6, d), row_h)
+                c->draw_text(theme.code_font, px, ty, st.name, pal.span_bar)
+                c->pop_clip()
+                c->draw_text(theme.code_font, mx, ty, metrics, theme.text_dim)
+            }
+            else
+            {
+                c->draw_text(theme.code_font, px, ty, st.name, pal.span_bar)
+            }
+            ri = ri + 1
+        }
+    }
+    else
+    {
+        let n: int = model.worst_frames->len()
+        if (n == 0)
+        {
+            c->draw_text(theme.ui_font, px, body_y + gfx::scale(10, d), "No janky frames detected at the current FPS budget.", pal.ok)
+            c->pop_clip()
+            return
+        }
+        let ri: int = 0
+        while (ri < vis_rows)
+        {
+            let idx: int = model.right_scroll + ri
+            if (idx >= n) { break }
+            let fidx: int = model.worst_frames->get(idx)
+            let f: profile::FrameRecord = model.trace.frames->get(fidx)
+            let ry: int = body_y + ri * row_h
+            if (fidx == model.selected_frame) { c->fill_rect(r.x + 2, ry, r.w - 4, row_h, gfx::with_alpha(theme.accent, 45)) }
+            elif (idx == model.hover_right) { c->fill_rect(r.x + 2, ry, r.w - 4, row_h, theme.bg_hover) }
+            elif ((idx & 1) == 1) { c->fill_rect(r.x + 2, ry, r.w - 4, row_h, gfx::with_alpha(theme.bg_editor, 90)) }
+
+            let ty: int = ry + (row_h - lh) / 2
+            let jcol: uint32 = prof_jank_color(pal, f.jank)
+            let left_s: string = $"Frame #{f.index}  {profile::format_ms(f.total_us)}"
+            let right_s: string = $"{profile::jank_cause_name(f.cause)}  (-{f.dropped_frames}f)"
+            c->draw_text(theme.code_bold, px, ty, left_s, jcol)
+            let rw: int = theme.ui_font->measure(right_s)
+            c->draw_text(theme.ui_font, r.x + r.w - gfx::scale(10, d) - rw, ty, right_s, theme.text_dim)
+            ri = ri + 1
+        }
+    }
+    c->pop_clip()
+}
+
+func prof_draw_empty(c: gfx::Canvas, theme: gui::Theme, lay: ProfLayout, model: ProfModel, pal: ProfPalette)
+{
+    let d: int = theme.dpi
+    let cx: int = lay.header.x + lay.header.w / 2
+    let cy: int = lay.chart.y + gfx::scale(80, d)
+    let isz: int = gfx::scale(40, d)
+    let lh: int = theme.ui_font->line_height()
+    let col: uint32 = theme.accent
+    if (model.recording) { col = pal.severe }
+    gui::draw_icon_tinted(c, gui::Icon.RUNNING, cx - isz / 2, cy - isz, isz, col)
+
+    let heading: string = "Ready to Profile for Jank & CPU Hotspots"
+    let sub1: string = "Press Ctrl+Alt+F5 or click Profile above to build with symbols and capture live frames, GC pauses, and call stacks."
+    let sub2: string = "You can also open any .prlprof trace file from the Explorer."
+    if (model.recording)
+    {
+        heading = "Profiling active — waiting for frames or samples..."
+        sub1 = "Interact with your running application to trigger UI frames, spans, and GC events."
+        sub2 = "Press Shift+F5 or click Stop above to finish capturing."
+    }
+    let hw: int = theme.ui_bold->measure(heading)
+    let s1w: int = theme.ui_font->measure(sub1)
+    let s2w: int = theme.ui_font->measure(sub2)
+    c->draw_text(theme.ui_bold, cx - hw / 2, cy + gfx::scale(10, d), heading, theme.text)
+    c->draw_text(theme.ui_font, cx - s1w / 2, cy + gfx::scale(18, d) + lh, sub1, theme.text_dim)
+    c->draw_text(theme.ui_font, cx - s2w / 2, cy + gfx::scale(24, d) + lh * 2, sub2, theme.text_dim)
+}
+
+// Main entry point: paints the entire Profiler & Jank Visualizer into `(x, y, w, h)`.
+func paint_profiler_canvas(
+    canvas: gfx::Canvas,
+    theme: gui::Theme,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    model: ProfModel)
+{
+    canvas->fill_rect(x, y, w, h, theme.bg_editor)
+    if (w < 40 || h < 40 || model == null) { return }
+
+    let pal: ProfPalette = prof_palette(theme)
+    let lay: ProfLayout = prof_compute_layout(x, y, w, h, theme.dpi, theme.row_height)
+    prof_draw_header(canvas, theme, lay, model, pal)
+
+    if (!model->has_data())
+    {
+        prof_draw_empty(canvas, theme, lay, model, pal)
+        return
+    }
+
+    let cv: ProfChartView = prof_chart_view(model, lay, theme.dpi)
+    prof_draw_kpis(canvas, theme, lay, model, pal)
+    prof_draw_chart(canvas, theme, lay, model, cv, pal)
+    prof_draw_detail(canvas, theme, lay, model, pal)
+    prof_draw_hot_table(canvas, theme, lay, model, pal)
+    prof_draw_right_table(canvas, theme, lay, model, pal)
+}

@@ -1,0 +1,302 @@
+/*
+ * Comprehensive tests for `std/markdown` (`markdown/token`, `markdown/ast`, `markdown/parser`,
+ * `markdown/html`). Pure ProLang with zero OS dependencies — runs identically on native x86-64
+ * and WebAssembly (Node.js).
+ */
+
+import "io"
+import "testing"
+import "collections/list"
+import "text/builder"
+import "markdown"
+
+func test_tokenizer()
+{
+    t_begin_module()
+    let toks: List<markdown::Token> = markdown::tokenize("## Hello **world**\r\n- `a`")
+    t_eq_int("heading hashes kind", toks->get(0).kind, markdown::TokenType.HASH)
+    t_eq_int("heading hashes count", toks->get(0).count, 2)
+    t_eq_int("heading line", toks->get(0).line, 1)
+    t_eq_int("heading col", toks->get(0).col, 1)
+    t_eq_int("space after hashes", toks->get(1).kind, markdown::TokenType.SPACE)
+    t_eq_str("hello text", toks->get(2).text, "Hello")
+
+    // Verify CRLF collapsed to a single NEWLINE and line 2 starts cleanly
+    let saw_nl: bool = false
+    let line2_dash: bool = false
+    let i: int = 0
+    while (i < toks->len())
+    {
+        let tk: markdown::Token = toks->get(i)
+        if (tk.kind == markdown::TokenType.NEWLINE) { saw_nl = true }
+        if (tk.kind == markdown::TokenType.DASH && tk.line == 2 && tk.col == 1) { line2_dash = true }
+        i = i + 1
+    }
+    t_true("crlf newline token", saw_nl)
+    t_true("line 2 dash col 1", line2_dash)
+    t_eq_int("ends with EOF", toks->get(toks->len() - 1).kind, markdown::TokenType.EOF)
+    t_eq_str("token_type_name", markdown::token_type_name(markdown::TokenType.HASH), "HASH")
+    t_end_module("tokenizer")
+}
+
+func test_headings_and_toc()
+{
+    t_begin_module()
+    let md: string = "# Title\n\n## Section One ##\n\n### Sub *Heading*\n\nSetext H1\n=========\n\nSetext H2\n---------\n\n# Title\n\n####### Not a heading\n"
+    let doc: markdown::Document = markdown::parse(md)
+    let toc: List<markdown::HeadingEntry> = doc->toc()
+    t_eq_int("toc count", toc->len(), 6)
+    t_eq_int("h1 level", toc->get(0).level, 1)
+    t_eq_str("h1 id", toc->get(0).id, "title")
+    t_eq_str("h1 text", toc->get(0).text, "Title")
+    t_eq_str("h2 stripped closing hashes", toc->get(1).text, "Section One")
+    t_eq_str("h2 id", toc->get(1).id, "section-one")
+    t_eq_str("h3 plain text", toc->get(2).text, "Sub Heading")
+    t_eq_int("setext h1 level", toc->get(3).level, 1)
+    t_eq_int("setext h2 level", toc->get(4).level, 2)
+    t_eq_str("duplicate slug deduped", toc->get(5).id, "title-1")
+
+    let html: string = markdown::render_html(doc)
+    t_true("rendered h1 id", html.indexOf("<h1 id=\"title\">Title</h1>\n") >= 0)
+    t_true("rendered h3 inline em", html.indexOf("<h3 id=\"sub-heading\">Sub <em>Heading</em></h3>\n") >= 0)
+    t_true("7 hashes is paragraph", html.indexOf("<p>####### Not a heading</p>\n") >= 0)
+
+    // Without heading IDs
+    let opts: markdown::Options = markdown::Options->commonmark()
+    t_eq_str("commonmark no id", markdown::to_html_with("# Plain", opts), "<h1>Plain</h1>\n")
+    t_end_module("headings_and_toc")
+}
+
+func test_code_blocks_and_rules()
+{
+    t_begin_module()
+    let md: string = "```prolang title=\"demo\"\nlet x: int = 1 < 2 && 3 > 0\n```\n\n~~~\ntilde fence\n~~~\n\n    indented line 1\n    indented line 2\n\n---\n\n* * *\n"
+    let html: string = markdown::to_html(md)
+    t_true("fenced language class", html.indexOf("<pre><code class=\"language-prolang\">let x: int = 1 &lt; 2 &amp;&amp; 3 &gt; 0\n</code></pre>\n") >= 0)
+    t_true("tilde fence", html.indexOf("<pre><code>tilde fence\n</code></pre>\n") >= 0)
+    t_true("indented code block", html.indexOf("<pre><code>indented line 1\nindented line 2\n</code></pre>\n") >= 0)
+
+    let doc: markdown::Document = markdown::parse(md)
+    let hr_count: int = 0
+    let i: int = 0
+    while (i < doc.root.children->len())
+    {
+        if (doc.root.children->get(i).kind == markdown::NodeKind.THEMATIC_BREAK) { hr_count = hr_count + 1 }
+        i = i + 1
+    }
+    t_eq_int("two thematic breaks", hr_count, 2)
+
+    // Unclosed fence runs to EOF and preserves nested shorter fences
+    let unclosed: string = "````md\n```prolang\nhi\n```\n"
+    t_eq_str("unclosed 4-tick fence", markdown::to_html(unclosed), "<pre><code class=\"language-md\">```prolang\nhi\n```\n</code></pre>\n")
+    t_end_module("code_blocks_and_rules")
+}
+
+func test_blockquotes_and_lists()
+{
+    t_begin_module()
+    let bq: string = "> outer\n> > inner **bold**\n>\n> back outer\n"
+    let bq_html: string = markdown::to_html(bq)
+    t_true("nested blockquote", bq_html.indexOf("<blockquote>\n<p>outer</p>\n<blockquote>\n<p>inner <strong>bold</strong></p>\n</blockquote>\n<p>back outer</p>\n</blockquote>\n") == 0)
+
+    // Tight bullet list with nested list
+    let tight: string = "- one\n- two\n  - nested a\n  - nested b\n- three\n"
+    let tight_html: string = markdown::to_html(tight)
+    t_eq_str("tight nested bullet list", tight_html,
+        "<ul>\n<li>one</li>\n<li>two\n<ul>\n<li>nested a</li>\n<li>nested b</li>\n</ul>\n</li>\n<li>three</li>\n</ul>\n")
+
+    // Loose list (blank line between items) wraps items in <p>
+    let loose: string = "- alpha\n\n- beta\n"
+    t_eq_str("loose bullet list", markdown::to_html(loose),
+        "<ul>\n<li>\n<p>alpha</p>\n</li>\n<li>\n<p>beta</p>\n</li>\n</ul>\n")
+
+    // Ordered list with custom start
+    let ord: string = "3. third\n4. fourth\n"
+    t_eq_str("ordered list start=3", markdown::to_html(ord),
+        "<ol start=\"3\">\n<li>third</li>\n<li>fourth</li>\n</ol>\n")
+
+    // GFM task lists
+    let tasks: string = "- [x] Done item\n- [ ] Pending item\n- Regular item\n"
+    let tasks_html: string = markdown::to_html(tasks)
+    t_true("checked task item", tasks_html.indexOf("<li class=\"task-list-item\"><input type=\"checkbox\" checked disabled /> Done item</li>\n") >= 0)
+    t_true("unchecked task item", tasks_html.indexOf("<li class=\"task-list-item\"><input type=\"checkbox\" disabled /> Pending item</li>\n") >= 0)
+    t_true("normal list item", tasks_html.indexOf("<li>Regular item</li>\n") >= 0)
+    t_end_module("blockquotes_and_lists")
+}
+
+func test_gfm_tables()
+{
+    t_begin_module()
+    let md: string = "| Feature | Status | Score |\n| :--- | :---: | ---: |\n| `a \\| b` | **ok** | 100 |\n| Escaped \\| pipe | ~~old~~ | 42 |\n"
+    let html: string = markdown::to_html(md)
+    t_true("table open", html.indexOf("<table>\n<thead>\n<tr>\n") == 0)
+    t_true("left aligned th", html.indexOf("<th align=\"left\">Feature</th>\n") > 0)
+    t_true("center aligned th", html.indexOf("<th align=\"center\">Status</th>\n") > 0)
+    t_true("right aligned th", html.indexOf("<th align=\"right\">Score</th>\n") > 0)
+    t_true("code span pipe preserved", html.indexOf("<td align=\"left\"><code>a | b</code></td>\n") > 0)
+    t_true("escaped pipe preserved", html.indexOf("<td align=\"left\">Escaped | pipe</td>\n") > 0)
+    t_true("strikethrough in table", html.indexOf("<td align=\"center\"><del>old</del></td>\n") > 0)
+    t_true("right aligned td", html.indexOf("<td align=\"right\">42</td>\n") > 0)
+
+    // Table with unescaped pipe inside backtick code span
+    let md2: string = "| Expr | Kind |\n| --- | --- |\n| `1 | 2` | switch |\n"
+    t_true("pipe inside backticks not split", markdown::to_html(md2).indexOf("<td><code>1 | 2</code></td>\n<td>switch</td>\n") > 0)
+
+    // Disabled in strict commonmark mode
+    let cm: string = markdown::to_html_with(md2, markdown::Options->commonmark())
+    t_true("commonmark mode skips table", cm.indexOf("<table>") < 0)
+    t_end_module("gfm_tables")
+}
+
+func test_inlines_and_commonmark_rules()
+{
+    t_begin_module()
+    // Emphasis, strong, combined, strikethrough
+    t_eq_str("em star", markdown::to_html("*hi*"), "<p><em>hi</em></p>\n")
+    t_eq_str("strong star", markdown::to_html("**hi**"), "<p><strong>hi</strong></p>\n")
+    t_eq_str("strong+em", markdown::to_html("***hi***"), "<p><strong><em>hi</em></strong></p>\n")
+    t_eq_str("em underscore", markdown::to_html("_hi_"), "<p><em>hi</em></p>\n")
+    t_eq_str("strong underscore", markdown::to_html("__hi__"), "<p><strong>hi</strong></p>\n")
+    t_eq_str("intraword underscore literal", markdown::to_html("foo_bar_baz"), "<p>foo_bar_baz</p>\n")
+    t_eq_str("intraword star emphasis", markdown::to_html("foo*bar*baz"), "<p>foo<em>bar</em>baz</p>\n")
+    t_eq_str("gfm strikethrough", markdown::to_html("~~removed~~"), "<p><del>removed</del></p>\n")
+
+    // Multi-backtick code spans & single space stripping
+    t_eq_str("double backtick code", markdown::to_html("`` `tick` ``"), "<p><code>`tick`</code></p>\n")
+    t_eq_str("code span escaping", markdown::to_html("`a < b & c`"), "<p><code>a &lt; b &amp; c</code></p>\n")
+    t_eq_str("unclosed backtick literal", markdown::to_html("a `b"), "<p>a `b</p>\n")
+
+    // Backslash escapes & entities / numeric character refs
+    t_eq_str("escaped emphasis", markdown::to_html("\\*not em\\*"), "<p>*not em*</p>\n")
+    t_eq_str("entities", markdown::to_html("&copy; 2026 &mdash; &#65; &#x42;"), "<p>© 2026 — A B</p>\n")
+
+    // Hard breaks & soft breaks
+    t_eq_str("two-space hard break", markdown::to_html("line1  \nline2"), "<p>line1<br />\nline2</p>\n")
+    t_eq_str("backslash hard break", markdown::to_html("line1\\\nline2"), "<p>line1<br />\nline2</p>\n")
+    let hb_opts: markdown::Options = markdown::Options->defaults()
+    hb_opts.hard_breaks = true
+    t_eq_str("hard_breaks option", markdown::to_html_with("a\nb", hb_opts), "<p>a<br />\nb</p>\n")
+    t_end_module("inlines_and_commonmark_rules")
+}
+
+func test_links_images_and_refs()
+{
+    t_begin_module()
+    // Inline link with title and balanced parens
+    t_eq_str("inline link", markdown::to_html("[ProLang](https://example.com/a_(b) \"Title\")"),
+        "<p><a href=\"https://example.com/a_(b)\" title=\"Title\">ProLang</a></p>\n")
+
+    // Angle-bracket link with space
+    t_eq_str("angle link", markdown::to_html("[docs](<https://example.com/my docs>)"),
+        "<p><a href=\"https://example.com/my%20docs\">docs</a></p>\n")
+
+    // Image with formatted alt text extracted as plain text
+    t_eq_str("image alt plain", markdown::to_html("![ProLang *Logo*](/img/logo.png \"Brand\")"),
+        "<p><img src=\"/img/logo.png\" alt=\"ProLang Logo\" title=\"Brand\" /></p>\n")
+
+    // Forward reference links (full, collapsed, shortcut, case-insensitive, first wins)
+    let ref_md: string = "See [Guide][Docs], [Spec][], and [Home].\n\n[DOCS]: https://example.com/guide \"The Guide\"\n[docs]: https://ignored.example/\n[spec]: https://example.com/spec\n[home]: https://example.com/\n"
+    let ref_html: string = markdown::to_html(ref_md)
+    t_true("full ref first wins", ref_html.indexOf("<a href=\"https://example.com/guide\" title=\"The Guide\">Guide</a>") > 0)
+    t_true("collapsed ref", ref_html.indexOf("<a href=\"https://example.com/spec\">Spec</a>") > 0)
+    t_true("shortcut ref", ref_html.indexOf("<a href=\"https://example.com/\">Home</a>") > 0)
+
+    // Link definitions inside fenced code blocks must NOT register as references
+    let code_ref: string = "```\n[secret]: https://evil.example/\n```\n\n[secret]\n"
+    t_true("ref inside code ignored", markdown::to_html(code_ref).indexOf("href=\"https://evil.example/\"") < 0)
+
+    // Angle-bracket autolinks & GFM bare URLs (with trailing punctuation stripped)
+    t_eq_str("angle url autolink", markdown::to_html("<https://prolang.dev>"),
+        "<p><a href=\"https://prolang.dev\">https://prolang.dev</a></p>\n")
+    t_eq_str("angle email autolink", markdown::to_html("<hi@prolang.dev>"),
+        "<p><a href=\"mailto:hi@prolang.dev\">hi@prolang.dev</a></p>\n")
+    t_eq_str("gfm bare url", markdown::to_html("Visit https://prolang.dev/docs."),
+        "<p>Visit <a href=\"https://prolang.dev/docs\">https://prolang.dev/docs</a>.</p>\n")
+    t_eq_str("gfm www autolink", markdown::to_html("(www.prolang.dev)"),
+        "<p>(<a href=\"http://www.prolang.dev\">www.prolang.dev</a>)</p>\n")
+    t_end_module("links_images_and_refs")
+}
+
+func test_frontmatter_security_and_ast()
+{
+    t_begin_module()
+    // YAML-style frontmatter
+    let fm_md: string = "---\ntitle: \"Getting Started\"\nauthor: ProLang\n# comment\ndraft: false\n---\n\n# Welcome\n\nBody text.\n"
+    let doc: markdown::Document = markdown::parse(fm_md)
+    t_eq_str("frontmatter title", doc->meta("title"), "Getting Started")
+    t_eq_str("frontmatter author", doc->meta("author"), "ProLang")
+    t_eq_str("frontmatter draft", doc->meta("draft"), "false")
+    t_false("missing meta", doc->has_meta("nonexistent"))
+    t_eq_str("body renders cleanly without frontmatter", markdown::render_html(doc),
+        "<h1 id=\"welcome\">Welcome</h1>\n<p>Body text.</p>\n")
+
+    // XSS & URL safety by default
+    let xss_html: string = markdown::to_html("<script>alert(1)</script>\n\nInline <b>tag</b> and [click](javascript:alert(1)) and [obf](JaVa\tScRiPt:alert(2)) and ![x](data:text/html,<script>1</script>)\n")
+    t_true("script block escaped", xss_html.indexOf("<script>") < 0 && xss_html.indexOf("&lt;script&gt;") >= 0)
+    t_true("inline html escaped", xss_html.indexOf("<b>") < 0 && xss_html.indexOf("&lt;b&gt;") >= 0)
+    t_true("javascript url blocked", xss_html.indexOf("javascript:") < 0 && xss_html.indexOf("href=\"\"") >= 0)
+    t_true("data text/html blocked", xss_html.indexOf("data:text/html") < 0)
+    t_true("safe data png allowed", markdown::is_safe_url("data:image/png;base64,AAAA"))
+    t_false("data svg blocked", markdown::is_safe_url("data:image/svg+xml,<svg/>"))
+    t_true("relative url allowed", markdown::is_safe_url("./docs/index.html#top"))
+
+    // Explicit allow_raw_html opt-in
+    let raw_opts: markdown::Options = markdown::Options->defaults()
+    raw_opts.allow_raw_html = true
+    t_eq_str("raw html opt-in", markdown::to_html_with("Hello <em>raw</em>", raw_opts), "<p>Hello <em>raw</em></p>\n")
+
+    // Deeply nested adversarial blockquotes must not crash or overflow stack
+    let sb: StringBuilder = StringBuilder->new()
+    let d: int = 0
+    while (d < 150) { sb->append("> "); d = d + 1 }
+    sb->append("deep")
+    let deep_html: string = markdown::to_html(sb->to_string())
+    t_true("deep nesting safe", deep_html.indexOf("deep") >= 0)
+
+    // Plain text & AST dump
+    t_eq_str("to_plain_text", markdown::to_plain_text("# Hi **there**\n\nVisit [ProLang](https://prolang.dev)."), "Hi there\nVisit ProLang.")
+    let dump: string = doc->dump()
+    t_true("ast dump has Document and Heading", dump.indexOf("Document\n") == 0 && dump.indexOf("Heading(h1 id=welcome)") > 0)
+
+    // Linked image (`[![alt](img)](url)`), empty doc, Unicode heading slug, and deterministic fuzzing
+    t_eq_str("linked image", markdown::to_html("[![Logo](/a.png)](https://prolang.dev)"),
+        "<p><a href=\"https://prolang.dev\"><img src=\"/a.png\" alt=\"Logo\" /></a></p>\n")
+    t_eq_str("empty document", markdown::to_html(""), "")
+    let uni_doc: markdown::Document = markdown::parse("# Café & Größer")
+    t_eq_str("unicode slug", uni_doc->toc()->get(0).id, "café--größer")
+
+    let alphabet: string = "#*_~`[]()!<>|-+=.:\\\n\r \tab12/"
+    let seed: uint32 = 135792468
+    let fuzz_ok: int = 0
+    for (let run = 0 to 499)
+    {
+        let len: int = (run % 48) + 1
+        let fsb: StringBuilder = StringBuilder->with_capacity(len)
+        for (let k = 0 to len - 1)
+        {
+            seed = seed * 1664525 + 1013904223
+            let idx: int = ((seed >> 16) as int) % alphabet.length()
+            fsb->append(alphabet.substring(idx, idx + 1))
+        }
+        let sample: string = fsb->to_string()
+        let toks: List<markdown::Token> = markdown::tokenize(sample)
+        let out_html: string = markdown::to_html(sample)
+        if (toks->len() >= 1 && out_html.indexOf("<script>") < 0) { fuzz_ok = fuzz_ok + 1 }
+    }
+    t_eq_int("500 adversarial fuzz inputs safe", fuzz_ok, 500)
+    t_end_module("frontmatter_security_and_ast")
+}
+
+func main()
+{
+    t_reset()
+    test_tokenizer()
+    test_headings_and_toc()
+    test_code_blocks_and_rules()
+    test_blockquotes_and_lists()
+    test_gfm_tables()
+    test_inlines_and_commonmark_rules()
+    test_links_images_and_refs()
+    test_frontmatter_security_and_ast()
+    t_report()
+}
